@@ -1,7 +1,39 @@
 //! Recognizes Vibe only along the launcher image sequence rooted at the supervisor's spawned PID.
 //! Uses OS process identities and the selected environment; lease owners below the actual server stay foreign.
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use vw_procmon::{ProcessInfo, Snapshot};
+use vw_procmon::{ProcessInfo, ProcessRef, Snapshot};
+
+/// A complete launcher-chain proof can outlive an intermediate Windows Python process. The
+/// current server and holder's OS creation identities still identify that same live child.
+#[derive(Default)]
+pub(crate) struct ProvenServer {
+    leader: Option<ProcessRef>,
+    holders: BTreeSet<ProcessRef>,
+}
+
+impl ProvenServer {
+    pub(crate) fn classify(
+        &mut self,
+        leader: Option<ProcessRef>,
+        holder: Option<ProcessRef>,
+        full_chain: bool,
+    ) -> bool {
+        if self.leader != leader {
+            self.leader = leader;
+            self.holders.clear();
+        }
+        if full_chain {
+            if let Some(holder) = holder {
+                self.holders.insert(holder);
+            }
+            return true;
+        }
+        cfg!(windows)
+            && leader.is_some()
+            && holder.is_some_and(|holder| self.holders.contains(&holder))
+    }
+}
 
 fn runs_program(args: &[String], program: &Path, adapter: &Path) -> bool {
     // Vibe 3 sets its process title before serving. setproctitle replaces argv on Unix,
@@ -36,6 +68,7 @@ pub(crate) fn is_server(
     program: &Path,
     launchers: &[PathBuf],
     adapter: &Path,
+    guarded: bool,
 ) -> bool {
     if pid == leader {
         return true;
@@ -47,14 +80,13 @@ pub(crate) fn is_server(
         return false;
     };
     vw_procmon::fill_cmdline(&mut snapshot, &chain);
+    let images = if guarded {
+        launcher_images_for_guard(program, true)
+    } else {
+        launcher_images(program)
+    };
     owns(
-        &snapshot,
-        chain,
-        leader,
-        program,
-        launchers,
-        &launcher_images(program),
-        adapter,
+        &snapshot, chain, leader, program, launchers, &images, adapter,
     )
 }
 
@@ -121,6 +153,12 @@ fn ancestors(snapshot: &Snapshot, pid: u32, leader: u32) -> Option<Vec<u32>> {
 /// When the supervisor starts the server through the child-Stop adapter ([`vw_supervisor::adapter_python`]), the
 /// spawned process is the environment's Python itself, so the entry point is not in the sequence.
 fn launcher_images(program: &Path) -> Vec<PathBuf> {
+    launcher_images_for_guard(program, false)
+}
+
+/// Use the interpreter actually selected by a guarded launch, even if the entry script was
+/// renamed. A direct test-server launch retains the script's ordinary process image.
+fn launcher_images_for_guard(program: &Path, guarded: bool) -> Vec<PathBuf> {
     let python = if cfg!(windows) {
         vw_supervisor::server_python(program)
     } else {
@@ -129,7 +167,11 @@ fn launcher_images(program: &Path) -> Vec<PathBuf> {
     let base = python.as_deref().and_then(base_python);
     image_order(
         program,
-        vw_supervisor::adapter_python(program),
+        if guarded {
+            vw_supervisor::server_python(program)
+        } else {
+            vw_supervisor::adapter_python(program)
+        },
         python,
         base,
     )

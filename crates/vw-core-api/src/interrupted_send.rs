@@ -11,7 +11,7 @@ use vw_platform::sync::LockRecover;
 use serde_json::{Value, json};
 
 use crate::core::{Core, Shared};
-use crate::error::CoreError;
+use crate::error::{CoreError, ErrorCode};
 use crate::event::{CoreEvent, SessionChange};
 
 struct Interrupted {
@@ -118,9 +118,20 @@ pub(crate) async fn prepare(core: &Core, id: &str) -> Result<(), CoreError> {
     if core.shared.channels.has_channel(id) {
         return Ok(());
     }
-    let params = json!({"sessionId":id});
-    let read =
-        match core
+    // A chat already marked stuck cannot deliver more events from its failed channel. Use the
+    // last stored turn to protect its pending send; a live read can hang behind that channel's
+    // interrupted close and consume the person's entire explicit Retry budget before resume.
+    let cached_stuck = core.shared.stuck.is_stuck(id);
+    let state = if cached_stuck {
+        core.shared.store.view(id).map(|view| view.state)
+    } else {
+        None
+    };
+    let state = if let Some(state) = state {
+        state
+    } else {
+        let params = json!({"sessionId":id});
+        let read = match core
             .shared
             .gate
             .call("session/read", params.clone(), None)
@@ -142,12 +153,16 @@ pub(crate) async fn prepare(core: &Core, id: &str) -> Result<(), CoreError> {
                 return Err(error);
             }
         };
-    let Some(turn) = read.result["state"]["turns"]
+        read.result["state"].clone()
+    };
+    let Some(turn) = state["turns"]
         .as_array()
         .and_then(|turns| turns.last())
         .filter(|turn| matches!(turn["status"].as_str(), Some("interrupted" | "in_progress")))
     else {
-        if let Some(old) = core.shared.interrupted_send.0.lock_or_recover().get_mut(id) {
+        if !cached_stuck
+            && let Some(old) = core.shared.interrupted_send.0.lock_or_recover().get_mut(id)
+        {
             old.pending = false;
         }
         return Ok(());
@@ -157,7 +172,7 @@ pub(crate) async fn prepare(core: &Core, id: &str) -> Result<(), CoreError> {
         .as_str()
         .into_iter()
         .chain(
-            read.result["state"]["history"]
+            state["history"]
                 .as_array()
                 .into_iter()
                 .flatten()
@@ -205,6 +220,14 @@ pub(crate) async fn stop_recovered(
     // Invalidate continuations of the old turn without publishing a separate user Stop action.
     crate::stops::stopped(shared, id);
     crate::stops::aim(shared, id, Some(&turn));
+    // A transport failure has ended this process. No read on the same channel can prove the
+    // old turn stopped; keep the interrupt's actionable cause instead of replacing it with
+    // a later session/read failure. A Vibe refusal still needs the terminal proof below.
+    if let Err(error) = &interrupted
+        && error.code == ErrorCode::ServerUnavailable
+    {
+        return Err(error.clone());
+    }
     let mut confirmed = false;
     loop {
         let reply = shared

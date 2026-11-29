@@ -181,6 +181,7 @@ async fn small_tool(
 
     Some(match tool {
         names::PUSH => super::push_tool::unprepared(shared),
+        names::RENAME_CHAT => super::rename_chat::call(shared, session_id, args).await,
         names::SESSION_STATUS
         | names::CONNECTORS_LIST
         | names::CONNECTOR_SUGGEST
@@ -194,6 +195,81 @@ async fn small_tool(
         }
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod rename_chat_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rename_chat_refuses_invalid_titles_for_its_own_session() {
+        let fixture = crate::feature_test_core::Fixture::new().await;
+        fixture.load("first", &fixture.root.join("first"), &[], true);
+        fixture.load("second", &fixture.root.join("second"), &[], true);
+        crate::title_guard::rename_tests::know(
+            &fixture.core.shared,
+            crate::title_guard::rename_tests::VALUE,
+        );
+        for (title, reason) in [
+            ("  ".to_owned(), "Not renamed: enter a chat title."),
+            (
+                "x".repeat(201),
+                "Not renamed: title is too long (200 characters maximum).",
+            ),
+            (
+                crate::title_guard::rename_tests::VALUE.to_owned(),
+                "Not renamed: the title looks like a secret.",
+            ),
+            (
+                "sk-proj-abc1234567890abcdef1234".to_owned(),
+                "Not renamed: the title looks like a secret.",
+            ),
+            (
+                "API_TOKEN=hunter2hunter2".to_owned(),
+                "Not renamed: the title looks like a secret.",
+            ),
+            (
+                "password: hunter2hunter2".to_owned(),
+                "Not renamed: the title looks like a secret.",
+            ),
+        ] {
+            let result = call_prepared(
+                &fixture.core.shared,
+                fixture.core.shared.agent_tools.as_ref().unwrap(),
+                "first",
+                "rename_chat",
+                json!({"title":title}),
+            )
+            .await;
+            assert_eq!(result.unwrap_err(), reason);
+        }
+        fixture.finish().await;
+    }
+
+    #[tokio::test]
+    async fn rename_chat_refuses_missing_title_and_another_chat_id() {
+        let fixture = crate::feature_test_core::Fixture::new().await;
+        fixture.load("first", &fixture.root.join("first"), &[], true);
+        fixture.load("second", &fixture.root.join("second"), &[], true);
+        for (args, reason) in [
+            (json!({}), "Not renamed: give only this chat's title."),
+            (
+                json!({"title":"Other title","sessionId":"second"}),
+                "Not renamed: give only this chat's title.",
+            ),
+        ] {
+            let result = call_prepared(
+                &fixture.core.shared,
+                fixture.core.shared.agent_tools.as_ref().unwrap(),
+                "first",
+                "rename_chat",
+                args,
+            )
+            .await;
+            assert_eq!(result.unwrap_err(), reason);
+        }
+        fixture.finish().await;
+    }
 }
 
 /// The guards a start the core makes itself runs first (Vibe's bash hook never sees it): the kill guard,

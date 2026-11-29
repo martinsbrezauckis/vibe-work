@@ -57,23 +57,30 @@ impl ProxyResolver for Native {
     }
 }
 
-async fn request(guard: &NetGuard, target: &str) -> String {
+async fn request_result(guard: &NetGuard, target: &str) -> std::io::Result<String> {
     let address = proxy_client::addr(&guard.proxy_url());
-    let mut client = TcpStream::connect(address).await.unwrap();
+    let mut client = TcpStream::connect(address).await?;
     let head = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
     client
         .write_all(&proxy_client::authorize(address, head.as_bytes()))
-        .await
-        .unwrap();
-    let mut bytes = Vec::new();
-    tokio::time::timeout(Duration::from_secs(4), async {
+        .await?;
+    let bytes = tokio::time::timeout(Duration::from_secs(4), async {
+        let mut bytes = Vec::new();
         while !bytes.ends_with(b"\r\n\r\n") {
-            bytes.push(client.read_u8().await.unwrap());
+            bytes.push(client.read_u8().await?);
         }
+        if !bytes.starts_with(b"HTTP/1.1 200") {
+            client.read_to_end(&mut bytes).await?;
+        }
+        Ok::<Vec<u8>, std::io::Error>(bytes)
     })
     .await
-    .unwrap();
-    String::from_utf8(bytes).unwrap()
+    .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
+    Ok(String::from_utf8(bytes).unwrap())
+}
+
+async fn request(guard: &NetGuard, target: &str) -> String {
+    request_result(guard, target).await.unwrap()
 }
 
 #[tokio::test]
@@ -159,7 +166,11 @@ async fn automatic_pac_error_for_local_target_never_falls_back_to_direct() {
     guard.set_upstream(Upstream::from_values(None, None, None, None).with_resolver(native.clone()));
     guard.serve();
     let response = request(&guard, &format!("127.0.0.1:{port}")).await;
-    assert!(response.starts_with("HTTP/1.1 502"), "{response}");
+    assert!(response.starts_with("HTTP/1.1 490"), "{response}");
+    assert!(
+        response.contains("\"type\":\"proxy_lookup_failed\""),
+        "{response}"
+    );
     assert!(guard.proxy_lookup_failed_since(0));
     assert!(
         guard.refusals_since(0)[0]
@@ -190,8 +201,8 @@ async fn model_relay_refuses_dead_pac_proxy_without_opening_a_direct_socket() {
     guard.serve();
     let target = format!("api.mistral.ai:{port}");
     let (first, second) = tokio::join!(request(&guard, &target), request(&guard, &target));
-    assert!(first.starts_with("HTTP/1.1 502"), "{first}");
-    assert!(second.starts_with("HTTP/1.1 502"), "{second}");
+    assert!(first.starts_with("HTTP/1.1 491"), "{first}");
+    assert!(second.starts_with("HTTP/1.1 491"), "{second}");
     assert_eq!(native.calls.load(Ordering::SeqCst), 2);
     assert_eq!(guard.last_route(), None);
     assert!(guard.refusals_since(0).iter().all(|refusal| {
@@ -222,7 +233,7 @@ async fn automatic_pac_dead_proxy_records_upstream_failure_without_direct_fallba
     guard.serve();
 
     let response = request(&guard, &format!("127.0.0.1:{port}")).await;
-    assert!(response.starts_with("HTTP/1.1 502"), "{response}");
+    assert!(response.starts_with("HTTP/1.1 491"), "{response}");
     assert!(guard.proxy_connect_failed_since(0));
     assert_eq!(guard.refusals_since(0).len(), 1);
     assert_eq!(
@@ -310,7 +321,7 @@ async fn concurrent_guards_keep_lookup_failure_on_its_own_test() {
         request(&lookup, "lan.test:443"),
         request(&refusal, "lan.test:443")
     );
-    assert!(lookup_answer.starts_with("HTTP/1.1 502"));
+    assert!(lookup_answer.starts_with("HTTP/1.1 490"));
     assert!(refused_answer.starts_with("HTTP/1.1 502"));
     assert!(lookup.proxy_lookup_failed_since(0));
     assert!(!refusal.proxy_lookup_failed_since(0));
@@ -335,7 +346,7 @@ async fn concurrent_reconfiguration_keeps_one_upstream_snapshot_per_request() {
     guard.serve();
 
     let first = guard.clone();
-    let first_request = tokio::spawn(async move { request(&first, "lan.test:443").await });
+    let first_request = tokio::spawn(async move { request_result(&first, "lan.test:443").await });
     tokio::time::timeout(Duration::from_secs(3), dns.entered.notified())
         .await
         .expect("first request paused after route snapshot");
@@ -348,26 +359,60 @@ async fn concurrent_reconfiguration_keeps_one_upstream_snapshot_per_request() {
     ));
     let second = request(&guard, "lan.test:443").await;
     assert!(second.starts_with("HTTP/1.1 403"), "{second}");
-    dns.release.notify_one();
 
-    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(3), proxy_a.accept())
-        .await
-        .unwrap()
-        .unwrap();
-    let mut bytes = Vec::new();
-    while !bytes.ends_with(b"\r\n\r\n") {
-        bytes.push(stream.read_u8().await.unwrap());
-    }
-    assert!(String::from_utf8_lossy(&bytes).starts_with("CONNECT 10.20.30.40:443 HTTP/1.1"));
-    stream
-        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-        .await
-        .unwrap();
-    assert!(first_request.await.unwrap().starts_with("HTTP/1.1 200"));
-    assert_eq!(native.calls.load(Ordering::SeqCst), 1);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), proxy_b.accept())
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        // A native Settings > Network change advances the route epoch and cuts the
+        // already accepted request before its pending DNS result can use proxy A.
+        let closed = tokio::time::timeout(Duration::from_secs(3), first_request)
             .await
-            .is_err()
-    );
+            .expect("old route must close promptly")
+            .unwrap()
+            .unwrap_err();
+        assert_ne!(closed.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), proxy_a.accept())
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), proxy_b.accept())
+                .await
+                .is_err()
+        );
+        assert_eq!(native.calls.load(Ordering::SeqCst), 0);
+        dns.release.notify_one();
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        dns.release.notify_one();
+
+        let (mut stream, _) = tokio::time::timeout(Duration::from_secs(3), proxy_a.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut bytes = Vec::new();
+        while !bytes.ends_with(b"\r\n\r\n") {
+            bytes.push(stream.read_u8().await.unwrap());
+        }
+        assert!(String::from_utf8_lossy(&bytes).starts_with("CONNECT 10.20.30.40:443 HTTP/1.1"));
+        stream
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(
+            first_request
+                .await
+                .unwrap()
+                .unwrap()
+                .starts_with("HTTP/1.1 200")
+        );
+        assert_eq!(native.calls.load(Ordering::SeqCst), 1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), proxy_b.accept())
+                .await
+                .is_err()
+        );
+    }
 }

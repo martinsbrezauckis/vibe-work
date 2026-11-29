@@ -60,6 +60,12 @@ impl std::fmt::Debug for Upstream {
     }
 }
 impl Upstream {
+    /// Whether any Settings or environment proxy endpoint is configured. A model pool
+    /// requires absence across all schemes, even if this destination would bypass one.
+    pub(crate) fn has_manual_proxy(&self) -> bool {
+        self.http.is_some() || self.https.is_some() || self.all.is_some()
+    }
+
     /// The last successful route on this upstream, if any.
     #[must_use]
     pub fn last_route(&self) -> Option<UsedRoute> {

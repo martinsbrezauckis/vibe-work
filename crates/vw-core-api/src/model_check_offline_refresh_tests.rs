@@ -182,20 +182,42 @@ pub(super) fn supervisor(
     delayed: Option<&DelayedCatalog>,
 ) -> vw_supervisor::SupervisorConfig {
     let python = std::env::var_os("VIBE_PYTHON").map_or_else(
-        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/vibe-3.1.5/venv/bin/python"),
+        || {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(if cfg!(windows) {
+                "../../data/vibe-3.1.5/venv/Scripts/python.exe"
+            } else {
+                "../../data/vibe-3.1.5/venv/bin/python"
+            })
+        },
         PathBuf::from,
     );
     let mut supervisor = vw_supervisor::SupervisorConfig::new(
-        python.with_file_name("vibe-app-server"),
+        python.with_file_name(if cfg!(windows) {
+            "vibe-app-server.exe"
+        } else {
+            "vibe-app-server"
+        }),
         home,
         root.to_path_buf(),
     );
     supervisor.home = Some(root.join("home"));
     std::fs::create_dir_all(supervisor.home.as_ref().unwrap()).unwrap();
     supervisor.parent_env = Some(vec![
-        ("PATH".into(), "/usr/bin:/bin".into()),
+        (
+            "PATH".into(),
+            if cfg!(windows) {
+                std::env::var_os("PATH").unwrap_or_default()
+            } else {
+                "/usr/bin:/bin".into()
+            },
+        ),
         ("LANG".into(), "C.UTF-8".into()),
     ]);
+    #[cfg(windows)]
+    supervisor.parent_env.as_mut().unwrap().push((
+        "SystemRoot".into(),
+        std::env::var_os("SystemRoot").expect("Windows model-check fixtures require SystemRoot"),
+    ));
     supervisor.extra_env = vec![
         (
             "VIBE_CONSOLE_BASE_URL".into(),

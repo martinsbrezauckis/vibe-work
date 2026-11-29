@@ -24,6 +24,39 @@ pub struct LoadState {
     pub url: Option<String>,
 }
 
+/// The native page and navigation bound when a capture starts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapturePage {
+    mount: MountId,
+    navigation_generation: u64,
+}
+
+/// One current-generation media hop. Navigation and close cancel its send and body transfer.
+pub struct CaptureDispatch(std::sync::Arc<crate::navigation::DispatchGate>);
+
+impl CaptureDispatch {
+    /// Whether the page was invalidated since this hop was admitted.
+    #[must_use]
+    pub fn invalidated_now(&self) -> bool {
+        self.0.revoked()
+    }
+
+    /// Poll a network operation only while this hop's page authority is live.
+    /// Each poll holds the mount gate briefly; navigation revokes it under that same gate.
+    ///
+    /// # Errors
+    /// The page was invalidated while the operation waited.
+    pub async fn run<F: std::future::Future>(&self, future: F) -> Result<F::Output, String> {
+        self.0
+            .run(future)
+            .await
+            .map_err(|()| CAPTURE_PAGE_GONE.to_owned())
+    }
+}
+
+/// The existing live-page refusal used when a capture's page has gone away.
+pub const CAPTURE_PAGE_GONE: &str = "this page is no longer shown";
+
 /// The first answer for a request of a webview mount to `127.0.0.1:<port>`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoopbackGate {
@@ -131,6 +164,69 @@ impl PreviewService {
                 session_id: session_id.to_owned(),
                 label: mount.label.clone(),
             })
+    }
+
+    /// Binds media fetches to the mount and navigation the browser has already admitted.
+    ///
+    /// # Errors
+    /// The page was closed or replaced before the capture began.
+    pub fn capture_page(&self, bound: &MountId) -> Result<CapturePage, String> {
+        let state = self.inner.lock();
+        let mount = state
+            .entries
+            .get(&bound.session_id)
+            .and_then(crate::state::Entry::ready_mount)
+            .filter(|mount| mount.label == bound.label)
+            .ok_or_else(|| CAPTURE_PAGE_GONE.to_owned())?;
+        Ok(CapturePage {
+            mount: bound.clone(),
+            navigation_generation: mount.navigation.generation,
+        })
+    }
+
+    fn capture_page_live(&self, session_id: &str, bound: &CapturePage) -> Result<(), String> {
+        let state = self.inner.lock();
+        let current = state
+            .entries
+            .get(session_id)
+            .and_then(crate::state::Entry::ready_mount);
+        if bound.mount.session_id != session_id
+            || !current.is_some_and(|mount| {
+                mount.label == bound.mount.label
+                    && mount.navigation.generation == bound.navigation_generation
+            })
+        {
+            return Err(CAPTURE_PAGE_GONE.to_owned());
+        }
+        Ok(())
+    }
+
+    /// Admits one outbound hop while its bound mount and navigation generation are current.
+    /// Close and navigation revoke the lease synchronously under the same registry lock.
+    ///
+    /// # Errors
+    /// The page was closed, replaced or navigated before dispatch.
+    pub fn capture_dispatch(
+        &self,
+        session_id: &str,
+        bound: &CapturePage,
+    ) -> Result<CaptureDispatch, String> {
+        let state = self.inner.lock();
+        let mount = state
+            .entries
+            .get(session_id)
+            .and_then(crate::state::Entry::ready_mount)
+            .filter(|mount| {
+                bound.mount.session_id == session_id
+                    && mount.label == bound.mount.label
+                    && mount.navigation.generation == bound.navigation_generation
+            })
+            .ok_or_else(|| CAPTURE_PAGE_GONE.to_owned())?;
+        let lease = CaptureDispatch(mount.navigation.capture_dispatch.clone());
+        if lease.invalidated_now() {
+            return Err(CAPTURE_PAGE_GONE.to_owned());
+        }
+        Ok(lease)
     }
 
     /// The session's loading state (`None`: never opened).
@@ -498,6 +594,7 @@ impl PreviewService {
     pub async fn fetch_allowed(
         &self,
         session_id: &str,
+        bound: &CapturePage,
         url: &url::Url,
     ) -> Result<
         (
@@ -506,16 +603,23 @@ impl PreviewService {
         ),
         String,
     > {
+        self.capture_page_live(session_id, bound)?;
         let destination = self
             .inner
             .policy
             .fetch_classify(url)
             .map_err(|e| e.to_string())?;
-        if matches!(
+        let addresses = if matches!(
             destination,
             crate::policy::Destination::Public | crate::policy::Destination::Lan
-        ) && let Some(addresses) = self.lan_media_addresses(session_id, url).await
-        {
+        ) {
+            self.lan_media_addresses(session_id, url).await
+        } else {
+            None
+        };
+        // Resolving media may await DNS while the page closes or navigates.
+        self.capture_page_live(session_id, bound)?;
+        if let Some(addresses) = addresses {
             return addresses.map(|addresses| (destination, Some(addresses)));
         }
         if destination == crate::policy::Destination::Lan {

@@ -15,13 +15,13 @@ fn window_close_uses_the_same_cumulative_browsing_tier_in_every_browser() {
     let args = json!({"action":"window.close","args":{}});
     assert_eq!(
         super::mapping::required("chrome_execute", &args),
-        Some(Tier::Ask)
+        Some(Tier::AcceptEdits)
     );
     assert_eq!(
         super::builtin::required(&json!({"action":"window.close"})),
-        Some(Tier::Ask)
+        Some(Tier::AcceptEdits)
     );
-    for mode in ["ask", "accept-edits", "auto-approve"] {
+    for mode in ["accept-edits", "auto-approve"] {
         assert_eq!(
             super::mapping::approval_tier(Some(mode), "chrome_execute", &args),
             None
@@ -33,6 +33,92 @@ fn window_close_uses_the_same_cumulative_browsing_tier_in_every_browser() {
         data["features"] = json!([]);
         assert!(!super::capabilities::supports(&data, "window.close"));
     }
+}
+
+#[test]
+fn accept_edits_sends_forms_without_cards_and_keeps_upload_cards() {
+    for args in [
+        json!({"action":"files.upload","args":{}}),
+        json!({"action":"files.drop","args":{}}),
+    ] {
+        let action = args["action"].as_str().unwrap();
+        assert_eq!(
+            super::mapping::approval_tier(Some("accept-edits"), "chrome_execute", &args),
+            Some(Tier::AcceptEdits),
+            "{action}"
+        );
+        assert_eq!(
+            super::mapping::approval_tier(Some("auto-approve"), "chrome_execute", &args),
+            None,
+            "{action} in Full access"
+        );
+    }
+    for args in [
+        json!({"action":"page.commit","args":{}}),
+        json!({"action":"page.dialog.accept","args":{}}),
+    ] {
+        for mode in ["accept-edits", "auto-approve"] {
+            assert_eq!(
+                super::mapping::approval_tier(Some(mode), "chrome_execute", &args),
+                None,
+                "{mode}: {args}"
+            );
+        }
+    }
+    for action in ["page.type", "page.insert_text", "page.select", "page.check"] {
+        let args = json!({"action":action,"args":{}});
+        assert_eq!(
+            super::mapping::approval_tier(Some("accept-edits"), "chrome_execute", &args),
+            None,
+            "{action}"
+        );
+    }
+}
+
+#[test]
+fn accept_edits_keeps_builtin_upload_card_without_typing_card() {
+    for action in ["upload", "files.upload"] {
+        assert_eq!(
+            super::builtin::approval_tier(Some("accept-edits"), &json!({"action":action})),
+            Some(Tier::AcceptEdits),
+            "{action}"
+        );
+        assert_eq!(
+            super::builtin::approval_tier(Some("auto-approve"), &json!({"action":action})),
+            None
+        );
+    }
+    for action in ["type", "form", "fill", "click", "page.dialog.accept"] {
+        assert_eq!(
+            super::builtin::approval_tier(Some("accept-edits"), &json!({"action":action})),
+            None,
+            "{action}"
+        );
+    }
+}
+
+#[test]
+fn vault_sign_in_uses_its_person_and_site_grant_in_both_modes() {
+    for mode in ["accept-edits", "auto-approve"] {
+        for action in ["auth.fill", "auth.basic"] {
+            let args = json!({"action":action,"args":{"ref":"login"}});
+            assert_eq!(
+                super::mapping::required("chrome_execute", &args),
+                Some(Tier::AcceptEdits)
+            );
+            assert_eq!(
+                super::mapping::approval_tier(Some(mode), "chrome_execute", &args),
+                None
+            );
+        }
+        for action in ["fill", "auth.basic"] {
+            assert_eq!(
+                super::builtin::approval_tier(Some(mode), &json!({"action":action})),
+                None
+            );
+        }
+    }
+    assert!(!super::mapping::capabilities(Tier::AcceptEdits).contains(&"auth.secrets"));
 }
 
 #[test]
@@ -61,11 +147,6 @@ fn clipboard_readback_requires_the_mode_itself_to_be_full() {
 fn group_titles_use_the_shared_data_entry_tier() {
     for action in ["tabs.group", "tabs.group_update"] {
         let args = json!({"action":action,"args":{"title":"Research"}});
-        assert_eq!(
-            super::mapping::approval_tier(Some("ask"), "chrome_execute", &args),
-            Some(Tier::AcceptEdits),
-            "{action}"
-        );
         for mode in ["accept-edits", "auto-approve"] {
             assert_eq!(
                 super::mapping::approval_tier(Some(mode), "chrome_execute", &args),
@@ -77,7 +158,7 @@ fn group_titles_use_the_shared_data_entry_tier() {
     for args in [json!({}), json!({"groupId":12})] {
         assert_eq!(
             super::mapping::approval_tier(
-                Some("ask"),
+                Some("accept-edits"),
                 "chrome_execute",
                 &json!({"action":"tabs.group","args":args})
             ),
@@ -93,14 +174,14 @@ fn open_tab_context_is_a_shared_read_and_requires_live_helper_support() {
             "chrome_execute",
             &json!({"action":"tabs.pin","args":{"pinned":true}})
         ),
-        Some(Tier::Ask)
+        Some(Tier::AcceptEdits)
     );
     assert_eq!(
         super::mapping::required(
             "chrome_execute",
             &json!({"action":"tabs.context","args":{}})
         ),
-        Some(Tier::Ask)
+        Some(Tier::AcceptEdits)
     );
     for profile in ["chrome:p", "edge:p", "safari:p", "firefox:agent"] {
         let mut data = json!({"profileId":profile,"connected":true,"features":["tabs.context"]});
@@ -257,8 +338,7 @@ fn disconnected_mixed_and_partial_profiles_never_imply_support() {
 
 /// The agent-facing schema states the page.read defaults the gateway really sends, and every other schema field
 /// equals the helper's. The helper's own page.read defaults are larger; the app always sends its own, so the
-/// comparison applies the app's values to the helper side. check-all sets `VW_CHROME_CATALOG` to the released helper.
-/// PREDICT: without the app's values on the helper side, page.read differs on the limit and maxBytes defaults.
+/// comparison applies the app's values to the helper side. The released helper path comes from `VW_CHROME_CATALOG`.
 #[test]
 fn app_action_schemas_match_the_helper_catalog() {
     let catalog: serde_json::Value =

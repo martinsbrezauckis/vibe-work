@@ -140,7 +140,7 @@ async fn a_frozen_read_can_be_saved_without_another_browser_call() {
 }
 
 #[tokio::test]
-async fn failed_reads_and_denied_modes_never_create_exports() {
+async fn failed_reads_in_a_fallback_mode_never_create_exports() {
     let (core, folder) = fixture("chrome-save-refusal").await;
     let seen = test_support::answering(&core.shared, |_, _| {
         output_tests::mcp(json!({"status":"failed","error":{"code":"CONTROL_SUSPENDED"}}))
@@ -164,19 +164,30 @@ async fn failed_reads_and_denied_modes_never_create_exports() {
         "s",
         &json!({"approvalPolicy":"future-policy"}),
     );
-    assert!(
-        gateway::call(&core.shared, "s", "chrome_execute", args)
-            .await
-            .is_err()
+    assert_eq!(
+        super::check::mode(&core.shared, "s").as_deref(),
+        Some("accept-edits")
     );
-    // The suspended answer adds one status read (a Stop not yet polled); the denied mode never reaches the browser.
+    let second = gateway::call(&core.shared, "s", "chrome_execute", args)
+        .await
+        .unwrap();
+    assert_eq!(
+        second["vwMcpResult"]["structuredContent"]["status"],
+        "failed"
+    );
+    assert!(
+        second["vwMcpResult"]["structuredContent"]
+            .get("savedToFile")
+            .is_none()
+    );
+    // Both failed reads reach the helper, but neither writes an export.
     let calls = seen.lock().unwrap().clone();
     assert_eq!(
         calls
             .iter()
             .filter(|(name, _)| name != "chrome_status")
             .count(),
-        1,
+        2,
         "{calls:?}"
     );
     assert_eq!(std::fs::read_dir(folder).unwrap().count(), 0);

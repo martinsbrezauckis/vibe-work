@@ -154,7 +154,7 @@ async fn refresh_disabled(guarded: bool) {
                 Origin::Ui,
                 Command::StartSession {
                     agent_config: Some(
-                        json!({"cwd":root,"approvalPolicy":"ask","trustWorkspace":true}),
+                        json!({"cwd":root,"approvalPolicy":"accept-edits","trustWorkspace":true}),
                     ),
                 },
             )
@@ -194,7 +194,7 @@ async fn refresh_disabled(guarded: bool) {
     core.shutdown().await;
     assert!(!core.shared.supervisor.mcp_refresh_guard_installed());
     println!(
-        "FIX19_UNGUARDED guarded={guarded} sibling_python={guarded} chats={} modes=3 switch_states=2 disabled_starts=0",
+        "MCP_GUARD guarded={guarded} sibling_python={guarded} chats={} modes=2 switch_states=2 disabled_starts=0",
         sessions.len()
     );
 }
@@ -214,7 +214,7 @@ async fn exercise_refreshes(
         )
         .await
         .unwrap_or_else(|error| panic!("fixture operation failed: {error:?}"));
-        for policy in ["ask", "accept-edits", "auto-approve"] {
+        for policy in ["accept-edits", "auto-approve"] {
             for session_id in sessions {
                 core.execute(
                     Origin::Ui,

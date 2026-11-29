@@ -28,14 +28,15 @@ pub fn tool_list(chrome_package: bool) -> Value {
         },
         {
             "name": tools::PROPOSE_PROTECTED_CHANGE,
-            "description": "Propose changes to Vibe Work's own Vibe home (the VIBE_HOME environment variable, not the CLI's ~/.vibe): skills, agent profiles, prompts, config.toml. Paths are relative to that home, for example skills/<name>/SKILL.md. The user sees a diff per file and decides; nothing changes without their approval. Both waiting and settled answers include proposalId.",
+            "description": "Propose a reviewed change to Vibe Work's VIBE_HOME, this chat's project skills, or the configured global agent skills. Select location; Vibe Work chooses the actual root. The user sees each exact target and diff and decides before any file changes. Both waiting and settled answers include proposalId.",
             "inputSchema": {
                 "type":"object", "required":["reason","changes"], "additionalProperties":false,
                 "properties": {
                     "reason":{"type":"string","maxLength":1024},
+                    "location":{"type":"string","enum":["vibeHome","agentsHome","project"],"description":"Omit for VIBE_HOME. project means this chat's current project; agentsHome means the configured global .agents/skills root. No root path can be supplied."},
                     "changes":{"type":"array","minItems":1,"maxItems":20,"items":{
                         "type":"object","required":["path","kind"],"additionalProperties":false,
-                        "properties":{"path":{"type":"string","description":"Path relative to VIBE_HOME, e.g. skills/<name>/SKILL.md; ~/.vibe and absolute paths are refused."},"kind":{"type":"string","enum":["add","edit","remove"]},"content":{"type":"string","description":"Complete UTF-8 text for add/edit (at most 1 MB); omit for remove."}}
+                        "properties":{"path":{"type":"string","description":"Relative to the selected location: VIBE_HOME uses skills/<name>/SKILL.md; project uses .agents/skills/<name>/SKILL.md or .vibe/skills/<name>/SKILL.md; agentsHome uses <name>/SKILL.md. Absolute paths are refused."},"kind":{"type":"string","enum":["add","edit","remove"]},"content":{"type":"string","description":"Complete UTF-8 text for add/edit (at most 1 MB); omit for remove."}}
                     }}
                 }
             }
@@ -66,6 +67,13 @@ pub fn tool_list(chrome_package: bool) -> Value {
             "description":"Read this chat's model alias and thinking level (null when unknown), current access mode, running Vibe version (vibeVersion, null when not running), this Vibe Work app's version as About shows it (vibeWorkVersion), Chrome extension store state from the last accepted release manifest (review means in Google's review, available means listed, null means unknown), and addons: each Vibe Work browser add-on with its state, the label the user sees and one line saying why and what the user does. Reads only; cannot change them. addon_suggest shows an add-on's setup control to the user.",
             "annotations":{"readOnlyHint":true},
             "inputSchema":empty_object(),
+        },
+        {
+            "name":tools::RENAME_CHAT,
+            "description":"Rename this chat when its topic is clear and its current title is generic. The change is visible in the chat list and window title. Only the calling chat can be renamed. Secret-looking titles are refused. The latest rename wins, including a later rename by the user.",
+            "inputSchema":{"type":"object","required":["title"],"additionalProperties":false,"properties":{
+                "title":{"type":"string","minLength":1,"maxLength":200,"description":"A clear title for this chat, with no secret or credential text."}
+            }}
         },
         {
             "name":tools::CONNECTORS_LIST,
@@ -199,7 +207,7 @@ fn secret_specs() -> Vec<Value> {
         }),
         json!({
             "name": tools::SECRET_RUN,
-            "description": "Vibe Work: run ONE program with named secrets in its environment. The vault asks the user when the secret's permission needs it. Values never reach the agent: matching output is withheld. There is no shell: program is one program (on PATH or a path), args its arguments; inline code (sh -c, python -c, node -e) is refused, a script file runs. Returns exitCode, stdout and stderr, or {status, requestId} while the program runs; secret_run_status reads that result in a later program. A second secret_run starts the command again.",
+            "description": "Vibe Work: run ONE program with named secrets in its environment. Use the user's own program, never the selected Vibe installation. The vault asks the user when the secret's permission needs it. Values never reach the agent: matching output is withheld. There is no shell: program is one program (on PATH or a path), args its arguments; inline code (sh -c, python -c, node -e) is refused, a script file runs. Returns exitCode, stdout and stderr, or {status, requestId} while the program runs; secret_run_status reads that result in a later program. A second secret_run starts the command again.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -326,18 +334,16 @@ fn preview_specs() -> Vec<Value> {
     ]
 }
 
-/// `{ask}`, `{edits}` and `{full}` in a tool description become the shared vocabulary's access-mode names.
+/// `{edits}` and `{full}` in a tool description become the shared vocabulary's access-mode names.
 fn mode_names(text: &str) -> String {
-    text.replace("{explore}", vw_vocabulary::label("accessModes", "explore"))
-        .replace("{ask}", vw_vocabulary::label("accessModes", "ask"))
-        .replace(
-            "{edits}",
-            vw_vocabulary::label("accessModes", "accept-edits"),
-        )
-        .replace(
-            "{full}",
-            vw_vocabulary::label("accessModes", "auto-approve"),
-        )
+    text.replace(
+        "{edits}",
+        vw_vocabulary::label("accessModes", "accept-edits"),
+    )
+    .replace(
+        "{full}",
+        vw_vocabulary::label("accessModes", "auto-approve"),
+    )
 }
 
 /// `browser_read` / `browser_act`: the built-in browser tool family, adapted from ShellX.
@@ -345,7 +351,7 @@ fn mode_names(text: &str) -> String {
 /// These tools operate only on the app browser.
 fn builtin_browser_specs() -> Vec<Value> {
     let target = json!({"type": "string", "enum": ["builtin"], "description": "builtin (default): Vibe Work's own browser in the app, not the user's Chrome."});
-    let tab = json!({"type":"string", "description": mode_names("For page actions: omit for your current web tab, 'new' opens an agent web tab, or name an agent-owned or handed-off tab id. close_tab requires an existing web tab id; it closes this chat's tabs and handed-over tabs in {ask}, {edits} and {full}. list_tabs needs no tab; to continue a shortened list pass its nextTab as tab. The pinned App preview cannot be targeted.")});
+    let tab = json!({"type":"string", "description": mode_names("For page actions: omit for your current web tab, 'new' opens an agent web tab, or name an agent-owned or handed-off tab id. close_tab requires an existing web tab id; it closes this chat's tabs and handed-over tabs in {edits} and {full}. list_tabs needs no tab; to continue a shortened list pass its nextTab as tab. App preview cannot be targeted.")});
     let mut tools = vec![
         json!({
             "name": tools::BROWSER_READ,
@@ -369,7 +375,7 @@ fn builtin_browser_specs() -> Vec<Value> {
         }),
         json!({
             "name": tools::BROWSER_ACT,
-            "description": mode_names("Act in a tab of Vibe Work's own browser (not the user's Chrome), list its web tabs or close one by id. Omit tab for the current web tab, use 'new' for a new tab or an id to switch. User tabs need handoff. The pinned App preview cannot be targeted. Returns an app outcome, newRefs and updatedRefs with current states, console errors and refused navigations. Earlier refs stay valid on the same page. Actions: navigate {url}, back, forward, reload, click {ref} or {x, y, ref?}, type {ref, text, submit?} (native dates: YYYY-MM-DD), select {ref, value | values}, check {ref, checked}, press {key, ref?}, scroll {ref? | direction}, hover {ref}, drag {ref, to}, wait {text | ref | load, timeoutMs <= 15000}, fill {ref, login}, upload {ref, paths} (attaches files from this chat's folders to a file field, or paths:[] clears the selection; a page's file picker never opens for the agent, and a click that opens one says so). Refs come from the latest browser_read; a stale ref is refused. Public, localhost and private-network web addresses open under the browser engine's normal network behavior; tab ownership and access modes still apply. Sign-in uses fill: a login the user saved in the vault (secret_list lists them) into a field browser_read marks login password or username; the user allows the password once or always for that site and it never reaches the agent; the form's button is a click. Typing into password and card fields is refused. After the user presses Stop, browser actions are refused for the rest of the turn. list_tabs returns a bounded list (continue with tab:nextTab) of web tab id/site/owner/active/suspended and title/URL as untrusted page content, without creating or selecting a tab. close_tab requires an explicit tab id. It closes this chat's tabs and handed-over tabs in {ask}, {edits} and {full}; {explore} cannot close tabs. In {ask}, typing data and explicit sends ask first; actions outside the mode's browser access are refused."),
+            "description": mode_names("Act in Vibe Work's built-in browser, list tabs or close one by id. Omit tab for current, use 'new' to create, or an id to switch. User tabs need handoff. The pinned App preview cannot be targeted. Returns outcome, newRefs, updatedRefs, console errors and refused navigations. Refs stay valid on the same page. Actions: navigate {url}, back, forward, reload, click {ref} or {x, y, ref?}, type {ref, text, submit?} (native dates: YYYY-MM-DD), select {ref, value | values}, check {ref, checked}, press {key, ref?}, scroll {ref? | direction}, hover {ref}, drag {ref, to}, wait {text | ref | load, timeoutMs <= 15000}, fill {ref, login}, upload {ref, paths} (attaches files from this chat's folders to a file field, or paths:[] clears the selection; page file pickers never open for the agent; such clicks say so). Refs come from the latest browser_read; a stale ref is refused. Public, localhost and private-network URLs use the browser engine's normal networking; tab ownership and access modes still apply. Sign-in uses fill: a login the user saved in the vault (secret_list lists them) into a field browser_read marks login password or username; the user allows the password once or always for that site and it never reaches the agent; the form's button is a click. Password and card typing is refused. Stop blocks browser actions for the turn. list_tabs returns a bounded list (continue with tab:nextTab) of web tab id/site/owner/active/suspended and untrusted page title/URL, without creating/selecting a tab. close_tab requires an explicit tab id. Closes this chat's or handed-over tabs in {edits}/{full}. Typing, filling and close_tab need no confirmation in those modes. Form sends run without confirmation in {edits} and {full}. Page-started POSTs during input proceed at once. File uploads show cards in {edits}. Connected close_browser has its own card. {full} skips those cards. Actions outside the mode's browser access are refused."),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -425,15 +431,17 @@ fn builtin_browser_specs() -> Vec<Value> {
 fn browser_capture_secret_spec() -> Value {
     json!({
         "name": tools::BROWSER_CAPTURE_SECRET,
-        "description": mode_names("Save a password or key directly to the vault without reading its value: point at its built-in browser_read ref and give it a name. {full} saves a new entry with {allowed} permission; {ask} and {edits} ask first and save with {askPermission} permission. Existing names need a duplicate decision: replace an app-owned entry, keep both or cancel. Returns only name, source and permission. Pages in the user's own browsers cannot be saved from yet: name that browser in target and the call refuses with the next step. The user can also save a selection with Save to vault (toolbar, Browser options when narrow, or right-click).")
+        "description": mode_names("Save a password or key directly to the vault without reading its value: point at a retained browser read ref and give it a name. For Chrome or Edge set target, sessionId and the tabId that produced the ref; their helper must support private vault capture. The built-in browser uses its browser_read ref. Card number, security code, expiry and PIN fields cannot be saved. {full} saves a new entry with {allowed} permission; {edits} asks first and saves with {askPermission} permission. Existing names need a duplicate decision: replace an app-owned entry, keep both or cancel. Returns only name, source and permission. Safari and Firefox currently refuse with the next step. The user can also save a selection with Save to vault (toolbar, Browser options when narrow, or right-click).")
             .replace("{allowed}", vw_vocabulary::label("vaultPermissions", "allowed"))
             .replace("{askPermission}", vw_vocabulary::label("vaultPermissions", "askEachTime")),
         "inputSchema": {"type":"object","properties":{
             "ref":{"type":"string","description":"The value's retained browser_read ref."},
             "name":{"type":"string","description":"Vault entry name."},
-            "tab":{"type":"string","description":"The read's web tab id; omitted uses the current agent tab."},
+            "tab":{"type":"string","description":"For the built-in browser, the read's web tab id; omitted uses the current agent tab."},
+            "sessionId":{"type":"string","description":"For Chrome or Edge, this chat's browser session id from chrome_session."},
+            "tabId":{"type":"integer","minimum":1,"description":"For Chrome or Edge, the exact tabId of the page read that produced the ref."},
             "target":{"type":"string","enum":["builtin","chrome","edge","safari","firefox"],
-                "description":"Where the ref was read: builtin (default) is Vibe Work's own browser, the only one that can save now."}
+                "description":"Where the ref was read: builtin (default) is Vibe Work's own browser; Chrome and Edge require private vault capture support."}
         },"required":["ref","name"],"additionalProperties":false}
     })
 }
@@ -480,4 +488,51 @@ fn work_specs() -> Vec<Value> {
             },
         }),
     ]
+}
+
+#[cfg(test)]
+mod rename_chat_tests {
+    use super::*;
+
+    #[test]
+    fn own_chat_rename_is_discoverable_with_only_a_title_argument() {
+        let listed = tool_list(false);
+        let spec = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "rename_chat")
+            .expect("own-chat rename tool is listed");
+        assert_eq!(spec["inputSchema"]["required"], json!(["title"]));
+        assert_eq!(spec["inputSchema"]["additionalProperties"], false);
+        assert_eq!(spec["inputSchema"]["properties"]["title"]["maxLength"], 200);
+        assert!(tools::SESSION_TOOLS.contains(&"rename_chat"));
+    }
+}
+
+#[cfg(test)]
+mod access_description_tests {
+    use super::*;
+
+    #[test]
+    fn built_in_browser_catalog_describes_only_current_access_modes() {
+        let tools = builtin_browser_specs();
+        for name in [tools::BROWSER_ACT, tools::BROWSER_CAPTURE_SECRET] {
+            let description =
+                tools.iter().find(|tool| tool["name"] == name).unwrap()["description"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+            assert!(
+                description.contains("Accept edits"),
+                "{name}: {description}"
+            );
+            assert!(!description.contains("Ask mode"), "{name}: {description}");
+            assert!(!description.contains("In Ask"), "{name}: {description}");
+            assert!(
+                !description.contains("Ask and Accept edits"),
+                "{name}: {description}"
+            );
+        }
+    }
 }

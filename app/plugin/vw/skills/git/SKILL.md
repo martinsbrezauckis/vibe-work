@@ -20,4 +20,4 @@ Vibe Work offers **Commit**, **Push**, **Create PR** and **Bring into main** in 
    Vibe's `enter_worktree` makes a chat copy that Vibe Work shows; ending the chat offers Keep or Throw away. The Git tab lists the chat's pull requests with check status.
 10. Agent Bash commands run with `pipefail` on Linux; on macOS and Windows it is not guaranteed, so `check | tail` can report `tail`'s exit code there. With `pipefail`, a `| head` that stops reading early fails the command (exit 141).
 
-The command guards check literal command starts after assignments and a few transparent wrappers. They do not inspect scripts, aliases, quotes or computed commands: they are a reminder against accidental actions, not a sandbox.
+The command guards check literal starts after assignments and some wrappers, including quoted commands. They inspect shell `-c` credential calls; script files, aliases and computed commands remain limits. The guards are a reminder, not a sandbox.

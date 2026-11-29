@@ -312,12 +312,12 @@ impl Pipe {
                 return Err(());
             }
             let line = std::mem::take(&mut self.read_buffer);
-            let value: Value = serde_json::from_slice(&line).map_err(|_| ())?;
+            let mut value: Value = serde_json::from_slice(&line).map_err(|_| ())?;
             if let Some(id) = value.get("id") {
                 let id = id.as_u64().ok_or(())?;
                 let tolerant = self.tolerant.remove(&id);
-                if let Some(result) = value.get("result") {
-                    return Ok((id, result.clone()));
+                if let Some(result) = value.get_mut("result") {
+                    return Ok((id, result.take()));
                 }
                 return match value.get("error") {
                     Some(error) if tolerant => Ok((id, json!({"rpcError": error}))),

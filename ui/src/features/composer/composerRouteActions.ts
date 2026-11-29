@@ -5,9 +5,9 @@
  * composerRoutes (dynamic import).
  * Invariants: bodies are validated (`invalidParams`); `sessionId` defaults to the selected session, else the
  * new-chat view's composer (`"new-chat"`: type, attach, access and model are held there, send starts the
- * session); no action exists here that the composer's UI does not offer; every action runs through the Debug API's
- * action set (`app.composer.debugApi`, origin bound at creation) and everything it writes is marked as
- * Debug API content, so nothing it leaves behind runs later with the window's origin.
+ * session); no action exists here that the composer's UI does not offer. Core actions use the Debug API action
+ * set; draft and context content retain their Debug API provenance. Inline loop and queue edits use the same
+ * temporary state as typing, and a separate Save or Cancel action finishes them.
  */
 import { pickChromeTab } from "./chromeTabs";
 import { openBrowserTabs, usableBrowsers } from "./browserTabs";
@@ -187,6 +187,51 @@ export async function handleComposer(app: App, body: unknown): Promise<unknown> 
       case "type":
         app.composer.setDraftFromDebugApi(sessionId, text(input["text"], "text", true));
         return read(sessionId);
+      case "loopEdit": {
+        const loopId = text(input["loopId"], "loopId");
+        const prompt =
+          input["prompt"] === undefined ? undefined : text(input["prompt"], "prompt", true);
+        const interval =
+          input["interval"] === undefined ? undefined : text(input["interval"], "interval", true);
+        if (prompt === undefined && interval === undefined)
+          throw new UiControlError("invalidParams", "prompt or interval is required");
+        const edit = app.composer.store.get().loopEdits[sessionId];
+        const field = document.getElementById(`loop-prompt-${sessionId}`);
+        if (edit?.row.id !== loopId || !(field instanceof HTMLTextAreaElement))
+          throw new UiControlError("notFound", "the loop edit is not open in this chat");
+        if (field.readOnly) throw new UiControlError("denied", "the loop edit is saving");
+        app.composer.setLoopEdit(sessionId, {
+          ...edit,
+          prompt: prompt ?? edit.prompt,
+          interval: interval ?? edit.interval,
+        });
+        return read(sessionId);
+      }
+      case "queueEditField": {
+        const queueItemId = text(input["queueItemId"], "queueItemId");
+        const value = text(input["text"], "text", true);
+        const editing = app.composer.store.get().editingBySession[sessionId];
+        const field = [
+          ...document.querySelectorAll<HTMLTextAreaElement>(
+            '[data-testid="composer.queue-edit-field"]',
+          ),
+        ].find(
+          (node) =>
+            node.dataset["itemId"] === queueItemId &&
+            node.closest('[data-testid="composer.region"]')?.getAttribute("data-session-id") ===
+              sessionId,
+        );
+        if (editing?.queueItemId !== queueItemId || field === undefined)
+          throw new UiControlError("notFound", "the queue edit is not open in this chat");
+        if (field.readOnly || field.disabled)
+          throw new UiControlError("denied", "the queue edit is read-only");
+        app.composer.setEditing({
+          ...editing,
+          text: value,
+          by: "debug-api",
+        });
+        return read(sessionId);
+      }
       case "paste": {
         const value = text(input["text"], "text", true);
         const draft = app.composer.store.get().drafts[sessionId] ?? "";

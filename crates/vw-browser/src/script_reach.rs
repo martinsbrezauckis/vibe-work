@@ -15,12 +15,11 @@
 //!
 //! The script did run, so the act failed (effects may have happened). The tab then loads the address it had before
 //! the run again (a reload when that is refused), so a value the script copied into the page's own document or
-//! address is not left for a page read or a capture, and its site is remembered (`protected_origins`): later raw
-//! actions there are refused before dispatch.
+//! address is not left for a page read or a capture. A later raw action on a clean document is checked afresh.
 use serde_json::Value;
 
 use crate::page_scripts::Request;
-use crate::protected_origins::{RESULT_WITHHELD, Why};
+use crate::protected_origins::RESULT_WITHHELD;
 use crate::{ActError, Actor, Browser};
 
 impl Browser {
@@ -32,8 +31,10 @@ impl Browser {
         by: Actor,
         nav: &dyn crate::Navigate,
     ) -> Result<Value, ActError> {
-        let site = self.page_site(session);
         let address = self.service.view(session).and_then(|view| view.url);
+        let site = address
+            .as_deref()
+            .and_then(crate::protected_origins::site_of);
         // No page: nothing can run (the page script refuses it).
         let Some(mount) = self.service.page_mount(session) else {
             return self.page_script(session, request, by).await;
@@ -51,11 +52,7 @@ impl Browser {
         let Err(count) = reached else {
             return result;
         };
-        if let Some(site) = &site {
-            self.remember_site_of(site, Why::Reached);
-        }
-        self.remember_page_site(session, Why::Reached);
-        // Best effort: a page that cannot load again keeps its site off all the same.
+        // Best effort: discard document changes made by the withheld script before another read.
         let reopened = match &address {
             Some(address) => nav.open(session, address).await.is_ok(),
             None => false,

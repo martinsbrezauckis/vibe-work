@@ -8,25 +8,12 @@ use tauri::{LogicalPosition, LogicalSize, Webview, WebviewBuilder, WebviewUrl, W
 use url::Url;
 use vw_preview::{EngineError, MountSpec, PageEvent, PreviewHooks};
 
-use super::{TauriEngine, title};
+use super::{TauriEngine, native_document, title};
 
 impl TauriEngine {
-    /// The builder of one mount: storage, console script, and every callback routed to `hooks`.
-    fn builder(
-        spec: &MountSpec,
-        hooks: &Arc<dyn PreviewHooks>,
-        proxy: Option<&str>,
-    ) -> Result<WebviewBuilder<Wry>, EngineError> {
+    fn base_builder(spec: &MountSpec) -> Result<WebviewBuilder<Wry>, EngineError> {
         let blank = Url::parse("about:blank").map_err(|e| EngineError::Platform(e.to_string()))?;
-        let label = spec.id.label.clone();
-        let (nav, popup, load, title, download) = (
-            (hooks.clone(), label.clone()),
-            (hooks.clone(), label.clone()),
-            (hooks.clone(), label.clone()),
-            (hooks.clone(), label.clone()),
-            (hooks.clone(), label.clone()),
-        );
-        let mut builder = WebviewBuilder::new(label, WebviewUrl::External(blank));
+        let mut builder = WebviewBuilder::new(&spec.id.label, WebviewUrl::External(blank));
         #[cfg(target_os = "linux")]
         {
             builder = builder.extensions_path(crate::linux_agent::extension_directory()?);
@@ -38,15 +25,35 @@ impl TauriEngine {
             builder = builder
                 .initialization_script_for_all_frames(vw_preview::NO_PEER_CONNECTIONS_SCRIPT);
         }
-        let builder = builder
+        Ok(builder
             .initialization_script_for_all_frames(spec.console_script.clone())
             .disable_drag_drop_handler()
             .zoom_hotkeys_enabled(false)
             .general_autofill_enabled(false)
             .focused(false)
             // Inspector only in development builds.
-            .devtools(cfg!(debug_assertions))
-            .on_navigation(move |url| {
+            .devtools(cfg!(debug_assertions)))
+    }
+
+    /// The builder of one mount: storage, console script, and every callback routed to `hooks`.
+    fn builder(
+        spec: &MountSpec,
+        hooks: &Arc<dyn PreviewHooks>,
+        proxy: Option<&str>,
+    ) -> Result<WebviewBuilder<Wry>, EngineError> {
+        let label = spec.id.label.clone();
+        let (popup, load, title, download) = (
+            (hooks.clone(), label.clone()),
+            (hooks.clone(), label.clone()),
+            (hooks.clone(), label.clone()),
+            (hooks.clone(), label.clone()),
+        );
+        let builder = Self::base_builder(spec)?;
+        // Keep the navigation guard on every platform. The native form-send policy handler was removed,
+        // while page and frame navigation still need the existing URL and local-network checks.
+        let builder = {
+            let nav = (hooks.clone(), label.clone());
+            builder.on_navigation(move |url| {
                 #[cfg(target_os = "macos")]
                 if !wry::navigation_context::is_main_frame() {
                     return nav.0.allow_frame_navigation(&nav.1, url);
@@ -60,6 +67,8 @@ impl TauriEngine {
                 }
                 nav.0.allow_navigation(&nav.1, url)
             })
+        };
+        let builder = builder
             .on_new_window(move |url, _features| {
                 popup.0.new_window_requested(&popup.1, &url);
                 NewWindowResponse::Deny
@@ -67,21 +76,41 @@ impl TauriEngine {
             .on_permission_request(|_webview, _kind| PermissionResponse::Deny)
             .on_page_load(move |webview, payload| {
                 let url = payload.url().clone();
-                let event = match payload.event() {
-                    PageLoadEvent::Started => PageEvent::Started(url.clone()),
-                    PageLoadEvent::Finished => PageEvent::Probe(url.clone()),
+                let native = load.0.native_document_events();
+                // Only the browser registry uses tokened native commits. Page viewer/checker
+                // hooks retain their URL-only Started/Finished lifecycle.
+                let event = if native {
+                    PageEvent::Probe(url.clone())
+                } else {
+                    match payload.event() {
+                        PageLoadEvent::Started => PageEvent::Started(url.clone()),
+                        PageLoadEvent::Finished => PageEvent::Probe(url.clone()),
+                    }
                 };
                 // Unload a page outside the allowed ports, including a redirect the engine did not check.
                 if !load.0.page_event(&load.1, event)
                     && let Ok(blank) = Url::parse("about:blank")
                 {
                     let _ = webview.navigate(blank);
+                } else if native {
+                    match payload.event() {
+                        PageLoadEvent::Started => {
+                            native_document::commit(&webview, &load.0, &load.1, url);
+                        }
+                        PageLoadEvent::Finished => {
+                            native_document::finish(&webview, &load.0, &load.1, url);
+                        }
+                    }
                 } else if matches!(payload.event(), PageLoadEvent::Finished) {
                     title::finish(&webview, &load.0, &load.1, url);
                 }
             })
             .on_document_title_changed(move |webview, _text| {
-                title::report(&webview, &title.0, &title.1);
+                if title.0.native_document_events() {
+                    native_document::report(&webview, &title.0, &title.1);
+                } else {
+                    title::report(&webview, &title.0, &title.1);
+                }
             })
             .on_download(move |_webview, event| match event {
                 DownloadEvent::Requested { url, destination } => {

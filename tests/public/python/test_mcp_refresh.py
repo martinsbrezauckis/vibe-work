@@ -91,7 +91,7 @@ class Refresh(unittest.IsolatedAsyncioTestCase):
                         self.assertFalse(any(route.descriptor.server_name == "paused"
                                              for route in snapshot.routes.values()))
                 self.assertTrue(paused.disabled)
-                print("FIX19_NATIVE chats=2 repeated_refresh=ok paused_starts=0 enabled_tools=updated")
+                print("MCP_REFRESH chats=2 repeated_refresh=ok paused_starts=0 enabled_tools=updated")
             finally:
                 await asyncio.gather(*(runtime.aclose() for runtime in runtimes))
 
@@ -125,7 +125,7 @@ class Refresh(unittest.IsolatedAsyncioTestCase):
                                                      force_remote_discovery=True)
                 self.assertFalse(snapshot.sources)
                 self.assertEqual(marker.read_text(), starts)
-                print("FIX19_NATIVE cached_disabled=visible paused_restarts=0 empty_catalog=ok")
+                print("MCP_REFRESH cached_disabled=visible paused_restarts=0 empty_catalog=ok")
             finally:
                 await runtime.aclose()
 

@@ -52,6 +52,7 @@ fn met(value: &Value) -> bool {
                 v["status"].as_str(),
                 Some("unknown" | "failed" | "refused" | "stopped" | "unmet")
             )
+            && !(v["action"] == "inspect_tabs" && v["status"] == "partial")
     })
 }
 
@@ -113,6 +114,13 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn partial_tab_inspection_stops_later_batch_steps() {
+        assert!(!met(
+            &json!({"action":"inspect_tabs","status":"partial","results":[
+            {"tab":"open","status":"completed"},{"tab":"closed","status":"unavailable","reason":"unavailable"}]})
+        ));
+    }
     #[tokio::test]
     async fn unmet_unknown_and_output_budget_stop_without_replaying() {
         for result in [

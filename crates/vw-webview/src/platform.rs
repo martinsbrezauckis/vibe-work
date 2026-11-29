@@ -2,8 +2,7 @@
 //! layer), parking a hidden one at a real viewport size, taking a screenshot (Windows: also of a hidden
 //! preview, shown outside the window for the capture),
 //! securing a fresh `WebView2` webview (its own storage profile, the document-request barrier), and
-//! running a closure with the native webview on the UI thread with a bounded wait (ShellX
-//! `shellx_browser_webview_runtime.rs:18-60` @ e38c2b5c).
+//! running a closure with the native webview on the UI thread with a bounded wait.
 //!
 //! Depends on: tauri (`with_webview`), vw-platform (`webview` feature: `WebView2` and `WKWebView` calls that need
 //! `unsafe`), gtk/webkit2gtk/cairo on Linux, `linux_layout`. Called by: `engine`.
@@ -48,6 +47,31 @@ pub(crate) async fn with_native<T: Send + 'static>(
         Ok(Err(_)) => Err(EngineError::Platform(format!("{what}: no answer"))),
         Err(_) => Err(EngineError::Timeout(what.to_owned())),
     }
+}
+
+/// Reads the mounted page's native back/forward availability on the UI thread.
+pub(crate) async fn history_availability(
+    webview: &Webview<Wry>,
+) -> Result<(bool, bool), EngineError> {
+    with_native(
+        webview,
+        "reading page history",
+        Duration::from_secs(5),
+        |native, reply| {
+            #[cfg(target_os = "linux")]
+            let result = {
+                use webkit2gtk::WebViewExt as _;
+                let view = native.inner();
+                Ok((view.can_go_back(), view.can_go_forward()))
+            };
+            #[cfg(windows)]
+            let result = vw_platform::webview::history_availability(&native.controller());
+            #[cfg(target_os = "macos")]
+            let result = vw_platform::webview::history_availability(native.inner());
+            let _ = reply.send(result);
+        },
+    )
+    .await
 }
 
 /// Shows the webview at `placement` (bounds + zoom) or hides it (a hidden webview keeps its size). Async because
@@ -363,8 +387,7 @@ pub(crate) async fn clear_service_workers_at_mount(
 /// image is bounded on our side (at the preview's page zoom the clip is corrected so the page still fills the image
 /// one device pixel per CSS pixel: `vw_platform::webview::full_clip`). Linux and macOS answer `Unsupported` (the caller stitches viewport shots):
 /// `WebKitGTK`'s `FullDocument` snapshot sizes itself from the document whatever we ask (real app: a
-/// 32,000 x 32,000 px page raised the app's memory peak from 311 MB to 1.72 GB,
-/// `.scratch/b16b/falsifier-review-2-oneRender.log`).
+/// 32,000 x 32,000 px page raised the app's memory peak from 311 MB to 1.72 GB).
 pub(crate) async fn screenshot(
     webview: &Webview<Wry>,
     limit: Duration,
@@ -441,7 +464,7 @@ pub(crate) async fn screenshot(
     }
 }
 
-/// macOS: a sharp viewport snapshot of a zoomed preview (block ): rendered at one point per CSS pixel
+/// macOS: a sharp viewport snapshot of a zoomed preview, rendered at one point per CSS pixel
 /// (`vw_platform::webview::snapshot_png_sharp`); the full-page stitch retries with ordinary slices if it fails.
 #[cfg(target_os = "macos")]
 pub(crate) async fn screenshot_sharp(

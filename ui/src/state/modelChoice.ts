@@ -12,7 +12,11 @@
 import type { JsonValue } from "../protocol/core";
 import { toCallError } from "../protocol/client/types";
 import type { CoreController } from "./coreStore";
-import { newChatPick, unresolvedDefaultAlias } from "../features/composer/model/models";
+import {
+  newChatPick,
+  unresolvedDefaultAlias,
+  unfetchedAccountModels,
+} from "../features/composer/model/models";
 import { modelTerm } from "../vocabulary";
 import { alwaysThinks, listedRows, offeredLevels } from "./thinkingLevels";
 
@@ -33,6 +37,8 @@ export interface ModelList {
   current: string | null;
   /** Saved model not yet confirmed by Vibe's current default view. */
   unresolved?: string;
+  /** The list has not supplied account rows; permits conditional restart advice, not an outage diagnosis. */
+  unfetched?: true;
 }
 
 function asObject(value: JsonValue | undefined): { [key in string]?: JsonValue } | null {
@@ -72,7 +78,13 @@ export function parseModels(result: JsonValue): ModelList | null {
     });
   }
   const unresolved = unresolvedDefaultAlias(result);
-  return { models, current, ...(unresolved === null ? {} : { unresolved }) };
+  return {
+    models,
+    current,
+    ...(unresolved === null
+      ? {}
+      : { unresolved, ...(unfetchedAccountModels(result) ? { unfetched: true as const } : {}) }),
+  };
 }
 
 /** A session for settings RPCs that require one: the open one, else the most recently updated. */

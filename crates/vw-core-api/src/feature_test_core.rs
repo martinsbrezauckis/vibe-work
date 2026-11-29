@@ -20,12 +20,36 @@ impl Fixture {
     }
     /// The fixture with `confirmer` answering native prompts (a test that expects one).
     pub async fn with_confirmer(confirmer: impl Confirmer + 'static) -> Self {
+        Self::build(confirmer, false).await
+    }
+    pub async fn with_selected_vibe() -> Self {
+        Self::build(NoPrompt, true).await
+    }
+    async fn build(confirmer: impl Confirmer + 'static, selected_vibe: bool) -> Self {
         let root = std::env::temp_dir().join(format!(
             "vw-feature-core-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         let home = root.join("app-data/vibe");
+        let program = if selected_vibe {
+            let runtime = root.join("external/vibe-env");
+            let bin = runtime.join(if cfg!(windows) { "Scripts" } else { "bin" });
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::write(runtime.join("pyvenv.cfg"), "").unwrap();
+            std::fs::create_dir_all(runtime.join("Lib/site-packages/vibe")).unwrap();
+            let python = if cfg!(windows) {
+                "python.exe"
+            } else {
+                "python"
+            };
+            std::fs::write(bin.join(python), "fixture").unwrap();
+            let program = bin.join(vw_supervisor::BINARY_NAME);
+            std::fs::write(&program, "#!/bin/sh\n").unwrap();
+            program
+        } else {
+            root.join("no-vibe-spawned")
+        };
         std::fs::create_dir_all(&home).unwrap();
         let root = vw_platform::canonical_plain(&root).unwrap();
         let home = root.join("app-data/vibe");
@@ -44,7 +68,7 @@ impl Fixture {
         // Browser probes must never inherit the machine's installed add-ons.
         config.chrome_control.user_home = Some(root.join("browser-home"));
         let core = Box::pin(crate::Core::start(
-            vw_supervisor::SupervisorConfig::new(root.join("no-vibe-spawned"), home, root.clone()),
+            vw_supervisor::SupervisorConfig::new(program, home, root.clone()),
             Arc::new(vw_supervisor::NoSecret),
             confirmer,
             config,

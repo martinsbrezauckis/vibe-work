@@ -13,6 +13,7 @@
 const SOURCE: &str = include_str!("js/page_init.js");
 const SHARE: &str = include_str!("js/page_share.js");
 const SELECTION: &str = include_str!("js/page_selection.js");
+const FORM_TARGETS: &str = include_str!("js/form_targets.js");
 const WIDGET_FORMATS: &str = include_str!("js/widget_formats.js");
 /// The closed shadow roots keeper (vw-browser's visual-capture admission asks it); first, before any page script.
 const CLOSED_ROOTS: &str = include_str!("js/closed_roots.js");
@@ -63,6 +64,7 @@ pub fn page_init_script(name: &str) -> String {
 pub fn page_init_script_themed(name: &str, theme: &str) -> String {
     let theme = if theme == "light" { "light" } else { "dark" };
     let environment = SOURCE
+        .replace("__VW_FORM_TARGETS__", FORM_TARGETS)
         .replace("__VW_SELECTION__", SELECTION)
         .replace(
             "const RESTORE_SELECTION = false;",

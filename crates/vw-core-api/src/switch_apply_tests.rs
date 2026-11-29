@@ -4,7 +4,7 @@
 //! Uses mock channels (one per chat) that record every request and can answer slowly or with an error.
 
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -14,6 +14,10 @@ use crate::{Command, Core, Origin};
 
 #[path = "switch_addrefresh_tests.rs"]
 mod addrefresh;
+#[path = "switch_test_sync.rs"]
+mod sync;
+
+use sync::{assert_pending, frozen, hang_guard, until};
 
 type Calls = Arc<Mutex<Vec<(String, String, Value)>>>;
 
@@ -54,8 +58,13 @@ fn chat(
     );
     let (client, server) = tokio::io::duplex(1 << 16);
     let (read, write) = tokio::io::split(client);
-    let conn =
-        vw_rpc::ConnectionBuilder::new(vw_rpc::ConnectionConfig::default()).start(read, write);
+    // Let switch_apply's shared budget expire first in the virtual-time deadline tests.
+    let mut rpc = vw_rpc::ConnectionConfig::default();
+    rpc.method_timeouts.push((
+        "config/reload".to_owned(),
+        core.shared.config.reopen_timeout + Duration::from_secs(1),
+    ));
+    let conn = vw_rpc::ConnectionBuilder::new(rpc).start(read, write);
     core.shared.channels.bind_test_peer(sid, conn, (0, channel));
     let (sid, calls) = (sid.to_owned(), calls.clone());
     tokio::spawn(async move {
@@ -108,7 +117,7 @@ fn sent_by_switch(calls: &Calls) -> usize {
     count(calls, None, "mcp_catalog/refresh") + count(calls, None, "config/reload")
 }
 
-/// Longer than any switch time bound below: a switch that waited on one refresh fails the bound.
+/// Forced discovery must never be sent by a switch; held send locks control publication order.
 fn slow_refresh(method: &str) -> Answer {
     if method == "mcp_catalog/refresh" {
         Answer::Slow(Duration::from_secs(5))
@@ -129,17 +138,15 @@ fn reload_fails(method: &str) -> Answer {
     }
 }
 
-async fn switch(core: &Core, enabled: bool) -> Duration {
-    let started = Instant::now();
-    core.execute(
+async fn switch(core: &Core, enabled: bool) {
+    hang_guard(core.execute(
         Origin::Ui,
         Command::DeveloperPermissions {
             enabled: Some(enabled),
         },
-    )
+    ))
     .await
     .unwrap();
-    started.elapsed()
 }
 
 async fn try_switch(core: &Core, enabled: bool) -> bool {
@@ -177,7 +184,8 @@ async fn off_with_idle_open_chats_returns_without_refreshing_them() {
             slow_refresh,
         );
     }
-    let took = switch(&core, false).await;
+    // Retain the send guards until publication returns; frozen time cannot expire a lock wait.
+    Box::pin(frozen(switch(&core, false))).await;
     assert!(
         config_disabled(&core),
         "the command server is paused on disk"
@@ -188,7 +196,6 @@ async fn off_with_idle_open_chats_returns_without_refreshing_them() {
         0,
         "publication does not wait for idle chats holding their send locks"
     );
-    assert!(took < Duration::from_secs(4), "OFF returned in {took:?}");
     for sid in ["i1", "i2", "i3"] {
         assert!(
             core.shared.channels.switch_stale(sid),
@@ -206,8 +213,8 @@ async fn off_sends_a_running_chat_nothing_and_lets_its_turn_finish() {
     let _send1 = core.shared.plugin_refresh.lock("idle").await;
     chat(&core, "busy", 1, true, true, &calls, slow_refresh);
     chat(&core, "idle", 2, false, true, &calls, slow_refresh);
-    let took = switch(&core, false).await;
-    assert!(took < Duration::from_secs(4), "OFF returned in {took:?}");
+    // Retain the send guards until publication returns; frozen time cannot expire a lock wait.
+    Box::pin(frozen(switch(&core, false))).await;
     assert_eq!(sent_by_switch(&calls), 0, "no forced refresh anywhere");
     assert!(
         core.shared.channels.has_channel("busy"),
@@ -361,9 +368,9 @@ async fn on_is_symmetric_no_chat_is_refreshed_and_every_open_chat_applies_it_lat
             slow_refresh,
         );
     }
-    let took = switch(&core, true).await;
+    // Retain all three send guards through ON publication, just as for OFF.
+    Box::pin(frozen(switch(&core, true))).await;
     assert!(!config_disabled(&core), "resumed on disk");
-    assert!(took < Duration::from_secs(4), "ON returned in {took:?}");
     assert_eq!(sent_by_switch(&calls), 0);
     for sid in ["busy", "i1", "i2"] {
         assert!(core.shared.channels.switch_stale(sid), "{sid}");

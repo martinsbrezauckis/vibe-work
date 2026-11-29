@@ -9,14 +9,15 @@ import { createVoicePrompt } from "./voicePrompt";
 import { createVoiceQuestion } from "./voiceQuestion";
 import { CARRY_OVERFLOW, createCarry } from "./voiceCarry";
 import { createSoundWait } from "./voiceSoundWait";
-import type { CoreEvent, SpeechRequest, SpeechResult } from "../protocol/core";
+import type { CoreEvent, SpeechResult } from "../protocol/core";
 import { toCallError } from "../protocol/client/types";
 import { micErrorText } from "../features/voice/pcmCapture";
 import { type TurnEnd, createTurnEnd, pcmRms } from "../features/voice/turnEnd";
 import { FAILED_SAID } from "../features/voice/voiceChatText";
-import { type VoiceLatency, voiceLatency } from "../features/voice/voiceLatency";
+import { voiceLatency } from "../features/voice/voiceLatency";
 import { createTurnReplies } from "../features/voice/voiceReplyStream";
 import { createStore } from "./createStore";
+import { createVoiceChatHelpers } from "./voiceChatHelpers";
 import { toBase64 } from "./dictation";
 import { NEW_CHAT } from "./newChatKey";
 import {
@@ -52,6 +53,9 @@ export function createVoiceChat(deps: VoiceChatDeps) {
   const { core, composer, settings, toasts, player } = deps;
   const now = deps.now ?? (() => performance.timeOrigin + performance.now());
   const store = deps.store ?? createStore<VoiceChatState>(VOICE_CHAT_OFF);
+  const helpers = createVoiceChatHelpers(core, store, now);
+  const speech = helpers.speech;
+  const { entryOf, owner, patch, stamp } = helpers;
   let gen = 0;
   let busy: "listen" | "send" | "speak" | null = null;
   let capture: { stop(): void } | null = null;
@@ -78,15 +82,6 @@ export function createVoiceChat(deps: VoiceChatDeps) {
   let questionListening = false;
   let restoreOutput: (() => void) | null = null;
   let lastSentence: { turnId: string | undefined; at: number } | null = null;
-  const entryOf = (id: string | null) => (id === null ? undefined : core.store.get().sessions[id]);
-  const speech = async (request: SpeechRequest): Promise<SpeechResult> => {
-    const r = await core.run({ type: "speech", request });
-    if (r.type !== "speech") throw new Error("unexpected answer to a speech request");
-    return r.result;
-  };
-  const patch = (p: Partial<VoiceChatState>) => {
-    store.set((s) => ({ ...s, ...p }));
-  };
   const interrupted = (message?: string): void => {
     gen++;
     question.cancel();
@@ -101,7 +96,6 @@ export function createVoiceChat(deps: VoiceChatDeps) {
     patch({ phase: "waiting", partial: "", micPending: false, note: message ?? null });
     settle();
   };
-  const owner = () => (store.get().on ? store.get().owner : null);
   const prompt = createVoicePrompt({
     core,
     accessibility: deps.accessibility,
@@ -128,10 +122,6 @@ export function createVoiceChat(deps: VoiceChatDeps) {
     interrupted,
     ...(deps.questionStore === undefined ? {} : { store: deps.questionStore }),
   });
-  const stamp = (stage: keyof VoiceLatency): void => {
-    const t = store.get().latency;
-    if (t !== null && t[stage] === null) patch({ latency: { ...t, [stage]: now() } });
-  };
   const closeCapture = (): void => {
     capture?.stop();
     capture = null;

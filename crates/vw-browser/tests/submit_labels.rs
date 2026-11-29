@@ -1,5 +1,5 @@
-//! Visible labels for hidden submit controls remain discoverable and retain ordinary send approval.
-//! Uses the production browser driver in a disposable Chromium document; no form reaches the network.
+//! Visible labels for hidden submit controls remain discoverable and send once when acted on.
+//! Uses the production browser driver in a disposable Chromium document with a canceled test submit.
 #![cfg(feature = "e2e-script")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 mod support;
@@ -15,7 +15,7 @@ impl vw_browser::Navigate for NoNavigation {
 }
 
 #[tokio::test]
-async fn visible_submit_labels_have_their_own_row_and_require_send_approval() {
+async fn visible_submit_labels_have_their_own_row_and_send_once() {
     let rig = Rig::new().await;
     for control in [
         "<button id=send hidden>Submit</button>",
@@ -45,15 +45,8 @@ async fn visible_submit_labels_have_their_own_row_and_require_send_approval() {
             let label = label.unwrap();
             assert_eq!(label.role, "button");
             let action = vw_browser::parse(&json!({"action":"click","ref":label.id})).unwrap();
-            let denied = rig
-                .browser
-                .act_with_sending(SESSION, action.clone(), Actor::Agent, &NoNavigation, false)
-                .await
-                .unwrap_err();
-            assert_eq!(denied.text, vw_browser::SEND_REQUIRED);
-            assert_eq!(rig.engine.eval("sends").await, 0);
             rig.browser
-                .act_with_sending(SESSION, action, Actor::Agent, &NoNavigation, true)
+                .act(SESSION, action, Actor::Agent, &NoNavigation)
                 .await
                 .unwrap();
             assert_eq!(rig.engine.eval("sends").await, 1);

@@ -4,6 +4,7 @@
 
 use serde_json::Value;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::command::Command;
 use crate::core::Core;
@@ -18,8 +19,10 @@ fn readonly(command: &Command, wire: &Value) -> bool {
         // The prompt history names its chat only to keep temporary chats out of the shared file; it changes no chat.
         // A pause holds this app's own waiting browser calls; it sends nothing to Vibe and changes no chat either.
         Command::ReadSession { .. }
+        | Command::ConsumeRelayErrorReceipt { .. }
         | Command::RefreshSession { .. }
         | Command::ViewSession { .. }
+        | Command::CancelReopen { .. }
         | Command::PromptHistory { .. }
         | Command::PausedTools { .. } => true,
         Command::Call { method, .. } => {
@@ -48,6 +51,108 @@ fn readonly(command: &Command, wire: &Value) -> bool {
 }
 
 impl Core {
+    /// Explicit chat starts, sends and retries need a usable generation. Wait before command
+    /// admission, so an unlock restart can still take its exclusive hold. The
+    /// normal holder inventory check remains mandatory once a recovery command is admitted.
+    pub(crate) async fn wait_chat_server_ready(
+        &self,
+        command: &Command,
+        after: Option<u64>,
+    ) -> Result<Option<u64>, CoreError> {
+        let id = match command {
+            Command::StartSession { .. } => None,
+            Command::StartTurn { session_id, .. } if !self.shared.stuck.is_stuck(session_id) => {
+                Some(session_id.as_str())
+            }
+            Command::RetryReopen { session_id } | Command::ContinueInNewSession { session_id } => {
+                Some(session_id.as_str())
+            }
+            Command::Call { method, params, .. } if crate::changes::starts_work(method) => {
+                let Some(id) = params.get("sessionId").and_then(Value::as_str) else {
+                    return Ok(None);
+                };
+                Some(id)
+            }
+            _ => return Ok(None),
+        };
+        if id.is_some_and(str::is_empty) {
+            return Ok(None);
+        }
+        // Only an explicit start/send/retry renews a failed budget. The same monitor and launch
+        // checks handle recovery, and simultaneous chats wait for that one fresh generation.
+        let _ = self.shared.supervisor.retry_failed();
+        let mut states = self.shared.supervisor.state();
+        let cached_recovery = matches!(command, Command::StartTurn { .. })
+            || matches!(
+                command,
+                Command::RetryReopen { .. } | Command::ContinueInNewSession { .. }
+            ) && id.is_some_and(|id| self.shared.stuck.is_stuck(id));
+        if !cached_recovery
+            && !matches!(
+                *states.borrow(),
+                vw_supervisor::SupervisorState::Starting
+                    | vw_supervisor::SupervisorState::Restarting { .. }
+            )
+        {
+            // Ordinary dispatch owns local refusals, paused tools and controlled-restart
+            // admission. Only a pending launch adds a wait for these message routes.
+            return Ok(None);
+        }
+        // An attached live channel already owns this chat, so its send does not need a new
+        // server generation or an external holder inventory. This also lets local model and
+        // access checks answer before any attempt to open another channel.
+        if matches!(command, Command::StartTurn { .. })
+            && id.is_some_and(|id| self.shared.channels.has_channel(id))
+        {
+            return Ok(None);
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            match states.borrow_and_update().clone() {
+                vw_supervisor::SupervisorState::Ready { generation, .. } => {
+                    if after.is_none_or(|previous| generation > previous)
+                        && self
+                            .shared
+                            .supervisor
+                            .current()
+                            .is_some_and(|conn| conn.death().is_none())
+                    {
+                        return Ok(Some(generation));
+                    }
+                }
+                vw_supervisor::SupervisorState::Stopped { .. }
+                | vw_supervisor::SupervisorState::Failed { .. }
+                | vw_supervisor::SupervisorState::NotInstalled { .. } => {
+                    // No relaunch is pending. Let ordinary dispatch count the person's message
+                    // and apply local refusals; a cached chat still fails closed at its normal
+                    // holder check if there is no usable server.
+                    if matches!(
+                        command,
+                        Command::StartTurn { .. }
+                            | Command::StartSession { .. }
+                            | Command::Call { .. }
+                    ) {
+                        return Ok(None);
+                    }
+                    return Err(CoreError::new(
+                        ErrorCode::ServerUnavailable,
+                        "Vibe is not running",
+                    ));
+                }
+                _ => {}
+            }
+            if !matches!(
+                tokio::time::timeout_at(deadline, states.changed()).await,
+                Ok(Ok(()))
+            ) {
+                return Err(CoreError::new(
+                    ErrorCode::Timeout,
+                    "Vibe is still restarting. Try again when it is ready.",
+                ));
+            }
+        }
+    }
+
     pub(crate) async fn session_change_lease(
         &self,
         command: &Command,
@@ -103,6 +208,28 @@ impl Core {
         {
             return Ok(None);
         }
+        // An already stuck chat has no implicit reopen to admit. Decide that refusal before
+        // asking a restarting server for its holder inventory; an explicit retry still takes
+        // the ordinary holder check before it can reopen anything.
+        if self.shared.stuck.is_stuck(id) {
+            let planned = crate::plan::plan(command.clone());
+            let opens = match &planned {
+                crate::plan::Planned::Session { method, params } => {
+                    (crate::routing::attaches_session(method, params) == Some(id)
+                        || *method == "session/resume" && params["sessionId"].as_str() == Some(id))
+                    .then_some(*method)
+                }
+                crate::plan::Planned::Forward { method, params, .. } => {
+                    (crate::routing::attaches_session(method, params) == Some(id)
+                        || method == "session/resume" && params["sessionId"].as_str() == Some(id))
+                    .then_some(method.as_str())
+                }
+                crate::plan::Planned::Local(_) => None,
+            };
+            if let Some(method) = opens {
+                return Err(crate::stuck::refusal(id, method));
+            }
+        }
         let deleting = matches!(command,
             Command::Call { method, .. } | Command::RequestConfirmation { method, .. }
                 if method == "session/delete");
@@ -118,5 +245,31 @@ impl Core {
             return Err(crate::session_holder::held_refusal(pid));
         }
         self.claim_session(id).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command::Origin;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn a_known_stuck_send_keeps_its_recovery_refusal_while_vibe_is_down() {
+        let core = crate::offline_core::start("known-stuck-without-server").await;
+        core.shared.stuck.mark("stored-chat");
+        let error = core
+            .execute(
+                Origin::Ui,
+                Command::StartTurn {
+                    session_id: "stored-chat".to_owned(),
+                    message: vec![json!({"type": "text", "text": "continue"})],
+                    client_user_message_id: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::SessionStuck);
+        core.shutdown().await;
     }
 }

@@ -35,6 +35,341 @@ pub(super) async fn keys_with(
     .unwrap()
 }
 
+/// A fresh app profile can inherit the browser helper and Edge registration without inheriting
+/// the app's owner credential. The person's Chrome setup must create that credential even though
+/// the shared helper already has a setup receipt.
+#[cfg(feature = "your-edge")]
+#[tokio::test]
+async fn chrome_setup_creates_missing_owner_after_edge_was_set_up() {
+    let name = "chrome-owner-after-edge-setup";
+    let root = std::env::var_os("VW_TEST_ROOT")
+        .map_or_else(std::env::temp_dir, std::path::PathBuf::from)
+        .join(format!("{name}-{}", std::process::id()));
+    let keys = memory_keys(&root).await;
+    let registration = registry_native_tests::TestRoot::new(name);
+    let core = crate::offline_core::start_with(name, |config, dir| {
+        let package = dir.join("package");
+        std::fs::create_dir_all(package.join("bin")).unwrap();
+        std::fs::write(package.join("bin").join(setup::helper_name()), b"helper").unwrap();
+        config.keys = Some(keys.clone());
+        config.chrome_control.package = Some(package);
+        config.chrome_control.user_home = Some(dir.join("home"));
+        config.chrome_control.macos = Some(false);
+        config.chrome_control.launcher = Some(Arc::new(|_| Ok(())));
+        config.chrome_control.windows_registry_root =
+            format!(r"{}\Chrome\NativeMessagingHosts", registration.key());
+        config.chrome_control.edge_registry_root = format!(r"{}\Edge", registration.key());
+        config.chrome_control.firefox_registry_root = format!(r"{}\Firefox", registration.key());
+    })
+    .await;
+    let chrome = &core.shared.chrome_control;
+    let state = chrome.dir().unwrap();
+    setup::install_for(
+        &chrome.config,
+        state,
+        &core.shared.instructions.own_home,
+        "Microsoft Edge",
+    )
+    .unwrap();
+    assert!(keys.chrome_owner().await.unwrap().is_none());
+    let crate::CommandResult::ChromeControl {
+        offer: Some(offer), ..
+    } = core
+        .chrome_control(crate::Origin::Ui, ChromeControlRequest::OfferSetup {})
+        .await
+        .unwrap()
+    else {
+        panic!("Chrome setup offer")
+    };
+    core.chrome_control(
+        crate::Origin::Ui,
+        ChromeControlRequest::Setup {
+            offer_id: offer.offer_id,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        keys.chrome_owner().await.unwrap().is_some(),
+        "the person's Chrome setup creates the missing owner credential"
+    );
+    assert!(setup::registered(
+        &chrome.config,
+        Some(state),
+        "Google Chrome"
+    ));
+    assert!(setup::registered(
+        &chrome.config,
+        Some(state),
+        "Microsoft Edge"
+    ));
+    core.shutdown().await;
+    keys.shutdown().await;
+}
+
+/// A review-only store listing still permits a person's native Edge setup. A pre-existing
+/// shared receipt must not prevent that explicit setup from restoring the missing owner key.
+#[cfg(feature = "your-edge")]
+#[tokio::test]
+async fn edge_setup_in_store_review_creates_missing_owner_after_chrome_setup() {
+    let name = "edge-owner-review-after-chrome";
+    let root = std::env::var_os("VW_TEST_ROOT")
+        .map_or_else(std::env::temp_dir, std::path::PathBuf::from)
+        .join(format!("{name}-{}", std::process::id()));
+    let keys = memory_keys(&root).await;
+    let registration = registry_native_tests::TestRoot::new(name);
+    let core = crate::offline_core::start_with(name, |config, dir| {
+        let package = dir.join("package");
+        std::fs::create_dir_all(package.join("bin")).unwrap();
+        std::fs::write(package.join("bin").join(setup::helper_name()), b"helper").unwrap();
+        let install_root = dir.join("install");
+        vw_vibe_install::extension_store::save(
+            &install_root,
+            Some(vw_vibe_install::ExtensionStore::Review),
+        )
+        .unwrap();
+        config.vibe_install = Some(vw_vibe_install::VibeInstaller::new(
+            vw_vibe_install::InstallerConfig {
+                root: install_root,
+                sources: vw_vibe_install::Sources::pinned(&vw_vibe_install::this_target()),
+                parent_env: Vec::new(),
+                extra_env: Vec::new(),
+                discovery: vw_supervisor::Discovery {
+                    explicit: None,
+                    path_var: None,
+                    home: None,
+                },
+                limits: vw_vibe_install::Limits::default(),
+            },
+        ));
+        config.keys = Some(keys.clone());
+        config.chrome_control.package = Some(package);
+        config.chrome_control.user_home = Some(dir.join("home"));
+        config.chrome_control.macos = Some(false);
+        config.chrome_control.windows_registry_root = format!(r"{}\Chrome", registration.key());
+        config.chrome_control.edge_registry_root = format!(r"{}\Edge", registration.key());
+    })
+    .await;
+    assert!(commands::store_review(&core.shared));
+    let chrome = &core.shared.chrome_control;
+    let state = chrome.dir().unwrap();
+    setup::install_for(
+        &chrome.config,
+        state,
+        &core.shared.instructions.own_home,
+        "Google Chrome",
+    )
+    .unwrap();
+    assert!(keys.chrome_owner().await.unwrap().is_none());
+    let crate::CommandResult::ChromeControl {
+        offer: Some(offer), ..
+    } = core
+        .chrome_control(crate::Origin::Ui, ChromeControlRequest::OfferEdgeSetup {})
+        .await
+        .unwrap()
+    else {
+        panic!("Edge setup offer")
+    };
+    core.chrome_control(
+        crate::Origin::Ui,
+        ChromeControlRequest::SetupEdge {
+            offer_id: offer.offer_id,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        keys.chrome_owner().await.unwrap().is_some(),
+        "the person's Edge setup creates the missing owner even during Store review"
+    );
+    core.shutdown().await;
+    keys.shutdown().await;
+}
+
+/// An installed browser left by an older profile must not force a person to remove every browser.
+/// The Debug API cannot replace the owner identity; only the app window's Connect may do that.
+#[tokio::test]
+async fn missing_owner_with_existing_chrome_registration_recovers_only_on_window_connect() {
+    let name = "chrome-owner-existing-registration";
+    let root = std::env::var_os("VW_TEST_ROOT")
+        .map_or_else(std::env::temp_dir, std::path::PathBuf::from)
+        .join(format!("{name}-{}", std::process::id()));
+    let keys = memory_keys(&root).await;
+    keys.create_chrome_owner().await.unwrap();
+    let old_owner = keys.chrome_owner().await.unwrap().unwrap();
+    let registration = registry_native_tests::TestRoot::new(name);
+    let core = crate::offline_core::start_with(name, |config, dir| {
+        let package = dir.join("package");
+        std::fs::create_dir_all(package.join("bin")).unwrap();
+        std::fs::write(package.join("bin").join(setup::helper_name()), b"helper").unwrap();
+        config.keys = Some(keys.clone());
+        config.chrome_control.package = Some(package);
+        config.chrome_control.user_home = Some(dir.join("home"));
+        config.chrome_control.macos = Some(false);
+        config.chrome_control.launcher = Some(Arc::new(|_| Ok(())));
+        config.chrome_control.windows_registry_root =
+            format!(r"{}\Chrome\NativeMessagingHosts", registration.key());
+        config.chrome_control.edge_registry_root = format!(r"{}\Edge", registration.key());
+        config.chrome_control.firefox_registry_root = format!(r"{}\Firefox", registration.key());
+    })
+    .await;
+    let chrome = &core.shared.chrome_control;
+    let state = chrome.dir().unwrap();
+    setup::install_for(
+        &chrome.config,
+        state,
+        &core.shared.instructions.own_home,
+        "Google Chrome",
+    )
+    .unwrap();
+    #[cfg(feature = "your-edge")]
+    setup::register_edge(&chrome.config, state).unwrap();
+    #[cfg(feature = "your-firefox")]
+    setup::install_for(
+        &chrome.config,
+        state,
+        &core.shared.instructions.own_home,
+        "Mozilla Firefox",
+    )
+    .unwrap();
+    keys.delete_chrome_owner().await.unwrap();
+    assert!(owner::start(&core.shared).await.is_err());
+    assert!(keys.chrome_owner().await.unwrap().is_none());
+    assert!(
+        core.chrome_control(crate::Origin::DebugApi, ChromeControlRequest::Connect {})
+            .await
+            .is_err()
+    );
+    assert!(keys.chrome_owner().await.unwrap().is_none());
+    let driven = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let window_drive = Arc::clone(&driven);
+    core.set_window_drive(move || window_drive.load(Ordering::SeqCst));
+    assert!(
+        core.chrome_control(crate::Origin::Ui, ChromeControlRequest::Connect {})
+            .await
+            .is_err()
+    );
+    assert!(
+        keys.chrome_owner().await.unwrap().is_none(),
+        "a local process driving the window cannot mint the owner credential"
+    );
+    driven.store(false, Ordering::SeqCst);
+    core.chrome_control(crate::Origin::Ui, ChromeControlRequest::Connect {})
+        .await
+        .unwrap();
+    let new_owner = keys.chrome_owner().await.unwrap().unwrap();
+    assert!(
+        new_owner.expose() != old_owner.expose(),
+        "recovery creates a fresh identity, so old browser pairings need fresh consent"
+    );
+    assert!(!chrome.owner.credential_missing.load(Ordering::SeqCst));
+    assert!(setup::registered(
+        &chrome.config,
+        Some(state),
+        "Google Chrome"
+    ));
+    #[cfg(feature = "your-edge")]
+    assert!(setup::registered(
+        &chrome.config,
+        Some(state),
+        "Microsoft Edge"
+    ));
+    #[cfg(feature = "your-firefox")]
+    assert!(setup::registered(
+        &chrome.config,
+        Some(state),
+        "Mozilla Firefox"
+    ));
+    core.shutdown().await;
+    keys.shutdown().await;
+}
+
+/// Opening a Firefox agent window is not a setup click. It cannot replace a missing shared
+/// owner identity, even if the Firefox helper registration is already present.
+#[cfg(feature = "your-firefox")]
+#[tokio::test]
+async fn firefox_window_open_does_not_create_a_missing_browser_owner() {
+    let name = "firefox-open-missing-owner";
+    let root = std::env::var_os("VW_TEST_ROOT")
+        .map_or_else(std::env::temp_dir, std::path::PathBuf::from)
+        .join(format!("{name}-{}", std::process::id()));
+    let keys = memory_keys(&root).await;
+    let core = crate::offline_core::start_with(name, |config, dir| {
+        let package = dir.join("package");
+        std::fs::create_dir_all(package.join("bin")).unwrap();
+        std::fs::write(package.join("bin").join(setup::helper_name()), b"helper").unwrap();
+        config.keys = Some(keys.clone());
+        config.chrome_control.package = Some(package);
+        config.chrome_control.user_home = Some(dir.join("home"));
+        config.chrome_control.macos = Some(false);
+    })
+    .await;
+    core.shared
+        .chrome_control
+        .set_browser_enabled(agent_browser::Browser::Firefox, true)
+        .unwrap();
+    let _ = core
+        .chrome_control(
+            crate::Origin::DebugApi,
+            ChromeControlRequest::OpenFirefox {},
+        )
+        .await;
+    assert!(
+        keys.chrome_owner().await.unwrap().is_none(),
+        "an agent's Firefox window-open must not mint a browser credential"
+    );
+    core.shutdown().await;
+    keys.shutdown().await;
+}
+
+/// The Debug API can request a setup offer, but a local process cannot use that offer to mint
+/// the shared browser credential. The person's window must confirm setup.
+#[cfg(feature = "your-firefox")]
+#[tokio::test]
+async fn firefox_debug_api_setup_does_not_create_a_missing_browser_owner() {
+    let name = "firefox-setup-missing-owner";
+    let root = std::env::var_os("VW_TEST_ROOT")
+        .map_or_else(std::env::temp_dir, std::path::PathBuf::from)
+        .join(format!("{name}-{}", std::process::id()));
+    let keys = memory_keys(&root).await;
+    let core = crate::offline_core::start_with(name, |config, dir| {
+        let package = dir.join("package");
+        std::fs::create_dir_all(package.join("bin")).unwrap();
+        std::fs::write(package.join("bin").join(setup::helper_name()), b"helper").unwrap();
+        config.keys = Some(keys.clone());
+        config.chrome_control.package = Some(package);
+        config.chrome_control.user_home = Some(dir.join("home"));
+        config.chrome_control.macos = Some(false);
+    })
+    .await;
+    let crate::CommandResult::ChromeControl {
+        offer: Some(offer), ..
+    } = core
+        .chrome_control(
+            crate::Origin::DebugApi,
+            ChromeControlRequest::OfferFirefoxSetup {},
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("Firefox setup offer")
+    };
+    let _ = core
+        .chrome_control(
+            crate::Origin::DebugApi,
+            ChromeControlRequest::SetupFirefox {
+                offer_id: offer.offer_id,
+            },
+        )
+        .await;
+    assert!(
+        keys.chrome_owner().await.unwrap().is_none(),
+        "a local process cannot mint a browser credential through Firefox setup"
+    );
+    core.shutdown().await;
+    keys.shutdown().await;
+}
+
 #[cfg(feature = "your-edge")]
 #[tokio::test]
 async fn removing_the_only_selected_browser_deletes_its_owner_and_setup() {
@@ -151,7 +486,7 @@ async fn deleted_owner_credential_names_remove_then_connect_for_both_cards() {
     }
     assert!(
         core.chrome_control(
-            crate::Origin::Ui,
+            crate::Origin::DebugApi,
             commands::ChromeControlRequest::Connect {}
         )
         .await

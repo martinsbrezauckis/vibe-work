@@ -1,5 +1,5 @@
 //! Stable per-chat profile regressions through the checked gateway and isolated owned-helper fixtures.
-use super::{edge_agent_tests::fixture, gateway, test_support};
+use super::{edge_agent_tests, gateway, test_support};
 use serde_json::{Value, json};
 
 #[allow(
@@ -7,16 +7,29 @@ use serde_json::{Value, json};
     reason = "test setup requires a saved person default"
 )]
 pub(super) async fn connected(name: &str) -> crate::Core {
-    let core = fixture(
-        name,
-        json!([
+    connected_impl(name, false).await
+}
+
+pub(super) async fn connected_with_tools(name: &str) -> crate::Core {
+    connected_impl(name, true).await
+}
+
+#[allow(
+    clippy::unwrap_used,
+    reason = "test setup requires a saved person default"
+)]
+async fn connected_impl(name: &str, with_tools: bool) -> crate::Core {
+    let profiles = json!([
             {"profileId":"chrome:work","name":"Work","connected":true},
             {"profileId":"chrome:personal","name":"Personal","connected":true},
             {"profileId":"edge:work","name":"Work","connected":true},
             {"profileId":"firefox:agent","name":"Work","connected":true}
-        ]),
-    )
-    .await;
+    ]);
+    let core = if with_tools {
+        edge_agent_tests::fixture_with_tools(name, profiles).await
+    } else {
+        edge_agent_tests::fixture(name, profiles).await
+    };
     core.chrome_control(
         crate::Origin::Ui,
         super::ChromeControlRequest::SetDefaultProfile {

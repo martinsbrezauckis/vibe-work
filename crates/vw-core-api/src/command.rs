@@ -22,6 +22,7 @@ use crate::safety_view::SafetyRequest;
 use crate::search_view::SearchRequest;
 use crate::secrets_view::SecretsRequest;
 use crate::session_tools_view::SessionToolsRequest;
+use crate::skills_local_view::SkillsLocalRequest;
 use crate::skills_view::SkillsRequest;
 use crate::speech_view::SpeechRequest;
 use crate::terminal_view::TerminalRequest;
@@ -84,6 +85,22 @@ pub enum Command {
     ReadSession {
         /// Session id.
         session_id: String,
+    },
+    /// Cancel a server-held queue edit belonging to this core after its editor has disappeared.
+    CancelOrphanedQueueEdit {
+        /// Session id.
+        session_id: String,
+        /// Queue item shown held in the server snapshot.
+        queue_item_id: String,
+    },
+    /// Consumes a one-use relay error receipt for this chat's failed turn.
+    ConsumeRelayErrorReceipt {
+        /// Opaque random id carried in the relay's error envelope.
+        receipt: String,
+        /// The chat displaying the failed turn.
+        session_id: String,
+        /// The reserved relay error type in that envelope.
+        error_type: String,
     },
     /// Re-pins this chat's plugins and reopens it with its host guards; working chats wait for turn end.
     RefreshPlugins {
@@ -409,6 +426,11 @@ pub enum Command {
     Skills {
         /// The skills operation.
         request: SkillsRequest,
+    },
+    /// Personal and project local skills through the app's known folders.
+    SkillsLocal {
+        /// The local-skill operation.
+        request: SkillsLocalRequest,
     },
     /// The reviewed Tools marketplace.
     Marketplace {

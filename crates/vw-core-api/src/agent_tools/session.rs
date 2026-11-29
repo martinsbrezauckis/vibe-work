@@ -42,7 +42,31 @@ pub(crate) fn folders(shared: &Shared, session_id: &str) -> Result<Vec<PathBuf>,
     if folders.is_empty() {
         return Err("this chat has no folder".to_owned());
     }
+    if let Some(runtime) = shared.supervisor.selected_vibe_environment() {
+        for folder in &folders {
+            let real = vw_agent_tools::folders::resolve(folder).map_err(|e| {
+                format!("Not run: Vibe Work could not verify this chat folder: {e}")
+            })?;
+            if normalize(&real).starts_with(normalize(&runtime)) {
+                return Err("Not run: the selected Vibe installation is private to Vibe Work. Choose a different chat folder.".to_owned());
+            }
+        }
+    }
     Ok(folders)
+}
+
+/// A folder the core itself writes (preview downloads, the handbook) must not lie inside the selected Vibe
+/// installation: no native hook sees these writes, and the core read policy no longer lists that installation.
+pub(crate) fn selected_runtime_write_check(shared: &Shared, target: &Path) -> Result<(), String> {
+    let Some(runtime) = shared.supervisor.selected_vibe_environment() else {
+        return Ok(());
+    };
+    let real = vw_agent_tools::folders::resolve(target)
+        .map_err(|e| format!("Not run: Vibe Work could not verify this folder: {e}"))?;
+    if normalize(&real).starts_with(normalize(&runtime)) {
+        return Err("Not run: the selected Vibe installation is private to Vibe Work. Choose a different folder.".to_owned());
+    }
+    Ok(())
 }
 
 /// `path` (relative to the first folder, or absolute) resolved and checked to lie inside one of `folders`.
@@ -149,12 +173,54 @@ pub(crate) fn check_config_command(
     cwd: &Path,
     command: &str,
 ) -> Result<(), String> {
-    let layout = vw_agent_tools::folders::Layout::new(&shared.instructions.own_home, cwd)
-        .map_err(|e| e.to_string())?;
+    let selected = shared.supervisor.selected_vibe_environment();
+    let layout = vw_agent_tools::folders::Layout::new_with_runtime(
+        &shared.instructions.own_home,
+        cwd,
+        selected.as_deref(),
+    )
+    .map_err(|e| e.to_string())?;
+    if selected.is_some()
+        && let Some(reason) = layout.check(
+            cwd,
+            cwd,
+            vw_agent_tools::folders::Access::Context,
+            &|_, _| Ok(()),
+        )
+    {
+        return Err(reason);
+    }
     let home = std::env::var_os("HOME").map(PathBuf::from);
     match vw_agent_tools::folders::check_command(&layout, command, home.as_deref(), &|_, _| Ok(()))
     {
         Some(reason) => Err(reason),
         None => Ok(()),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod selected_runtime_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn selected_external_vibe_environment_cannot_be_an_mcp_output_folder() {
+        let f = crate::feature_test_core::Fixture::with_selected_vibe().await;
+        let runtime = f.root.join("external/vibe-env");
+        f.load("inside", &runtime, &[], false);
+        let error = folders(&f.core.shared, "inside").unwrap_err();
+        assert!(error.contains("selected Vibe installation"), "{error}");
+        f.finish().await;
+    }
+
+    #[tokio::test]
+    async fn selected_external_vibe_environment_is_denied_to_mcp_commands() {
+        let f = crate::feature_test_core::Fixture::with_selected_vibe().await;
+        let runtime = f.root.join("external/vibe-env");
+        let command = format!("cat {}", runtime.join("pyvenv.cfg").display());
+        let error = check_config_command(&f.core.shared, &f.root, &command).unwrap_err();
+        assert!(error.contains("selected Vibe installation"), "{error}");
+        let error = check_config_command(&f.core.shared, &runtime, "pwd").unwrap_err();
+        assert!(error.contains("selected Vibe installation"), "{error}");
+        f.finish().await;
     }
 }

@@ -56,7 +56,7 @@ const CONFIG_KEYS: &[(&str, KeyType)] = &[
     ("/default_agent", KeyType::DefaultAgent),
     ("/default_approval_policy", KeyType::DefaultApprovalPolicy),
     ("/active_model", KeyType::ActiveModel),
-    // Vibe 2.26.1: what the agent may use, and when a silent answer counts as stalled.
+    // Agent capabilities and the timeout for a silent stream response.
     ("/enable_background_processes", KeyType::Bool),
     ("/enable_subagents", KeyType::Bool),
     ("/api_stream_idle_timeout", KeyType::Seconds),
@@ -196,7 +196,7 @@ fn check_value(
         KeyType::DefaultApprovalPolicy => match value.as_str() {
             Some(name) if is_policy(name) => Ok(escalates(name).then(|| {
                 format!(
-                    "Make {} the default access mode: new chats would run every tool without asking",
+                    "Make {} the default access mode: tools run without asking, including outside the folder, except tools you set to Ask or Never.",
                     vw_vocabulary::label("accessModes", "auto-approve")
                 )
             })),

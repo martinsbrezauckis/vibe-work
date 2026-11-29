@@ -202,7 +202,7 @@ impl ConnectionBuilder {
         tasks.push(tokio::spawn(reader::run(stdout, shared.clone(), end)));
         Connection {
             shared,
-            tasks: Arc::new(Tasks::new(tasks, None)),
+            _tasks: Arc::new(Tasks::new(tasks, None)),
         }
     }
 }
@@ -211,25 +211,8 @@ impl ConnectionBuilder {
 #[derive(Clone)]
 pub struct Connection {
     pub(crate) shared: Arc<Shared>,
-    tasks: Arc<Tasks>,
-}
-
-/// A connection reference that does not keep the connection alive (for handlers).
-#[derive(Clone)]
-pub struct WeakConnection {
-    shared: std::sync::Weak<Shared>,
-    tasks: std::sync::Weak<Tasks>,
-}
-
-impl WeakConnection {
-    /// The connection, if it still exists.
-    #[must_use]
-    pub fn upgrade(&self) -> Option<Connection> {
-        Some(Connection {
-            shared: self.shared.upgrade()?,
-            tasks: self.tasks.upgrade()?,
-        })
-    }
+    // Keeps the reader and writer alive until the last connection handle is dropped.
+    _tasks: Arc<Tasks>,
 }
 
 /// Removes the pending entry if the request future is dropped before an answer.
@@ -251,7 +234,10 @@ impl Connection {
     /// A handle over existing state and tasks (one channel of a multiplexed process, `mux.rs`).
     pub(crate) fn from_parts(shared: Arc<Shared>, tasks: Arc<Tasks>) -> Self {
         shared.set_owner(&tasks);
-        Self { shared, tasks }
+        Self {
+            shared,
+            _tasks: tasks,
+        }
     }
 
     /// The channel id when this connection is one channel of a multiplexed process
@@ -318,14 +304,19 @@ impl Connection {
                 TimeoutPolicy::Fail
             }
         });
-        // Stop sends these requests before it reaches channel cleanup. An unanswered Stop
-        // must end the server within the same budget, even if its caller supplied a longer
-        // timeout or a nonfatal policy; otherwise that early error would skip close entirely.
+        // Pinned Vibe 3.1.5 `_session.py:228` sets `_INTERRUPT_WAIT_FOR_CORE_TURN_SECONDS = 5.0`.
+        // A direct app Stop gets that finite grace plus margin before channel cleanup;
+        // `closing` requests still use the ordinary close budget. Both expire fatally even when
+        // the caller supplied a longer timeout or a nonfatal policy, so no unanswered Stop succeeds.
         let (after, policy) = if shared.config.interrupt_before_close
             && matches!(method, "turn/interrupt" | "session/subagents/interrupt")
         {
             (
-                after.min(shared.config.close_timeout),
+                after.min(if closing {
+                    shared.config.close_timeout
+                } else {
+                    shared.config.direct_interrupt_timeout
+                }),
                 TimeoutPolicy::ServerDead,
             )
         } else {
@@ -446,6 +437,13 @@ impl Connection {
         self.shared.death()
     }
 
+    /// Whether the multiplexed process died, distinct from this channel ending alone.
+    /// The fact stays on the channel after its parent process handle is dropped.
+    #[must_use]
+    pub fn process_died(&self) -> bool {
+        self.shared.process_died()
+    }
+
     /// A watch that becomes `Some(report)` when the server dies.
     #[must_use]
     pub fn death_watch(&self) -> watch::Receiver<Option<DeathReport>> {
@@ -500,15 +498,6 @@ impl Connection {
     #[must_use]
     pub fn stderr_tail(&self, n: usize) -> Vec<String> {
         self.shared.stderr.tail(n)
-    }
-
-    /// A non-owning reference for handlers.
-    #[must_use]
-    pub fn downgrade(&self) -> WeakConnection {
-        WeakConnection {
-            shared: Arc::downgrade(&self.shared),
-            tasks: Arc::downgrade(&self.tasks),
-        }
     }
 
     fn dead_error(&self) -> RpcError {

@@ -279,21 +279,17 @@ pub(super) async fn begin(
 pub(super) async fn connect_edge(
     shared: &Arc<Shared>,
     origin: crate::Origin,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let chrome = &shared.chrome_control;
-    if chrome
-        .owner
-        .credential_missing
-        .load(std::sync::atomic::Ordering::SeqCst)
-    {
-        return Err(vw_vocabulary::texts::CHROME_OWNER_MISSING.into());
-    }
     if let Some(sentence) = super::owner::keyring_blocked(shared).await {
         return Err(super::agent_browser::Browser::Edge.words(sentence));
     }
     if let Some(reason) = super::edge_policy::refusal(&chrome.config) {
         return Err(reason.to_owned());
     }
+    let recovered =
+        super::owner::ensure_on_person_connect(shared, origin, super::agent_browser::Browser::Edge)
+            .await?;
     super::refresh_helper_held(chrome).await;
     if let Some(state) = chrome.dir() {
         super::setup::reconnect_registrations(&chrome.config, state, "Microsoft Edge")?;
@@ -328,7 +324,7 @@ pub(super) async fn connect_edge(
     {
         return Err(vw_vocabulary::texts::CHROME_OWNER_MISSING.into());
     }
-    opened
+    opened.map(|()| recovered)
 }
 
 /// Chrome is already waiting for this Connect: mint now when the waiting extension can enroll, else the plain page.

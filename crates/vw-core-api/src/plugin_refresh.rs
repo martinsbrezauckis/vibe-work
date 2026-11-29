@@ -1,6 +1,6 @@
 //! Re-pin a chat, then rebind its host hooks before admitting another turn.
 //! Depends on channels, recovery and `on_demand`; called by marketplace, commands and stale-pin repair.
-//! The per-chat lock covers reload, close and verified attach. Pending work shares Chrome's reopen.
+//! The per-chat lock covers reload, close, verified attach and instruction refresh. Pending work shares Chrome's reopen.
 //! A chat this core started this run and never sent work only re-pins (no reattach). A failed re-pin stays
 //! pending, so every later send of that chat retries it first and is refused while it fails.
 //! Withheld MCP discovery after a completed re-pin is reported without retrying the completed work.
@@ -18,6 +18,15 @@ use crate::developer_permissions::DeveloperPermissions;
 use crate::error::{CoreError, ErrorCode};
 use crate::event::{AlertKind, CoreEvent};
 use crate::mcp_keys_config::ConfigEditError;
+
+#[cfg(test)]
+#[path = "plugin_refresh_barrier.rs"]
+pub(crate) mod barrier;
+
+#[path = "plugin_refresh_failure.rs"]
+mod failure;
+#[path = "plugin_refresh_instructions.rs"]
+mod instructions;
 
 pub(crate) const MCP_DISCOVERY_WITHHELD: &str = "pluginMcpDiscoveryWithheld";
 
@@ -37,6 +46,8 @@ async fn discovery_guard<'a>(
 struct Inner {
     locks: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
     pending: HashSet<String>,
+    /// Chats whose instructions must be refreshed before their next work or resume.
+    instructions: HashMap<String, Arc<()>>,
     /// Also covers cancellation/timeouts: no subsequent send may reuse a hookless channel.
     reopen: HashSet<String>,
     /// Chats this core sent (or may have sent) work this run: a turn, a queue item, a shell command or context.
@@ -77,6 +88,9 @@ impl Refresh {
         if inner.pending.remove(old) {
             inner.pending.insert(new.to_owned());
         }
+        if let Some(token) = inner.instructions.remove(old) {
+            inner.instructions.entry(new.to_owned()).or_insert(token);
+        }
         if inner.reopen.remove(old) {
             inner.reopen.insert(new.to_owned());
         }
@@ -90,6 +104,7 @@ impl Refresh {
     pub(crate) fn forget(&self, id: &str) {
         let mut inner = self.inner();
         inner.pending.remove(id);
+        inner.instructions.remove(id);
         inner.reopen.remove(id);
         inner.admitted.remove(id);
         inner.created.remove(id);
@@ -197,10 +212,28 @@ impl Core {
             return Ok(None);
         };
         let id = self.shared.channels.canonical(id);
-        let held = self.shared.plugin_refresh.lock(&id).await;
-        if continuation.is_none() && matches!(method, "turn/start" | "session/resume") {
-            crate::interrupted_send::prepare(self, &id).await?;
-        }
+        let held = loop {
+            let held = self.shared.plugin_refresh.lock(&id).await;
+            if continuation.is_none()
+                && matches!(method, "turn/start" | "turn/retry" | "session/resume")
+            {
+                crate::interrupted_send::prepare(self, &id).await?;
+            }
+            if (builds_runtime(method) || reopens(method))
+                && self.shared.plugin_refresh.instructions_pending(&id)
+                && !self.shared.stuck.is_stuck(&id)
+            {
+                // A refresh may attach the chat before ordinary forward admission. A continuation
+                // overtaken by Stop must be refused before that attach can revive saved work.
+                crate::stops::still(&self.shared, continuation, method, params)?;
+                // Config reload needs the same lock. The refresh reacquires it and rechecks state;
+                // reacquire once more afterward before admitting this request.
+                drop(held);
+                self.refresh_instructions_before_work(&id, method).await?;
+                continue;
+            }
+            break held;
+        };
         if self.shared.plugin_refresh.needs_reopen(&id)
             && (crate::routing::attaches_session(method, params).is_some()
                 || reopens(method)
@@ -211,6 +244,7 @@ impl Core {
         // Explicit deferred closure (instructions/key refresh) also applies to a viewed chat. The idle
         // reaper preserves viewed channels, so finish the refresh here before admitting its next work.
         if builds_runtime(method)
+            && !self.shared.plugin_refresh.instructions_pending(&id)
             && self.shared.channels.closing_when_quiet(&id)
             && crate::recovery::quiet(&self.shared, &id)
         {
@@ -235,7 +269,10 @@ impl Core {
         self.shared.plugin_refresh.request(id);
         let (shared, id) = (self.shared.clone(), id.to_owned());
         tokio::spawn(async move {
-            crate::on_demand::switch(shared.clone(), id.clone(), false).await?;
+            #[cfg(test)]
+            barrier::before_switch(&shared).await;
+            let _admission = crate::command_admission::read(&shared).await?;
+            crate::on_demand::switch(shared.clone(), id.clone(), false, true).await?;
             Ok(shared.plugin_refresh.pending(&id))
         })
         .await
@@ -281,6 +318,13 @@ impl Core {
     pub(crate) async fn refresh_removed_plugins(&self, id: &str) -> Result<(), CoreError> {
         if !self.shared.channels.has_channel(id) {
             return Ok(());
+        }
+        #[cfg(test)]
+        if barrier::take_uncertain_after_resume(id) {
+            assert!(self.shared.supervisor.kill_now());
+            return Err(failure::uncertain_reload(
+                "test: plugin reload reply was lost",
+            ));
         }
         let switched = self.native_plugin_switches_changed(id).await?;
         if self.shared.channels.has_removed_plugins(id).await || switched {
@@ -329,22 +373,13 @@ impl Core {
                 kind: AlertKind::PluginReloadFailed,
                 message: message.to_owned(),
             });
-            let mut failure = CoreError::new(
-                if rejected {
-                    ErrorCode::ServerError
-                } else {
-                    ErrorCode::ServerUnavailable
-                },
-                message,
-            );
-            failure.server_code = Some(
-                if rejected {
-                    "pluginReloadRejected"
-                } else {
-                    "pluginReloadUncertain"
-                }
-                .to_owned(),
-            );
+            let failure = if rejected {
+                let mut failure = CoreError::new(ErrorCode::ServerError, message);
+                failure.server_code = Some("pluginReloadRejected".to_owned());
+                failure
+            } else {
+                failure::uncertain_reload(message)
+            };
             return Err(failure);
         }
         // Vibe can acknowledge a reload while parking it. Verify native OFF before

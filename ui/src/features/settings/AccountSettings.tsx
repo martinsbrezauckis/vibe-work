@@ -3,7 +3,7 @@
  * and key type in plain words and who the key belongs to; `part="usage"` (Settings › Usage and plan) shows the open
  * conversation's tokens and context fill, and the per-minute rate limit.
  * Depends on: AppContext, hooks, state/account, state/modelChoice. Called by: SettingsPage.
- * Invariants: only what Vibe reports is shown. The optional PlanUsageSettings owns monthly billing.
+ * Invariants: only what Vibe reports is shown. PlanUsageSettings owns monthly billing.
  * The rate headroom comes from the model proxy's view of Mistral's
  * answers: shown once an answer reported it, as "last seen" after a minute, nothing before.
  * The screen says so for the quota instead of leaving a blank. Context fill is "of N tokens until Vibe

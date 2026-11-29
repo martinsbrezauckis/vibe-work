@@ -9,6 +9,11 @@ pub(super) fn decls(cfg: &Config) -> Vec<String> {
         crate::SkillRow::decl(cfg),
         crate::SkillDetail::decl(cfg),
         crate::SkillIssue::decl(cfg),
+        crate::SkillsLocalRequest::decl(cfg),
+        crate::SkillsLocalResult::decl(cfg),
+        crate::SkillsLocalApplied::decl(cfg),
+        crate::LocalSkillSummary::decl(cfg),
+        crate::LocalSkillView::decl(cfg),
     ];
     declarations
         .into_iter()

@@ -16,6 +16,13 @@ use std::time::Duration;
 #[cfg(feature = "e2e-script")]
 use std::{future::Future, pin::Pin};
 
+/// Future returned by the test-only admission hook.
+#[cfg(feature = "e2e-script")]
+pub type BeforeWaitRegistrationFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+/// Test-only hook that pauses admission before wait registration.
+#[cfg(feature = "e2e-script")]
+pub type BeforeWaitRegistration = Arc<dyn Fn() -> BeforeWaitRegistrationFuture + Send + Sync>;
+
 use url::Url;
 
 use crate::engine::{EngineError, EngineFuture, HistoryStep, PreviewEngine, Storage};
@@ -90,8 +97,7 @@ pub struct PreviewConfig {
     pub test_public_origin: Option<Url>,
     /// Debug test builds only: asynchronously pause admission after eligibility, before registration.
     #[cfg(feature = "e2e-script")]
-    pub test_before_wait_registration:
-        Option<Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>>,
+    pub test_before_wait_registration: Option<BeforeWaitRegistration>,
 }
 
 impl std::fmt::Debug for PreviewConfig {
@@ -435,9 +441,15 @@ impl PreviewService {
             let now = state.tick();
             let area = state.shown.clone();
             let entry = state.entry(&session);
+            let previous_unfinished = entry.loading();
             entry.cancel_navigation();
             entry.reset_console();
             entry.pending_previous_url = entry.url.replace(request.url.clone());
+            entry.pending_previous_load = if previous_unfinished {
+                crate::state::PreviousLoad::Unfinished
+            } else {
+                crate::state::PreviousLoad::Finished
+            };
             entry.title = None;
             entry.pending_open = Some(request.url.clone());
             entry.pending_requested_admitted = None;

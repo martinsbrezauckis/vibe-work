@@ -12,6 +12,12 @@ use crate::error::DeathCause;
 use crate::shared::{Shared, WriterCmd};
 
 impl Connection {
+    /// Retires an unconfirmed Stop's whole process before returning to the caller. Cached
+    /// channels refuse new requests immediately; the supervisor owns killing and restarting it.
+    pub fn abort_close(&self) {
+        self.shared.abort_close();
+    }
+
     /// The task retains the exact channel and its writer across cancellation of the close caller.
     pub(crate) fn start_close(&self) {
         if !self.shared.begin_close() {
@@ -67,8 +73,11 @@ impl Connection {
                         "sessionId":session, "history":{"limit":1}, "turns":{"limit":1}
                     }),
                 )
-                .await
-                .map_err(|_| ())?;
+                .await;
+            if matches!(self.shared.close_state(), (_, false, None)) {
+                continue;
+            }
+            let state = state.map_err(|_| ())?;
             if state.pointer("/state/session/id").and_then(Value::as_str) != Some(&session) {
                 return Err(());
             }
@@ -259,6 +268,12 @@ impl Shared {
         {
             return;
         }
+        self.abort_close();
+    }
+
+    /// Explicit recovery must retire the process even if a channel acknowledged Stop but its
+    /// independent native lease release could not be confirmed.
+    fn abort_close(&self) {
         warn!(
             channel_id = self.channel_id,
             "could not verify stopped work before close; ending the server process"

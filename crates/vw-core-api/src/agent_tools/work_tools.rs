@@ -13,7 +13,7 @@
 //!   `<session folder>/images/` (never over an existing file, never through a symlinked `images`).
 //! - Library text, titles and answers are file content: returned as data with a note that says so.
 
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -25,6 +25,7 @@ use vw_mistral::work::images::{ImageJob, MAX_SOURCE_BYTES, SourceImage};
 
 use crate::core::Shared;
 use crate::knowledge_view::KnowledgePlace;
+use crate::read_exclusions::ReadExclusions;
 use crate::work;
 use crate::work_view::LibrariesResult;
 
@@ -199,7 +200,11 @@ fn stem(name: Option<&str>, prompt: &str) -> String {
 }
 
 /// The edit source: a file inside one of the session's folders, read (at most 10 MB).
-fn read_source(folders: &[PathBuf], path: &str) -> Result<(String, Vec<u8>), String> {
+fn read_source(
+    folders: &[PathBuf],
+    path: &str,
+    exclusions: &ReadExclusions,
+) -> Result<(String, Vec<u8>), String> {
     let first = folders.first().ok_or("this chat has no folder")?;
     let joined = if Path::new(path).is_absolute() {
         PathBuf::from(path)
@@ -217,14 +222,22 @@ fn read_source(folders: &[PathBuf], path: &str) -> Result<(String, Vec<u8>), Str
             "{path} is outside this chat's folder; only images inside it can be edited"
         ));
     }
-    let meta = std::fs::metadata(&resolved).map_err(|e| format!("{path}: {e}"))?;
+    let file = std::fs::File::open(&resolved).map_err(|e| format!("{path}: {e}"))?;
+    exclusions.check_opened(&file, &resolved, None)?;
+    let meta = file.metadata().map_err(|e| format!("{path}: {e}"))?;
     if !meta.is_file() {
         return Err(format!("{path} is not a file"));
     }
     if meta.len() > MAX_SOURCE_BYTES as u64 {
         return Err(format!("{path} is larger than 10 MB"));
     }
-    let bytes = std::fs::read(&resolved).map_err(|e| format!("{path}: {e}"))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_SOURCE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{path}: {e}"))?;
+    if bytes.len() > MAX_SOURCE_BYTES {
+        return Err(format!("{path} is larger than 10 MB"));
+    }
     let name = resolved
         .file_name()
         .map_or_else(|| "image".to_owned(), |n| n.to_string_lossy().into_owned());
@@ -296,9 +309,10 @@ async fn image_generate(
     let folders = super::session::folders(shared, session_id)?;
     let source = match args.get("edit").and_then(Value::as_str) {
         Some(path) if !path.trim().is_empty() => {
+            let exclusions = ReadExclusions::for_chat(shared, &folders[0])?;
             let (folders, path) = (folders.clone(), path.to_owned());
             Some(
-                tokio::task::spawn_blocking(move || read_source(&folders, &path))
+                tokio::task::spawn_blocking(move || read_source(&folders, &path, &exclusions))
                     .await
                     .map_err(|e| format!("the tool failed: {e}"))??,
             )

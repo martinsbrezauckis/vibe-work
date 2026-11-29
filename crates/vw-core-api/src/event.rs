@@ -652,6 +652,21 @@ impl CoreEvent {
             }
         }?;
         crate::provider_errors::event(&mut event);
+        match &mut event {
+            Self::Change {
+                change: SessionChange::EntryUpserted { entry, .. },
+            } => {
+                crate::ask::tool_calls::project_never(entry);
+            }
+            Self::Change {
+                change: SessionChange::EntryPatched { patch, .. },
+            } => {
+                patch
+                    .iter_mut()
+                    .for_each(crate::ask::tool_calls::project_never);
+            }
+            _ => {}
+        }
         Some(event)
     }
 

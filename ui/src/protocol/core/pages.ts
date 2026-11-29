@@ -11,6 +11,10 @@ export type PagesRequest = { "op": "hub",
 /**
  * The session.
  */
+sessionId: string, } | { "op": "viewer",
+/**
+ * The session.
+ */
 sessionId: string, } | { "op": "overview", } | { "op": "projectHub",
 /**
  * The project folder, as an `overview` card names it.
@@ -747,6 +751,14 @@ title: string | null,
  * A load is running.
  */
 loading: boolean,
+/**
+ * The mounted page has an earlier native history entry.
+ */
+canGoBack: boolean,
+/**
+ * The mounted page has a later native history entry.
+ */
+canGoForward: boolean,
 /**
  * The last link the page tried to open outside the page server (offered, never opened by itself).
  */

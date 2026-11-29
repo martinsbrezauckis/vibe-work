@@ -56,6 +56,11 @@ pub async fn list_models(
     api_base: &str,
     key: &str,
 ) -> Result<TestCallOk, TestCallError> {
+    if crate::network::key_traffic_rejected() {
+        return Err(TestCallError::Network(
+            crate::network::REJECTED_SETTINGS_REASON.to_owned(),
+        ));
+    }
     let auth = crate::auth::bearer(key).ok_or(TestCallError::MalformedKey)?;
     let url = format!("{}/v1/models", api_base.trim_end_matches('/'));
     let response = client

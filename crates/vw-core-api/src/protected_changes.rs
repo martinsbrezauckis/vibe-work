@@ -7,6 +7,7 @@
 //! finished outcome.
 use crate::core::Shared;
 use crate::protected_changes_store::{Reviews, Saved};
+use crate::protected_changes_validate::Location;
 use crate::{
     CoreError, CoreEvent, ErrorCode, ProtectedChangeProblem, ProtectedChangeStatus as State,
     ProtectedChangeView, ProtectedFileView,
@@ -112,18 +113,22 @@ async fn propose(shared: &Arc<Shared>, session_id: &str, args: Value) -> Result<
         .epochs
         .get(session_id)
         .unwrap_or(&0);
-    let root = shared.instructions.own_home.clone();
+    let location = crate::protected_changes_validate::location(&args)?;
+    let root = proposal_root(shared, session_id, location)?;
     let sid = session_id.to_owned();
     // Validation and the proposal's base hash must observe one Developer-switch state.
-    let proposal = {
+    let (proposal, capture_root) = {
         let _mutation = shared.developer_permissions.mutation_lock().await;
         tokio::task::spawn_blocking(move || {
-            crate::protected_changes_validate::capture(&root, &sid, args)
+            crate::protected_changes_validate::capture_with_root(&root, &sid, args)
         })
         .await
         .map_err(|e| e.to_string())??
     };
-    let mut view = review(&proposal);
+    let mut view = review(
+        &proposal,
+        (location != Location::VibeHome).then_some(capture_root.as_path()),
+    );
     view.turn_id = shared.store.view(session_id).and_then(|session| {
         session
             .state
@@ -188,6 +193,26 @@ async fn propose(shared: &Arc<Shared>, session_id: &str, args: Value) -> Result<
         .wait
         .saturating_sub(started.elapsed());
     wait_for(shared, &id, outcome, wait).await
+}
+
+fn proposal_root(shared: &Shared, session_id: &str, location: Location) -> Result<PathBuf, String> {
+    match location {
+        Location::VibeHome => Ok(shared.instructions.own_home.clone()),
+        Location::AgentsHome => vw_agent_tools::folders::effective_skill_roots(
+            &shared.instructions.own_home,
+            shared.agents_skills_root.as_deref(),
+            None,
+        )
+        .get(1)
+        .cloned()
+        .ok_or_else(|| "this run has no configured global agent skills folder".into()),
+        Location::Project => shared
+            .names
+            .cwd_of(&shared.store, session_id)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .ok_or_else(|| "this chat has no known project folder".into()),
+    }
 }
 /// Waits for the review's own outcome: a decision, a stop or a cancellation.
 async fn decision(
@@ -301,12 +326,14 @@ impl Drop for Cancel {
         }
     }
 }
-fn review(p: &Proposal) -> ProtectedChangeView {
+fn review(p: &Proposal, target_root: Option<&std::path::Path>) -> ProtectedChangeView {
     ProtectedChangeView {
         id: p.id().into(),
         session_id: p.session_id().into(),
         turn_id: None,
         reason: p.reason().into(),
+        target_root: target_root
+            .map(|root| vw_platform::plain_path(root).to_string_lossy().into_owned()),
         created_at_ms: p.created_at_ms(),
         decided_at_ms: None,
         status: State::Pending,

@@ -35,9 +35,6 @@ export function useVibeUi<S>(select: (state: VibeUi) => S): S {
 
 /** The core's name of the last install step, Vibe's first start (`vw-vibe-install` `run::START_STEP`). */
 const START_STEP = "Start Vibe";
-/** The supervisor's complete refusal for a Vibe server without a guardable interpreter. */
-const UNPROVEN_INTERPRETER =
-  "This Vibe installation cannot run with Vibe Work's safety guards: choose Install Vibe for Vibe Work, or a Vibe installed in its own Python environment.";
 
 /** Starts Vibe again; when the core has no failed start to repeat (an older view), the install review is the retry. */
 async function retryStart(vibe: VibeInstall | null): Promise<void> {
@@ -62,8 +59,9 @@ function failText(phase: Extract<InstallPhase, { state: "failed" }>): string {
     case "disk":
       return "Vibe Work could not write its install folder (disk space or permissions).";
     case "start":
-      if (phase.error === UNPROVEN_INTERPRETER) return phase.error;
       return "Vibe was installed but did not start. Try again keeps the install and only starts Vibe again.";
+    case "unproven":
+      return phase.error;
     case "unsupported":
       // The core's sentence names the version and what to do (wait for a Vibe Work update, or use its own Vibe).
       return phase.error;
@@ -118,7 +116,7 @@ function Existing({ found }: { found: readonly ExistingView[] }) {
           <span>
             <code>{item.path}</code>{" "}
             {item.version === null
-              ? item.warning === UNPROVEN_INTERPRETER
+              ? item.warningKind === "unproven"
                 ? "(version unknown)"
                 : "(did not answer)"
               : `version ${item.version}`}
@@ -252,7 +250,12 @@ export function VibeInstallStep() {
             disabled={busy}
             onClick={() => {
               // After a failed start the install is complete: Try again only starts Vibe again (no new review).
-              if (phase.kind === "start" || phase.kind === "unsupported") void retryStart(vibe);
+              if (
+                phase.kind === "start" ||
+                phase.kind === "unsupported" ||
+                phase.kind === "unproven"
+              )
+                void retryStart(vibe);
               else void vibe?.prepare();
             }}
           >

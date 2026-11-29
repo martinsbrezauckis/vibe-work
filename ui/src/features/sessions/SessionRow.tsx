@@ -11,6 +11,8 @@
  * itself, it calls `sessions.*` / `groups.*` actions; the main button carries `data-session-id` and
  * `aria-current`; SessionRows owns child visibility and stable sibling identities.
  */
+import { TEXT } from "../../vocabulary";
+import { useHeldBy } from "./SessionHeldNote";
 import { Badge } from "../../components/Controls";
 import { useState } from "react";
 
@@ -24,6 +26,7 @@ import { useApp } from "../shell/AppContext";
 import { useCoreState, useShellState } from "../shell/hooks";
 import { ActivityMark } from "./ActivityMark";
 import { LoopsTag } from "./LoopsTag";
+import { PrTag } from "./PrTag";
 import { PausedTag } from "./PausedTag";
 import { UsingBrowserTag } from "./UsingBrowserTag";
 import { dragSessions } from "./dnd";
@@ -62,6 +65,14 @@ export function SessionRow({
   const app = useApp();
   const { shell, sessions } = app;
   const s = node.session;
+  const held = useHeldBy(s.id) !== null;
+  const heldKind = useCoreState((state) => {
+    if (state.held[s.id] !== undefined) return state.heldKind[s.id];
+    const parent = Object.values(state.subagentCards).find(
+      (card) => card.sessionId === s.id,
+    )?.parentSessionId;
+    return parent === undefined ? undefined : state.heldKind[parent];
+  });
   const selected = useShellState((x) => x.selected === s.id);
   const expanded = useShellState((x) => x.expanded[s.id] === true);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
@@ -116,6 +127,16 @@ export function SessionRow({
         label: s.pinned ? "Unpin" : "Pin to the top",
         run: () => void sessions?.pin(s.id, !s.pinned),
       },
+      !s.archived &&
+        !s.localOnly &&
+        !s.neverRan &&
+        !s.stuck &&
+        !s.unread && {
+          id: "mark-unread",
+          label: TEXT.markChatUnread,
+          disabled: held,
+          run: () => void sessions?.markUnread(s.id),
+        },
       groups !== null &&
         grouped && {
           id: "move",
@@ -257,6 +278,7 @@ export function SessionRow({
             )}
             {voiceChatActive && <LazyVoiceChatTag sessionId={s.id} />}
             <LoopsTag sessionId={s.id} />
+            <PrTag sessionId={s.id} />
             <UsingBrowserTag sessionId={s.id} />
             <PausedTag sessionId={s.id} />
             {s.localOnly && (
@@ -299,6 +321,13 @@ export function SessionRow({
           at={menu}
           label={`Actions for ${s.title}`}
           heading={s.title}
+          footer={
+            held && !s.archived && !s.localOnly && !s.neverRan && !s.stuck && !s.unread
+              ? heldKind === "terminal"
+                ? TEXT.markChatUnreadHeldTerminal
+                : TEXT.markChatUnreadHeldWindow
+              : undefined
+          }
           items={items}
           onClose={() => {
             setMenu(null);

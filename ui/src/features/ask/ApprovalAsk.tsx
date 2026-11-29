@@ -141,7 +141,7 @@ export function ApprovalAsk({
   sessionId: string;
   /** The transcript's own session (the parent of a subagent). */
   hostSessionId: string;
-}): ReactElement {
+}): ReactElement | null {
   const { core, transcript, voice } = useApp();
   const callbackId = str(entry["callbackId"]) ?? "";
   const askId = `callback:${callbackId}`;
@@ -192,6 +192,8 @@ export function ApprovalAsk({
   const voicePhrase = useStore(voice?.voiceChat.prompt.store ?? NO_VOICE_PROMPT, (s) =>
     s?.callbackId === callbackId ? s.phrase : null,
   );
+  // A callback that is being answered from an earlier person-rule card has no ask.
+  if (ask === undefined && record === undefined) return null;
   if (closed) return <AuditRow record={record} summary={summary} callbackId={callbackId} />;
 
   const always = alwaysControl(ask?.alwaysSetting);

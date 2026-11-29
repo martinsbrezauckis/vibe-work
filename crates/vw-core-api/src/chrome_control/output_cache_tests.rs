@@ -49,12 +49,12 @@ async fn continuation_is_repeatable_but_bound_to_chat_session_and_original_permi
     core.shared
         .access
         .observe_request("session/agent/update", "s", &json!({"agentName":"ask"}));
-    let reason = gateway::call(&core.shared, "s", "chrome_execute", request)
+    let migrated = gateway::call(&core.shared, "s", "chrome_execute", request)
         .await
-        .unwrap_err();
-    assert!(
-        reason.contains(&vw_ask::chrome::Tier::AcceptEdits.required_label()),
-        "{reason}"
+        .unwrap();
+    assert_eq!(
+        migrated, first,
+        "retired Ask maps to the same Accept edits permission"
     );
     core.shutdown().await;
 }
@@ -79,7 +79,7 @@ async fn frozen_diagnostics_keep_the_host_reason_on_every_page() {
         let body = &answer["vwMcpResult"]["structuredContent"];
         assert_eq!(
             body["error"],
-            json!({"code":"INVALID_ARGUMENT","message":"The browser request has invalid arguments. Check the action's arguments and try again."})
+            json!({"code":"INVALID_ARGUMENT","message":"The browser request has invalid arguments. Check chrome_status for this action's schema and change the rejected fields before trying again. For page.wait_for use selector and state; for page.wait use text or ms, never condition."})
         );
         assert!(super::super::output::fits(body, 4000));
         if body["continuation"].is_null() {

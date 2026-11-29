@@ -18,10 +18,10 @@
 //! - The remembered profiles are kept in memory and, when the app configures `sessions_dir`, in
 //!   `<sessions_dir>/access.json` (user-only, written whole on every change), so a session reopened after
 //!   the app restarted gets the mode the user chose for it. The app's data folder protects this setting.
-//!   A saved 0.1.15 `vw-plan` mode resolves to Ask because its agent was retired.
+//!   Saved Ask, Plan and Smart values resolve to Accept edits before restoration.
 //! - Full access (`auto-approve`) the user confirmed for a session is put back on reopen without a new
 //!   dialog (`restore.rs`, trusted token for that exact switch). A custom profile name is never selected
-//!   by the core: it selects [`FALLBACK_PROFILE`] (`ask`, the stricter mode) instead and the user is told.
+//!   by the core: it selects [`FALLBACK_PROFILE`] (Accept edits) instead and the user is told.
 //! - Whether the default profile for new sessions runs every tool without asking is kept in memory only, as
 //!   last written through this core (`dispatch`: the full-access alert for raising the default); unknown
 //!   after a restart, which counts as not Full access.
@@ -33,10 +33,10 @@ use std::sync::{Arc, Mutex, Weak};
 use vw_platform::sync::LockRecover;
 
 use serde_json::Value;
-use tracing::warn;
+use tracing::{info, warn};
 
 /// The profile the core selects instead of one it may not select on its own.
-pub(crate) const FALLBACK_PROFILE: &str = "ask";
+pub(crate) const FALLBACK_PROFILE: &str = "accept-edits";
 /// The record's file name inside `sessions_dir`.
 const FILE: &str = "access.json";
 
@@ -52,7 +52,7 @@ pub(crate) fn set_resume_profile(params: &mut Value, profile: &str) {
         *config = Value::Object(serde_json::Map::new());
     }
     if let Some(config) = config.as_object_mut() {
-        let policy = if profile == "vw-plan" { "ask" } else { profile };
+        let policy = vw_gate::saved_policy(profile).unwrap_or(profile);
         config.insert(
             "approvalPolicy".to_owned(),
             Value::String(policy.to_owned()),
@@ -60,7 +60,7 @@ pub(crate) fn set_resume_profile(params: &mut Value, profile: &str) {
         if config
             .get("agent")
             .and_then(Value::as_str)
-            .is_some_and(|name| is_policy_name(name) || name == "vw-plan")
+            .is_some_and(is_policy_name)
         {
             config.insert("agent".to_owned(), Value::String("default".to_owned()));
         }
@@ -68,10 +68,7 @@ pub(crate) fn set_resume_profile(params: &mut Value, profile: &str) {
 }
 
 fn is_policy_name(name: &str) -> bool {
-    matches!(
-        name,
-        "ask" | "accept-edits" | "smart-approve" | "auto-approve"
-    )
+    vw_gate::saved_policy(name).is_some()
 }
 
 /// Remembered profiles by session id (in memory, mirrored to disk when a folder is configured).
@@ -125,8 +122,8 @@ impl Access {
     }
 
     /// The record for `sessions_dir` (`None`: memory only), with the profiles an earlier run left in its file.
-    /// An unreadable or malformed file counts as empty: those sessions then resolve as before (Vibe's record,
-    /// else `ask`), never to a mode nobody chose.
+    /// An unreadable or malformed file counts as empty: those sessions resolve from Vibe's record,
+    /// else Accept edits, never to a mode nobody chose.
     pub(crate) fn load(sessions_dir: Option<PathBuf>) -> Self {
         let file = sessions_dir.map(|dir| dir.join(FILE));
         let mut agents = file
@@ -134,24 +131,34 @@ impl Access {
             .and_then(|f| std::fs::read(f).ok())
             .and_then(|bytes| serde_json::from_slice::<HashMap<String, String>>(&bytes).ok())
             .unwrap_or_default();
+        let mut migrated = false;
         for name in agents.values_mut() {
-            if name == "vw-plan" {
-                "ask".clone_into(name);
+            if let Some(current) = vw_gate::saved_policy(name)
+                && name != current
+            {
+                current.clone_into(name);
+                migrated = true;
             }
         }
-        Self {
+        let access = Self {
             agents: Mutex::new(agents),
             restores: Mutex::new(HashMap::new()),
             file,
             default_full: AtomicBool::new(false),
+        };
+        if migrated {
+            access.write(&access.agents.lock_or_recover());
+            info!("retired chat access modes migrated to Accept edits");
         }
+        access
     }
 
     fn set(&self, session_id: &str, agent: &str) {
         let mut agents = self.agents.lock_or_recover();
         // `runtime/updated` repeats the profile on every update: write only a change.
-        if agents.get(session_id).map(String::as_str) != Some(agent) {
-            agents.insert(session_id.to_owned(), agent.to_owned());
+        let current = vw_gate::saved_policy(agent).unwrap_or(agent);
+        if agents.get(session_id).map(String::as_str) != Some(current) {
+            agents.insert(session_id.to_owned(), current.to_owned());
             self.write(&agents);
         }
     }
@@ -184,7 +191,7 @@ impl Access {
                 runtime
                     .pointer("/activeAgent/name")
                     .and_then(Value::as_str)
-                    .map(|name| if name == "vw-plan" { "ask" } else { name })
+                    .map(|name| vw_gate::saved_policy(name).unwrap_or(name))
                     .filter(|name| is_policy_name(name))
             });
         if let Some(name) = reported {
@@ -199,7 +206,7 @@ impl Access {
         let asked = match method {
             "session/start" | "session/continue" | "session/fork" => {
                 if params.pointer("/agentConfig/agent").and_then(Value::as_str) == Some("vw-plan") {
-                    Some("ask")
+                    Some("vw-plan")
                 } else {
                     params
                         .pointer("/agentConfig/approvalPolicy")
@@ -267,6 +274,146 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn saved_access_matrix_migrates_retired_values_without_widening_full_access() {
+        let dir = std::env::temp_dir().join(format!("vw-access-matrix-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("access.json"), br#"{"ask":"ask","vw-plan":"vw-plan","plan":"plan","smart":"smart-approve","edits":"accept-edits","full":"auto-approve","custom":"custom"}"#).unwrap();
+        let access = Access::load(Some(dir.clone()));
+        for chat in ["ask", "vw-plan", "plan", "smart", "edits"] {
+            assert_eq!(
+                access.remembered(chat).as_deref(),
+                Some("accept-edits"),
+                "{chat}"
+            );
+        }
+        assert_eq!(access.remembered("full").as_deref(), Some("auto-approve"));
+        assert_eq!(
+            access.remembered("custom").as_deref(),
+            Some("custom"),
+            "custom names remain identifiable for the lowered-mode notice"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn resume_policy_migration_preserves_model_thinking_and_agent_identity() {
+        for old in ["ask", "vw-plan", "plan", "smart-approve"] {
+            let mut resume = json!({"agentConfig": {"agent":"explore", "approvalPolicy":old,
+                "model":"specific-model", "reasoningEffort":"high", "other":"identity"}});
+            set_resume_profile(&mut resume, old);
+            assert_eq!(
+                resume["agentConfig"]["approvalPolicy"], "accept-edits",
+                "{old}"
+            );
+            assert_eq!(resume["agentConfig"]["agent"], "explore");
+            assert_eq!(resume["agentConfig"]["model"], "specific-model");
+            assert_eq!(resume["agentConfig"]["reasoningEffort"], "high");
+            assert_eq!(resume["agentConfig"]["other"], "identity");
+        }
+    }
+
+    #[test]
+    fn new_chat_without_a_policy_has_an_explicit_accept_edits_record() {
+        let home = std::env::temp_dir().join(format!("vw-start-policy-{}", std::process::id()));
+        let mut params = json!({"agentConfig":{"agent":"default"}});
+        crate::dispatch::explicit_start_policy(&home, &mut params);
+        assert_eq!(params["agentConfig"]["approvalPolicy"], "accept-edits");
+        let access = Access::default();
+        access.observe_request("session/start", "new", &params);
+        assert_eq!(access.remembered("new").as_deref(), Some("accept-edits"));
+        let mut null_config = json!({"agentConfig": null});
+        crate::dispatch::explicit_start_policy(&home, &mut null_config);
+        assert_eq!(null_config["agentConfig"]["approvalPolicy"], "accept-edits");
+    }
+
+    #[test]
+    fn configured_full_default_keeps_the_existing_start_path() {
+        let home = std::env::temp_dir().join(format!("vw-start-full-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            "default_approval_policy = 'auto-approve'\n",
+        )
+        .unwrap();
+        let mut params = json!({"agentConfig":{"agent":"default"}});
+        crate::dispatch::explicit_start_policy(&home, &mut params);
+        assert!(params["agentConfig"].get("approvalPolicy").is_none());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn missing_and_corrupt_access_records_have_no_saved_full_proof() {
+        let dir = std::env::temp_dir().join(format!("vw-access-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(Access::load(Some(dir.clone())).remembered("chat"), None);
+        std::fs::write(dir.join("access.json"), b"broken JSON").unwrap();
+        assert_eq!(Access::load(Some(dir.clone())).remembered("chat"), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn retired_and_missing_settings_defaults_are_saved_once_as_accept_edits() {
+        for (name, old) in [
+            ("ask", Some("default_approval_policy = 'ask'\n")),
+            ("missing", None),
+        ] {
+            let core =
+                crate::offline_core::start_with(&format!("default-migration-{name}"), |_, dir| {
+                    if let Some(old) = old {
+                        std::fs::create_dir_all(dir.join("vibe-home")).unwrap();
+                        std::fs::write(dir.join("vibe-home/config.toml"), old).unwrap();
+                    }
+                })
+                .await;
+            let path = core.shared.instructions.own_home.join("config.toml");
+            let saved = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                saved.contains("default_approval_policy = 'accept-edits'")
+                    || saved.contains("default_approval_policy = \"accept-edits\""),
+                "{name}: {saved}"
+            );
+            core.shutdown().await;
+        }
+    }
+
+    #[test]
+    fn two_chat_migrations_do_not_overwrite_either_record() {
+        let dir = std::env::temp_dir().join(format!("vw-access-two-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("access.json"),
+            br#"{"first":"ask","second":"smart-approve"}"#,
+        )
+        .unwrap();
+        let access = std::sync::Arc::new(Access::load(Some(dir.clone())));
+        let migrated: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("access.json")).unwrap()).unwrap();
+        assert_eq!(
+            migrated,
+            json!({"first":"accept-edits","second":"accept-edits"})
+        );
+        std::thread::scope(|scope| {
+            for chat in ["first", "second"] {
+                let access = access.clone();
+                scope.spawn(move || {
+                    access.observe_request(
+                        "session/approvalPolicy/update",
+                        chat,
+                        &json!({"approvalPolicy":"accept-edits"}),
+                    );
+                });
+            }
+        });
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("access.json")).unwrap()).unwrap();
+        assert_eq!(
+            saved,
+            json!({"first":"accept-edits","second":"accept-edits"})
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn approval_policy_is_remembered_independently_of_agent_identity() {
         let access = Access::default();
         access.observe_request(
@@ -279,7 +426,7 @@ mod tests {
             "s",
             &json!({"activeAgent": {"name": "lean"}, "activeApprovalPolicy": {"name": "ask"}}),
         );
-        assert_eq!(access.remembered("s").as_deref(), Some("ask"));
+        assert_eq!(access.remembered("s").as_deref(), Some("accept-edits"));
         access.observe_request(
             "session/approvalPolicy/update",
             "s",
@@ -291,7 +438,7 @@ mod tests {
         assert_eq!(resume.pointer("/agentConfig/agent"), Some(&json!("lean")));
         assert_eq!(
             resume.pointer("/agentConfig/approvalPolicy"),
-            Some(&json!("ask"))
+            Some(&json!("accept-edits"))
         );
     }
 
@@ -305,14 +452,14 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_legacy_plan_mode_reopens_in_ask() {
+    fn a_saved_legacy_plan_mode_reopens_in_accept_edits() {
         let test_root = std::env::var_os("VW_TEST_ROOT")
             .map_or_else(std::env::temp_dir, std::path::PathBuf::from);
         let dir = test_root.join(format!("vw-access-plan-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("access.json"), br#"{"chat":"vw-plan"}"#).unwrap();
         let access = Access::load(Some(dir.clone()));
-        assert_eq!(access.remembered("chat").as_deref(), Some("ask"));
+        assert_eq!(access.remembered("chat").as_deref(), Some("accept-edits"));
         let mut resume = json!({"agentConfig": {"agent": "vw-plan"}});
         set_resume_profile(&mut resume, "vw-plan");
         assert_eq!(
@@ -321,13 +468,13 @@ mod tests {
         );
         assert_eq!(
             resume.pointer("/agentConfig/approvalPolicy"),
-            Some(&json!("ask"))
+            Some(&json!("accept-edits"))
         );
         access.observe_runtime(
             "chat",
             &json!({"activeAgent": {"name": "vw-plan"}, "activeApprovalPolicy": {"name": "ask"}}),
         );
-        assert_eq!(access.remembered("chat").as_deref(), Some("ask"));
+        assert_eq!(access.remembered("chat").as_deref(), Some("accept-edits"));
         access.observe_runtime("chat", &json!({"activeAgent": {"name": "vw-plan"}, "activeApprovalPolicy": {"name": "auto-approve"}}));
         assert_eq!(
             access.remembered("chat").as_deref(),
@@ -366,7 +513,7 @@ mod tests {
         );
         assert_eq!(access.remembered("s").as_deref(), Some("accept-edits"));
         access.observe_runtime("s", &json!({"activeAgent": {"name": "ask"}}));
-        assert_eq!(access.remembered("s").as_deref(), Some("ask"));
+        assert_eq!(access.remembered("s").as_deref(), Some("accept-edits"));
         access.observe_request(
             "session/agent/update",
             "s",
@@ -398,11 +545,11 @@ mod tests {
         let second = Access::load(Some(dir.clone()));
         assert_eq!(second.remembered("full").as_deref(), Some("auto-approve"));
         assert_eq!(second.remembered("full-2").as_deref(), Some("auto-approve"));
-        assert_eq!(second.remembered("asks").as_deref(), Some("ask"));
+        assert_eq!(second.remembered("asks").as_deref(), Some("accept-edits"));
         second.forget("full");
         let third = Access::load(Some(dir.clone()));
         assert_eq!(third.remembered("full"), None);
-        assert_eq!(third.remembered("asks").as_deref(), Some("ask"));
+        assert_eq!(third.remembered("asks").as_deref(), Some("accept-edits"));
         std::fs::write(dir.join("access.json"), b"not json").unwrap();
         assert_eq!(
             Access::load(Some(dir.clone())).remembered("asks"),

@@ -25,6 +25,22 @@ const IDENTITY_BUDGET: Duration = Duration::from_millis(100);
 #[cfg(windows)]
 const NATIVE_IDENTITY_BUDGET: Duration = Duration::from_secs(1);
 
+/// Apply local `.gitignore` and `.ignore` rules to the native grep safety walk. Keep other ignore
+/// sources and hidden names in scope unless their parity with grep is proven.
+#[cfg(any(unix, windows))]
+fn native_grep_entries(root: &Path, default_ignore: bool) -> ignore::Walk {
+    let mut builder = ignore::WalkBuilder::new(root);
+    builder
+        .follow_links(false)
+        .hidden(false)
+        .parents(false)
+        .ignore(default_ignore)
+        .git_ignore(default_ignore)
+        .git_global(false)
+        .git_exclude(false);
+    builder.build()
+}
+
 pub(crate) struct ReadExclusions {
     #[cfg(test)]
     clock: Option<std::sync::Arc<dyn Fn() -> Instant + Send + Sync>>,
@@ -41,6 +57,7 @@ pub(crate) fn under(path: &Path, root: &Path) -> bool {
 
 impl ReadExclusions {
     pub(crate) fn for_chat(shared: &Shared, cwd: &Path) -> Result<Self, String> {
+        // The selected runtime has a write guard in the tool hook; it is not a vault/app-state read root.
         Self::new(
             &shared.instructions.own_home,
             cwd,
@@ -212,8 +229,17 @@ impl ReadExclusions {
 
     /// A legacy native grep may search a directory rather than name one file. Inspect every file it could read,
     /// without following links, and share the same deadline with the protected-root walks.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn check_native_search(&self, path: &Path) -> Result<(), String> {
+        self.check_native_search_with_ignore(path, true)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn check_native_search_with_ignore(
+        &self,
+        path: &Path,
+        default_ignore: bool,
+    ) -> Result<(), String> {
         use std::os::unix::fs::MetadataExt;
         let root = path.canonicalize().map_err(|_| PROTECTED.to_owned())?;
         if self.excludes(&root) {
@@ -223,16 +249,15 @@ impl ReadExclusions {
             return self.check_native_alias(&root);
         }
         let deadline = self.now() + IDENTITY_BUDGET;
-        let entries = walkdir::WalkDir::new(&root)
-            .follow_links(false)
-            .follow_root_links(false)
-            .max_open(MAX_IDENTITY_ENTRIES.clamp(1, 4096));
-        for (visited, entry) in entries.into_iter().enumerate() {
+        for (visited, entry) in native_grep_entries(&root, default_ignore).enumerate() {
             if visited >= MAX_IDENTITY_ENTRIES || self.now() >= deadline {
                 return Err(PROTECTED.into());
             }
             let entry = entry.map_err(|_| PROTECTED.to_owned())?;
-            if !entry.file_type().is_file() {
+            if entry.error().is_some() {
+                return Err(PROTECTED.into());
+            }
+            if !entry.file_type().is_some_and(|kind| kind.is_file()) {
                 continue;
             }
             let metadata = entry.metadata().map_err(|_| PROTECTED.to_owned())?;
@@ -252,7 +277,11 @@ impl ReadExclusions {
     /// A Windows native grep may read every file in a directory. Bound the project walk, then compare its
     /// multiply linked files with one bounded walk of the same protected roots used by opened-file reads.
     #[cfg(windows)]
-    pub(crate) fn check_native_search(&self, path: &Path) -> Result<(), String> {
+    pub(crate) fn check_native_search_with_ignore(
+        &self,
+        path: &Path,
+        default_ignore: bool,
+    ) -> Result<(), String> {
         const MAX_SEARCH_ENTRIES: usize = 100_000;
         const SEARCH_BUDGET: Duration = Duration::from_secs(3);
         let root = path.canonicalize().map_err(|_| PROTECTED.to_owned())?;
@@ -264,16 +293,15 @@ impl ReadExclusions {
         }
         let deadline = self.now() + SEARCH_BUDGET;
         let mut candidates = Vec::new();
-        let entries = walkdir::WalkDir::new(&root)
-            .follow_links(false)
-            .follow_root_links(false)
-            .max_open(4096);
-        for (visited, entry) in entries.into_iter().enumerate() {
+        for (visited, entry) in native_grep_entries(&root, default_ignore).enumerate() {
             if visited >= MAX_SEARCH_ENTRIES || self.now() >= deadline {
                 return Err(PROTECTED.into());
             }
             let entry = entry.map_err(|_| PROTECTED.to_owned())?;
-            if !entry.file_type().is_file() {
+            if entry.error().is_some() {
+                return Err(PROTECTED.into());
+            }
+            if !entry.file_type().is_some_and(|kind| kind.is_file()) {
                 continue;
             }
             let file = vw_platform::final_path::open_metadata(entry.path())

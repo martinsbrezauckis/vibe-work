@@ -15,6 +15,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use vw_platform::sync::LockRecover;
@@ -31,6 +32,10 @@ use crate::env::SecretProvider;
 use crate::launch::{self, Running};
 use crate::live_ids::LiveIds;
 
+#[path = "supervisor_admission.rs"]
+mod admission;
+pub use admission::RestartHold;
+
 /// A channel opened on the current multiplexed server, with the server generation it belongs to (a
 /// restart makes every channel of the old generation dead).
 pub struct OpenedChannel {
@@ -44,17 +49,24 @@ struct Inner {
     config: SupervisorConfig,
     /// The canonical executable that is spawned (set at start, or by `launch_installed` after a deferred start).
     program: Mutex<PathBuf>,
+    /// The selected Vibe environment remains guarded if its entry script changes or disappears.
+    selected_runtime: Mutex<Option<PathBuf>>,
     secrets: Arc<dyn SecretProvider>,
     state: watch::Sender<SupervisorState>,
     conn: watch::Sender<Option<Connection>>,
     /// The multiplexer of the running server and its generation (multiplex mode only).
     mux: watch::Sender<Option<(Multiplexer, u64, bool)>>,
+    /// Commands already admitted finish their store effects before a controlled restart is chosen.
+    admission: Arc<tokio::sync::RwLock<()>>,
     tracked: Mutex<BTreeSet<String>>,
     pid: Mutex<Option<u32>>,
     /// The current server's unreaped leader and watchdog, for [`Supervisor::kill_now`].
     live: LiveIds,
-    /// A requested controlled restart ([`Supervisor::restart`]), taken by the monitor.
+    /// A requested controlled restart, tagged with its server generation so a death cannot replay it.
     restart: tokio::sync::Notify,
+    restart_generation: AtomicU64,
+    /// Explicit chat work can renew an exhausted restart budget; ordinary reads cannot.
+    retry_failed: tokio::sync::Notify,
 }
 
 /// Supervises one `vibe-app-server` process.
@@ -166,6 +178,9 @@ impl Supervisor {
         }
         let canonical = canonical_executable(program)
             .ok_or_else(|| SupervisorError::ProgramNotUsable(program.to_path_buf()))?;
+        if let Some(runtime) = crate::python::server_environment(&canonical) {
+            *self.inner.selected_runtime.lock_or_recover() = Some(runtime);
+        }
         *self.inner.program.lock_or_recover() = canonical;
         self.inner.state.send_replace(SupervisorState::Starting);
         match self.inner.launch(true).await {
@@ -204,6 +219,12 @@ impl Supervisor {
     #[must_use]
     pub fn program(&self) -> PathBuf {
         self.inner.program.lock_or_recover().clone()
+    }
+
+    /// The selected Vibe environment, when its interpreter association was proven.
+    #[must_use]
+    pub fn selected_vibe_environment(&self) -> Option<PathBuf> {
+        self.inner.selected_runtime.lock_or_recover().clone()
     }
 
     /// Whether the current server was launched through the adapter that guards disabled stdio discovery.
@@ -345,19 +366,6 @@ impl Supervisor {
         self.inner.tracked().remove(session_id);
     }
 
-    /// Asks the monitor to replace the ready server with a fresh process through the same path a death takes
-    /// (stop it gracefully, launch again, publish a new generation with the tracked sessions in `needs_resume`),
-    /// without counting it as a failed attempt. Returns false, and does nothing, when no server is ready or the
-    /// supervisor is stopping. The caller checks that nothing in the server would be cut.
-    pub fn restart(&self) -> bool {
-        let ready = matches!(&*self.inner.state.borrow(), SupervisorState::Ready { .. });
-        if !ready || *self.shutdown.borrow() || self.monitor.lock_or_recover().is_none() {
-            return false;
-        }
-        self.inner.restart.notify_one();
-        true
-    }
-
     /// OS process id of the current server leader (diagnostics and tests).
     #[must_use]
     pub fn server_pid(&self) -> Option<u32> {
@@ -490,15 +498,19 @@ impl Inner {
     ) -> Arc<Self> {
         Arc::new(Self {
             config,
+            selected_runtime: Mutex::new(crate::python::server_environment(&program)),
             program: Mutex::new(program),
             secrets,
             state: watch::Sender::new(state),
             conn: watch::Sender::new(None),
             mux: watch::Sender::new(None),
+            admission: Arc::new(tokio::sync::RwLock::new(())),
             tracked: Mutex::new(BTreeSet::new()),
             pid: Mutex::new(None),
             live: LiveIds::default(),
             restart: tokio::sync::Notify::new(),
+            restart_generation: AtomicU64::new(0),
+            retry_failed: tokio::sync::Notify::new(),
         })
     }
 
@@ -583,7 +595,12 @@ async fn monitor(inner: Arc<Inner>, mut running: Running, mut shutdown: watch::R
     loop {
         let death = tokio::select! {
             report = process_closed(&running) => Ended::Died(report),
-            () = inner.restart.notified() => Ended::Requested,
+            () = inner.restart.notified() => {
+                if inner.restart_generation.swap(0, Ordering::SeqCst) != generation {
+                    continue;
+                }
+                Ended::Requested
+            },
             _ = shutdown.wait_for(|stop| *stop) => Ended::Shutdown,
         };
         let died = match death {
@@ -598,6 +615,7 @@ async fn monitor(inner: Arc<Inner>, mut running: Running, mut shutdown: watch::R
             }
         };
         let report = if let Some(mut report) = died {
+            inner.restart_generation.store(0, Ordering::SeqCst);
             inner.conn.send_replace(None);
             inner.mux.send_replace(None);
             let lived = running.started.elapsed();
@@ -629,15 +647,16 @@ async fn monitor(inner: Arc<Inner>, mut running: Running, mut shutdown: watch::R
             }
         };
         let mut last_error = String::from("server died");
+        let mut retry_limit = backoff.max_attempts;
         loop {
             attempt += 1;
-            if attempt > backoff.max_attempts {
-                inner.state.send_replace(SupervisorState::Failed {
-                    attempts: attempt - 1,
-                    last_death: Some(report),
-                    reason: last_error,
-                });
-                return;
+            if attempt > retry_limit {
+                if !wait_for_retry(&inner, &mut shutdown, attempt - 1, &report, &last_error).await {
+                    return;
+                }
+                // Even a policy with no automatic restarts permits one explicit fresh start.
+                attempt = 1;
+                retry_limit = backoff.max_attempts.max(1);
             }
             let retry_in = backoff.delay(attempt);
             inner.state.send_replace(SupervisorState::Restarting {
@@ -666,6 +685,29 @@ async fn monitor(inner: Arc<Inner>, mut running: Running, mut shutdown: watch::R
                 }
             }
         }
+    }
+}
+
+/// Keeps the exhausted monitor idle until explicit work or shutdown, retaining its generation.
+async fn wait_for_retry(
+    inner: &Inner,
+    shutdown: &mut watch::Receiver<bool>,
+    attempts: u32,
+    report: &DeathReport,
+    reason: &str,
+) -> bool {
+    inner.state.send_replace(SupervisorState::Failed {
+        attempts,
+        last_death: Some(report.clone()),
+        reason: reason.to_owned(),
+    });
+    tokio::select! {
+        biased;
+        _ = shutdown.wait_for(|stop| *stop) => {
+            inner.state.send_replace(SupervisorState::Stopped { exit: None });
+            false
+        }
+        () = inner.retry_failed.notified() => true,
     }
 }
 

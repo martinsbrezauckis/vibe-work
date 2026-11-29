@@ -347,6 +347,7 @@ fn observe_rows(shared: &Shared, rows: &[Value], strict: bool) {
             "paused" if crate::paused_tools_commands::turn_running(shared, &canonical) => {
                 let place = browser.map_or("the browser", |browser| browser.short_name());
                 if shared.paused_tools.pause(&canonical, BROWSER, place) {
+                    crate::browser::pause_for_chat(shared, &canonical);
                     // The turn may have ended between the check above and the pause.
                     crate::paused_tools_commands::turn_finished(shared, &canonical);
                 }

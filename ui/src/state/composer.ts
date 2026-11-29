@@ -10,14 +10,19 @@
  * Invariants: without a core `actions` is `null`; inserted context is always a chip (never draft text),
  * so it can never become a command; a deleted session's draft and chips are dropped.
  */
+import { TEXT } from "../vocabulary";
 import type { ContextItem } from "../features/composer/model/message";
-import { selectedModel, unresolvedDefaultAlias } from "../features/composer/model/models";
+import {
+  selectedModel,
+  unresolvedDefaultAlias,
+  unfetchedAccountModels,
+} from "../features/composer/model/models";
 import type { ComposerActions } from "./composerImpl";
 import { runningTurnId } from "../features/composer/model/session";
 import { type SentContent, createComposerStore, takeContent } from "./composerStore";
 import { requestComposerFocus } from "./composerFocus";
 import { NEW_CHAT } from "./newChatKey";
-import type { SendMode, SendOutcome } from "./composerSend";
+import type { RetryAttempts, SendMode, SendOutcome } from "./composerSend";
 import type { CoreController } from "./coreStore";
 import type { SessionActions } from "./sessionActions";
 import type { Shell } from "./shellStore";
@@ -46,6 +51,8 @@ const DEFERRED = [
   "loadSkills",
   "loadLoops",
   "deleteLoop",
+  "runLoop",
+  "updateLoop",
   "clearLoops",
   "pickModel",
   "setAccess",
@@ -130,6 +137,7 @@ export function createComposer(deps: {
     }
   });
   const chains = new Map<string, Promise<unknown>>();
+  const retries: RetryAttempts = new Map();
   let menuRequest = 0;
   const initialization: ComposerInitialization = {
     ready: new Set(),
@@ -181,13 +189,24 @@ export function createComposer(deps: {
   /** The implementation bound to `origin`, loaded once per origin. */
   const load = (origin: "ui" | "debug-api" | "window"): Promise<ComposerActions> => {
     loading[origin] ??= import("./composerImpl").then(({ createComposerActions }) =>
-      createComposerActions({ ...deps, core, composer, origin, chains, initialization }),
+      createComposerActions({ ...deps, core, composer, origin, chains, retries, initialization }),
     );
     return loading[origin];
   };
 
   /** The action set for one origin (`debug-api`: the `ui/composer` route; the origin is fixed here). */
   const facade = (origin: "ui" | "debug-api") => {
+    // Button/API retries wait for an earlier Send. A typed /retry already runs inside that send chain.
+    const retry = (sessionId: string, instructions: string): Promise<SendOutcome> => {
+      const blocked = deps.keyGuard?.() ?? null;
+      if (blocked !== null) return Promise.resolve({ ok: false, kind: "key", message: blocked });
+      return load(origin).then((impl) => {
+        const previous = chains.get(sessionId);
+        return previous === undefined
+          ? impl.retry(sessionId, instructions)
+          : previous.then(() => impl.retry(sessionId, instructions));
+      });
+    };
     const deferred = Object.fromEntries(
       DEFERRED.map((name) => [
         name,
@@ -270,7 +289,10 @@ export function createComposer(deps: {
           );
           return refuse(
             "model",
-            "Vibe Work could not confirm your saved default model yet. Choose a model for this chat, or restart Vibe Work. Your message is still here.",
+            "Vibe Work could not confirm your saved default model yet. Choose a model for this chat, or restart Vibe Work. Your message is still here." +
+              (unfetchedAccountModels(composer.store.get().config ?? undefined)
+                ? ` ${TEXT.offlineStartRestart}`
+                : ""),
           );
         }
         newChatHandOver?.expectStart();
@@ -402,6 +424,15 @@ export function createComposer(deps: {
       loadLoops(sessionId: string, force = false): Promise<void> {
         return sessionId === NEW_CHAT ? Promise.resolve() : deferred.loadLoops(sessionId, force);
       },
+      runLoop(
+        sessionId: string,
+        row: import("../features/composer/model/loops").LoopRow,
+        running: boolean,
+        turnId: string | null,
+      ): Promise<boolean> {
+        if (deps.keyGuard?.() != null) return Promise.resolve(false);
+        return deferred.runLoop(sessionId, row, running, turnId);
+      },
       runCommand(sessionId: string, name: string, args: string): Promise<SendOutcome> {
         if (name === "feedback" || name === "help")
           return deferred.runCommand(sessionId, name, args);
@@ -412,6 +443,7 @@ export function createComposer(deps: {
           composer.note(NEW_CHAT, message);
           return Promise.resolve({ ok: false, kind: "command", message });
         }
+        if (name === "retry") return retry(sessionId, args);
         return deferred.runCommand(sessionId, name, args);
       },
       /**
@@ -504,11 +536,7 @@ export function createComposer(deps: {
           });
       },
       /** Retry is another agent turn, so it follows the same readiness rule as Send. */
-      retry(sessionId: string, instructions: string): Promise<SendOutcome> {
-        const blocked = deps.keyGuard?.() ?? null;
-        if (blocked !== null) return Promise.resolve({ ok: false, kind: "key", message: blocked });
-        return load(origin).then((impl) => impl.retry(sessionId, instructions));
-      },
+      retry,
       /**
        * Sends what the user said in voice chat as a voice turn: never through the text box (a draft the
        * user is typing stays), always literal (a spoken "/clear" or "!rm" is never a command), queued after a running
@@ -567,6 +595,7 @@ export function createComposer(deps: {
     if (gone.length > 0) {
       composer.forget(gone);
       for (const id of gone) {
+        retries.delete(id);
         initialization.ready.delete(id);
         initialization.choices.delete(id);
       }

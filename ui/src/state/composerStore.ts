@@ -106,7 +106,7 @@ export interface ComposerState {
   pastes: Readonly<Record<string, readonly PasteItem[]>>;
   /** Sessions with a send in flight. */
   sending: Readonly<Record<string, true>>;
-  /** Manual context compaction in progress, cancellable through Stop. */
+  /** Manual context compaction in progress; Stop uses the existing bounded recovery. */
   compacting: Readonly<Record<string, true>>;
   /** Turn whose Stop was requested; kept until that turn ends so late browser events cannot revive its controls. */
   stopRequested: Readonly<Record<string, string>>;
@@ -123,6 +123,19 @@ export interface ComposerState {
   loops: Readonly<Record<string, readonly LoopRow[]>>;
   /** Sessions whose Loops list is expanded (collapsed is the default: one line). */
   loopsOpen: Readonly<Record<string, true>>;
+  /** Pending loop starts and in-progress edits belong to their chat. */
+  loopRuns: Readonly<
+    Record<
+      string,
+      Readonly<
+        Record<
+          string,
+          { status: "calling" | "starting" | "waiting"; nextFireAt: number; turnId: string | null }
+        >
+      >
+    >
+  >;
+  loopEdits: Readonly<Record<string, { row: LoopRow; prompt: string; interval: string }>>;
   /** Models from `config/read`, for sessions whose runtime is not known yet. */
   config: JsonValue | null;
   /** New-chat preference; null follows the model. Unsupported saved levels stay saved. */
@@ -130,7 +143,9 @@ export interface ComposerState {
   menu: { sessionId: string; kind: "access" | "model" } | null;
   /** The highlighted row of the `/` menu. */
   slashIndex: number;
-  editing: { sessionId: string; queueItemId: string; text: string } | null;
+  editingBySession: Readonly<
+    Record<string, { sessionId: string; queueItemId: string; text: string; by?: "debug-api" }>
+  >;
   rewind: RewindDialog | null;
   chromePicker: ChromePicker | null;
   /** Last browser shown by each composer, retained when the picker closes. */
@@ -184,11 +199,13 @@ const EMPTY: ComposerState = {
   skills: {},
   loops: {},
   loopsOpen: {},
+  loopRuns: {},
+  loopEdits: {},
   config: null,
   defaultReasoning: null,
   menu: null,
   slashIndex: 0,
-  editing: null,
+  editingBySession: {},
   rewind: null,
   chromePicker: null,
   tabBrowser: {},
@@ -314,6 +331,10 @@ export function createComposerStore(persist: boolean) {
   const taking = new Set<string>();
   // Item ids outlive a pause and clearing/sending the draft: late partial events must remain harmless.
   const returnedQueueItems = new Map<string, Set<string>>();
+  const restoredQueueEdits = new Map<
+    string,
+    { queueItemId: string; text: string; draft: string }
+  >();
   const nextId = (prefix: string) => {
     counter += 1;
     return `${prefix}-${String(Date.now())}-${String(counter)}`;
@@ -333,6 +354,7 @@ export function createComposerStore(persist: boolean) {
   return {
     history,
     store,
+    queueEditSaves: new Map<string, { sessionId: string; queueItemId: string }>(),
     setChromePicker(chromePicker: ChromePicker | null): void {
       store.set((s) => ({
         ...s,
@@ -586,6 +608,30 @@ export function createComposerStore(persist: boolean) {
     setLoops(sessionId: string, loops: readonly LoopRow[]): void {
       store.set((s) => ({ ...s, loops: setIn(s.loops, sessionId, loops) }));
     },
+    setLoopRun(
+      sessionId: string,
+      loopId: string,
+      value: {
+        status: "calling" | "starting" | "waiting";
+        nextFireAt: number;
+        turnId: string | null;
+      } | null,
+    ): void {
+      store.set((s) => ({
+        ...s,
+        loopRuns: setIn(
+          s.loopRuns,
+          sessionId,
+          setIn(s.loopRuns[sessionId] ?? {}, loopId, value ?? undefined),
+        ),
+      }));
+    },
+    setLoopEdit(
+      sessionId: string,
+      value: { row: LoopRow; prompt: string; interval: string } | null,
+    ): void {
+      store.set((s) => ({ ...s, loopEdits: setIn(s.loopEdits, sessionId, value ?? undefined) }));
+    },
     /** Expands or collapses a session's Loops list. */
     setLoopsOpen(sessionId: string, open: boolean): void {
       store.set((s) => {
@@ -602,22 +648,60 @@ export function createComposerStore(persist: boolean) {
     setSlashIndex(index: number): void {
       store.set((s) => (s.slashIndex === index ? s : { ...s, slashIndex: index }));
     },
-    setEditing(editing: ComposerState["editing"]): void {
-      store.set((s) => ({ ...s, editing }));
+    setEditing(editing: ComposerState["editingBySession"][string]): void {
+      store.set((s) => ({
+        ...s,
+        // As with a draft, emptying the field ends its provenance mark.
+        editingBySession: setIn(
+          s.editingBySession,
+          editing.sessionId,
+          editing.text === ""
+            ? { sessionId: editing.sessionId, queueItemId: editing.queueItemId, text: "" }
+            : editing,
+        ),
+      }));
+    },
+    clearEditing(sessionId: string): void {
+      store.set((s) => ({
+        ...s,
+        editingBySession: setIn(s.editingBySession, sessionId, undefined),
+      }));
     },
     /** Keeps an edit whose queued message has gone, alongside any message already being typed. */
     restoreQueueEdit(sessionId: string, text: string, queueItemId?: string): void {
       store.set((s) => {
         const draft = s.drafts[sessionId] ?? "";
+        const previous = restoredQueueEdits.get(sessionId);
+        if (
+          queueItemId !== undefined &&
+          previous?.queueItemId === queueItemId &&
+          previous.text === text &&
+          previous.draft === draft
+        )
+          return s;
+        const restored = draft === "" ? text : `${draft}\n\n${text}`;
+        const edit = s.editingBySession[sessionId];
+        const fromApi =
+          text !== "" &&
+          edit?.by === "debug-api" &&
+          (queueItemId === undefined || edit.queueItemId === queueItemId);
+        if (queueItemId !== undefined)
+          restoredQueueEdits.set(sessionId, { queueItemId, text, draft: restored });
         return {
           ...s,
-          drafts: withDraft(s.drafts, sessionId, draft === "" ? text : `${draft}\n\n${text}`),
+          drafts: withDraft(s.drafts, sessionId, restored),
           literal: setIn(s.literal, sessionId, true),
-          editing:
-            queueItemId === undefined ||
-            (s.editing?.sessionId === sessionId && s.editing.queueItemId === queueItemId)
-              ? null
-              : s.editing,
+          draftBy: setIn(
+            s.draftBy,
+            sessionId,
+            restored !== "" && (s.draftBy[sessionId] === "debug-api" || fromApi)
+              ? "debug-api"
+              : undefined,
+          ),
+          editingBySession:
+            queueItemId === undefined || s.editingBySession[sessionId]?.queueItemId === queueItemId
+              ? setIn(s.editingBySession, sessionId, undefined)
+              : s.editingBySession,
         };
       });
     },
@@ -642,7 +726,10 @@ export function createComposerStore(persist: boolean) {
     },
     /** Drops everything kept for sessions that were deleted. */
     forget(ids: readonly string[]): void {
-      for (const id of ids) returnedQueueItems.delete(id);
+      for (const id of ids) {
+        returnedQueueItems.delete(id);
+        restoredQueueEdits.delete(id);
+      }
       store.set((s) => {
         const drafts = withoutDrafts(s.drafts, ids);
         let {
@@ -653,6 +740,8 @@ export function createComposerStore(persist: boolean) {
           skills,
           loops,
           loopsOpen,
+          loopRuns,
+          loopEdits,
           notes,
           literal,
           draftBy,
@@ -660,9 +749,11 @@ export function createComposerStore(persist: boolean) {
           stopRequested,
           pluginReloadFailed,
           tabBrowser,
+          editingBySession,
         } = s;
         for (const id of ids) {
           tabBrowser = setIn(tabBrowser, id, undefined);
+          editingBySession = setIn(editingBySession, id, undefined);
           literal = setIn(literal, id, undefined);
           draftBy = setIn(draftBy, id, undefined);
           context = setIn(context, id, undefined);
@@ -672,6 +763,8 @@ export function createComposerStore(persist: boolean) {
           skills = setIn(skills, id, undefined);
           loops = setIn(loops, id, undefined);
           loopsOpen = setIn(loopsOpen, id, undefined);
+          loopRuns = setIn(loopRuns, id, undefined);
+          loopEdits = setIn(loopEdits, id, undefined);
           notes = setIn(notes, id, undefined);
           compacting = setIn(compacting, id, undefined);
           stopRequested = setIn(stopRequested, id, undefined);
@@ -680,6 +773,7 @@ export function createComposerStore(persist: boolean) {
         return {
           ...s,
           tabBrowser,
+          editingBySession,
           drafts,
           context,
           images,
@@ -688,6 +782,8 @@ export function createComposerStore(persist: boolean) {
           skills,
           loops,
           loopsOpen,
+          loopRuns,
+          loopEdits,
           notes,
           literal,
           draftBy,

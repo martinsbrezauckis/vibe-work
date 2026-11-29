@@ -1,5 +1,5 @@
 /** Monthly allowance in Usage and plan. Uses the plan usage store, existing facts, progress and Button.
- * Mounted only by the optional UI switch; never retains another key's or session's figures.
+ * Mounted by the Usage and plan settings page; never retains another key's or session's figures.
  */
 import { TEXT } from "../../vocabulary";
 import { useEffect, useState } from "react";

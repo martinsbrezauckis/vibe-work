@@ -79,15 +79,11 @@ fn vibe_315_new_methods_are_explicitly_denied() {
     use vw_gate::{Class, DenyReason, classify};
 
     for method in [
-        "loops/run",
-        "loops/update",
         "projects/setRoots",
         "session/leftTurns/interrupt",
         "session/leftTurns/read",
-        "session/markAsUnseen",
         "session/mcpApp/callTool",
         "session/mcpApp/readResource",
-        "turn/retry",
         "voice/narrate",
         "voice/narrateCancel",
         "voice/transcribeCancel",
@@ -101,4 +97,55 @@ fn vibe_315_new_methods_are_explicitly_denied() {
         );
     }
     assert_eq!(classify("vibe315/unknown"), None);
+}
+
+#[test]
+fn mark_unread_forwards_only_the_session_id_shape() {
+    use serde_json::{Value, json};
+    use std::future::{Future, ready};
+    use vw_gate::{
+        Class, Confirmation, ConfirmationRequest, Confirmer, Gate, GateConfig, Transport, classify,
+    };
+    use vw_rpc::RpcError;
+
+    struct NoTransport;
+    impl Transport for NoTransport {
+        fn request(
+            &self,
+            _: &str,
+            _: Value,
+        ) -> impl Future<Output = Result<Value, RpcError>> + Send {
+            ready(Ok(Value::Null))
+        }
+    }
+    struct NoPrompt;
+    impl Confirmer for NoPrompt {
+        fn confirm(&self, _: &ConfirmationRequest) -> impl Future<Output = Confirmation> + Send {
+            ready(Confirmation::Declined)
+        }
+    }
+    let gate = Gate::new(NoTransport, NoPrompt, GateConfig::default());
+    assert_eq!(classify("session/markAsUnseen"), Some(Class::Forwarded));
+    assert!(
+        gate.check("session/markAsUnseen", &json!({"sessionId":"a"}), None)
+            .is_ok()
+    );
+    for params in [
+        json!({}),
+        json!({"sessionId":"a", "other":true}),
+        json!(["a"]),
+        json!({"sessionId": 2}),
+    ] {
+        assert!(
+            gate.check("session/markAsUnseen", &params, None).is_err(),
+            "{params}"
+        );
+    }
+}
+
+#[test]
+fn retry_is_forwarded_for_the_persons_retry_action() {
+    use vw_gate::{Class, classify};
+
+    assert_eq!(classify("turn/retry"), Some(Class::Forwarded));
 }

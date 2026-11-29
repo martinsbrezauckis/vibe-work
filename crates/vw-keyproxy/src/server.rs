@@ -9,11 +9,11 @@
 //!    (held, it outlasted Vibe's 30 s chat start);
 //! 4. the request goes upstream with hop-by-hop headers, `Host`, `Cookie` and `Authorization`
 //!    removed, `Authorization: Bearer <key>` (marked sensitive) added, the body streamed;
-//! 5. the answer's five `x-ratelimit-*` headers (exact names, numbers only, nothing else) are handed to
+//! 5. the answer's four `x-ratelimit-*` headers (exact names, numbers only, nothing else) are handed to
 //!    `ProxyConfig::on_rate_limits` (at most once per second, newest wins: `limits`); then the answer is streamed back
 //!    (the connector catalog gains missing tool descriptions); redirects are never followed (a 3xx goes back
-//!    unchanged, so the key only goes to the host the proxy chose); an unreachable upstream gives 502
-//!    (`vibe_work_upstream_unreachable`).
+//!    unchanged, so the key only goes to the host the proxy chose); a local transport failure
+//!    before response headers returns a nonretryable 422 with a relay receipt.
 //!
 //! Compaction calls replace inline image payloads with a text note (`compaction`) and have a 60 s end-to-end
 //! deadline. Other calls bringing a new attachment have a 120 s deadline up to headers, then a 120 s idle limit.
@@ -44,10 +44,18 @@ use crate::limits::{LimitsGate, RateLimits};
 use crate::mcp::{McpProblems, McpResolverSlot};
 use crate::token::TokenSlot;
 
+#[path = "server_compression.rs"]
+mod compression;
 #[path = "server_forward.rs"]
 mod forward;
+#[path = "server_model_route.rs"]
+mod model_route;
 #[path = "server_resume.rs"]
 mod resume;
+#[path = "server_stream.rs"]
+mod stream;
+#[path = "server_transport.rs"]
+mod transport;
 pub(crate) use forward::error;
 use forward::handle;
 
@@ -80,11 +88,21 @@ pub type WaitHook = Arc<dyn Fn(KeyNeed) + Send + Sync>;
 /// request task or that timer task: keep it cheap and non-blocking.
 pub type LimitsHook = Arc<dyn Fn(RateLimits) + Send + Sync>;
 
+/// Local native route check supplied by the key service for model POSTs.
+pub type ModelRouteCheck =
+    Arc<dyn Fn() -> Result<Option<vw_netguard::ModelRouteLease>, &'static str> + Send + Sync>;
+
 /// Proxy settings.
 #[derive(Clone)]
 pub struct ProxyConfig {
     /// Where requests go.
     pub upstreams: Upstreams,
+    /// Native route admission for the three model POST paths. The key service supplies
+    /// its owned guard; standalone proxy users keep the legacy client.
+    pub model_route_check: Option<ModelRouteCheck>,
+    /// Exact live native relay captured with `model_route_check` by the key service. A missing
+    /// owner keeps model requests on the legacy client.
+    pub model_relay_owner: Option<vw_mistral::network::SystemProxyLease>,
     /// Longest wait for a key per request. Default 10 minutes (below Vibe's 720 s read timeout,
     /// so Vibe gets our clear 503 instead of its own timeout).
     pub key_wait: Duration,
@@ -109,6 +127,8 @@ impl Default for ProxyConfig {
     fn default() -> Self {
         Self {
             upstreams: Upstreams::default(),
+            model_route_check: None,
+            model_relay_owner: None,
             key_wait: Duration::from_secs(600),
             compaction_deadline: Duration::from_secs(60),
             image_deadline: Duration::from_secs(120),
@@ -163,6 +183,7 @@ struct Shared {
     tokens: Arc<TokenSlot>,
     key: KeyCell,
     client: vw_mistral::ClientSlot,
+    model_sender: model_route::ModelSender,
     stats: Arc<ProxyStats>,
     stopping: watch::Receiver<bool>,
     limits: Arc<LimitsGate>,
@@ -191,7 +212,10 @@ impl ProxyHandle {
         tokens: Arc<TokenSlot>,
         key: KeyCell,
     ) -> Result<Self, ProxyError> {
-        let client = vw_mistral::ClientSlot::new()?;
+        let client = match config.model_relay_owner.as_ref() {
+            Some(owner) => vw_mistral::ClientSlot::new_for_owner(owner.clone())?,
+            None => vw_mistral::ClientSlot::new()?,
+        };
         let (listener, own) = vw_netguard::listeners::bind_own_tokio()
             .await
             .map_err(ProxyError::Bind)?;
@@ -199,6 +223,11 @@ impl ProxyHandle {
         let stats = Arc::new(ProxyStats::default());
         let (stopping, stopping_rx) = watch::channel(false);
         let limits = LimitsGate::new(Arc::clone(&config.on_rate_limits));
+        let model_sender = model_route::ModelSender::new(
+            client.clone(),
+            config.model_route_check.clone(),
+            config.model_relay_owner.clone(),
+        );
         let shared = Arc::new(Shared {
             limits: Arc::clone(&limits),
             config,
@@ -207,6 +236,7 @@ impl ProxyHandle {
             tokens: Arc::clone(&tokens),
             key: key.clone(),
             client: client.clone(),
+            model_sender,
             stats: Arc::clone(&stats),
             stopping: stopping_rx,
         });

@@ -16,7 +16,6 @@ const styleRoot = join(sourceRoot, "styles");
 const exactControlClasses = new Map([
   ["settings/SettingsNav.tsx", new Set(["scope-chip", "set-result", "set-cat"])],
   ["settings/SettingsPage.tsx", new Set(["set-hit"])],
-  ["preview/Toolbar.tsx", new Set(["browser-menu-item"])],
   ["shell/TitleBar.tsx", new Set(["search", "dbg"])],
   ["shell/StatusBar.tsx", new Set(["sb-usage"])],
   // Shell navigation and disclosure controls retain their keyboard/layout contracts.

@@ -5,14 +5,14 @@ use vw_ask::chrome::Tier;
 fn diagnostics_read_but_named_notifications_require_a_write_decision() {
     for action in ["extensions.list", "extensions.status", "notifications.list"] {
         assert_eq!(
-            super::mapping::ask_required("chrome_execute", &json!({"action":action})),
-            Some(Tier::Ask),
+            super::mapping::required("chrome_execute", &json!({"action":action})),
+            Some(Tier::AcceptEdits),
             "{action}"
         );
     }
     for action in ["notifications.create", "notifications.clear"] {
         assert_eq!(
-            super::mapping::ask_required("chrome_execute", &json!({"action":action})),
+            super::mapping::required("chrome_execute", &json!({"action":action})),
             Some(Tier::AcceptEdits),
             "{action}"
         );

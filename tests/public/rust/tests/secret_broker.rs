@@ -118,8 +118,15 @@ fn assert_person_declined(outcome: Value) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[allow(clippy::too_many_lines)]
 async fn the_secret_broker_end_to_end() {
+    for mode in ["accept-edits", "auto-approve"] {
+        secret_broker_in_mode(mode).await;
+        println!("VERIFIED secret broker in {mode}");
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn secret_broker_in_mode(mode: &str) {
     let pass = format!("test-passphrase-{}", vw_vault::login::new_id());
     let log = logs().clone();
     let fake = fake_mistral::start().await;
@@ -156,7 +163,7 @@ async fn the_secret_broker_end_to_end() {
     )
     .unwrap();
     std::fs::write(project.join("sleeper.sh"), "sleep 30\n").unwrap();
-    let sid = rig.start_session(&project, "ask").await;
+    let sid = rig.start_session(&project, mode).await;
     let who = credential_of(&rig.injected(0));
 
     // The user adds the secret (one-way: the answer has no value).
@@ -481,9 +488,9 @@ async fn the_secret_broker_end_to_end() {
         ("secret_run", run_args("sh", &["./safe.sh"], env.clone())),
         ("secret_run_status", json!({"requestId":"missing"})),
     ] {
-        // This fixture answers secret_list's generic Ask card; the vault still refuses the call.
-        // The two internally gated tools have no card here, so they must not claim an approval.
-        let reason = if tool == "secret_list" {
+        // Accept edits answers secret_list's generic card; Full access skips it. The vault
+        // refuses both, and neither internally gated tool may claim an approval here.
+        let reason = if tool == "secret_list" && mode == "accept-edits" {
             format!("{expected}\n{}", vw_agent_tools::hook::ALLOWED_NOTE)
         } else {
             expected.to_owned()
@@ -513,4 +520,5 @@ async fn the_secret_broker_end_to_end() {
         !leaked(&logged, MISTRAL_KEY),
         "a log line carries the Mistral key"
     );
+    rig.core.shutdown().await;
 }

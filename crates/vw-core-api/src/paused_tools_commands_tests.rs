@@ -9,6 +9,89 @@
 use crate::paused_tools::BROWSER;
 use crate::{Command, Origin};
 use serde_json::{Value, json};
+use std::sync::Arc;
+use vw_preview::{
+    ConsoleEntry, EngineFuture, HistoryStep, MountId, MountSpec, Placement, PreviewEngine,
+    PreviewHooks, Storage,
+};
+
+struct EmptyBrowserEngine;
+impl PreviewEngine for EmptyBrowserEngine {
+    fn attach(&self, _: Arc<dyn PreviewHooks>) {}
+    fn mount(&self, _: MountSpec) -> EngineFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn navigate(&self, _: &MountId, _: url::Url) -> EngineFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn history(&self, _: &MountId, _: HistoryStep) -> EngineFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn place(&self, _: &MountId, _: Option<Placement>) -> EngineFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn close(&self, _: &MountId) -> EngineFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn screenshot(&self, _: &MountId) -> EngineFuture<'_, Vec<u8>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn drain_console(&self, _: &MountId) -> EngineFuture<'_, Vec<ConsoleEntry>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn wipe(&self, _: &Storage) -> EngineFuture<'_, Vec<std::path::PathBuf>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+#[tokio::test]
+async fn pause_cancels_an_existing_focus_wait_in_only_its_chat() {
+    let core = crate::offline_core::start_with("pause-cancels-focus-wait", |config, root| {
+        config.preview = Some(crate::PreviewSetup {
+            engine: Arc::new(EmptyBrowserEngine),
+            config: vw_preview::PreviewConfig::new(root.join("preview")),
+            guard: None,
+        });
+    })
+    .await;
+    for chat in ["a", "b"] {
+        let _ = core
+            .shared
+            .store
+            .load(
+                json!({
+                    "session":{"id":chat,"status":{"type":"running","activeTurnId":"t"}},
+                    "history":[],"turns":[{"id":"t","status":"in_progress"}]
+                }),
+                vw_session::LoadKind::New,
+            )
+            .unwrap();
+    }
+    let hub = core.shared.preview.as_ref().unwrap();
+    let page_a = hub.service.create_web_tab("a").unwrap();
+    let page_b = hub.service.create_web_tab("b").unwrap();
+    let mut a = hub.browser.sessions().cancel_signal(&page_a);
+    let mut b = hub.browser.sessions().cancel_signal(&page_b);
+    a.borrow_and_update();
+    b.borrow_and_update();
+    crate::paused_tools_commands::run(
+        &core.shared,
+        crate::PausedToolsRequest::Pause {
+            session_id: "a".into(),
+            place: None,
+        },
+    )
+    .unwrap();
+    assert!(
+        a.has_changed().unwrap(),
+        "queued act in paused chat must cancel"
+    );
+    assert!(
+        !b.has_changed().unwrap(),
+        "another chat must remain authorized"
+    );
+    core.shutdown().await;
+}
 
 async fn paused_core(name: &str) -> crate::Core {
     let core = crate::offline_core::start_with(name, |_, _| {}).await;
@@ -102,6 +185,63 @@ async fn every_person_message_route_resumes_the_paused_browser() {
             );
             core.shutdown().await;
         }
+    }
+}
+
+#[tokio::test]
+async fn window_and_direct_debug_retry_resume_paused_work() {
+    let params = json!({"sessionId":"a", "expectedTurnId":"t", "idempotencyKey":"click"});
+    let core = paused_core("pause-window-retry").await;
+    let _ = core
+        .shared
+        .store
+        .load(
+            json!({"session":{"id":"a","status":{"type":"idle"}},
+                   "history":[],"turns":[{"id":"t","status":"failed"}]}),
+            vw_session::LoadKind::New,
+        )
+        .unwrap();
+    assert!(core.shared.paused_tools.is_paused("a", BROWSER));
+    let _ = core
+        .execute(Origin::Ui, call("turn/retry", params.clone()))
+        .await;
+    assert!(!core.shared.paused_tools.is_paused("a", BROWSER));
+    core.shutdown().await;
+
+    let core = paused_core("pause-debug-retry").await;
+    let _ = core
+        .shared
+        .store
+        .load(
+            json!({"session":{"id":"a","status":{"type":"idle"}},
+                   "history":[],"turns":[{"id":"t","status":"failed"}]}),
+            vw_session::LoadKind::New,
+        )
+        .unwrap();
+    assert!(core.shared.paused_tools.is_paused("a", BROWSER));
+    let _ = core
+        .execute(Origin::DebugApi, call("turn/retry", params))
+        .await;
+    assert!(!core.shared.paused_tools.is_paused("a", BROWSER));
+    core.shutdown().await;
+
+    for (label, params) in [
+        ("missing chat", json!({})),
+        ("non-object params", json!("a")),
+        (
+            "another chat",
+            json!({"sessionId":"b", "expectedTurnId":"t", "idempotencyKey":"other"}),
+        ),
+    ] {
+        let core = paused_core("pause-debug-retry-other-chat").await;
+        let _ = core
+            .execute(Origin::DebugApi, call("turn/retry", params))
+            .await;
+        assert!(
+            core.shared.paused_tools.is_paused("a", BROWSER),
+            "{label} must not resume the first chat"
+        );
+        core.shutdown().await;
     }
 }
 

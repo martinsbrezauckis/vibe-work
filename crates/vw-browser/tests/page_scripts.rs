@@ -76,20 +76,7 @@ async fn protected_fields_refuse_other_raw_page_outputs() {
             "{request}: {}",
             error.text
         );
-        // The first refusal counts the page's fields and marks the site; later raw actions are refused for the
-        // site before the page is counted.
-        let first = request["action"] == "page.add_style";
-        assert_eq!(
-            error.protected_values_withheld,
-            Some(if first { 3 } else { 0 }),
-            "{request}"
-        );
-        if !first {
-            assert_eq!(
-                error.text,
-                vw_browser::protected_origins::NOT_RUN_SITE_HAS_FIELD
-            );
-        }
+        assert_eq!(error.protected_values_withheld, Some(3), "{request}");
     }
 }
 #[tokio::test]

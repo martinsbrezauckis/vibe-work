@@ -87,6 +87,7 @@ impl crate::core::Core {
                     crate::error::ErrorCode::ServerError,
                     error.to_string(),
                 )
+                .with_method("plugin_catalog/read")
             })?;
         if catalog
             .pointer("/plugins/plugins")

@@ -195,6 +195,49 @@ pub(crate) fn read(
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn upload_reads_a_selected_external_vibe_environment_source() {
+        let f = crate::feature_test_core::Fixture::with_selected_vibe().await;
+        let runtime_file = f.root.join("external/vibe-env/private.txt");
+        std::fs::write(&runtime_file, "fixture").unwrap();
+        let ordinary = f.root.join("ordinary.txt");
+        std::fs::write(&ordinary, "ordinary").unwrap();
+        f.load("broad", &f.root, &[], false);
+        // The selected Vibe installation is readable; only writes inside it are refused.
+        let runtime = load(
+            &f.core.shared,
+            "broad",
+            Action::Upload {
+                reference: "file-field".into(),
+                paths: vec![runtime_file.display().to_string()],
+                files: vec![],
+            },
+        )
+        .await
+        .unwrap();
+        let Action::Upload { files, .. } = runtime else {
+            panic!("upload action changed")
+        };
+        assert_eq!(files.len(), 1);
+        let allowed = load(
+            &f.core.shared,
+            "broad",
+            Action::Upload {
+                reference: "file-field".into(),
+                paths: vec![ordinary.display().to_string()],
+                files: vec![],
+            },
+        )
+        .await
+        .unwrap();
+        let Action::Upload { files, .. } = allowed else {
+            panic!("upload action changed")
+        };
+        assert_eq!(files.len(), 1);
+        f.finish().await;
+    }
+
     /// PREDICT (red before the change): every leading part of a named absolute path was resolved, so
     /// `/net/attacker.example/x` made Vibe Work look up `/net/attacker.example` (on macOS an automounted host: a
     /// network lookup and an NFS mount attempt) before refusing. Now the walk resolves a leading part only while

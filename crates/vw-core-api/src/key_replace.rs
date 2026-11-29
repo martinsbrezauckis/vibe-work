@@ -14,7 +14,7 @@ use crate::keys::KeyRequest;
 
 /// Runs the existing handler after any required native replacement confirmation.
 pub(crate) async fn execute(
-    shared: &Shared,
+    shared: &std::sync::Arc<Shared>,
     request: KeyRequest,
 ) -> Result<CommandResult, CoreError> {
     let Some(keys) = &shared.config.keys else {
@@ -31,16 +31,27 @@ pub(crate) async fn execute(
     } else {
         confirm(shared, &request).await?;
     }
-    // Only an unlock of a locked vault runs the recovery, so each unlock asks at most once.
-    let unlock = matches!(request, KeyRequest::UnlockVault { .. })
-        && keys
-            .status()
-            .await
-            .is_ok_and(|s| matches!(s.vault, vw_vault::VaultStatus::Locked { .. }));
+    // A definitely unlocked vault needs no recovery; an uncertain pre-read keeps a successful unlock eligible.
+    let unlock = if matches!(request, KeyRequest::UnlockVault { .. }) {
+        let pre_status = keys.status().await.map_err(|_| ());
+        #[cfg(test)]
+        let pre_status = crate::default_recovery::barrier::status_read(
+            shared,
+            crate::default_recovery::barrier::StatusPhase::BeforeUnlock,
+            pre_status,
+        );
+        !matches!(pre_status, Ok(s) if matches!(s.vault, vw_vault::VaultStatus::Unlocked { .. }))
+    } else {
+        false
+    };
     let done = crate::keys::execute(keys, request).await?;
     if unlock {
         // Before the unlock answers, so the person's next Send meets the confirmed default (`default_recovery`).
-        crate::default_recovery::after_unlock(shared).await;
+        if let Some(message) = crate::default_recovery::after_unlock(shared).await {
+            return Ok(CommandResult::RecoveryNotice {
+                message: message.to_owned(),
+            });
+        }
     }
     Ok(done)
 }

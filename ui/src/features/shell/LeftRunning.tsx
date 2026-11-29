@@ -20,6 +20,7 @@ import { createStore, useStore } from "../../state/createStore";
 import type { SessionProcessesState } from "../../state/sessionProcesses";
 import { useApp } from "./AppContext";
 import { SessionProcessesSection } from "./SessionProcessesSection";
+import { TEXT } from "../../vocabulary";
 
 /** Stands in for the session processes' store when the app has no core. */
 const NO_PROCS = createStore<SessionProcessesState>({
@@ -123,7 +124,7 @@ function LeftRunningDialog({
                     void left.stop(item.id);
                   }}
                 >
-                  {state.stopping.includes(item.id) ? "Stopping…" : "Stop"}
+                  {state.stopping.includes(item.id) ? TEXT.chatStopping : "Stop"}
                 </ActionButton>
               </li>
             ))}

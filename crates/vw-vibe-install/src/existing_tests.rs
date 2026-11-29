@@ -35,6 +35,7 @@ async fn a_version_matching_server_without_an_interpreter_is_not_selectable() {
     .await;
     assert_eq!(found.len(), 1, "{found:?}");
     assert_eq!(found[0].version, None);
+    assert_eq!(found[0].warning_kind, Some(FailKind::Unproven));
     assert!(!marker.exists(), "discovery executed an unguardable server");
     assert!(
         !found[0].supported,

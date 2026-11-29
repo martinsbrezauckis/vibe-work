@@ -80,7 +80,12 @@ pub(crate) async fn relay_catalog(
     mut out: axum::http::response::Builder,
     response: reqwest::Response,
 ) -> Response {
-    let unreachable = || {
+    let unreachable = |cause: &'static str| {
+        tracing::warn!(
+            status = 502,
+            cause,
+            "model proxy: connector catalog could not be passed on"
+        );
         error(
             StatusCode::BAD_GATEWAY,
             "vibe_work_upstream_unreachable",
@@ -88,10 +93,12 @@ pub(crate) async fn relay_catalog(
         )
     };
     let Ok(body) = response.bytes().await else {
-        return unreachable();
+        return unreachable("connector_catalog_body_read_failed");
     };
     if body.len() > crate::connectors::MAX_CATALOG {
-        return out.body(Body::from(body)).unwrap_or_else(|_| unreachable());
+        return out
+            .body(Body::from(body))
+            .unwrap_or_else(|_| unreachable("connector_catalog_response_build_failed"));
     }
     aliases.learn(&body);
     connectable.learn(&body);
@@ -104,7 +111,8 @@ pub(crate) async fn relay_catalog(
         }
         return out
             .body(Body::from(described))
-            .unwrap_or_else(|_| unreachable());
+            .unwrap_or_else(|_| unreachable("connector_catalog_response_build_failed"));
     }
-    out.body(Body::from(body)).unwrap_or_else(|_| unreachable())
+    out.body(Body::from(body))
+        .unwrap_or_else(|_| unreachable("connector_catalog_response_build_failed"))
 }

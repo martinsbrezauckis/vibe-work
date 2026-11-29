@@ -32,7 +32,9 @@ mod gate;
 #[path = "mcp_keys_runtime.rs"]
 mod runtime;
 pub(crate) use runtime::{at_start, prepare_config, uninstall};
-
+#[path = "mcp_keys_command.rs"]
+mod command;
+pub(crate) use command::open_command_binding;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -98,7 +100,7 @@ impl McpKeysState {
     }
 
     /// Records this run's plain grant for record `b` as it is now (its revoke stamp and destination).
-    fn give_plain(&self, b: &McpBinding) {
+    pub(crate) fn give_plain(&self, b: &McpBinding) {
         self.plain()
             .insert(b.id.clone(), (b.revoked_ms, gate::Shown::of(b)));
     }
@@ -120,7 +122,7 @@ impl McpKeysState {
     }
 
     /// The grant word of `b` for views: `always`, the plain scope's word, or `none`.
-    fn grant_word(&self, b: &McpBinding) -> &'static str {
+    pub(crate) fn grant_word(&self, b: &McpBinding) -> &'static str {
         if b.always {
             "always"
         } else if self.plain_holds(b) {
@@ -286,6 +288,9 @@ async fn consent(
 }
 
 fn consent_summary(server: &str, address: &str, header: &str, secret_name: &str) -> String {
+    if let Some(summary) = command::consent_summary(server, address, header, secret_name) {
+        return summary;
+    }
     let scope = vw_gate::local_server_disclosure(address)
         .unwrap_or_else(|| vw_gate::MCP_NOT_VOUCHED.to_owned());
     format!(
@@ -600,6 +605,19 @@ pub(crate) async fn merge_views(shared: &Shared, servers: &mut [ServerView]) {
             .as_ref()
             .and_then(|l| l.iter().find(|b| b.server == server.name))
         else {
+            if server.command_config.as_ref().is_some_and(|config| {
+                config
+                    .args
+                    .first()
+                    .is_some_and(|arg| arg == "mcp-vault-env")
+            }) {
+                server.key = Some(ServerKeyView {
+                    secret_name: None,
+                    header: None,
+                    grant: if list.is_none() { "locked" } else { "none" }.to_owned(),
+                });
+                "key".clone_into(&mut server.sign_in);
+            }
             // A forwarder entry (shown by the address) whose record cannot be read now.
             if server
                 .address
@@ -615,6 +633,13 @@ pub(crate) async fn merge_views(shared: &Shared, servers: &mut [ServerView]) {
             }
             continue;
         };
+        let secret_name = names
+            .iter()
+            .find(|s| s.id == binding.secret_id)
+            .map_or(binding.secret_name.as_str(), |s| s.name.as_str());
+        if command::merge_view(shared, server, binding, secret_name) {
+            continue;
+        }
         server.address = crate::connectors_config::public_address(&binding.upstream);
         "key".clone_into(&mut server.sign_in);
         server.key = Some(ServerKeyView {
@@ -644,8 +669,16 @@ pub(crate) async fn grant_views(shared: &Shared) -> Vec<crate::secrets_view::Ser
         .map(|b| crate::secrets_view::ServerGrantView {
             id: b.id.clone(),
             server: b.server.clone(),
-            address: crate::connectors_config::public_address(&b.upstream).unwrap_or_default(),
-            header: header_text(b),
+            address: if b.upstream.starts_with(crate::command_vault_env::PREFIX) {
+                vw_vocabulary::texts::COMMAND_SERVER_CHOICE.into()
+            } else {
+                crate::connectors_config::public_address(&b.upstream).unwrap_or_default()
+            },
+            header: if b.upstream.starts_with(crate::command_vault_env::PREFIX) {
+                format!("Environment: {}", b.header)
+            } else {
+                header_text(b)
+            },
             secret_name: names
                 .iter()
                 .find(|s| s.id == b.secret_id)

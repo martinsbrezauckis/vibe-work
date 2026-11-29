@@ -81,7 +81,7 @@ and has the same limitation. Password mode does not isolate an unlocked process'
 - The core process holds the Mistral key in memory. On Linux core dumps are off and other processes of the same user
   cannot attach a debugger to it or read its memory; on macOS only core dumps are turned off, and on Windows other
   processes of the same user can read its memory.
-- Browser web tabs are separate from the pinned App preview. The agent lists only its session's web tabs. In Ask,
+- Browser web tabs are separate from the pinned App preview. The agent lists only its session's web tabs. In
   Accept edits and Full access, closing an agent tab or a tab handed to the chat runs without a card. The agent
   cannot close the pinned App preview or another session's tab.
 - On Linux, the built-in Browser's reads leave out a frame that cannot run scripts inside a closed shadow root without

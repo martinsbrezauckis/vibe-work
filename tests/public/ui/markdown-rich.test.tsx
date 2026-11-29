@@ -6,12 +6,22 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 
 import { Markdown } from "../../../ui/src/components/markdown/Markdown";
 
 const diagram = "graph LR\n  A[Draft] --> B[Review] --> C[Done]";
 configure({ asyncUtilTimeout: 3000 });
+
+// These tests assert drawing and accessible source, while the dedicated worker tests assert its
+// deadline. Warm the lazy test adapter before that deadline starts under a loaded whole suite.
+beforeAll(async () => {
+  await Promise.all([
+    import("../../../ui/src/components/markdown/diagramRender"),
+    import("../../../ui/src/components/markdown/diagramWorkerClient"),
+    import("../../../ui/src/components/markdown/passiveMarkup"),
+  ]);
+});
 
 describe("diagrams in Markdown", () => {
   it.each([

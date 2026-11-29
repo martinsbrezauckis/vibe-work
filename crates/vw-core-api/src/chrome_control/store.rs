@@ -44,10 +44,7 @@ mod tests {
         for value in ["broken", "{\"level\":\"act\"}", "{\"level\":\"browse\"}"] {
             std::fs::write(dir.join("permissions.json"), value).unwrap();
             assert!(enabled(&dir));
-            assert_eq!(
-                vw_ask::chrome::Tier::from_mode("ask"),
-                Some(vw_ask::chrome::Tier::Ask)
-            );
+            assert_eq!(vw_ask::chrome::Tier::from_mode("ask"), None);
         }
         save_enabled(&dir, false).unwrap();
         assert!(!enabled(&dir));

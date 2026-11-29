@@ -175,11 +175,33 @@ fn withhold_receipt_values(payload: &mut Value) {
 // Only the broker-failure marker proves provenance of its message. Legacy adapter
 // errors use fixed diagnoses and instructions; their free text stays inside the envelope.
 fn helper_error(receipt: &Value) -> Option<Value> {
+    let profile = receipt["profileId"].as_str().unwrap_or_default();
+    let action = receipt["action"].as_str().unwrap_or_default();
+    let firefox = profile == "firefox" || profile.starts_with("firefox:");
     // This field is set by the helper's broker-failure path, never by adapter result data.
     if let Some(error) = receipt.get("hostError")
         && error["code"].is_string()
         && error["message"].is_string()
     {
+        if error["code"] == "EXTENSION_UPDATE_REQUIRED" && firefox {
+            let message = if action == "page.type" && error["message"].as_str().is_some_and(|text|
+                text.starts_with("This extension does not support typing into the focused field without a ref")) {
+                FIREFOX_MISSING_REF
+            } else {
+                FIREFOX_ACTION_RECOVERY
+            };
+            return Some(json!({"code":error["code"],"message":message}));
+        }
+        if error["code"] == "INVALID_ARGUMENT" && matches!(action, "page.wait" | "page.wait_for") {
+            let recovery = if action == "page.wait_for" {
+                "For page.wait_for, use a selector and state from chrome_status."
+            } else {
+                "For page.wait, use text or ms rather than a condition field; check chrome_status."
+            };
+            return Some(
+                json!({"code":error["code"],"message":format!("{} {recovery}",error["message"].as_str()?)}),
+            );
+        }
         // The helper's words for a session that is not active name no cause and no next step.
         if error["code"] == "CONTROL_SUSPENDED"
             && error["message"]
@@ -194,14 +216,26 @@ fn helper_error(receipt: &Value) -> Option<Value> {
     let code = receipt.get("error")?["code"].as_str()?;
     let message = match code {
         "INVALID_ARGUMENT" => {
-            "The browser request has invalid arguments. Check the action's arguments and try again."
+            "The browser request has invalid arguments. Check chrome_status for this action's schema and change the rejected fields before trying again. For page.wait_for use selector and state; for page.wait use text or ms, never condition."
         }
         "UNKNOWN_ACTION" => "Unknown browser action. Choose a supported action.",
         "EXTENSION_UPDATE_REQUIRED" => {
-            return Some(json!({"code":code,"message":format!(
-                "The browser extension needs an update. Ask the user to update {} before trying again.",
-                vw_vocabulary::label("workNames", "chromeExtension")
-            )}));
+            let message = if firefox {
+                FIREFOX_ACTION_RECOVERY.to_owned()
+            } else if profile == "edge" || profile.starts_with("edge:") {
+                format!(
+                    "The Edge extension needs an update. Ask the user to update {} in Edge before trying again.",
+                    vw_vocabulary::label("workNames", "chromeExtension")
+                )
+            } else if profile == "safari" || profile.starts_with("safari:") {
+                "This Safari action needs a newer Vibe Work version. Ask the user to update Vibe Work and reconnect Safari before trying again.".to_owned()
+            } else {
+                format!(
+                    "The Chrome extension needs an update. Ask the user to update {} in Chrome before trying again.",
+                    vw_vocabulary::label("workNames", "chromeExtension")
+                )
+            };
+            return Some(json!({"code":code,"message":message}));
         }
         "DOWNLOAD_AMBIGUOUS" => {
             "The download could not be identified for this chat. Use a downloadId from this chat's download receipt, or ask the user to select the file."
@@ -218,6 +252,13 @@ fn helper_error(receipt: &Value) -> Option<Value> {
         "stale_ref" => {
             "The element reference is stale or belongs to another document. Read the page again before acting."
         }
+        "stale_document"
+            if action == "page.type"
+                && receipt["error"]["details"]["action"] == "page.type"
+                && receipt["error"]["details"]["reason"] == "document_navigated" =>
+        {
+            "The page navigated. Read the new page before acting."
+        }
         "stale_document" => {
             "The page changed since it was read. Read the page again before acting."
         }
@@ -230,6 +271,9 @@ fn helper_error(receipt: &Value) -> Option<Value> {
     };
     Some(json!({"code":code,"message":message}))
 }
+
+const FIREFOX_MISSING_REF: &str = "Not run: this Firefox typing call needs a field ref. Read the page, then pass the field's ref to page.type.";
+const FIREFOX_ACTION_RECOVERY: &str = "Firefox could not run this action. Read the page and pass a field ref for typing when one is available; check chrome_status for supported options before trying again.";
 
 #[cfg(test)]
 mod tests {
@@ -253,6 +297,131 @@ mod tests {
             message.contains("downloadId") && message.contains("select the file"),
             "{message}"
         );
+    }
+    #[test]
+    fn extension_update_fallback_names_each_connected_browser() {
+        let mut failures = Vec::new();
+        for (profile, wanted) in [
+            ("chrome", "Chrome"),
+            ("edge:example", "Edge"),
+            ("safari:example", "Safari"),
+        ] {
+            let mut result = json!({"structuredContent":{
+                "profileId":profile,
+                "action":"page.type",
+                "error":{"code":"EXTENSION_UPDATE_REQUIRED","message":"page supplied words"}
+            }});
+            mark(&mut result);
+            let message = result["structuredContent"]["error"]["message"]
+                .as_str()
+                .unwrap_or("<missing>");
+            if !message.contains(wanted) || message.contains("page supplied words") {
+                failures.push(format!("{profile}: {message}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+    #[test]
+    fn firefox_typing_update_recovery_uses_known_broker_reason_only() {
+        let mut failures = Vec::new();
+        for (label, payload, known_missing_ref) in [
+            (
+                "fallback",
+                json!({"profileId":"firefox:agent", "action":"page.type",
+                "error":{"code":"EXTENSION_UPDATE_REQUIRED","message":"page supplied words"}}),
+                false,
+            ),
+            (
+                "known broker",
+                json!({"profileId":"firefox:agent", "action":"page.type",
+                "hostError":{"code":"EXTENSION_UPDATE_REQUIRED",
+                    "message":"This extension does not support typing into the focused field without a ref. Pass the field ref, or ask the user to update this browser's extension."}}),
+                true,
+            ),
+            (
+                "other broker",
+                json!({"profileId":"firefox:agent", "action":"page.type",
+                "hostError":{"code":"EXTENSION_UPDATE_REQUIRED", "message":"A different argument needs a newer add-on."}}),
+                false,
+            ),
+        ] {
+            let mut result = json!({"structuredContent":payload});
+            mark(&mut result);
+            let message = result["structuredContent"]["error"]["message"]
+                .as_str()
+                .unwrap_or("<missing>");
+            if !message.contains("Firefox")
+                || message.contains("Chrome")
+                || message.to_ascii_lowercase().contains("add-on")
+                || !message.contains("Read the page")
+                || !message.contains("ref")
+                || message.contains("needs a field ref") != known_missing_ref
+                || message.contains("page supplied words")
+            {
+                failures.push(format!("{label}: {message}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+    #[test]
+    fn invalid_browser_argument_fallback_offers_action_specific_recovery() {
+        let error = helper_error(&json!({"error":{"code":"INVALID_ARGUMENT"}})).unwrap();
+        let message = error["message"].as_str().unwrap();
+        eprintln!("BROWSER_ARGUMENT_RECOVERY_HINT={message}");
+        assert!(message.contains("chrome_status"), "{message}");
+        assert!(
+            message.contains("page.wait_for") && message.contains("selector"),
+            "{message}"
+        );
+        assert!(
+            message.contains("page.wait") && message.contains("condition"),
+            "{message}"
+        );
+    }
+    #[test]
+    fn invalid_browser_argument_broker_reasons_offer_wait_recovery() {
+        let mut failures = Vec::new();
+        for (action, expected) in [("page.wait_for", "selector"), ("page.wait", "condition")] {
+            let mut result = json!({"structuredContent":{
+                "action":action,
+                "hostError":{"code":"INVALID_ARGUMENT", "message":"Invalid arguments"}
+            }});
+            mark(&mut result);
+            let message = result["structuredContent"]["error"]["message"]
+                .as_str()
+                .unwrap_or("<missing>");
+            if !message.contains(expected) || !message.contains("chrome_status") {
+                failures.push(format!("{action}: {message}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+    #[test]
+    fn typing_after_confirmed_navigation_names_the_navigation() {
+        let typed = helper_error(&json!({
+            "action":"page.type",
+            "error":{"code":"stale_document","message":"chrome_error from resolveNode",
+                "details":{"action":"page.type","reason":"document_navigated"}}
+        }))
+        .unwrap();
+        assert_eq!(
+            typed["message"],
+            "The page navigated. Read the new page before acting."
+        );
+    }
+    #[test]
+    fn non_navigation_stale_document_keeps_generic_advice() {
+        for other in [
+            json!({"action":"page.type", "error":{"code":"stale_document","message":"other stale page"}}),
+            json!({"action":"page.click", "error":{"code":"stale_document","message":"other stale page",
+                "details":{"action":"page.type","reason":"document_navigated"}}}),
+        ] {
+            let error = helper_error(&other).unwrap();
+            assert_eq!(
+                error["message"],
+                "The page changed since it was read. Read the page again before acting."
+            );
+        }
     }
     #[test]
     fn allowed_error_codes_never_promote_page_derived_messages() {

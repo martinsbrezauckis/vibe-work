@@ -14,14 +14,8 @@
 //! The host-owned [`NetGuard::bind_system_client`] listener separately allows checked local destinations only on
 //! native automatic routes; browser and manually configured routes keep their existing scope.
 //!
-//! Every engine keeps the proxy setting on something several webviews share, so the guard has a listener per STORE
-//! ([`NetGuard::proxy_url_for_store`]): the website data store on macOS 14+ (`WKWebsiteDataStore`
-//! `proxyConfigurations`), the user data folder on Windows (`WebView2` takes the proxy from the browser arguments of
-//! the folder's one browser process, which every environment on that folder must share), the data folder on Linux
-//! (`WebKitGTK` keeps the proxy on the folder's web context). One store can serve
-//! several mounts at once (the shared public-web store serves every session's web pages), and a store's proxy cannot
-//! change while it is in use (`WebKit` bug 316948: pooled connections; `WebView2`: the browser process keeps its
-//! arguments), so the store keeps one port for its life. It grants only what EVERY mount registered on that store
+//! Each engine shares a proxy setting across webviews, so the guard keeps one listener per store
+//! ([`NetGuard::proxy_url_for_store`]) for the store's life. It grants only what EVERY mount registered on that store
 //! may reach (a store shared by a session's own-server page and the local-network page
 //! the user opened must not let either use the other's rights; the shared web store's members are web pages:
 //! nothing on this computer or the local network; no members: nothing). A mount is a member of one store at a time.
@@ -31,7 +25,6 @@
 //!
 //! Depends on: tokio, `serve`, `decide`, `resolve`, getrandom. Called by: the app (bind at startup), the core (serve,
 //! context, refusal lookups, internal ports), vw-webview (proxy URLs, canary), vw-host (internal ports), tests.
-//! Invariants:
 //! - Listens on `127.0.0.1` only; at most [`MAX_CONNECTIONS`] connections at once over all listeners (more get 503).
 //! - Every refusal is answered before any upstream connection and recorded in a bounded log ([`LOG_CAP`]): host,
 //!   port, reason; never paths, queries or bodies.
@@ -63,17 +56,13 @@ pub const SEEN_CAP: usize = 256;
 /// Hex digits of tokens.
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
-/// A service stream was refused before opening, or its selected route failed.
 #[cfg(feature = "proxy-transports")]
-#[derive(Debug, thiserror::Error)]
-pub enum ServiceStreamError {
-    /// The guard's checked-address policy refused the target.
-    #[error("{0}")]
-    Refused(String),
-    /// A proxy or direct route failed with the guard's fixed, credential-free reason.
-    #[error("{0}")]
-    Route(crate::upstream::Error),
-}
+#[path = "guard_route.rs"]
+mod route;
+#[cfg(feature = "proxy-transports")]
+pub use route::ModelRouteLease;
+#[cfg(feature = "proxy-transports")]
+pub use route::ServiceStreamError;
 
 /// One refused request.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -163,6 +152,8 @@ struct StoreListener {
 
 pub(crate) struct Inner {
     pub(crate) enabled: tokio::sync::watch::Sender<bool>,
+    #[cfg(feature = "proxy-transports")]
+    pub(crate) system_changed: tokio::sync::watch::Sender<bool>,
     pub(crate) canaries: std::sync::atomic::AtomicBool,
     pub(crate) resolver: Arc<dyn Resolve>,
     shared: Mutex<Option<std::net::TcpListener>>,
@@ -189,7 +180,9 @@ pub(crate) struct Inner {
     #[cfg(feature = "proxy-transports")]
     pub(crate) system_client_mode: bool,
     #[cfg(feature = "proxy-transports")]
-    system_proxy_fingerprint: Mutex<Option<vw_platform::proxy::ProxyFingerprint>>,
+    route_state: Mutex<route::RouteState>,
+    #[cfg(feature = "proxy-transports")]
+    system_proxy_fingerprint: Arc<Mutex<Option<vw_platform::proxy::ProxyFingerprint>>>,
     /// True once this guard gives its own ports to the browser content rules ([`NetGuard::publish_internal_ports`]).
     publishes: std::sync::atomic::AtomicBool,
     /// Held across reading and publishing the ports, so an older snapshot never replaces a newer one.
@@ -197,24 +190,7 @@ pub(crate) struct Inner {
     /// This guard's entry in the process-wide listener set ([`crate::listeners`]).
     id: u64,
 }
-
 impl Inner {
-    /// A fresh native snapshot is required before each host-owned relay connection. A change
-    /// revokes older tunnels via the same watch used for vault shutdown; a failed read closes
-    /// them and refuses this connection without guessing DIRECT.
-    #[cfg(feature = "proxy-transports")]
-    pub(crate) fn native_route_ready(&self) -> bool {
-        if !self.system_client_mode {
-            return true;
-        }
-        let mut previous = lock(&self.system_proxy_fingerprint);
-        observe_system_route(
-            &mut previous,
-            vw_platform::proxy::fingerprint(),
-            &self.enabled,
-        )
-    }
-
     /// Puts this guard's current listeners (shared and per store) in the process-wide set. The store lock is held
     /// across the snapshot and the update, so an older snapshot never replaces a newer one (the set takes no guard
     /// lock: the order is always stores, then the set).
@@ -225,26 +201,6 @@ impl Inner {
         crate::listeners::set(self.id, ports);
         drop(stores);
     }
-}
-
-#[cfg(feature = "proxy-transports")]
-fn observe_system_route<T: Eq>(
-    previous: &mut Option<T>,
-    next: Result<T, &'static str>,
-    enabled: &tokio::sync::watch::Sender<bool>,
-) -> bool {
-    let Ok(next) = next else {
-        let active = *enabled.borrow();
-        enabled.send_replace(active);
-        return false;
-    };
-    let changed = previous.as_ref().is_some_and(|old| old != &next);
-    *previous = Some(next);
-    if changed {
-        let active = *enabled.borrow();
-        enabled.send_replace(active);
-    }
-    true
 }
 
 impl Drop for Inner {
@@ -422,6 +378,8 @@ impl NetGuard {
         let guard = Self {
             inner: Arc::new(Inner {
                 enabled: tokio::sync::watch::channel(true).0,
+                #[cfg(feature = "proxy-transports")]
+                system_changed: tokio::sync::watch::channel(true).0,
                 canaries: std::sync::atomic::AtomicBool::new(true),
                 resolver,
                 shared: Mutex::new(Some(listener)),
@@ -442,7 +400,9 @@ impl NetGuard {
                 #[cfg(feature = "proxy-transports")]
                 system_client_mode,
                 #[cfg(feature = "proxy-transports")]
-                system_proxy_fingerprint: Mutex::new(None),
+                route_state: Mutex::new(route::RouteState::default()),
+                #[cfg(feature = "proxy-transports")]
+                system_proxy_fingerprint: Arc::new(Mutex::new(None)),
                 publishes: std::sync::atomic::AtomicBool::new(false),
                 publish_lock: Mutex::new(()),
                 id: crate::listeners::next_id(),
@@ -454,13 +414,20 @@ impl NetGuard {
 
     /// Sets the user's proxy for public requests (Settings > Network; the system's proxy is used until this is
     /// called). A host-owned automatic relay also uses it for checked local system routes. Takes effect for the
-    /// next connection.
+    /// next connection. On native host-owned relays, reconfiguration cuts older connections.
     pub fn set_upstream(&self, upstream: crate::Upstream) {
-        *self
+        let mut current = self
             .inner
             .upstream
             .write()
-            .unwrap_or_else(PoisonError::into_inner) = Arc::new(upstream);
+            .unwrap_or_else(PoisonError::into_inner);
+        *current = Arc::new(upstream);
+        #[cfg(feature = "proxy-transports")]
+        if self.inner.system_client_mode && cfg!(any(windows, target_os = "macos")) {
+            // Keep readers behind the write lock until older route leases are revoked.
+            self.inner.revoke_route();
+        }
+        drop(current);
     }
 
     /// Whether this is a host-owned service listener whose automatic routes may use checked local addresses.
@@ -468,98 +435,6 @@ impl NetGuard {
     #[must_use]
     pub fn is_system_client(&self) -> bool {
         self.inner.system_client_mode
-    }
-
-    /// Opens a checked byte stream for a host-owned service request. The caller keeps the original
-    /// host for TLS verification; the proxy receives only a checked IP. Disabling this guard closes
-    /// the stream, as it does for HTTP tunnels.
-    ///
-    /// # Errors
-    /// A policy refusal or the selected route's fixed error, never a direct retry after a proxy failure.
-    #[cfg(feature = "proxy-transports")]
-    pub async fn open_service_stream(
-        &self,
-        request: &url::Url,
-    ) -> Result<
-        impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-        ServiceStreamError,
-    > {
-        use crate::decide::decide_for;
-        use crate::guard::ServiceStreamError::{Refused, Route};
-        use tokio::io::copy_bidirectional;
-
-        if !self.inner.native_route_ready() {
-            return Err(Refused("The system proxy route is not ready.".to_owned()));
-        }
-        if !self.inner.system_client_mode || !*self.inner.enabled.borrow() {
-            return Err(Refused("The network connection is unavailable.".to_owned()));
-        }
-        let secure = match request.scheme() {
-            "https" | "wss" => true,
-            "http" | "ws" => false,
-            _ => return Err(Refused("The address is not valid.".to_owned())),
-        };
-        let host = request
-            .host_str()
-            .ok_or_else(|| Refused("The address has no host.".to_owned()))?;
-        let port = request
-            .port_or_known_default()
-            .ok_or_else(|| Refused("The address has no port.".to_owned()))?;
-        let mut enabled = self.inner.enabled.subscribe();
-        enabled.borrow_and_update();
-        let slot = self
-            .inner
-            .slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Refused("Too many network connections.".to_owned()))?;
-        let scope = ListenerScope {
-            inner: self.inner.clone(),
-            who: Who::Nobody,
-            system_client: true,
-        };
-        let addresses = decide_for(
-            self.inner.resolver.as_ref(),
-            &scope,
-            host,
-            port,
-            None,
-            false,
-            secure,
-        )
-        .await
-        .map_err(Refused)?;
-        let mut url = request.clone();
-        url.set_scheme(if secure { "https" } else { "http" })
-            .map_err(|()| Refused("The address is not valid.".to_owned()))?;
-        let upstream = self
-            .inner
-            .upstream
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        let (mut target, _) = upstream
-            .open_with_system_url(&url, &url, true, &addresses)
-            .await
-            .map_err(|error| {
-                self.inner.record(None, host, port, error.outcome());
-                Route(error)
-            })?;
-        if enabled.has_changed().unwrap_or(true) || !*enabled.borrow() {
-            return Err(Refused("The network connection is unavailable.".to_owned()));
-        }
-        let (client, mut bridge) = tokio::io::duplex(32 * 1024);
-        let owner = self.inner.clone();
-        tokio::spawn(async move {
-            let _owner = owner;
-            let _slot = slot;
-            tokio::select! {
-                biased;
-                _ = enabled.changed() => {},
-                _ = copy_bidirectional(&mut bridge, &mut target) => {},
-            }
-        });
-        Ok(client)
     }
 
     /// The most recently completed system route on this listener, for the connection test.
@@ -577,6 +452,13 @@ impl NetGuard {
     /// Used by the vault's proxy forwarder; disabled connections never reach an upstream.
     pub fn set_enabled(&self, enabled: bool) {
         self.inner.enabled.send_replace(enabled);
+        #[cfg(feature = "proxy-transports")]
+        {
+            self.inner.system_changed.send_replace(enabled);
+            if self.inner.system_client_mode {
+                self.inner.bump_route_epoch();
+            }
+        }
     }
 
     /// Turns browser diagnostic responses off for a general proxy forwarder.
@@ -597,14 +479,17 @@ impl NetGuard {
     pub fn addr(&self) -> SocketAddr {
         self.inner.shared_addr
     }
-
     /// Starts the shared listener on the current Tokio runtime (a second call does nothing).
     pub fn serve(&self) {
         let Some(listener) = lock(&self.inner.shared).take() else {
             return;
         };
+        #[cfg(all(windows, feature = "proxy-transports"))]
+        self.spawn_windows_refresh();
         match TcpListener::from_std(listener) {
             Ok(listener) => {
+                #[cfg(feature = "proxy-transports")]
+                self.spawn_route_watcher();
                 let task = crate::serve::accept_loop(
                     self.inner.clone(),
                     listener,
@@ -911,51 +796,5 @@ impl NetGuard {
             refusal.seq > since
                 && refusal.reason == crate::upstream::Error::ProxyUnreachable.outcome()
         })
-    }
-}
-
-#[cfg(all(test, feature = "proxy-transports"))]
-mod native_route_tests {
-    #[test]
-    fn changed_or_unreadable_system_proxy_revokes_old_connections_without_unlocking() {
-        let (enabled, mut existing) = tokio::sync::watch::channel(true);
-        let mut previous = None;
-        existing.borrow_and_update();
-        assert!(super::observe_system_route(
-            &mut previous,
-            Ok(1_u8),
-            &enabled
-        ));
-        assert!(!existing.has_changed().unwrap());
-        assert!(super::observe_system_route(
-            &mut previous,
-            Ok(1_u8),
-            &enabled
-        ));
-        assert!(!existing.has_changed().unwrap());
-        assert!(super::observe_system_route(
-            &mut previous,
-            Ok(2_u8),
-            &enabled
-        ));
-        assert!(existing.has_changed().unwrap());
-        assert!(*existing.borrow_and_update());
-
-        enabled.send_replace(false);
-        existing.borrow_and_update();
-        assert!(super::observe_system_route(
-            &mut previous,
-            Ok(3_u8),
-            &enabled
-        ));
-        assert!(existing.has_changed().unwrap());
-        assert!(!*existing.borrow_and_update());
-        assert!(!super::observe_system_route::<u8>(
-            &mut previous,
-            Err("unavailable"),
-            &enabled
-        ));
-        assert!(existing.has_changed().unwrap());
-        assert!(!*existing.borrow_and_update());
     }
 }

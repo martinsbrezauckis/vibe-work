@@ -63,6 +63,13 @@ pub(super) fn migrate(records: &Records, id: &str, runtime: &Value) {
         return;
     }
     if let Err(error) = records.update(id, |record| {
+        if record.fallback.is_none()
+            && let Some(seed) = record.expected().filter(|choice| {
+                !choice.provider_key.is_empty() && resolve(runtime, choice).is_some()
+            })
+        {
+            record.retired_seed = Some(seed);
+        }
         for field in [
             &mut record.pending,
             &mut record.remembered,

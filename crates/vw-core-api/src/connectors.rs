@@ -241,6 +241,9 @@ impl Core {
             | ConnectorsRequest::UpdateCommandServer { .. }) => {
                 self.command_server_request(origin, request).await?
             }
+            request @ ConnectorsRequest::BindCommandVaultKey { .. } => {
+                self.bind_command_vault_key(origin, request).await?
+            }
             ConnectorsRequest::SignInServer { name } => {
                 checked_name(&name)?;
                 self.start_server_sign_in(origin, name).await?

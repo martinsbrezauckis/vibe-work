@@ -8,7 +8,7 @@
 //! Browser Ask grants match the requested disclosed action and tier across browsers in that chat;
 //! the browser's current connection and access checks still run before the card is considered.
 //!
-//! What can be kept (`scope_of`, from the callback Vibe sent; source: pinned Vibe 2.26.1):
+//! What can be kept (`scope_of`, from the approval callback Vibe sent):
 //! - a call with required permissions: that tool + exactly those permissions (`vw_ask::GrantPermission`);
 //! - a call without them for a tool Vibe grants whole (`_unified_permissions.py:545-560`, MCP/provided tools and
 //!   the file tools): every call of the tool in this chat (`every_call`, the card says so before the click);
@@ -271,6 +271,11 @@ fn whole_tool_words(tool: &str) -> Vec<CoversPart> {
 /// What a session grant would keep for the approval callback `entry` (Vibe's `ApprovalCallbackDetail`).
 pub(crate) fn scope_of(entry: &Value) -> Scopeable {
     let detail = &entry["detail"];
+    // A person's explicit Ask is a choice for each call. A session grant from a mode-level
+    // approval cannot override it, so this card must not offer a session choice either.
+    if detail["vwPersonToolRule"] == true {
+        return Scopeable::No;
+    }
     let Some(tool) = detail["effect"]["toolName"]
         .as_str()
         .filter(|t| !t.is_empty())

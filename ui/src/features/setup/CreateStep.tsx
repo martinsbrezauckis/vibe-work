@@ -6,6 +6,7 @@
  * Invariants: missing fields receive inline feedback without clearing completed input. Valid submits
  * clear both secrets before the call; a failure leaves the user on this step with the reason.
  */
+import { TEXT } from "../../vocabulary";
 import { Button } from "../../components/Controls";
 import type { VaultUnlockMethod } from "../../protocol/core";
 import { VaultUnlockChoice } from "./VaultUnlockChoice";
@@ -118,7 +119,7 @@ export function CreateStep() {
       <Problem text={problem?.text ?? null} />
       <div className="key-actions">
         <Button type="submit" variant="primary" data-testid="setup.save" disabled={busy}>
-          {busy ? "Saving…" : "Save and test the key"}
+          {busy ? TEXT.queueEditSaving : "Save and test the key"}
         </Button>
         <Button
           data-testid="setup.create-step-dismiss"

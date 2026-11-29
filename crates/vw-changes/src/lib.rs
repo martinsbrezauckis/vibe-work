@@ -17,7 +17,7 @@
 //! - Never writes the user's index, HEAD, branches, refs, stash or config; the only repository writes are
 //!   loose objects (and, for `init_repository`, what the user confirmed).
 //! - Never runs a program the repository names (filters, textconv, external diff, fsmonitor, hooks, pager):
-//!   tested with a hostile repository (`vw_changes_hostile.rs`).
+//!   tested with a hostile repository.
 //! - Every action checks that its target is what the user saw; otherwise nothing is written (`Stale`).
 
 mod baseline;

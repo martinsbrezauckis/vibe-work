@@ -1,11 +1,10 @@
 /** Plain access-change notices from Vibe history, including older entries without structured names.
- * Depends on history accessors and the shared access menu labels; called by NoticeRow and DividerRow.
+ * Depends on history accessors and canonical current/retired access labels; called by NoticeRow and DividerRow.
  */
-import { TEXT } from "../../../vocabulary";
-import { modeOf } from "../../composer/model/access";
+import { TEXT, term } from "../../../vocabulary";
 import { type Obj, detailOf, obj, str } from "./entries";
 
-/** Display a structured access change with the same words as its picker. */
+/** Display the recorded mode; a retired history label is not the chat's migrated current mode. */
 export function noticeText(entry: Obj): string {
   const message = str(entry["message"]) ?? "";
   const detail = detailOf(entry);
@@ -15,5 +14,7 @@ export function noticeText(entry: Obj): string {
     str(obj(entry["details"])?.["agent"]) ??
     /^Agent changed to (.+)$/.exec(message)?.[1] ??
     null;
-  return `${TEXT.accessMode} changed to ${modeOf(agent)?.label ?? TEXT.accessUnknown}.`;
+  const id = agent === "vw-plan" ? "plan" : agent;
+  if (id === null || id.trim() === "") return `${TEXT.accessMode} changed.`;
+  return `${TEXT.accessMode} changed to ${term("accessModes", id).name}.`;
 }

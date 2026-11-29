@@ -41,6 +41,17 @@ fn merged(mut cards: Vec<PrCard>) -> Vec<PrCard> {
     cards
 }
 
+/// Empty list view for fallback and non-GitHub repositories.
+fn empty_view(branches: &[String], source: PrSource, note: Option<String>) -> PrListView {
+    PrListView {
+        cards: Vec::new(),
+        branches: branches.to_vec(),
+        source,
+        fetched_at_ms: 0,
+        note,
+    }
+}
+
 impl Core {
     /// `prList`.
     pub(crate) async fn pr_list_request(
@@ -51,14 +62,74 @@ impl Core {
             session_id,
             repo,
             refresh,
+            gh_only,
         } = request
         else {
             unreachable!("only prList is routed here");
         };
         let (_, place) = self.git_selected_place(&session_id, repo.as_deref())?;
         Ok(crate::git_view::GitResult::PrList {
-            list: self.pr_list(&session_id, &place, refresh).await?,
+            list: self
+                .pr_list(&session_id, &place, refresh, gh_only.unwrap_or(false))
+                .await?,
         })
+    }
+
+    fn within_floor(
+        &self,
+        cached: &ListCache,
+        now: crate::clock::ClockReading,
+        usable: bool,
+    ) -> bool {
+        let built_in = if cached.view.as_ref().map(|v| v.source) == Some(PrSource::PublicApi) {
+            API_FLOOR_MS
+        } else {
+            GH_FLOOR_MS
+        };
+        let floor = self.shared.config.pr_card_floor.map_or(built_in, |d| {
+            u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+        });
+        usable
+            && cached.fetched_clock.is_some_and(|at| {
+                now.instant.saturating_duration_since(at.instant)
+                    < std::time::Duration::from_millis(floor)
+            })
+    }
+
+    async fn fetch_pr_list(
+        &self,
+        forge: &vw_git::forge::Forge,
+        branches: &[String],
+        cached: &ListCache,
+        usable: bool,
+        gh_only: bool,
+        now: crate::clock::ClockReading,
+    ) -> Result<Option<PrListView>, CoreError> {
+        if self.gh_signed_in(&forge.host).await {
+            let fetched = self.list_with_gh(forge, branches, now).await?;
+            return Ok(Some(fetched.unwrap_or_else(|e| {
+                PrListView {
+                    note: Some(format!("gh could not list the pull requests: {e}")),
+                    fetched_at_ms: now.wall_ms,
+                    ..cached
+                        .view
+                        .clone()
+                        .filter(|_| usable)
+                        .unwrap_or_else(|| empty_view(branches, PrSource::Gh, None))
+                }
+            })));
+        }
+        if gh_only {
+            return Ok(None);
+        }
+        let (cards, note) = crate::git_api::list_pulls(&self.shared, forge, branches).await;
+        Ok(Some(PrListView {
+            cards: merged(cards),
+            branches: branches.to_vec(),
+            source: PrSource::PublicApi,
+            fetched_at_ms: now.wall_ms,
+            note,
+        }))
     }
 
     pub(crate) async fn pr_list(
@@ -66,6 +137,7 @@ impl Core {
         session_id: &str,
         place: &Place,
         refresh: bool,
+        gh_only: bool,
     ) -> Result<PrListView, CoreError> {
         let here = place.clone();
         let state = blocking(move || state::read_state(&here.root, &here.git_dir, None))
@@ -92,60 +164,39 @@ impl Core {
             .get(&key)
             .cloned()
             .unwrap_or_default();
-        let empty = |source: PrSource, note: Option<String>| PrListView {
-            cards: Vec::new(),
-            branches: branches.clone(),
-            source,
-            fetched_at_ms: 0,
-            note,
+        let usable = cached.view.as_ref().is_some_and(|view| {
+            view.branches == branches && (!gh_only || view.source == PrSource::Gh)
+        });
+        let retained = || {
+            cached
+                .view
+                .clone()
+                .filter(|_| usable)
+                .unwrap_or_else(|| empty_view(&branches, PrSource::None, None))
         };
         let Some(forge) = state
             .default_remote()
             .and_then(|r| r.forge.clone())
             .filter(|f| f.kind == ForgeKind::GitHub)
         else {
-            return Ok(empty(
+            return Ok(empty_view(
+                &branches,
                 PrSource::None,
                 Some("The list reads GitHub pull requests.".to_owned()),
             ));
         };
-        let now = crate::clock::ClockReading::now();
-        let built_in = if cached.view.as_ref().map(|v| v.source) == Some(PrSource::PublicApi) {
-            API_FLOOR_MS
-        } else {
-            GH_FLOOR_MS
-        };
-        let floor = self.shared.config.pr_card_floor.map_or(built_in, |d| {
-            u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
-        });
-        let within = cached.fetched_clock.is_some_and(|at| {
-            now.instant.saturating_duration_since(at.instant)
-                < std::time::Duration::from_millis(floor)
-        });
-        if !refresh || branches.is_empty() || within {
-            return Ok(cached.view.unwrap_or_else(|| empty(PrSource::None, None)));
+        if gh_only && !self.shared.github_reads.on() {
+            return Ok(retained());
         }
-        let signed_in = self.gh_signed_in(&forge.host).await;
-        let view = if signed_in {
-            self.list_with_gh(&forge, &branches, now)
-                .await?
-                .unwrap_or_else(|e| PrListView {
-                    note: Some(format!("gh could not list the pull requests: {e}")),
-                    fetched_at_ms: now.wall_ms,
-                    ..cached
-                        .view
-                        .clone()
-                        .unwrap_or_else(|| empty(PrSource::Gh, None))
-                })
-        } else {
-            let (cards, note) = crate::git_api::list_pulls(&self.shared, &forge, &branches).await;
-            PrListView {
-                cards: merged(cards),
-                branches: branches.clone(),
-                source: PrSource::PublicApi,
-                fetched_at_ms: now.wall_ms,
-                note,
-            }
+        let now = crate::clock::ClockReading::now();
+        if !refresh || branches.is_empty() || self.within_floor(&cached, now, usable) {
+            return Ok(retained());
+        }
+        let Some(view) = self
+            .fetch_pr_list(&forge, &branches, &cached, usable, gh_only, now)
+            .await?
+        else {
+            return Ok(retained());
         };
         self.shared.git.lists.lock_or_recover().insert(
             key,

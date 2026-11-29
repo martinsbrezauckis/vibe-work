@@ -26,10 +26,10 @@ impl VibeInstaller {
         let Some(choice) = layout.choice() else {
             return;
         };
-        let (version, warning) = if let Some(warning) =
+        let (version, warning, warning_kind) = if let Some(warning) =
             crate::existing::interpreter_warning(&choice.path)
         {
-            (None, Some(warning))
+            (None, Some(warning), Some(crate::view::FailKind::Unproven))
         } else {
             let home = fresh_saved_home(&layout.probe_dir());
             let result = crate::existing::probe_checked(
@@ -52,7 +52,7 @@ impl VibeInstaller {
                 crate::existing::SAVED_PROBE_LIMIT,
                 &self.inner.pinned,
             );
-            (result.ok(), warning)
+            (result.ok(), warning, None)
         };
         let supported = version.as_deref() == Some(&self.inner.pinned) && warning.is_none();
         let mut state = self.inner.lock();
@@ -72,6 +72,7 @@ impl VibeInstaller {
                 version,
                 supported,
                 warning,
+                warning_kind,
             }];
             state.checked_existing = true;
         }

@@ -14,7 +14,7 @@ import { useSkills } from "./hooks";
 export function SkillsPage() {
   const { skills, shell } = useApp();
   const s = useSkills((state) => state);
-  const errorMessage = useErrorText(s.error ?? "");
+  const errorMessage = useErrorText(s.error ?? "", { sessionId: "view:skills", rowId: "error" });
   const root = useRef<HTMLDivElement>(null);
   useEffect(() => skills?.watch(), [skills]);
   useEffect(() => {

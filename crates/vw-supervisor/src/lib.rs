@@ -29,6 +29,8 @@ mod launch;
 mod live_ids;
 mod model_requests;
 mod python;
+#[cfg(test)]
+mod scheduled_model_tests;
 mod shell_env;
 mod supervisor;
 
@@ -51,7 +53,7 @@ pub use launch::{
 };
 pub use model_requests::{ModelRequestHold, ModelRequests};
 pub use python::server_python;
-pub use supervisor::{OpenedChannel, Supervisor};
+pub use supervisor::{OpenedChannel, RestartHold, Supervisor};
 pub use vw_agent_tools::agent_env::isolate_credentials;
 
 /// One-line statement of what this crate is responsible for, exposed so tests and diagnostics

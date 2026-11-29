@@ -8,7 +8,6 @@
   __VW_POINT_RECEIPT__
   // eslint-disable-next-line no-undef -- Expanded by the Rust assembler.
   __VW_KEYBOARD_RECEIPT__
-  /* global postsForm -- Inserted by the script assembler. */
   // eslint-disable-next-line no-undef -- Expanded by the Rust script assembler.
   __VW_SENDING__
   const request = REQ;
@@ -31,8 +30,6 @@
   for (let i = 0; target && env.nodeIdentities?.get(target) !== check.node && i < 64; i += 1)
     target = target.parentElement || target.getRootNode()?.host;
   if (!target || !check.node || env.nodeIdentities?.get(target) !== check.node) return fail("node or frame under point changed");
-  if (!hover && check.target && !REQ.nativeUser && REQ.allowSend === false && (!REQ.keyboard || ["Enter", "Space"].includes(REQ.keyboard.key)) && postsForm(hit, REQ.keyboard?.key === "Enter"))
-    return fail("browser send approval required");
   const control = hit.closest?.("label")?.control || hit;
   // A select inside an observed container (or a label's select) would open a popup only the person can use.
   if (REQ.nativeSelectPopup && check.target && !REQ.nativeUser

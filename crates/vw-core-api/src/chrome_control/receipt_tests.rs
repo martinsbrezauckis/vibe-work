@@ -380,7 +380,7 @@ async fn compact_observations_keep_bound_identity_and_host_failure_reasons() {
     assert_eq!(
         body["error"],
         json!({"code":"INVALID_ARGUMENT",
-        "message":"The browser request has invalid arguments. Check the action's arguments and try again."})
+        "message":"The browser request has invalid arguments. Check chrome_status for this action's schema and change the rejected fields before trying again. For page.wait_for use selector and state; for page.wait use text or ms, never condition."})
     );
     assert_eq!(body["untrustedPageContent"]["error"], error);
     assert_eq!(body["untrustedPageContent"]["data"], data);

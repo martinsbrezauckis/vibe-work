@@ -1,6 +1,6 @@
 //! The Debug API's test expiry route (`POST /asks/{id}/expire`) exists only in test builds (the `e2e-script`
 //! feature): in a normal build an owner's client cannot dismiss a person's prompt with it, not even as a No.
-//! PREDICT (written before the first run): today the route answers in every build: a card ask is expired (200).
+//! A pending native approval stays open after an expiry attempt, including after switching to Full access.
 mod common;
 
 use common::core::{debug_api, real_core};
@@ -23,17 +23,24 @@ async fn open(client: &common::http::Client) -> Value {
 
 #[tokio::test]
 async fn the_expiry_route_is_not_in_a_normal_build() {
+    for mode in ["accept-edits", "auto-approve"] {
+        expiry_route_in_mode(mode).await;
+        println!("VERIFIED expiry route in {mode}");
+    }
+}
+
+async fn expiry_route_in_mode(mode: &str) {
     let (rig, _model) = real_core(
         "asks-expire-route",
         &[],
         None,
-        common::real_vibe::approval_script(),
+        common::real_vibe::approval_callback_script(),
         |_| {},
     )
     .await;
     let (api, client) = debug_api(&rig.core, &rig.dir).await;
     let started = client
-        .command(json!({"type":"startSession","agentConfig":{"approvalPolicy":"ask"}}))
+        .command(json!({"type":"startSession","agentConfig":{"approvalPolicy":"accept-edits"}}))
         .await;
     let sid = started["snapshot"]["sessionId"]
         .as_str()
@@ -43,6 +50,13 @@ async fn the_expiry_route_is_not_in_a_normal_build() {
         .command(json!({"type":"startTurn", "sessionId":sid, "message":[{"type":"text","text":"write hello.txt"}]}))
         .await;
     let ask = open(&client).await;
+    client
+        .command(json!({"type":"setAccessMode", "sessionId":sid, "agentName":mode}))
+        .await;
+    let current = client
+        .command(json!({"type":"readSession", "sessionId":sid}))
+        .await;
+    assert_eq!(current["snapshot"]["accessMode"], mode);
     let id = ask["id"].as_str().unwrap();
     let reply = client.post(&format!("/asks/{id}/expire"), &json!({})).await;
     assert_eq!(reply.status, 404, "{}", reply.body);

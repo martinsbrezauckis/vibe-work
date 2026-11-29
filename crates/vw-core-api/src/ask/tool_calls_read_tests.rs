@@ -62,11 +62,54 @@ async fn asks(
 }
 
 #[tokio::test]
+async fn sendfree_mode_missing_or_retired_uses_accept_edits_without_a_card() {
+    let fixture = crate::feature_test_core::Fixture::new().await;
+    fixture.load("s", &fixture.root.join("work"), &[], true);
+    let shared = &fixture.core.shared;
+    assert_eq!(shared.access.remembered("s"), None);
+    for action in ["click", "list_tabs"] {
+        assert!(
+            !asks(shared, names::BROWSER_ACT, json!({"action":action})).await,
+            "missing mode {action}"
+        );
+    }
+    assert!(!asks(shared, names::BROWSER_READ, json!({})).await);
+    assert!(!asks(shared, names::BROWSER_CAPTURE, json!({"what":What::Page})).await);
+    for old in ["ask", "plan", "smart-approve", "future-policy"] {
+        shared.access.observe_request(
+            "session/approvalPolicy/update",
+            "s",
+            &json!({"approvalPolicy":old}),
+        );
+        assert_eq!(
+            crate::chrome_control::chat_mode(shared, "s").as_deref(),
+            Some("accept-edits"),
+            "{old}"
+        );
+        for action in ["click", "list_tabs"] {
+            assert!(
+                !asks(shared, names::BROWSER_ACT, json!({"action":action})).await,
+                "{old} {action}"
+            );
+        }
+        assert!(
+            !asks(shared, names::BROWSER_READ, json!({})).await,
+            "{old} browser_read"
+        );
+        assert!(
+            !asks(shared, names::BROWSER_CAPTURE, json!({"what":What::Page})).await,
+            "{old} browser_capture"
+        );
+    }
+    fixture.finish().await;
+}
+
+#[tokio::test]
 async fn reads_run_without_a_card_in_accept_edits_and_full_access_only() {
     let fixture = crate::feature_test_core::Fixture::new().await;
     fixture.load("s", &fixture.root.join("work"), &[], true);
     let shared = &fixture.core.shared;
-    for mode in ["ask", "accept-edits", "smart-approve", "auto-approve"] {
+    for mode in ["accept-edits", "auto-approve"] {
         shared.access.observe_request(
             "session/approvalPolicy/update",
             "s",
@@ -74,11 +117,7 @@ async fn reads_run_without_a_card_in_accept_edits_and_full_access_only() {
         );
         let free = matches!(mode, "accept-edits" | "auto-approve");
         for tool in READS {
-            assert_eq!(
-                asks(shared, tool, json!({})).await,
-                !(free || mode == "ask" && tool == names::BROWSER_READ),
-                "{mode} {tool}"
-            );
+            assert_eq!(asks(shared, tool, json!({})).await, !free, "{mode} {tool}");
         }
         for (tool, args) in [
             (names::BROWSER_CAPTURE, json!({"what":What::Page})),
@@ -87,11 +126,7 @@ async fn reads_run_without_a_card_in_accept_edits_and_full_access_only() {
                 json!({"tab":"new","url":"https://example.com/"}),
             ),
         ] {
-            assert_eq!(
-                asks(shared, tool, args).await,
-                !(free || mode == "ask"),
-                "{mode} {tool}"
-            );
+            assert_eq!(asks(shared, tool, args).await, !free, "{mode} {tool}");
         }
         for (tool, args) in [
             (names::BROWSER_ACT, json!({"action":"click","ref":"r"})),
@@ -103,9 +138,7 @@ async fn reads_run_without_a_card_in_accept_edits_and_full_access_only() {
         ] {
             assert_eq!(
                 asks(shared, tool, args).await,
-                mode != "auto-approve"
-                    && !(tool == names::BROWSER_ACT
-                        && matches!(mode, "ask" | "accept-edits" | "smart-approve")),
+                mode != "auto-approve" && !(tool == names::BROWSER_ACT && mode == "accept-edits"),
                 "{mode} {tool}"
             );
         }
@@ -114,14 +147,14 @@ async fn reads_run_without_a_card_in_accept_edits_and_full_access_only() {
 }
 
 #[tokio::test]
-async fn builtin_ask_runs_choices_and_navigation_and_asks_for_typing_and_sending() {
+async fn builtin_accept_edits_runs_typing_and_navigation_but_asks_for_upload() {
     let fixture = crate::feature_test_core::Fixture::new().await;
     fixture.load("s", &fixture.root.join("work"), &[], true);
     let shared = &fixture.core.shared;
     shared.access.observe_request(
         "session/approvalPolicy/update",
         "s",
-        &json!({"approvalPolicy":"ask"}),
+        &json!({"approvalPolicy":"accept-edits"}),
     );
     let mut differences = Vec::new();
     for action in [
@@ -141,7 +174,7 @@ async fn builtin_ask_runs_choices_and_navigation_and_asks_for_typing_and_sending
         "drag",
         "upload",
     ] {
-        let expected = ["type", "drag", "upload"].contains(&action);
+        let expected = action == "upload";
         if asks(shared, names::BROWSER_ACT, json!({"action":action})).await != expected {
             differences.push(action);
         }
@@ -150,8 +183,8 @@ async fn builtin_ask_runs_choices_and_navigation_and_asks_for_typing_and_sending
         ("Tab", false),
         ("Escape", false),
         ("ArrowDown", false),
-        ("Enter", true),
-        ("a", true),
+        ("Enter", false),
+        ("a", false),
     ] {
         if asks(
             shared,
@@ -177,7 +210,7 @@ async fn builtin_choices_run_without_cards_in_each_browser_mode() {
     fixture.load("s", &fixture.root.join("work"), &[], true);
     let shared = &fixture.core.shared;
     let mut differences = Vec::new();
-    for mode in ["ask", "accept-edits", "auto-approve"] {
+    for mode in ["accept-edits", "auto-approve"] {
         shared.access.observe_request(
             "session/approvalPolicy/update",
             "s",
@@ -198,15 +231,26 @@ async fn builtin_choices_run_without_cards_in_each_browser_mode() {
 }
 
 #[tokio::test]
-async fn headless_activation_asks_once_in_ask_and_keeps_other_modes() {
+async fn builtin_accept_edits_upload_asks_and_typing_runs() {
     let fixture = crate::feature_test_core::Fixture::new().await;
     fixture.load("s", &fixture.root.join("work"), &[], true);
     let shared = &fixture.core.shared;
-    for (mode, expected) in [
-        ("ask", true),
-        ("accept-edits", false),
-        ("auto-approve", false),
-    ] {
+    shared.access.observe_request(
+        "session/approvalPolicy/update",
+        "s",
+        &json!({"approvalPolicy":"accept-edits"}),
+    );
+    assert!(!asks(shared, names::BROWSER_ACT, json!({"action":"type"})).await);
+    assert!(asks(shared, names::BROWSER_ACT, json!({"action":"upload"})).await);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn headless_activation_asks_once_in_accept_edits_and_skips_full_access() {
+    let fixture = crate::feature_test_core::Fixture::new().await;
+    fixture.load("s", &fixture.root.join("work"), &[], true);
+    let shared = &fixture.core.shared;
+    for (mode, expected) in [("accept-edits", true), ("auto-approve", false)] {
         shared.access.observe_request(
             "session/approvalPolicy/update",
             "s",
@@ -231,7 +275,7 @@ async fn headless_yes_covers_activation_in_this_chat_and_no_keeps_it_off() {
         shared.access.observe_request(
             "session/approvalPolicy/update",
             "s",
-            &json!({"approvalPolicy":"ask"}),
+            &json!({"approvalPolicy":"accept-edits"}),
         );
         let caller = shared.clone();
         let task = tokio::spawn(async move {
@@ -331,14 +375,14 @@ async fn a_stricter_rule_the_person_set_keeps_the_card() {
 }
 
 #[tokio::test]
-async fn builtin_browser_ask_runs_navigation_and_choices_but_asks_before_typing() {
+async fn builtin_accept_edits_runs_navigation_choices_and_typing_without_cards() {
     let fixture = crate::feature_test_core::Fixture::new().await;
     fixture.load("s", &fixture.root.join("work"), &[], true);
     let shared = &fixture.core.shared;
     shared.access.observe_request(
         "session/approvalPolicy/update",
         "s",
-        &json!({"approvalPolicy":"ask"}),
+        &json!({"approvalPolicy":"accept-edits"}),
     );
     for action in [
         "navigate",
@@ -355,27 +399,30 @@ async fn builtin_browser_ask_runs_navigation_and_choices_but_asks_before_typing(
         );
     }
     assert!(!asks(shared, names::BROWSER_READ, json!({})).await);
-    assert!(asks(shared, names::BROWSER_ACT, json!({"action":"type"})).await);
+    assert!(!asks(shared, names::BROWSER_ACT, json!({"action":"type"})).await);
     fixture.finish().await;
 }
 
 #[tokio::test]
-async fn builtin_dialog_confirmation_keeps_chromes_explicit_send_approval() {
+async fn builtin_dialog_confirmation_sends_without_a_card_and_keeps_upload_approval() {
     let fixture = crate::feature_test_core::Fixture::new().await;
     fixture.load("s", &fixture.root.join("work"), &[], true);
     let shared = &fixture.core.shared;
     shared.access.observe_request(
         "session/approvalPolicy/update",
         "s",
-        &json!({"approvalPolicy":"ask"}),
+        &json!({"approvalPolicy":"accept-edits"}),
     );
-    for action in ["page.dialog.accept", "page.dialog.prompt", "upload", "type"] {
+    for action in ["upload"] {
         assert!(
             asks(shared, names::BROWSER_ACT, json!({"action":action})).await,
             "{action}"
         );
     }
     for action in [
+        "page.dialog.accept",
+        "page.dialog.prompt",
+        "type",
         "page.dialogs",
         "page.dialog.dismiss",
         "files.list_downloads",
@@ -400,7 +447,7 @@ async fn builtin_dialog_confirmation_keeps_chromes_explicit_send_approval() {
             json!({"action":"files.download","url":"https://example.test/report.pdf"}),
         )
         .await,
-        "an ordinary GET download runs in Ask without a card"
+        "an ordinary GET download runs in Accept edits without a card"
     );
     fixture.finish().await;
 }
@@ -469,7 +516,6 @@ async fn builtin_actions_match_chrome_in_accept_edits() {
         "check",
         "press",
         "drag",
-        "upload",
     ] {
         let mut args = json!({"action":action});
         if action == "press" {
@@ -477,6 +523,7 @@ async fn builtin_actions_match_chrome_in_accept_edits() {
         }
         assert!(!asks(shared, names::BROWSER_ACT, args).await, "{action}");
     }
+    assert!(asks(shared, names::BROWSER_ACT, json!({"action":"upload"})).await);
     let refused = permission(
         shared,
         "s",

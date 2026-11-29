@@ -279,6 +279,7 @@ function Dialog(): ReactElement {
               Variable values are saved as plain text in Vibe's settings file; keep keys out of
               them.
             </li>
+            <li>After adding it, choose Use saved key in its details to bind a vault entry.</li>
           </ol>
         ) : mode === "none" ? (
           <ol className="csteps">

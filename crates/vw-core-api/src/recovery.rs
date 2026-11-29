@@ -23,14 +23,38 @@ impl Core {
     /// loads the result, and restores its profile. A forced reopen for explicit retry;
     /// implicit sends use `attach_session`. Serialized through verification, without
     /// holding anything across sessions.
+    #[cfg(all(test, unix))]
     pub(crate) async fn open_session(
         &self,
         origin: Origin,
         session_id: &str,
         bound: Duration,
     ) -> Result<(), CoreError> {
+        self.open_session_with_retry(origin, session_id, bound, None)
+            .await
+    }
+
+    pub(crate) async fn open_session_for_retry(
+        &self,
+        origin: Origin,
+        session_id: &str,
+        bound: Duration,
+        owner: &Arc<()>,
+    ) -> Result<(), CoreError> {
+        self.open_session_with_retry(origin, session_id, bound, Some((session_id, owner)))
+            .await
+    }
+
+    async fn open_session_with_retry(
+        &self,
+        origin: Origin,
+        session_id: &str,
+        bound: Duration,
+        retry_owner: Option<(&str, &Arc<()>)>,
+    ) -> Result<(), CoreError> {
         let _held = self.shared.plugin_refresh.lock(session_id).await;
-        self.reattach_session(origin, session_id, true, bound).await
+        self.reattach_session(origin, session_id, true, bound, retry_owner)
+            .await
     }
 
     /// Implicit opens coalesce: concurrent sends use the already verified channel.
@@ -39,8 +63,14 @@ impl Core {
         origin: Origin,
         session_id: &str,
     ) -> Result<(), CoreError> {
-        self.reattach_session(origin, session_id, false, self.shared.config.reopen_timeout)
-            .await
+        self.reattach_session(
+            origin,
+            session_id,
+            false,
+            self.shared.config.reopen_timeout,
+            None,
+        )
+        .await
     }
 
     async fn reattach_session(
@@ -49,6 +79,7 @@ impl Core {
         session_id: &str,
         force: bool,
         bound: Duration,
+        retry_owner: Option<(&str, &Arc<()>)>,
     ) -> Result<(), CoreError> {
         debug!(session_id, "opening a channel for the session");
         let canonical = self.shared.channels.canonical(session_id);
@@ -96,6 +127,19 @@ impl Core {
                 return Err(error);
             }
         };
+        if let Some((retry_id, owner)) = retry_owner {
+            self.shared.stuck.settle_retry(retry_id, owner);
+        }
+        #[cfg(test)]
+        if crate::stuck::tail_test_seam::pause_native(std::ptr::from_ref(self) as usize, session_id)
+            .await
+        {
+            return Err(CoreError::new(
+                crate::ErrorCode::ServerUnavailable,
+                "test: post-resume recovery failed",
+            )
+            .with_method("plugin/reload"));
+        }
         crate::interrupted_send::stop_recovered(
             &self.shared,
             session_id,
@@ -154,6 +198,9 @@ pub(crate) fn restore_detached(shared: &Arc<Shared>, inflight: Vec<(String, Vec<
             shared: shared.clone(),
         };
         tokio::spawn(async move {
+            // A detached saved schedule may reopen on a captured old mux. Complete its attach
+            // before an unlock can inventory live loops, or wait until that hold has finished.
+            let _admission = core.shared.supervisor.admission().await;
             let _held = core.shared.plugin_refresh.lock(&id).await;
             if core.shared.channels.has_channel(&id) {
                 return;
@@ -167,7 +214,9 @@ pub(crate) fn restore_detached(shared: &Arc<Shared>, inflight: Vec<(String, Vec<
                     .gate
                     .call("session/read", params.clone(), None)
                     .await
-                    .map_err(|error| CoreError::from_gate("session/read", &error))?;
+                    .map_err(|error| {
+                        crate::config_validation::from_gate(&core.shared, "session/read", &error)
+                    })?;
                 sessions::project_result(&core.shared, "session/read", &params, &mut reply.result);
                 sessions::observe(&core.shared, "session/read", &params, &reply.result).await?;
                 let scheduled = reply.result["state"]["session"]["archivedAt"].is_null()
@@ -244,41 +293,61 @@ pub(crate) fn close_idle(shared: &Arc<Shared>) {
     let idle = shared.config.channel_idle_close;
     let ids = shared.channels.idle(idle, |id| quiet(shared, id));
     for id in ids {
-        let shared = shared.clone();
-        tokio::spawn(async move {
-            let _held = shared.plugin_refresh.lock(&id).await;
-            if !quiet(&shared, &id) {
-                return;
-            }
-            // Vibe runs a session's loops only while its channel is open, so a session with loops stays open.
-            if has_loops(&shared, &id).await {
-                return;
-            }
-            if shared.channels.close(&id).await {
-                info!(session_id = id, "closed the channel of a quiet session");
-            }
-        });
+        if shared.plugin_refresh.instructions_pending(&id) {
+            crate::instructions::close_when_quiet(shared, id);
+            continue;
+        }
+        tokio::spawn(close_idle_session(shared.clone(), id));
+    }
+}
+
+/// Runs one selected idle check under the chat lock; tests drive the RPC boundary directly.
+async fn close_idle_session(shared: Arc<Shared>, id: String) {
+    let _held = shared.plugin_refresh.lock(&id).await;
+    // Apply may have marked this chat while the generic idle worker waited for its lock.
+    // Its next tick takes admission first and performs the instruction-specific shutdown.
+    if shared.plugin_refresh.instructions_pending(&id) {
+        return;
+    }
+    if shared.store.view(&id).is_none() || !quiet(&shared, &id) {
+        return;
+    }
+    // Vibe runs a session's loops only while its channel is open, so a session with loops stays open.
+    if has_loops(&shared, &id).await {
+        return;
+    }
+    // The inventory RPC yields: a new snapshot or live work can make closure unsafe meanwhile.
+    if shared.store.view(&id).is_none() || !quiet(&shared, &id) {
+        return;
+    }
+    if shared.channels.close(&id).await {
+        info!(session_id = id, "closed the channel of a quiet session");
     }
 }
 
 /// Whether Vibe holds scheduled loops for `id` (`loops/list`; Vibe sends no events for loops). An unanswered
-/// or malformed list counts as none: the session closes as it did before loops existed.
+/// or malformed list keeps the live channel for another idle check, so a saved schedule cannot be dropped.
 pub(crate) async fn has_loops(shared: &Arc<Shared>, id: &str) -> bool {
     let list = shared
         .channels
         .request("loops/list", serde_json::json!({ "sessionId": id }));
-    tokio::time::timeout(std::time::Duration::from_secs(5), list)
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(5), list)
         .await
         .ok()
-        .and_then(Result::ok)
-        .and_then(|answer| {
-            answer
-                .get("loops")
-                .and_then(Value::as_array)
-                .map(|all| !all.is_empty())
-        })
-        .unwrap_or(false)
+        .and_then(Result::ok);
+    inventory_has_loops(answer.as_ref())
 }
+
+fn inventory_has_loops(answer: Option<&Value>) -> bool {
+    answer
+        .and_then(|answer| answer.get("loops"))
+        .and_then(Value::as_array)
+        .is_none_or(|all| !all.is_empty())
+}
+
+#[cfg(test)]
+#[path = "recovery_loop_inventory_tests.rs"]
+mod loop_inventory_tests;
 
 /// After the Mistral key changed: Vibe Work gives every open session a fresh session runtime, so
 /// each session starts over with the new key behind the proxy. Quiet, unviewed sessions close now (the

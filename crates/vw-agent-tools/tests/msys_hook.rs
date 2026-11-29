@@ -30,6 +30,48 @@ mod tests {
         (!output.stdout.is_empty()).then(|| serde_json::from_slice(&output.stdout).unwrap())
     }
 
+    #[test]
+    fn failed_root_lookup_still_refuses_a_person_rule_file() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("app-data/vibe-home");
+        let cwd = root.path().join("project");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let rule = home.join("config.toml");
+        let result = hook(&home, &cwd, "write_file", &json!({"path":rule})).unwrap();
+        assert_eq!(result["decision"], "deny", "{result}");
+        assert!(
+            result["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("tool rules")),
+            "{result}"
+        );
+    }
+
+    #[test]
+    fn malformed_live_endpoint_does_not_exempt_a_new_native_file() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("app-data/vibe-home");
+        let cwd = root.path().join("project");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(home.join("absent-endpoint.json"), "{").unwrap();
+        let result = hook(
+            &home,
+            &cwd,
+            "write_file",
+            &json!({"path":cwd.join("new.txt")}),
+        )
+        .unwrap();
+        assert_eq!(result["decision"], "deny", "{result}");
+        assert!(
+            result["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("tool-rule roots")),
+            "{result}"
+        );
+    }
+
     #[cfg(windows)]
     fn msys(path: &Path) -> String {
         let native = path.to_string_lossy().replace('\\', "/");
@@ -116,8 +158,32 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn non_windows_hook_leaves_msys_spelling_unchanged() {
-        let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("msys-hook-{}", std::process::id()));
+        #[cfg(target_os = "macos")]
+        let temp = {
+            // The default temp folder is spelled through the `/var` link. A caller that exported the
+            // canonical `/private/var` spelling (the public check does) is mapped back to the linked
+            // spelling, so this test always crosses the link.
+            let temp = std::env::temp_dir();
+            let temp = match temp.strip_prefix("/private") {
+                Ok(linked) => Path::new("/").join(linked),
+                Err(_) => temp,
+            };
+            assert!(
+                temp.starts_with("/var"),
+                "default macOS temp folder: {temp:?}"
+            );
+            assert!(
+                std::fs::symlink_metadata("/var")
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "the default /var ancestor must be linked"
+            );
+            temp
+        };
+        #[cfg(not(target_os = "macos"))]
+        let temp = Path::new(env!("CARGO_TARGET_TMPDIR")).to_path_buf();
+        let root = temp.join(format!("msys-hook-{}", std::process::id()));
         let home = root.join("app-data").join("home");
         let cwd = root.join("project");
         std::fs::create_dir_all(&home).unwrap();

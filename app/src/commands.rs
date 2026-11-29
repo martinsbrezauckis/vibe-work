@@ -606,6 +606,16 @@ pub async fn desktop_settings(
     crate::tray::view(&app, enabled).await
 }
 
+/// Returns the Linux startup accessibility condition for the main window's retained notice.
+/// Other systems have no such startup condition. The window receives only the condition, never the bus address.
+#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
+#[tauri::command]
+pub fn desktop_startup_accessibility_notice(
+    notice: State<'_, crate::a11y_notice::A11yNoticeState>,
+) -> Option<crate::a11y_notice::A11yNotice> {
+    notice.0
+}
+
 /// Connects window-close voice cleanup and the user's notification preference.
 // Tauri injects AppHandle by value into commands.
 #[allow(clippy::needless_pass_by_value)]

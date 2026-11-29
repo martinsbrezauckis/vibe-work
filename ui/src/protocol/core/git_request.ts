@@ -174,7 +174,11 @@ repo?: string,
 /**
  * Ask the forge now.
  */
-refresh: boolean, } | { "op": "prepareMessage",
+refresh: boolean,
+/**
+ * Automatic read: use gh only while the GitHub reader is on; never use the public API.
+ */
+ghOnly?: boolean, } | { "op": "prepareMessage",
 /**
  * Session id.
  */

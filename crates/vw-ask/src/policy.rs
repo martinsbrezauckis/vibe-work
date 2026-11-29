@@ -41,6 +41,7 @@ const NATIVE: &[&str] = &[
     "projectLinks/unlink",
     "skills/convertLocal",
     "skills/import",
+    "skills/local/delete",
     "skills/setLatest",
     "skills/setVersion",
     "session/agent/update",

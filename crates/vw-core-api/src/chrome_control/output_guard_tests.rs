@@ -6,6 +6,32 @@ use super::{
 use serde_json::{Value, json};
 
 #[test]
+fn output_budget_preserves_inspection_read_and_batch_precedence() {
+    for body in [
+        json!({"action":"tabs.inspect_other", "results":[]}),
+        json!({"action":"page.read"}),
+        json!({"untrustedPageContent":{"action":"page.read"}}),
+    ] {
+        assert_eq!(output::limit(&body), output::READ_LIMIT, "{body}");
+    }
+    for body in [
+        json!({}),
+        json!({"action":"tabs.inspect_other"}),
+        json!({"action":"tabs.inspect_other", "results":null}),
+    ] {
+        assert_eq!(output::limit(&body), output::LIMIT, "{body}");
+    }
+    assert_eq!(
+        output::limit(&json!({"steps":[], "action":"page.read"})),
+        9000
+    );
+    assert_eq!(
+        output::limit(&json!({"steps":[], "action":"tabs.inspect_other", "results":[]})),
+        9000
+    );
+}
+
+#[test]
 fn small_outputs_are_byte_identical_including_images_and_unknown_outcomes() {
     for body in [
         json!({"status":"completed","data":{"text":"Small","refs":[]}}),

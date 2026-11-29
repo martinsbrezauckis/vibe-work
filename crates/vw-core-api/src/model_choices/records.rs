@@ -27,6 +27,9 @@ pub(super) struct Record {
     pub remembered: Option<Choice>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback: Option<Choice>,
+    /// Original bound app-seed choice, retained only across its catalog migration and same-model picks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retired_seed: Option<Choice>,
 }
 
 impl Record {
@@ -38,13 +41,23 @@ impl Record {
         self.replay().or_else(|| self.remembered.clone())
     }
 
+    /// A migrated remembered choice also needs its new durable pin confirmed before seed proof retires.
+    pub fn awaiting_pin(&self) -> Option<Choice> {
+        self.replay()
+            .or_else(|| self.retired_seed.as_ref().and(self.remembered.clone()))
+    }
+
     pub fn accepted(&mut self, choice: Choice) {
+        if self.fallback.is_some() || self.expected().is_none_or(|old| !old.same_model(&choice)) {
+            self.retired_seed = None;
+        }
         self.pending = Some(choice.clone());
         self.remembered = Some(choice);
         self.fallback = None;
     }
 
     pub fn replaced(&mut self, choice: Choice) {
+        self.retired_seed = None;
         self.fallback = Some(choice.clone());
         self.remembered = Some(choice);
         self.pending = None;
@@ -60,6 +73,7 @@ impl Record {
             pending: choice("pending"),
             remembered: choice("remembered"),
             fallback: choice("fallback"),
+            retired_seed: choice("retired_seed"),
         }
     }
 }
@@ -178,10 +192,15 @@ impl Records {
                     return Ok(false);
                 }
                 if id.is_empty()
-                    || [&record.pending, &record.remembered, &record.fallback]
-                        .into_iter()
-                        .flatten()
-                        .any(|choice| !valid(choice))
+                    || [
+                        &record.pending,
+                        &record.remembered,
+                        &record.fallback,
+                        &record.retired_seed,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(|choice| !valid(choice))
                 {
                     return Err(io::Error::other("invalid model choice"));
                 }

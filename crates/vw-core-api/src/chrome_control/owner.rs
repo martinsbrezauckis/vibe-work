@@ -686,3 +686,45 @@ pub(super) async fn keyring_blocked(shared: &Arc<Shared>) -> Option<&'static str
         .load(std::sync::atomic::Ordering::SeqCst)
         .then_some(vw_vocabulary::texts::CHROME_OWNER_STORE_UNAVAILABLE)
 }
+
+/// Creates a missing browser owner only for a person's Connect or Setup command. Callers hold
+/// the browser lifecycle lock; reads, startup and agent window opens must never call this.
+pub(super) async fn ensure_on_person_connect(
+    shared: &Arc<Shared>,
+    origin: crate::Origin,
+    browser: super::agent_browser::Browser,
+) -> Result<bool, String> {
+    let chrome = &shared.chrome_control;
+    let keys = shared
+        .config
+        .keys
+        .as_ref()
+        .ok_or(vw_vocabulary::texts::CHROME_NEEDS_KEYRING)?;
+    if keys
+        .chrome_owner()
+        .await
+        .map_err(|error| super::setup::owner_read_text(browser, &error))?
+        .is_some()
+    {
+        return Ok(false);
+    }
+    if crate::command_origin::debug_api_acts(shared, origin) {
+        return Err(browser.words(
+            "Vibe Work's browser credential is missing. Ask the user to connect {yourBrowser} in Settings > Browser.",
+        ));
+    }
+    // A running owner can still hold the old secret after the OS credential was removed.
+    chrome.owner.stop().await;
+    keys.create_chrome_owner()
+        .await
+        .map_err(|error| super::setup::owner_store_text(browser, &error))?;
+    chrome
+        .owner
+        .credential_missing
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    chrome
+        .owner
+        .keyring_unavailable
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    Ok(true)
+}

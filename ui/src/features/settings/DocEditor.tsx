@@ -6,7 +6,8 @@
  * only from the review step, which shows the diff of exactly what Save writes; a file the app may not edit (a link,
  * a folder, not text) shows the reason and no editor; every failure is shown as text.
  */
-import { Button } from "../../components/Controls";
+import { TEXT } from "../../vocabulary";
+import { Button, LinkButton } from "../../components/Controls";
 import { PathLine } from "../../components/PathLine";
 import {
   ACT_BACK_TO_EDITING,
@@ -15,7 +16,7 @@ import {
   ACT_REVIEW_CHANGES,
   ACT_SAVE,
 } from "./actionLabels";
-import type { ReactNode } from "react";
+import { type ReactNode, useState } from "react";
 
 import { type DocView, isDirty, reviewDiff } from "../../state/instructions";
 import { DiffPreview } from "./DiffPreview";
@@ -63,11 +64,24 @@ export function DocEditor({ scope, title, blurb, extra }: Props) {
 }
 
 /** Pure shared editor: the caller owns document loading and reviewed saves. */
-export function DocEditorView({
+export function DocEditorView(props: Parameters<typeof DocEditorBody>[0]) {
+  return (
+    <DocEditorBody key={JSON.stringify([props.scope, props.view.doc?.path ?? null])} {...props} />
+  );
+}
+
+function DocEditorBody({
   scope,
   title,
   blurb,
   extra,
+  fields,
+  editorText,
+  editorLabel,
+  editorErrorId,
+  dirty: dirtyOverride,
+  reloadDiscardsDraft = true,
+  valid = true,
   view,
   actions,
 }: {
@@ -75,6 +89,17 @@ export function DocEditorView({
   title: string;
   blurb?: ReactNode;
   extra?: ReactNode;
+  /** Optional fields shared by editors with structured metadata above the text body. */
+  fields?: ReactNode;
+  /** The visible text when the caller stores a composed draft for review. */
+  editorText?: string;
+  editorLabel?: string;
+  editorErrorId?: string | undefined;
+  /** A structured field can be dirty while the composed document text is unchanged. */
+  dirty?: boolean;
+  /** Whether reloading replaces unsaved text. */
+  reloadDiscardsDraft?: boolean;
+  valid?: boolean;
   view: DocView;
   actions: {
     setDraft: (text: string) => void;
@@ -86,16 +111,35 @@ export function DocEditorView({
   };
 }) {
   const doc = view.doc;
-  const dirty = isDirty(view);
+  const dirty = dirtyOverride ?? isDirty(view);
   const editable = doc !== null && doc.editable;
   const busy = view.busy !== "idle";
   const id = `instructions-${scope}`;
+  const [pending, setPending] = useState<{
+    action: "discard" | "reload";
+    path: string;
+    draft: string;
+  } | null>(null);
+  const confirmed = (action: "discard" | "reload") =>
+    dirty &&
+    pending?.action === action &&
+    pending.path === doc?.path &&
+    pending.draft === view.draft;
+  const destructive = (action: "discard" | "reload") => {
+    if (!dirty || (action === "reload" && !reloadDiscardsDraft) || confirmed(action)) {
+      setPending(null);
+      if (action === "discard") actions.discard();
+      else void actions.reload();
+      return;
+    }
+    setPending({ action, path: doc?.path ?? "", draft: view.draft });
+  };
 
   return (
     <div className="instr" data-scope={scope}>
       <h4 id={`${id}-title`}>{title}</h4>
       {blurb !== undefined && <p className="key-line">{blurb}</p>}
-      {doc !== null && (
+      {doc !== null && doc.path !== "" && (
         <div className="key-field-hint ui-help" data-testid={`${id}-path`}>
           <PathLine path={doc.path} />
           {/* The personal file can hold only Vibe Work's managed note, which the editor does not show. */}
@@ -103,15 +147,19 @@ export function DocEditorView({
         </div>
       )}
       {doc?.note != null && <p className="key-field-hint ui-help">{doc.note}</p>}
+      {fields}
       {editable && !view.reviewing && (
         <textarea
           data-testid="settings.doc-editor-set-draft"
           id={id}
           className="instr-text"
-          aria-labelledby={`${id}-title`}
+          aria-label={editorLabel}
+          aria-labelledby={editorLabel === undefined ? `${id}-title` : undefined}
+          aria-invalid={editorErrorId === undefined ? undefined : true}
+          aria-describedby={editorErrorId}
           rows={7}
           spellCheck={false}
-          value={view.draft}
+          value={editorText ?? view.draft}
           disabled={busy}
           onChange={(e) => {
             actions.setDraft(e.target.value);
@@ -133,7 +181,7 @@ export function DocEditorView({
                 data-testid="settings.doc-editor-review"
                 type="button"
                 shape="outlined"
-                disabled={!dirty || busy || view.stale}
+                disabled={!dirty || busy || view.stale || !valid}
                 onClick={() => {
                   actions.review();
                 }}
@@ -146,12 +194,12 @@ export function DocEditorView({
                 type="button"
                 shape="outlined"
                 variant="primary"
-                disabled={!dirty || busy || view.stale}
+                disabled={!dirty || busy || view.stale || !valid}
                 onClick={() => {
                   void actions.save();
                 }}
               >
-                {view.busy === "saving" ? "Saving…" : ACT_SAVE}
+                {view.busy === "saving" ? TEXT.queueEditSaving : ACT_SAVE}
               </Button>
             )}
             {dirty && (
@@ -162,10 +210,10 @@ export function DocEditorView({
                 shape="outlined"
                 disabled={busy}
                 onClick={() => {
-                  actions.discard();
+                  destructive("discard");
                 }}
               >
-                {ACT_DISCARD_CHANGES}
+                {confirmed("discard") ? "Discard my changes" : ACT_DISCARD_CHANGES}
               </Button>
             )}
             {extra}
@@ -178,12 +226,12 @@ export function DocEditorView({
               type="button"
               shape="outlined"
               variant="primary"
-              disabled={busy}
+              disabled={busy || view.stale || !valid}
               onClick={() => {
                 void actions.save();
               }}
             >
-              {view.busy === "saving" ? "Saving…" : ACT_SAVE}
+              {view.busy === "saving" ? TEXT.queueEditSaving : ACT_SAVE}
             </Button>
             <Button
               data-testid="settings.doc-editor-back"
@@ -204,13 +252,26 @@ export function DocEditorView({
             type="button"
             shape="outlined"
             onClick={() => {
-              void actions.reload();
+              destructive("reload");
             }}
           >
-            {ACT_LOAD_FILE_AGAIN}
+            {confirmed("reload") ? "Load file again and discard my changes" : ACT_LOAD_FILE_AGAIN}
           </Button>
         )}
       </div>
+      {pending !== null && confirmed(pending.action) && (
+        <p className="key-field-hint ui-help" role="status">
+          Are you sure? This will discard your unsaved changes.{" "}
+          <LinkButton
+            data-testid="settings.doc-editor-keep-editing"
+            onClick={() => {
+              setPending(null);
+            }}
+          >
+            Keep editing
+          </LinkButton>
+        </p>
+      )}
       {view.notice !== null && (
         <p className="key-field-hint ui-help" role="status">
           {view.notice}

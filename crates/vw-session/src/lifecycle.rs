@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::anomaly::AnomalyKind;
 use crate::change::{Action, Applied, Change, Notification};
-use crate::session::{SessionEntry, merged_with_prefix, retain_history_prefix};
+use crate::session::{SessionEntry, merge_suffix, merged_with_prefix, retain_history_prefix};
 use crate::store::{Inner, SessionStore};
 
 /// What produced the state being loaded; decides how it is merged.
@@ -55,15 +55,15 @@ impl SessionStore {
         self.with(|inner| inner.load(state, kind))
     }
 
-    /// Projects a native read into the same session view used by the event stream. Native entries and
-    /// watermarks win; observed approvals and context fill omitted by native reads remain available.
+    /// Projects a native read into the same session view used by the event stream. A read
+    /// older than an event already applied keeps the live state and its event watermark.
     #[must_use]
     pub fn project_read(&self, state: Value) -> Value {
         self.with(|inner| {
             let Some(entry) = session_id_of(&state).and_then(|id| inner.sessions.get(id)) else {
                 return state;
             };
-            let mut projected = SessionEntry::new(merged_with_prefix(&entry.state, state), false);
+            let mut projected = SessionEntry::new(merged_read(entry, state), false);
             projected.runtime.clone_from(&entry.runtime);
             let _ = projected.fold_runtime_into_session();
             projected.state
@@ -324,7 +324,7 @@ impl Inner {
             .cloned()
             .unwrap_or_default();
         let next = match kind {
-            LoadKind::Read => merged_with_prefix(&entry.state, state),
+            LoadKind::Read => merged_read(entry, state),
             LoadKind::Resume => {
                 let mut state = state;
                 retain_history_prefix(&entry.state, &mut state);
@@ -343,5 +343,177 @@ impl Inner {
             Vec::new()
         };
         (replay, interrupted)
+    }
+}
+
+/// A read can be overtaken by a notification while its request is in flight. Keep the
+/// newer local state and sequence; the older read can still contribute verified history and
+/// turn prefixes, but its other fields cannot overwrite newer observations.
+fn merged_read(entry: &SessionEntry, state: Value) -> Value {
+    let read_id = state.get("eventId").and_then(Value::as_u64).unwrap_or(0);
+    if read_id < entry.last_event_id {
+        let mut live = entry.state.clone();
+        let first_history_page = live.get("history").is_none_or(Value::is_null)
+            && state.get("history").is_some_and(Value::is_array);
+        let (turns, _) = merge_suffix(
+            state.get("turns").unwrap_or(&Value::Null),
+            live.get("turns").unwrap_or(&Value::Null),
+        );
+        retain_history_prefix(&state, &mut live);
+        if first_history_page {
+            live["historyBeforeCursor"] = state
+                .get("historyBeforeCursor")
+                .cloned()
+                .unwrap_or(Value::Null);
+        }
+        live["turns"] = turns;
+        live["eventId"] = Value::from(entry.last_event_id);
+        live
+    } else {
+        merged_with_prefix(&entry.state, state)
+    }
+}
+
+#[cfg(test)]
+mod copy_sequence_tests {
+    use serde_json::json;
+
+    use crate::{LoadKind, Notification, SessionStore};
+
+    #[test]
+    fn read_of_deferred_copy_setup_preserves_the_observed_sequence() {
+        let store = SessionStore::new();
+        let state = json!({"session":{"id":"copy", "harness":"unified", "createdAt":1000,
+            "bumpedAt":1000, "cwd":"/main", "status":{"type":"idle"}}, "eventId":0,
+            "turns":[], "history":[]});
+        let _ = store.load(state.clone(), LoadKind::New).unwrap();
+        let _ = store.apply(Notification::new(
+            "session/updated",
+            json!({"sessionId":"copy",
+            "eventId":1, "patch":[{"op":"replace", "path":"/cwd", "value":"/copy"}]}),
+        ));
+        let mut read = state;
+        read["session"]["cwd"] = json!("/copy");
+        let _ = store.load(read, LoadKind::Read).unwrap();
+        let second = store.apply(Notification::new(
+            "session/updated",
+            json!({"sessionId":"copy",
+            "eventId":2, "patch":[{"op":"replace", "path":"/cwd", "value":"/copy"}]}),
+        ));
+        assert!(second.actions.is_empty(), "{second:?}");
+        let view = store.view("copy").unwrap();
+        assert_eq!(view.anomalies.event_gaps, 0);
+        assert_eq!(view.last_event_id, 2);
+    }
+
+    #[test]
+    fn stale_read_during_a_turn_cannot_erase_an_observed_event() {
+        let store = SessionStore::new();
+        let state = json!({"session":{"id":"editor", "harness":"unified", "createdAt":1000,
+            "bumpedAt":2000, "status":{"type":"running"}}, "eventId":6294,
+            "turns":[{"id":"turn", "status":"in_progress"}], "history":[]});
+        let _ = store.load(state.clone(), LoadKind::New).unwrap();
+        let _ = store.apply(Notification::new(
+            "session/updated",
+            json!({"sessionId":"editor",
+            "eventId":6295, "patch":[{"op":"replace", "path":"/status/type", "value":"idle"}]}),
+        ));
+        let _ = store.load(state, LoadKind::Read).unwrap();
+        assert_eq!(
+            store.view("editor").unwrap().state["session"]["status"]["type"],
+            "idle"
+        );
+        let next = store.apply(Notification::new(
+            "session/updated",
+            json!({"sessionId":"editor",
+            "eventId":6296, "patch":[{"op":"replace", "path":"/status/type", "value":"running"}]}),
+        ));
+        assert!(next.actions.is_empty(), "{next:?}");
+        let _ = store
+            .load(
+                json!({"session":{"id":"browser-chat", "harness":"unified", "createdAt":1000,
+                    "bumpedAt":2000, "status":{"type":"idle"}}, "eventId":0,
+                    "turns":[], "history":[]}),
+                LoadKind::New,
+            )
+            .unwrap();
+        for event_id in 6297..=7417 {
+            let applied = store.apply(Notification::new(
+                "session/updated",
+                json!({"sessionId":"editor", "eventId":event_id,
+                    "patch":[{"op":"replace", "path":"/status/type", "value":"running"}]}),
+            ));
+            assert!(applied.actions.is_empty(), "event {event_id}: {applied:?}");
+            if event_id == 7000 {
+                let other = store.apply(Notification::new(
+                    "session/updated",
+                    json!({"sessionId":"browser-chat", "eventId":1,
+                        "patch":[{"op":"replace", "path":"/status/type", "value":"running"}]}),
+                ));
+                assert!(other.actions.is_empty(), "{other:?}");
+            }
+        }
+        let view = store.view("editor").unwrap();
+        assert_eq!(view.anomalies.event_gaps, 0);
+        assert_eq!(view.last_event_id, 7417);
+        assert_eq!(view.state["session"]["status"]["type"], "running");
+        let other = store.view("browser-chat").unwrap();
+        assert_eq!(other.last_event_id, 1);
+        assert_eq!(other.anomalies.event_gaps, 0);
+    }
+
+    #[test]
+    fn stale_history_page_keeps_its_prefix_without_rewinding_live_state() {
+        let store = SessionStore::new();
+        let state = json!({"session":{"id":"editor", "harness":"unified", "createdAt":1000,
+            "bumpedAt":2000, "status":{"type":"running"}}, "eventId":4,
+            "turns":[], "history":[{"id":"middle"}]});
+        let _ = store.load(state.clone(), LoadKind::New).unwrap();
+        let _ = store.apply(Notification::new(
+            "history/entryAdded",
+            json!({"sessionId":"editor",
+            "eventId":5, "entry":{"id":"new"}}),
+        ));
+        let mut read = state;
+        read["history"] = json!([{"id":"old"}, {"id":"middle"}]);
+        let projected = store.project_read(read.clone());
+        assert_eq!(projected["eventId"], 5);
+        assert_eq!(
+            projected["history"],
+            json!([{"id":"old"}, {"id":"middle"}, {"id":"new"}])
+        );
+        let _ = store.load(read, LoadKind::Read).unwrap();
+        let view = store.view("editor").unwrap();
+        assert_eq!(view.last_event_id, 5);
+        assert_eq!(
+            view.state["history"],
+            json!([{"id":"old"}, {"id":"middle"}, {"id":"new"}])
+        );
+    }
+
+    #[test]
+    fn stale_read_with_first_history_page_keeps_its_cursor() {
+        let store = SessionStore::new();
+        let state = json!({"session":{"id":"editor", "harness":"unified", "createdAt":1000,
+            "bumpedAt":2000, "status":{"type":"running"}}, "eventId":4,
+            "turns":[], "history":null, "historyBeforeCursor":null});
+        let _ = store.load(state.clone(), LoadKind::New).unwrap();
+        let _ = store.apply(Notification::new(
+            "session/updated",
+            json!({"sessionId":"editor", "eventId":5,
+                "patch":[{"op":"replace", "path":"/status/type", "value":"idle"}]}),
+        ));
+        let mut read = state;
+        read["history"] = json!([{"id":"old"}]);
+        read["historyBeforeCursor"] = json!("before-old");
+        let projected = store.project_read(read.clone());
+        assert_eq!(projected["history"], json!([{"id":"old"}]));
+        assert_eq!(projected["historyBeforeCursor"], "before-old");
+        let _ = store.load(read, LoadKind::Read).unwrap();
+        let view = store.view("editor").unwrap();
+        assert_eq!(view.state["history"], json!([{"id":"old"}]));
+        assert_eq!(view.state["historyBeforeCursor"], "before-old");
+        assert_eq!(view.state["session"]["status"]["type"], "idle");
+        assert_eq!(view.last_event_id, 5);
     }
 }

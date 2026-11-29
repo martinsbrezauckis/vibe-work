@@ -75,6 +75,7 @@ async fn unavailable_account_choice(locked: bool, send: bool) {
     if send {
         for method in [
             "turn/start",
+            "turn/retry",
             "session/turn/enqueue",
             "session/turn/queue/resume",
         ] {
@@ -305,7 +306,7 @@ async fn local_only_list_with_usable_key_waits_without_changing_saved_chat_model
             assert_eq!(error.code, crate::ErrorCode::InvalidParams);
             assert_eq!(
                 error.message,
-                "The saved model for this chat cannot be checked because Vibe Work could not reach Mistral. Check the network or proxy settings, then try Send again."
+                "The saved model for this chat cannot be checked because Vibe Work has no model list from Mistral yet. If Vibe Work could not reach Mistral when it started, check the network or proxy settings and restart Vibe Work once the connection is back."
             );
         } else {
             let restored = super::super::restore(&run.core.shared, CHAT, last.clone(), None).await;

@@ -22,7 +22,7 @@ use url::Url;
 use vw_browser::capture::{self, Fetch, FetchFuture, Fetched, Target};
 use vw_browser::{ActError, Actor};
 use vw_netguard::ip::{IpClass, classify};
-use vw_preview::{Destination, PreviewService};
+use vw_preview::{CAPTURE_PAGE_GONE, CapturePage, Destination, PreviewService};
 
 use crate::core::Shared;
 use crate::previews::hub;
@@ -135,7 +135,15 @@ pub(crate) struct CoreFetch {
     service: PreviewService,
     guard: Option<vw_netguard::NetGuard>,
     capture_failure: Mutex<Option<String>>,
+    capture_page: Mutex<Option<CapturePage>>,
     client: reqwest::Client,
+    #[cfg(test)]
+    before_send: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
 }
 
 impl CoreFetch {
@@ -155,7 +163,10 @@ impl CoreFetch {
             service,
             guard,
             capture_failure: Mutex::new(None),
+            capture_page: Mutex::new(None),
             client,
+            #[cfg(test)]
+            before_send: Mutex::new(None),
         })
     }
 
@@ -211,12 +222,25 @@ impl CoreFetch {
         max_bytes: u64,
     ) -> Result<Fetched, String> {
         let mut current = Url::parse(url).map_err(|_| "refused: not a URL".to_owned())?;
+        let bound = self
+            .capture_page
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .ok_or_else(|| self.mark_capture_refusal(&format!("refused: {CAPTURE_PAGE_GONE}")))?;
         for _ in 0..=MAX_HOPS {
             let (destination, addresses) = self
                 .service
-                .fetch_allowed(session_id, &current)
+                .fetch_allowed(session_id, &bound, &current)
                 .await
-                .map_err(|e| format!("refused: {e}"))?;
+                .map_err(|e| {
+                    let reason = format!("refused: {e}");
+                    if e == CAPTURE_PAGE_GONE {
+                        self.mark_capture_refusal(&reason)
+                    } else {
+                        reason
+                    }
+                })?;
             if matches!(destination, Destination::Loopback { .. })
                 && current.host_str() == Some("localhost")
             {
@@ -254,11 +278,29 @@ impl CoreFetch {
             } else {
                 None
             };
-            let mut response = client
+            let dispatch = self
+                .service
+                .capture_dispatch(session_id, &bound)
+                .map_err(|_| self.mark_capture_refusal(&format!("refused: {CAPTURE_PAGE_GONE}")))?;
+            #[cfg(test)]
+            let before_send = self
+                .before_send
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            #[cfg(test)]
+            if let Some((reached, resume)) = before_send {
+                let _ = reached.send(());
+                let _ = resume.await;
+            }
+            let send = client
                 .get(current.clone())
                 .header(reqwest::header::ACCEPT, "*/*")
-                .send()
+                .send();
+            let mut response = dispatch
+                .run(send)
                 .await
+                .map_err(|_| self.mark_capture_refusal(&format!("refused: {CAPTURE_PAGE_GONE}")))?
                 .map_err(|e| {
                     if let Some(reason) =
                         refusal_since.and_then(|since| self.guard_reason(since, &current))
@@ -273,6 +315,9 @@ impl CoreFetch {
                         format!("the request failed: {text}")
                     }
                 })?;
+            if dispatch.invalidated_now() {
+                return Err(self.mark_capture_refusal(&format!("refused: {CAPTURE_PAGE_GONE}")));
+            }
             let status = response.status();
             if matches!(status.as_u16(), 403 | 502 | 503)
                 && let Some(reason) =
@@ -302,15 +347,22 @@ impl CoreFetch {
                 .and_then(|v| v.to_str().ok())
                 .map(|t| t.chars().take(100).collect());
             let mut bytes = Vec::new();
-            while let Some(chunk) = response
-                .chunk()
-                .await
-                .map_err(|e| format!("reading failed: {}", e.without_url()))?
-            {
+            loop {
+                let chunk = dispatch
+                    .run(response.chunk())
+                    .await
+                    .map_err(|_| {
+                        self.mark_capture_refusal(&format!("refused: {CAPTURE_PAGE_GONE}"))
+                    })?
+                    .map_err(|e| format!("reading failed: {}", e.without_url()))?;
+                let Some(chunk) = chunk else { break };
                 if bytes.len() as u64 + chunk.len() as u64 > max_bytes {
                     return Err(format!("larger than {max_bytes} bytes"));
                 }
                 bytes.extend_from_slice(&chunk);
+            }
+            if dispatch.invalidated_now() {
+                return Err(self.mark_capture_refusal(&format!("refused: {CAPTURE_PAGE_GONE}")));
             }
             return Ok(Fetched {
                 bytes,
@@ -322,6 +374,15 @@ impl CoreFetch {
 }
 
 impl Fetch for CoreFetch {
+    fn bind_page(&self, mount: &vw_preview::MountId) -> Result<(), String> {
+        let page = self.service.capture_page(mount)?;
+        *self
+            .capture_page
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(page);
+        Ok(())
+    }
+
     fn capture_refusal(&self) -> Option<String> {
         self.capture_failure
             .lock()

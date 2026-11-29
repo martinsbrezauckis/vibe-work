@@ -3,7 +3,8 @@
 //! at this loopback server; its `MISTRAL_API_KEY` is a **placeholder** that is also the proxy token.
 //! The proxy accepts a request only with the current token, only on an exact allowlist of Mistral
 //! paths, replaces `Authorization` with the real key from core memory, and streams the answer back
-//! unchanged (status, headers, body), so Mistral's own 401/429/5xx reach Vibe as they are.
+//! with its status preserved; error bodies are bounded and serialized by the relay, so Mistral's
+//! own 401/429/5xx messages reach Vibe without allowing an upstream to claim a relay error type.
 //! Built-in context compaction replaces inline historical image payloads with a text note in that model request. Image
 //! requests and compaction calls have response deadlines, while Vibe's stored history keeps its
 //! original images.
@@ -14,7 +15,7 @@
 //! can never leave Vibe with a stale one (the token travels as the placeholder key,
 //! never in the URL, because Vibe logs URLs).
 //!
-//! The answer's `x-ratelimit-*` headers (five exact names, numbers only) are published as a
+//! The answer's `x-ratelimit-*` headers (four exact names, numbers only) are published as a
 //! [`RateLimits`] snapshot through `ProxyConfig::on_rate_limits`; nothing else is read.
 //!
 //! the same listener forwards custom MCP servers that need an API key under `/vw-mcp/<binding id>`
@@ -42,10 +43,12 @@ mod key;
 mod limits;
 mod mcp;
 mod reasoning;
+mod receipt;
 mod resume;
 mod routes;
 mod server;
 mod token;
+mod upstream_error;
 
 pub use key::{KeyCell, KeyNeed, KeyState};
 pub use limits::{LIMITS_EVERY, RateLimits};
@@ -53,6 +56,9 @@ pub use mcp::{
     MCP_PREFIX, McpFuture, McpProblem, McpProblems, McpRefusal, McpResolver, McpResolverSlot,
     McpTarget, debug_token_chat_required,
 };
+pub use receipt::{consume_receipt, issue_receipt};
 pub use routes::{ALLOWLIST, RouteSpec, Upstream, match_route};
-pub use server::{LimitsHook, ProxyConfig, ProxyError, ProxyHandle, ProxyStats, Upstreams};
+pub use server::{
+    LimitsHook, ModelRouteCheck, ProxyConfig, ProxyError, ProxyHandle, ProxyStats, Upstreams,
+};
 pub use token::{PLACEHOLDER_LEN, ProxySecretProvider, TokenSlot, new_placeholder};

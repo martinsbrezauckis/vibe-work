@@ -69,12 +69,12 @@
 }
 .panel-tab-scroll::before {
   left: 0;
-  background: linear-gradient(to right, var(--panel), transparent);
+  background: linear-gradient(to right, var(--panel) 8px, transparent);
   border-left: 1px solid var(--text-3);
 }
 .panel-tab-scroll::after {
   right: 0;
-  background: linear-gradient(to left, var(--panel), transparent);
+  background: linear-gradient(to left, var(--panel) 8px, transparent);
   border-right: 1px solid var(--text-3);
 }
 .panel-tab-scroll.has-scroll-left::before,
@@ -91,14 +91,24 @@
   min-width: 0;
   overflow-x: auto;
 }
+/* Keep classic Windows scrollbars out of the header; wheel and keyboard scrolling remain native. */
 .panel-tab-scroll .ptabs {
+  scrollbar-width: none;
   scroll-padding-inline: 16px;
+}
+.panel-tab-scroll .ptabs::-webkit-scrollbar {
+  display: none;
 }
 .ptab-group {
   flex-shrink: 0;
   display: inline-flex;
   align-items: center;
   border-radius: var(--radius-md);
+}
+/* Preserve keyboard/screen-reader order; focus reveals a whole group before it becomes visible. */
+.panel-tab-scroll .ptab-group.is-edge-clipped {
+  opacity: 0;
+  pointer-events: none;
 }
 /* Tool tabs keep their natural width; overflow scrolls instead of squeezing names. */
 .panel-tabs .ptabs:not(:has(.file-panel-tab)) > .ptab-group {

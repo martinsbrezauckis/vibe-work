@@ -14,6 +14,7 @@
 //!   (`log_refusal`).
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use vw_platform::sync::LockRecover;
@@ -122,6 +123,8 @@ struct State {
     callbacks: CallbackBook,
     aliases: HashSet<String>,
     picked: PickedFolders,
+    /// Exact current saved project roots for local-skill calls only. Never grants workspace trust.
+    local_skill_roots: HashSet<PathBuf>,
 }
 
 /// The method gate. Cheap to share behind an `Arc`; all methods take `&self`.
@@ -145,6 +148,7 @@ impl<T: Transport, C: Confirmer> Gate<T, C> {
                 callbacks: CallbackBook::new(config.max_open_callbacks),
                 aliases: HashSet::new(),
                 picked: PickedFolders::default(),
+                local_skill_roots: HashSet::new(),
             }),
         }
     }
@@ -311,6 +315,15 @@ impl<T: Transport, C: Confirmer> Gate<T, C> {
             }
             Class::Confirmed => {
                 typed(row.check)?;
+                if method == "skills/local/delete" {
+                    let state = self.state();
+                    crate::local_skills::check_delete(
+                        method,
+                        params,
+                        &state.picked,
+                        &state.local_skill_roots,
+                    )?;
+                }
                 Ok(Plan {
                     params: params.clone(),
                     client_user_message_id: None,
@@ -326,6 +339,7 @@ impl<T: Transport, C: Confirmer> Gate<T, C> {
                     let ctx = Ctx {
                         aliases: &state.aliases,
                         picked: &state.picked,
+                        local_skill_roots: &state.local_skill_roots,
                     };
                     check_p1(*kind, method, params, &ctx)?
                 };

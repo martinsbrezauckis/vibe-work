@@ -516,7 +516,9 @@ async fn backend_media_fetch_still_refuses_private_addresses_from_a_web_page() {
         })
         .await
         .unwrap();
+    let mount = service.page_mount("capture-page").unwrap();
     let fetch = crate::browser_capture::CoreFetch::new(&core.shared, service).unwrap();
+    fetch.bind_page(&mount).unwrap();
     let private = std::net::Ipv4Addr::new(192, 168, 1, 2);
     let result = fetch
         .fetch("capture-page", &format!("http://{private}/image.png"), 4096)

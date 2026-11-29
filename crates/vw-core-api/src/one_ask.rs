@@ -110,6 +110,22 @@ struct CardYes {
     input: Value,
     /// Who answered the card: the window or the Debug API (which acts as the user outside the vault).
     by: Origin,
+    /// The native card can stand in for one person-rule card for this call.
+    person_rule_used: bool,
+}
+
+struct PersonYes {
+    sessions: Vec<String>,
+    call: String,
+    tool: String,
+    input: Value,
+}
+
+fn person_yes_matches(yes: &PersonYes, session: &str, id: &str, effect: &Value) -> bool {
+    callback_matches_call(id, &yes.call)
+        && yes.sessions.iter().any(|source| source == session)
+        && effect["toolName"] == yes.tool
+        && effect.get("input") == Some(&yes.input)
 }
 
 #[derive(Default)]
@@ -119,6 +135,8 @@ struct Inner {
     allowed: VecDeque<(Vec<String>, String)>,
     cards: VecDeque<Card>,
     card_yes: VecDeque<CardYes>,
+    /// Person-Ask cards answered in our hook, before Vibe can open its own card for that call.
+    person_yes: VecDeque<PersonYes>,
     /// Answered Vibe cards whose tool result has not yet reported the approval.
     card_notes: VecDeque<(String, String)>,
 }
@@ -224,6 +242,25 @@ impl Ledger {
         }
     }
 
+    pub(crate) fn note_person_ask_yes(&self, sessions: &[&str], call: &str, effect: &Value) {
+        let (Some(tool), Some(input)) = (effect["toolName"].as_str(), effect.get("input")) else {
+            return;
+        };
+        if call.is_empty() || tool.is_empty() {
+            return;
+        }
+        let mut inner = self.lock();
+        inner.person_yes.push_back(PersonYes {
+            sessions: sessions.iter().map(|s| (*s).to_owned()).collect(),
+            call: call.to_owned(),
+            tool: tool.to_owned(),
+            input: input.clone(),
+        });
+        while inner.person_yes.len() > MAX {
+            inner.person_yes.pop_front();
+        }
+    }
+
     /// True when Vibe's approval card `callback` asks about a call whose guard already answered for the user: the
     /// same session, matching callback/call identity, and the same command. The memory is used up.
     pub(crate) fn answer_for_card(&self, callback: &Value) -> bool {
@@ -237,7 +274,49 @@ impl Ledger {
                 && callback_matches_call(id, &g.call_id)
                 && g.sessions.iter().any(|s| s == session)
         });
-        found.is_some_and(|at| inner.guard_yes.remove(at).is_some())
+        if found.is_some_and(|at| inner.guard_yes.remove(at).is_some()) {
+            if let Some(at) = inner
+                .person_yes
+                .iter()
+                .position(|yes| person_yes_matches(yes, session, id, effect))
+            {
+                inner.person_yes.remove(at);
+            }
+            return true;
+        }
+        // Only a person-Ask card in the authenticated hook can answer the duplicate Vibe card.
+        // A guard's ordinary `allowed` result must not approve a different tool or command.
+        let found = inner
+            .person_yes
+            .iter()
+            .position(|yes| person_yes_matches(yes, session, id, effect));
+        found.is_some_and(|at| inner.person_yes.remove(at).is_some())
+    }
+
+    /// Consume a person's per-call Ask answer before the native callback can be shown.
+    /// The app card already supplies the audit record; the native callback only carries it.
+    pub(crate) fn take_person_rule_answer(&self, callback: &Value) -> bool {
+        let Some((session, id, effect)) = approval_parts(callback) else {
+            return false;
+        };
+        let mut inner = self.lock();
+        let Some(at) = inner
+            .person_yes
+            .iter()
+            .position(|yes| person_yes_matches(yes, session, id, effect))
+        else {
+            return false;
+        };
+        inner.person_yes.remove(at);
+        let command = effect.pointer("/input/command").and_then(Value::as_str);
+        if let Some(at) = inner.guard_yes.iter().position(|g| {
+            command.is_some_and(|command| g.command == command)
+                && callback_matches_call(id, &g.call_id)
+                && g.sessions.iter().any(|s| s == session)
+        }) {
+            inner.guard_yes.remove(at);
+        }
+        true
     }
 
     /// Remembers an approval card shown to the user (its session, id, tool and arguments), so the user's answer can
@@ -302,6 +381,7 @@ impl Ledger {
                 tool: card.tool,
                 input: card.input,
                 by,
+                person_rule_used: false,
             });
             while inner.card_yes.len() > MAX {
                 inner.card_yes.pop_front();
@@ -328,6 +408,32 @@ impl Ledger {
     /// does not (giving a vault secret to a program, an MCP key, filling a vault login: `secret_run`'s consent,
     /// `mcp_keys`, `browser_fill`, the confirmer's native-only methods) never reads this: it is always the user's own
     /// answer in the native dialog, also when the card was answered (from the window or the Debug API).
+    /// A Vibe card already answered the explicit tool Ask for this exact source call.
+    /// This entitlement is consumed once; the record remains for a guard inside the tool.
+    /// Leave the answer available to a later guard inside the same MCP tool.
+    pub(crate) fn card_yes_for_call(
+        &self,
+        session: &str,
+        call: &str,
+        tool: &str,
+        args: &Value,
+    ) -> bool {
+        let mut inner = self.lock();
+        let Some(yes) = inner.card_yes.iter_mut().find(|yes| {
+            yes.session == session
+                && yes.tool == tool
+                && &yes.input == args
+                && callback_matches_call(&yes.callback_id, call)
+        }) else {
+            return false;
+        };
+        if yes.person_rule_used {
+            return false;
+        }
+        yes.person_rule_used = true;
+        true
+    }
+
     pub(crate) fn card_said_yes(&self, session: &str, tool: &str, args: &Value) -> bool {
         let mut inner = self.lock();
         let found = inner

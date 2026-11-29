@@ -169,8 +169,8 @@ pub enum GitRequest {
         refresh: bool,
     },
     /// Every pull request of the chat's branches (its folder's branch and its copy's), newest first. `refresh`
-    /// asks the forge now (subject to the same floor as the card), else the cached list. Asked only while the
-    /// list is on screen.
+    /// asks the forge now (subject to the same floor as the card), else the cached list. Automatic reads can
+    /// require the opted-in gh reader; manual reads retain the public API fallback.
     PrList {
         /// Session id.
         session_id: String,
@@ -180,6 +180,10 @@ pub enum GitRequest {
         repo: Option<String>,
         /// Ask the forge now.
         refresh: bool,
+        /// Automatic read: use gh only while the GitHub reader is on; never use the public API.
+        #[serde(default)]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        gh_only: Option<bool>,
     },
     /// A prepared composer message (never sent by the core).
     PrepareMessage {

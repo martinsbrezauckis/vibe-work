@@ -1,11 +1,11 @@
 /**
- * Switching the theme without a flash (feel item 15): the change runs inside a view transition, so the
+ * Switching the theme without a flash: the change runs inside a view transition, so the
  * window cross-fades from one theme to the other in 200 ms (`::view-transition-*` timing in motion.css). The new
  * theme reaches the DOM inside the transition's callback (the `data-theme` attribute at once, React's render through
  * `flushSync`), so the transition's "after" picture is really the new theme. Where the API is missing (jsdom), on
  * Linux (starting a view transition ends WebKitGTK's web process and the window stops responding) or when reduced
  * motion is asked for, the change applies at once.
- * Depends on: react-dom (`flushSync`), the DOM. Called by: the title bar's theme button, Settings › Appearance.
+ * Depends on: react-dom (`flushSync`), the DOM. Called by: the title bar's theme button and shell actions.
  */
 import { flushSync } from "react-dom";
 

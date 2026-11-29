@@ -118,7 +118,7 @@ pub async fn users_chat_in(r: &Rig, folder: &str) -> String {
     let started = r
         .run(Command::StartSession {
             agent_config: Some(
-                json!({"cwd": folder, "approvalPolicy":"ask", "trustWorkspace":true}),
+                json!({"cwd": folder, "approvalPolicy":"accept-edits", "trustWorkspace":true}),
             ),
         })
         .await

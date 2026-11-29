@@ -89,7 +89,7 @@ pub(crate) fn ready(shared: &Shared, id: &str, available: bool, busy: bool) -> V
     }
 }
 
-/// Reading makes only stoppable sound; Vibe's Ask profile needs no extra approval card for it.
+/// Reading makes only stoppable sound; Vibe's approval callback needs no extra card for it.
 pub(crate) fn approve_without_dialog(callback: &Value) -> bool {
     callback.pointer("/detail/kind").and_then(Value::as_str) == Some("approval")
         && callback

@@ -7,6 +7,44 @@ use serde_json::Value;
 
 use crate::dialog::dialog_quote;
 
+/// Facts the core verified about one local skill before asking to delete it. For a linked personal
+/// skill, the link and its target are checked; for an ordinary folder, the files are counted.
+/// The caller rechecks the same identity after approval, before forwarding the bound wire request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalSkillDeleteDisclosure {
+    /// The folder name in the wire request.
+    pub name: String,
+    /// The complete folder path the person will lose.
+    pub folder: String,
+    /// Files besides SKILL.md that Vibe will remove.
+    pub other_files: usize,
+    /// A verified symlink target, when only the personal skill link is removed.
+    /// Core checks the link and target identity again after approval.
+    pub linked_target: Option<String>,
+}
+
+pub(crate) fn local_skill_delete_summary(disclosure: &LocalSkillDeleteDisclosure) -> String {
+    if let Some(target) = &disclosure.linked_target {
+        return format!(
+            "Delete the skill “{}”?\n\nThis removes only the link at {}. The target files stay at {}. This cannot be undone. Chats keep working; they stop offering it the next time they reload.",
+            disclosure.name,
+            dialog_quote(&disclosure.folder),
+            dialog_quote(target),
+        );
+    }
+    let files = if disclosure.other_files == 1 {
+        "other file"
+    } else {
+        "other files"
+    };
+    format!(
+        "Delete the skill “{}”?\n\nIts SKILL.md and {} {files} are removed from {}. This cannot be undone. Chats keep working; they stop offering it the next time they reload.",
+        disclosure.name,
+        disclosure.other_files,
+        dialog_quote(&disclosure.folder),
+    )
+}
+
 fn named(params: &Value, key: &str, label: &str, access_mode: bool) -> Option<String> {
     params
         .get(key)
@@ -110,6 +148,7 @@ fn action_sentence<'a>(method: &str, params: &Value, base: &'a str) -> &'a str {
         "skills/import" => {
             "Import this skill into Vibe? It may provide instructions or code to an agent."
         }
+        "skills/local/delete" => "Delete this local skill? This cannot be undone.",
         "skills/setLatest" => "Update this skill to its latest version?",
         "skills/setVersion" => "Set this skill to the requested version?",
         _ => base,
@@ -218,14 +257,8 @@ pub(crate) fn confirmation_summary(method: &str, params: &Value, base: &str) -> 
         ("projectId", vw_vocabulary::label("workNames", "projectTab")),
         ("projectName", "Project name"),
         ("expectedGithubRepoUrl", "Expected GitHub repository"),
-        ("pickerId", "Picker"),
-        ("operationId", "Operation"),
-        ("defaultBranch", "Default branch"),
         ("version", "Version"),
         ("scope", "Scope"),
-        ("cursor", "List position"),
-        ("purpose", "Purpose"),
-        ("prompt", "Prompt sent to Vibe Code"),
     ] {
         // The session of a proxy or settings change is a helper chat the user never saw: its id would only confuse.
         if matches!(method, "config/proxy/write" | "config/write") && key == "sessionId" {

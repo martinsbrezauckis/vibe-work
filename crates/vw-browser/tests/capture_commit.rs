@@ -7,9 +7,10 @@ mod support;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use support::{NoFetch, Rig, SESSION};
+use support::{NoFetch, Rig, SESSION, URL};
 use vw_browser::capture::{Fetch, FetchFuture, Target, parse};
 use vw_browser::{ActError, Actor, Outcome};
+use vw_preview::PageEvent;
 
 struct DeadProxy(AtomicBool);
 impl Fetch for DeadProxy {
@@ -172,4 +173,100 @@ async fn after_refuses_a_before_whose_manifest_was_removed() {
     assert!(error.text.contains("Before capture record"), "{error:?}");
     assert!(error.text.contains("capture Before again"), "{error:?}");
     assert!(!folder.join("after.png").exists());
+}
+
+#[tokio::test]
+async fn failed_page_load_capture_names_the_browser_network_failure() {
+    let rig = Rig::new().await;
+    *rig.engine.capture_page_url.lock().unwrap() = Some("chrome-error://chromewebdata/".to_owned());
+    *rig.engine.capture_native_requests.lock().unwrap() = Some(
+        json!({"requests":[{"url":support::URL,"type":"Document","error":"net::ERR_TUNNEL_CONNECTION_FAILED","finished":true}]}),
+    );
+    let error = capture(&rig, "design")
+        .await
+        .expect_err("the error page is not a capture");
+    assert!(error.text.contains("page did not load"), "{error:?}");
+    assert!(
+        error.text.contains("network") || error.text.contains("proxy"),
+        "{error:?}"
+    );
+    assert!(!error.text.contains("chrome-error"), "{error:?}");
+}
+
+#[tokio::test]
+async fn unavailable_main_document_capture_gives_a_recovery_step() {
+    let rig = Rig::new().await;
+    rig.engine
+        .capture_main_missing
+        .store(true, Ordering::Relaxed);
+    *rig.engine.capture_native_requests.lock().unwrap() = Some(
+        json!({"requests":[{"url":support::URL,"type":0,"error":"Could not connect to proxy","finished":true}]}),
+    );
+    let error = capture(&rig, "design")
+        .await
+        .expect_err("no main document is not a capture");
+    assert!(error.text.contains("page did not load"), "{error:?}");
+    assert!(error.text.contains("proxy connection failed"), "{error:?}");
+    assert!(error.text.contains("Reload"), "{error:?}");
+    assert!(
+        !error.text.contains("main document is unavailable"),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn failed_page_load_does_not_use_stale_other_chat_request() {
+    let rig = Rig::new().await;
+    *rig.engine.capture_page_url.lock().unwrap() = Some("chrome-error://chromewebdata/".to_owned());
+    *rig.engine.capture_native_requests.lock().unwrap() = Some(json!({"requests":[
+        {"url":"https://second-chat.test/","type":"Document","error":"net::ERR_TUNNEL_CONNECTION_FAILED","finished":true}
+    ]}));
+    let error = capture(&rig, "design")
+        .await
+        .expect_err("error page is not a capture");
+    assert!(!error.text.contains("proxy connection failed"), "{error:?}");
+    assert!(!error.text.contains("second-chat"), "{error:?}");
+    assert!(!error.text.contains("chrome-error"), "{error:?}");
+}
+
+#[tokio::test]
+async fn cancelled_page_load_is_not_reported_as_a_network_failure() {
+    let rig = Rig::new().await;
+    rig.engine
+        .capture_main_missing
+        .store(true, Ordering::Relaxed);
+    *rig.engine.capture_native_requests.lock().unwrap() = Some(json!({"requests":[
+        {"url":support::URL,"type":"Document","error":"net::ERR_ABORTED","finished":true}
+    ]}));
+    let error = capture(&rig, "design")
+        .await
+        .expect_err("missing document is not a capture");
+    assert!(
+        !error.text.contains("network connection failed"),
+        "{error:?}"
+    );
+    assert!(error.text.contains("Reload"), "{error:?}");
+}
+
+#[tokio::test]
+async fn same_url_reload_does_not_reuse_previous_failed_request() {
+    let rig = Rig::new().await;
+    rig.engine
+        .capture_main_missing
+        .store(true, Ordering::Relaxed);
+    *rig.engine.capture_native_requests.lock().unwrap() = Some(json!({"requests":[
+        {"url":URL,"type":"Document","error":"net::ERR_TUNNEL_CONNECTION_FAILED","finished":true}
+    ]}));
+    let mount = rig.service.page_mount(SESSION).unwrap();
+    assert!(
+        rig.engine
+            .hooks()
+            .page_event(&mount.label, PageEvent::Started(URL.parse().unwrap()))
+    );
+    assert!(rig.service.load_state(SESSION).unwrap().loading);
+    let error = capture(&rig, "design")
+        .await
+        .expect_err("an unfinished reload has no document to capture");
+    assert!(error.text.contains("still loading"), "{error:?}");
+    assert!(!error.text.contains("proxy connection failed"), "{error:?}");
 }

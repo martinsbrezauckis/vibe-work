@@ -14,21 +14,32 @@ On macOS, you are asked once for permission when the helper reads a home folder 
 
 Remove on **Your Chrome** disconnects only Chrome; Remove on **Your Edge** disconnects only Edge. The other browser keeps its connection.
 
+## Reconnect a browser
+
+If Vibe Work's browser connection credential is missing, choose Connect for that browser in Settings > Browser. This explicit action can restore the credential and ask you to pair again. A status check or an agent opening a window does not create a replacement credential. The built-in Browser needs no external connection setup.
+
 ## Access modes
+
+Vibe Work offers Accept edits and Full access. Ask is retired in 0.1.20; chats saved in Ask reopen in Accept edits.
 
 | Chat mode | Browser actions |
 | --- | --- |
-| Ask | Read, screenshots, scroll, hover, menus, links, back/forward/reload, open and close tabs, select options, check and uncheck, and download files; console and network reads without bodies. Reading history and bookmarks runs without a card. Typing, uploads, drag/drop, accepting page dialogs and explicit sends need permission. |
-| Accept edits | Also type, fill, submit forms, answer page dialogs, upload, save PDFs, drag/drop, read/add/rename bookmarks and read history. Typing into password and sensitive fields is refused. |
-| Full access | Also cookie values, site-storage values, clipboard text, captured network response bodies and unredacted diagnostic headers, vault sign-in, site-data changes, page scripts, WebMCP tools, bookmark removal and history deletion. Vault consent remains separate. |
-| Smart approve | Accept edits. |
-| Explore | Chrome tools are absent. |
+| Accept edits | Read, browse, type, fill and submit forms, choose options, answer page dialogs, drag/drop, save PDFs and manage this chat's tabs. Cloud OCR, headless browser start, file uploads and closing a browser show their existing cards. Typing into password and sensitive fields is refused. |
+| Full access | Also cookie values, site-storage values, clipboard text, captured network response bodies and unredacted diagnostic headers, site-data changes, page scripts, WebMCP tools, bookmark removal and history deletion. |
 
-Cookie values, local/session storage values, clipboard text, captured network response bodies and unredacted request/response headers require Full access in every browser, including the built-in browser. Ask and Accept edits refuse these reads with a reason and instructions for switching modes. Captured response bodies can contain credentials that were never displayed on the page. Rendered page content, cookie names and storage keys remain ordinary reads. Access modes are cumulative: Accept edits retains Ask's approval cards for actions it does not run directly, including HTTP sign-in with a saved vault login.
+Form submissions run without a send confirmation in both modes. Vault sign-in works in both modes with its separate vault and site permissions.
 
-Each call and batch step checks the current mode. Opening a paired, closed Chrome or Edge runs without a card. Secret reads below Full access return a refusal with a reason and instructions; other actions above the mode's delegated tier use a browser approval card. There is no first-use card, per-site plugin list, separate Chrome level or tab-closing switch. Old level files are ignored.
+Cookie values, local/session storage values, clipboard text, captured network response bodies and unredacted request/response headers require Full access in every browser, including the built-in browser. Accept edits refuses these reads with a reason and instructions for switching modes. Captured response bodies can contain credentials that were never displayed on the page. Rendered page content, cookie names and storage keys remain ordinary reads. Action-specific browser and vault approvals still apply.
+
+Each call and batch step checks the current mode. Opening a paired, closed Chrome or Edge runs without a card. Full-access-only actions refuse in Accept edits with a reason and instructions for switching modes. File uploads and closing a browser use their existing cards in Accept edits; ordinary typing, form filling and form submissions do not. Person-set tool rules and separate vault or browser grants still apply. There is no first-use card, per-site plugin list, separate Chrome level or tab-closing switch. Old level files are ignored.
 
 Scroll results state when the page or selected scroll pane reaches its edge, including when another scroll cannot move it.
+
+## Your own tool rules
+
+Rules you write by hand in the Vibe config apply in both access modes, including Full access. A tool with `permission = "ask"` shows one card for that call, with the change shown for a file write; `permission = "never"` refuses it with a plain sentence. No on one of these rule cards refuses that call, and the turn can continue. No on Vibe's own approval card ends the turn. Stop and Quit close pending rule cards without running their steps. A wrongly written permission value is refused by Vibe at the start of the turn, with the tool name and allowed values. The agent's ordinary file tools cannot change the rule files, including files linked to another location.
+
+For example, `[tools.vw_push]` with `permission = "never"` refuses Vibe Work's push tool even when Developer permissions are on. Full access does not override that rule.
 
 ## Windows and work state
 
@@ -58,7 +69,7 @@ When the agent asks you a question, it releases this chat's browser so you can c
 
 `chrome_status {action}` returns an action's schema. `chrome_session` opens, gets, cancels or stops a chat session. `chrome_execute` accepts one action or up to 16 sequential steps within 25 seconds, stopping at the first refusal, failure, unmet condition or unknown outcome. A wait that times out prevents later steps from running. Every page-derived string, including errors and tab metadata, is marked as untrusted page content.
 
-If an external browser session is stuck, `chrome_session {action:"close_browser",profileId}` takes the exact profile ID, ends this chat's session and frees the chat to open another browser. In Ask mode it asks for approval. For `firefox:agent` it closes only Vibe Work's separate Firefox window; for Chrome, Edge and Safari it first closes the tabs this chat opened in its own windows in this browser session, including a window from before the connection to the browser was lost (tabs you opened, moved or changed stay open), then requests this chat's normal Stop; your browser process and windows stay open. If Stop or an earlier window cannot be confirmed closed, the agent is told that tabs or an earlier agent window may remain open (including on later closes in that profile) and to tell you.
+If an external browser session is stuck, `chrome_session {action:"close_browser",profileId}` takes the exact profile ID, ends this chat's session and frees the chat to open another browser. In Accept edits it asks for approval; Full access skips that card. For `firefox:agent` it closes only Vibe Work's separate Firefox window; for Chrome, Edge and Safari it first closes the tabs this chat opened in its own windows in this browser session, including a window from before the connection to the browser was lost (tabs you opened, moved or changed stay open), then requests this chat's normal Stop; your browser process and windows stay open. If Stop or an earlier window cannot be confirmed closed, the agent is told that tabs or an earlier agent window may remain open (including on later closes in that profile) and to tell you.
 
 Reads support headings, lists, landmarks, tables, subtrees, depth, interactive elements and optional option lists. CSS-hidden text is excluded. Coordinates resolve nodes and frames before input. Screenshots support regions, scale, maximum dimensions and file output; large full pages are scaled. Console/network reads are filtered and paged from bounded per-tab buffers. Headers redact cookies, authorization and set-cookie by default. Known vault authorization headers stay redacted even at Full access.
 
@@ -66,13 +77,17 @@ The built-in Browser records guarded page screenshots to WebM when the app's enc
 
 Screenshots, PDFs, response bodies and requested GIF or WebM recordings land in the chat's `chrome-files` folder. Uploads use chat-relative paths or files selected for that chat in the extension. Handles cannot cross chats. Uploads allow up to 16 files of 32 MiB each; completed downloads copied into the chat folder are limited to 256 MiB.
 
-Ask Vibe Work on selected text adds a chip to that window's chat, or New chat. With extension 0.1.7, the same menu also shares a page, a link or an image. Pages add their URL, title and current selection and hand the window to the chat. Links and images add their addresses and source-page details without opening or downloading them. The composer's Chrome tab picker adds URL, title and current selection. The agent lists and acts in your tabs within the chat's mode; other chats' tabs are not listed to it and are refused. Neither sends a message automatically. WebMCP tools require a supporting Chrome/page; invoking them needs browser approval below Full access; absence is reported cleanly. Scripts can target a chosen frame. Only the chat's own window can be resized.
+Ask Vibe Work on selected text adds a chip to that window's chat, or New chat. With extension 0.1.7, the same menu also shares a page, a link or an image. Pages add their URL, title and current selection and hand the window to the chat. Links and images add their addresses and source-page details without opening or downloading them. The composer's Chrome tab picker adds URL, title and current selection. The agent lists and acts in your tabs within the chat's mode; other chats' tabs are not listed to it and are refused. Neither sends a message automatically. WebMCP tools require Full access and a supporting Chrome page; absence is reported cleanly. Scripts can target a chosen frame. Only the chat's own window can be resized.
 
 With Full access, the agent can clear local or session storage for an exact site in Your Chrome or Your Edge and check how many entries remain. This does not clear other site stores or all cookies. The built-in browser also requires Full access for clearing site data.
 
 ## Limits
 
-Ask blocks detected POST form submissions before dispatch and then asks with a card that names the send, including Space, `requestSubmit` and form-method changes during observation. Arbitrary JavaScript effects cannot be predicted: fetch/XHR POSTs during the observation window are reported as sent, not blocked by the form check. Delayed work outside that window may not be attributed to the click. Receipts describe observed effects, not completed business transactions; unknown outcomes are not replayed.
+In the built-in browser, card, PIN and password values stay masked while the rest of the page stays usable. A page script that reaches a protected field can have its result withheld. An earlier protected page does not block tools on a later clean page on the same site.
+
+Saving a page's password or key to the vault is available in the built-in browser. Card numbers, security codes, expiry values and PINs cannot be saved this way. Chrome and Edge need both an extension and a helper with `vault.capture.v2`: the published Chrome and Edge extension 0.1.15 receives an update-first message before any private capture request is made. Full Chrome/Edge capture needs a later extension release. This app has no Firefox or Safari page-to-vault capture route.
+
+Form submissions are allowed in Accept edits and Full access. Delayed work may not be attributed to the click. Receipts describe observed effects, not completed business transactions; unknown outcomes are not replayed.
 
 Vault preparation occurs before the running tool call. Passwords never enter tool arguments, receipts or logs. An iframe field must share the top-page origin and a verifiable same-origin POST form; a formless field without that evidence is refused. HTTP basic sign-in uses the vault, a fixed app label and secure destinations or loopback.
 
@@ -116,7 +131,7 @@ Chrome and Edge can pin or unpin the agent’s own tabs and report their actual 
 
 Chrome and Edge can focus the chat’s window while keeping its current active tab.
 
-Chrome and Edge can group the agent’s tabs, name their groups, and remove a tab from its group. A window containing personal or unobserved tabs is refused for group changes. Group removal is confirmed from a fresh tab inventory. Supplying or changing a group title asks for approval in Ask; Accept edits and Full access include these writes.
+Chrome and Edge can group the agent’s tabs, name their groups, and remove a tab from its group. A window containing personal or unobserved tabs is refused for group changes. Group removal is confirmed from a fresh tab inventory. Accept edits and Full access include group title writes.
 
 The built-in browser blocks an identical agent input when an earlier native input was sent but its result could not be verified. Reading the page again does not erase that unresolved outcome.
 
@@ -129,8 +144,6 @@ An observed point can be resolved to its current target without clicking or movi
 `page.focus`, `page.blur` and `page.insert_text` use pointId in Chrome/Edge and an observed ref in Firefox. Insertion replaces the current selection, preserves surrounding text and editable markup, sends beforeinput/input without key events, and reports actual focus/value. Sensitive, replaced or canceled fields return a refusal or met:false with a reason.
 
 `page.wait_for` in Chrome/Edge and Firefox polls one CSS selector for attached, detached, visible or hidden. A hidden element remains attached. Conditions are read-only and bounded by timeoutMs (up to 20000); timeout returns met:false, and ambiguous or invalid selectors return a reason.
-
-`clipboard.read_rich` and `clipboard.write_rich` in Chrome/Edge require Full access. They take mime text/html or image/png; writes take text for HTML or base64 for PNG. Writes return actual clipboard content read back, including whether its bytes match the input. PNG reads return an image. Content is bounded to 256 KiB, HTML input to 60000 bytes; temporary transfer files remain private to the operation and are removed at completion. The chat mode itself must be Full access because writes also read clipboard content back; a write approval in a lower mode cannot authorize that readback.
 
 `clipboard.read_rich {mime}` and `clipboard.write_rich {mime, text? | base64?}` use the native clipboard in Full access. MIME is text/html or image/png; HTML input uses text (up to 60000 bytes), PNG uses base64 (up to 256 KiB decoded). Writes read back actual content, PNG reads return an image, and active vault copies are withheld. HTML is supported on Windows, macOS and Linux X11; the current Wayland backend refuses HTML with a reason and supports PNG/plain text. The chat mode itself must be Full access because writes also read clipboard content back; a write approval in a lower mode cannot authorize that readback.
 

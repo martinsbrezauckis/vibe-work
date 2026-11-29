@@ -1,10 +1,11 @@
 /**
  * Turns the text Vibe puts on a failed turn into a plain line or the provider's own details (controlled by the Settings switch "Show the provider's own error text").
- * Depends on: nothing. Called by: features/transcript/rows (SmallRows), errorDetail.
+ * Depends on: shared vocabulary. Called by: features/transcript/rows (SmallRows), errorDetail.
  * Invariants:
- * - Only text recognised as a model-provider failure is rewritten. Anything else (a tool failure, a
- *   limit, an unknown message) is shown as Vibe wrote it in both modes: hiding an unknown error would
- *   hide the problem.
+ * - A reserved relay type selects an app sentence only after the core validates its one-use receipt.
+ *   Unverified relay envelopes use a generic failure sentence, including while verification is pending.
+ *   Otherwise model-provider failures use ordinary upstream status wording. Unrecognised text (a tool
+ *   failure, a limit, an unknown message) is shown as Vibe wrote it: hiding it would hide the problem.
  * - Legacy details never include the endpoint (it is this computer's own proxy address), the request
  *   payload summary or the body excerpt; they show the status code, Vibe's/the provider's message, the
  *   model and the request id, which is what support asks for. Vibe 3 SDK errors carry a status and body;
@@ -13,6 +14,7 @@
  *   invalid-key text, a one-line rate-limit text, an invalid-model text, and the generic block
  *   `LLM backend error [provider]` with `key: value` lines.
  */
+import { TEXT } from "../vocabulary";
 
 /** What was recognised in a provider failure. */
 export interface ProviderFailure {
@@ -103,9 +105,16 @@ export function parseProviderError(raw: string): ProviderFailure | null {
 }
 
 /** Exact error types emitted by vw-keyproxy. The upstream body never supplies the plain sentence. */
-const RELAY_ERROR_LINES = new Map<string, string>([
+export const RELAY_ERROR_LINES: ReadonlyMap<string, string> = new Map([
+  [
+    "vibe_work_network_settings_rejected",
+    "The saved Network settings could not be verified. Open Network settings and save them again.",
+  ],
   ["vibe_work_proxy_token", "Vibe Work's model proxy refused this request. Try the turn again."],
-  ["vibe_work_proxy_path", "Vibe Work's model proxy does not forward this Mistral endpoint."],
+  [
+    "vibe_work_proxy_path",
+    "Vibe Work could not send this request to Mistral. Your saved messages are kept. Try a different request, or update Vibe Work.",
+  ],
   ["vibe_work_proxy_stopping", "Vibe Work is closing. Try again after restart."],
   [
     "vibe_work_key_unavailable",
@@ -132,6 +141,24 @@ const RELAY_ERROR_LINES = new Map<string, string>([
     "vibe_work_upstream_unreachable",
     "Vibe Work could not reach Mistral. Check the network or proxy settings.",
   ],
+  ["vibe_work_model_timeout", TEXT.modelResponseTimedOut],
+  [
+    "vibe_work_proxy_unreachable",
+    "The proxy could not be reached. Check its address and try again.",
+  ],
+  [
+    "vibe_work_proxy_lookup_failed",
+    "The system proxy could not be resolved. Check the system proxy settings.",
+  ],
+  [
+    "vibe_work_manual_proxy_invalid",
+    "The manual proxy address is not valid. Check Network settings.",
+  ],
+  [
+    "vibe_work_proxy_route_failed",
+    "The connection through the proxy failed. The proxy may be unreachable, its address could not be resolved, or it may have refused the request. Check the proxy settings and try again.",
+  ],
+  ["vibe_work_upstream_protocol", "Mistral sent an unexpected reply. Try again."],
   [
     "vibe_work_model_upstream_refused",
     "Mistral refused the attachment or compaction request. Try again later.",
@@ -168,7 +195,10 @@ const RELAY_ERROR_LINES = new Map<string, string>([
     "vibe_work_debug_token_requires_chat",
     "This request needs an active chat. Start a chat and try again.",
   ],
-  ["vibe_work_mcp_query", "Vibe Work's MCP forwarder takes no query."],
+  [
+    "vibe_work_mcp_query",
+    "This MCP request used an address with extra text. Your saved messages are kept. Try the request again. If it keeps happening, contact support.",
+  ],
   ["vibe_work_mcp_not_ready", "Vibe Work is still starting. Refresh the server in a moment."],
   [
     "vibe_work_mcp_redirect",
@@ -180,7 +210,7 @@ const RELAY_ERROR_LINES = new Map<string, string>([
   ],
   [
     "vibe_work_mcp_header_key",
-    "This MCP server sent your key back in an answer header. Vibe Work refused the answer.",
+    "This MCP server put your key in its answer. Vibe Work did not show the answer; your saved messages are kept. Ask the server owner to remove the key from its answer.",
   ],
   ["vibe_work_mcp_key_rejected", "This MCP server rejected its key. Check the key in Tools."],
   [
@@ -193,28 +223,80 @@ const RELAY_ERROR_LINES = new Map<string, string>([
   ],
 ]);
 
-/** Relay errors carry a locally owned reason in the SDK body, independent of HTTP status. */
-function relayLine(body: string): string | null {
+/** A claimed relay receipt is untrusted until the core consumes and verifies it. */
+export interface RelayErrorClaim {
+  receipt: string;
+  errorType: string;
+}
+
+// Vibe 3.1.5 includes a short invalid SSE data string verbatim in this validation error.
+// A longer marker is truncated by Pydantic, so the relay uses one-letter kinds.
+const SSE_RELAY_RECEIPT =
+  /^Response validation failed: 1 validation error for Unmarshaller\r?\nbody\.data\r?\n {2}Input should be a valid dictionary or instance of CompletionChunk \[type=model_type, input_value='([rps]):([0-9a-f]{32})', input_type=str\](?:\r?\n|$)/;
+// Receipt issuance can fail. This broader match only hides metadata; it grants no trusted reason.
+const SSE_RELAY_METADATA =
+  /^Response validation failed: 1 validation error for Unmarshaller\r?\nbody\.data\r?\n {2}Input should be a valid dictionary or instance of CompletionChunk \[type=model_type, input_value='[rps](?::[^'\r\n]*)?', input_type=str\](?:\r?\n|$)/;
+
+/** Finds a receipt in Vibe's SDK body or a bare HTTP validation body. */
+export function relayErrorClaim(raw: string): RelayErrorClaim | null {
+  const stream = SSE_RELAY_RECEIPT.exec(raw);
+  if (stream !== null) {
+    return {
+      receipt: stream[2] ?? "",
+      errorType:
+        stream[1] === "p" ? "vibe_work_upstream_protocol" : "vibe_work_upstream_unreachable",
+    };
+  }
   try {
+    const body = parseProviderError(raw)?.message ?? raw;
     const parsed: unknown = JSON.parse(body);
     if (typeof parsed !== "object" || parsed === null || !("error" in parsed)) return null;
     const error = parsed.error;
-    if (typeof error !== "object" || error === null || !("type" in error)) return null;
-    if (typeof error.type !== "string") return null;
-    return RELAY_ERROR_LINES.get(error.type) ?? null;
+    if (typeof error !== "object" || error === null) return null;
+    if (!("type" in error) || !("vibe_work_receipt" in error)) return null;
+    if (typeof error.type !== "string" || typeof error.vibe_work_receipt !== "string") return null;
+    if (!RELAY_ERROR_LINES.has(error.type) || !/^[0-9a-f]{32}$/.test(error.vibe_work_receipt))
+      return null;
+    return { receipt: error.vibe_work_receipt, errorType: error.type };
   } catch {
     return null;
   }
 }
 
+/** Only the core's consumed receipt can authorize a fixed app sentence. */
+function relayLine(raw: string, verified: RelayErrorClaim | null): string | null {
+  if (verified === null) return null;
+  const claim = relayErrorClaim(raw);
+  if (claim?.receipt !== verified.receipt || claim.errorType !== verified.errorType) return null;
+  return RELAY_ERROR_LINES.get(claim.errorType) ?? null;
+}
+
+/** Recognizes transport metadata for hiding, never for trusting its type or message. */
+function hasRelayEnvelope(raw: string): boolean {
+  if (SSE_RELAY_METADATA.test(raw)) return true;
+  try {
+    const parsed: unknown = JSON.parse(parseProviderError(raw)?.message ?? raw);
+    if (typeof parsed !== "object" || parsed === null || !("error" in parsed)) return false;
+    const error = parsed.error;
+    return (
+      typeof error === "object" &&
+      error !== null &&
+      ("vibe_work_receipt" in error ||
+        ("type" in error && typeof error.type === "string" && error.type.startsWith("vibe_work_")))
+    );
+  } catch {
+    return false;
+  }
+}
+
 /** The plain line for a failure: what happened and what to do, without codes. */
 export function plainLine(failure: ProviderFailure): string {
-  const relay = relayLine(failure.message);
-  if (relay !== null) return relay;
   const status = failure.status;
   if (status === 401 || status === 403)
     return "Mistral did not accept the API key. Check the key in Settings.";
   if (status === 429) return "Mistral is limiting requests right now. Wait a moment and try again.";
+  if (status === 490 || status === 491)
+    return "The request failed. Check your network and proxy settings, then try again.";
   if (status !== null && status >= 500)
     return "Mistral had a problem on its side. Try again in a moment.";
   if (status === null)
@@ -234,8 +316,20 @@ export function detailLine(failure: ProviderFailure): string {
 }
 
 /** What to show for Vibe's error `raw` in `mode`. */
-export function errorText(raw: string, mode: ErrorDetailMode): string {
+export function errorText(
+  raw: string,
+  mode: ErrorDetailMode,
+  verified: RelayErrorClaim | null = null,
+): string {
+  const relayEnvelope = hasRelayEnvelope(raw);
+  if (mode === "plain" || relayEnvelope) {
+    const relay = relayLine(raw, verified);
+    if (relay !== null) return relay;
+  }
+  // An absent, expired, replayed or rejected receipt must not expose the wire envelope.
+  // This sentence asserts no relay-specific cause, so forged claims gain no authority.
+  if (relayEnvelope && mode === "details") return "The request failed. Try again.";
   const failure = parseProviderError(raw);
-  if (failure === null) return raw;
+  if (failure === null) return relayEnvelope ? "The request failed. Try again." : raw;
   return mode === "details" ? detailLine(failure) : plainLine(failure);
 }

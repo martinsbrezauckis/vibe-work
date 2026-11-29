@@ -47,7 +47,13 @@ pub fn proxy_client() -> Result<reqwest::Client, ClientError> {
 /// A key-bearing client that is built again when the network settings change in a run (they are applied after a
 /// vault unlock when the start could not check them). Clones share the slot.
 #[derive(Clone)]
-pub struct ClientSlot(std::sync::Arc<std::sync::RwLock<reqwest::Client>>);
+pub struct ClientSlot(std::sync::Arc<std::sync::RwLock<ClientState>>);
+
+struct ClientState {
+    client: reqwest::Client,
+    settings: std::sync::Arc<crate::network::NetworkSettings>,
+    owner: Option<crate::network::SystemProxyLease>,
+}
 
 impl ClientSlot {
     /// A slot with a [`proxy_client`].
@@ -55,8 +61,33 @@ impl ClientSlot {
     /// # Errors
     /// [`ClientError`] when TLS cannot be set up.
     pub fn new() -> Result<Self, ClientError> {
+        Self::from_settings(crate::network::current(), None)
+    }
+
+    /// A model proxy slot bound to its own relay even when another service starts later.
+    ///
+    /// # Errors
+    /// [`ClientError`] when TLS cannot be set up.
+    pub fn new_for_owner(owner: crate::network::SystemProxyLease) -> Result<Self, ClientError> {
+        Self::from_settings(crate::network::current(), Some(owner))
+    }
+
+    fn from_settings(
+        settings: std::sync::Arc<crate::network::NetworkSettings>,
+        owner: Option<crate::network::SystemProxyLease>,
+    ) -> Result<Self, ClientError> {
+        let client = build_with_settings(
+            &settings,
+            reqwest::redirect::Policy::none(),
+            false,
+            owner.as_ref(),
+        )?;
         Ok(Self(std::sync::Arc::new(std::sync::RwLock::new(
-            proxy_client()?,
+            ClientState {
+                client,
+                settings,
+                owner,
+            },
         ))))
     }
 
@@ -66,6 +97,17 @@ impl ClientSlot {
         self.0
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .client
+            .clone()
+    }
+
+    /// The exact settings snapshot that built the current client, including trust roots.
+    #[must_use]
+    pub fn settings(&self) -> std::sync::Arc<crate::network::NetworkSettings> {
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .settings
             .clone()
     }
 
@@ -74,11 +116,27 @@ impl ClientSlot {
     /// # Errors
     /// [`ClientError`] when TLS cannot be set up.
     pub fn rebuild(&self) -> Result<(), ClientError> {
-        let client = proxy_client()?;
+        let settings = crate::network::current();
+        let owner = self
+            .0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .owner
+            .clone();
+        let client = build_with_settings(
+            &settings,
+            reqwest::redirect::Policy::none(),
+            false,
+            owner.as_ref(),
+        )?;
         *self
             .0
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = client;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = ClientState {
+            client,
+            settings,
+            owner,
+        };
         Ok(())
     }
 }
@@ -101,6 +159,16 @@ fn build(
     redirects: reqwest::redirect::Policy,
     update: bool,
 ) -> Result<reqwest::Client, ClientError> {
+    let settings = crate::network::current();
+    build_with_settings(&settings, redirects, update, None)
+}
+
+fn build_with_settings(
+    settings: &crate::network::NetworkSettings,
+    redirects: reqwest::redirect::Policy,
+    update: bool,
+    owner: Option<&crate::network::SystemProxyLease>,
+) -> Result<reqwest::Client, ClientError> {
     #[cfg(target_os = "linux")]
     let builder = {
         // Installing fails only when a provider is already installed (by us earlier or another
@@ -112,9 +180,10 @@ fn build(
     let builder = reqwest::Client::builder().tls_backend_native();
     // The saved proxy and certificates (Settings > Network); read when the client is built, so a client keeps the
     // settings of the moment it was made.
-    let settings = crate::network::current();
     let builder = if update {
         settings.apply_update(builder)
+    } else if let Some(owner) = owner {
+        owner.apply_legacy_model(settings, builder)
     } else {
         settings.apply(builder)
     };
@@ -125,3 +194,7 @@ fn build(
         .build()
         .map_err(|e| ClientError(e.to_string()))
 }
+
+#[cfg(test)]
+#[path = "client_tests.rs"]
+mod tests;

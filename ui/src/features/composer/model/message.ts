@@ -247,21 +247,3 @@ export function queueEntries(
 export function asJson(value: object): JsonValue {
   return value;
 }
-
-/**
- * Vibe's own retry prompt (`vibe/utils/retry_prompt.py:6-17` @ Vibe 2.26.0, Apache-2.0, see NOTICE),
- * sent with `turn/start {injected: true}` exactly like the CLI's `/retry` (`app.py:3492-3510`). The
- * protocol has no retry method; `session/continue` resumes the most recent session instead.
- */
-export function retryPrompt(instructions: string): string {
-  let message =
-    "The previous model stream ended before reaching its end. Continue the " +
-    "response exactly where it stopped without repeating text already produced. " +
-    "If no response text was produced, answer the pending user request normally.";
-  const extra = instructions.trim();
-  if (extra !== "") {
-    message +=
-      "\n\nFollow these additional instructions from the user while " + `continuing:\n${extra}`;
-  }
-  return `<vibe_warning>${message}</vibe_warning>`;
-}

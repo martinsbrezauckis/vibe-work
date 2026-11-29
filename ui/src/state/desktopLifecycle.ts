@@ -14,6 +14,7 @@ export function startDesktopLifecycle(app: App): () => void {
     void desktop
       .subscribe(() => {
         app.voice?.stopForClose();
+        window.dispatchEvent(new Event("vw:desktop-close"));
       }, app.notifier.store.get().level !== "errors")
       .then((off) => {
         if (live && mine === revision) {

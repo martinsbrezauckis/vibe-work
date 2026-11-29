@@ -5,6 +5,30 @@
 use serde_json::{Value, json};
 
 #[test]
+fn advertised_browser_open_names_the_two_available_access_modes() {
+    let accept = vw_vocabulary::label("accessModes", "accept-edits");
+    let full = vw_vocabulary::label("accessModes", "auto-approve");
+    assert!(vw_vocabulary::term("accessModes", "accept-edits").is_some());
+    assert!(vw_vocabulary::term("accessModes", "auto-approve").is_some());
+    assert_ne!(accept, full);
+    let description = vw_agent_tools::chrome_tool_list()
+        .into_iter()
+        .find(|tool| tool["name"] == "chrome_session")
+        .unwrap()["description"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        description.contains(&format!("without a card in {accept} or {full}")),
+        "{description}"
+    );
+    assert!(
+        !description.contains("without a card in Ask"),
+        "{description}"
+    );
+}
+
+#[test]
 fn unlisted_browser_session_and_execute_fields_never_reach_the_core() {
     for (tool, arguments) in [
         (

@@ -1,4 +1,4 @@
-//! App-owned launch of a paired, closed browser before any action is sent. Navigation runs in Ask;
+//! App-owned launch of a paired, closed browser before any action is sent. Navigation runs in Accept edits;
 //! the gateway waits for the real helper connection. One launch is shared by concurrent chats, never their windows.
 use super::{AddonState, agent_browser::Browser};
 use crate::core::Shared;

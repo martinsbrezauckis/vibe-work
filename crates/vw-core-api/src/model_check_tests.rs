@@ -37,8 +37,9 @@ for line in sys.stdin:
     elif message['method'] == 'session/list':
         result = {'items': [], 'nextCursor': None}
     elif message['method'] == 'config/read':
-        config_text = (home / 'config.toml').read_text()
-        (home / 'read-config.toml').write_text(config_text)
+        config_bytes = (home / 'config.toml').read_bytes()
+        (home / 'read-config.toml').write_bytes(config_bytes)
+        config_text = config_bytes.decode('utf-8')
         if (home / 'reply.json').exists():
             config = json.loads((home / 'reply.json').read_text())
             if 'active_model = "mistral-large-4-0"' in config_text:
@@ -62,17 +63,15 @@ async fn start_with_keys(
     name: &str,
     keys: Option<Arc<vw_keys::KeyService>>,
 ) -> (crate::Core, std::path::PathBuf, std::path::PathBuf) {
-    use std::os::unix::fs::PermissionsExt;
-
     let root = std::env::temp_dir().join(format!("vw-model-check-{name}-{}", std::process::id()));
     let home = root.join("vibe");
     std::fs::create_dir_all(&home).unwrap();
     let program = root.join("lobby.py");
     std::fs::write(&program, LOBBY).unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    executable_fixture(&program);
     // Boxed (clippy large_futures): the start future exceeds 16 KiB on aarch64.
     let core = Box::pin(crate::Core::start(
-        vw_supervisor::SupervisorConfig::new(program, home.clone(), root.clone()),
+        fixture_supervisor(program, home.clone(), root.clone()),
         Arc::new(vw_supervisor::NoSecret),
         NoPrompt,
         crate::CoreConfig {
@@ -86,6 +85,36 @@ async fn start_with_keys(
     .await
     .unwrap();
     (core, root, home)
+}
+
+fn executable_fixture(program: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    #[cfg(windows)]
+    let _ = program;
+}
+
+fn fixture_supervisor(
+    program: std::path::PathBuf,
+    home: std::path::PathBuf,
+    cwd: std::path::PathBuf,
+) -> vw_supervisor::SupervisorConfig {
+    let config = vw_supervisor::SupervisorConfig::new(program, home, cwd);
+    #[cfg(windows)]
+    {
+        let mut config = config;
+        let script = config.program.clone().into_os_string();
+        config.program = std::env::var_os("VIBE_PYTHON")
+            .unwrap_or_else(|| panic!("VIBE_PYTHON must name the pinned Windows python.exe"))
+            .into();
+        config.launcher = vec![config.program.clone().into_os_string(), script];
+        config
+    }
+    #[cfg(not(windows))]
+    config
 }
 
 async fn check(core: &crate::Core) -> serde_json::Value {

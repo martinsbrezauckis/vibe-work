@@ -10,6 +10,7 @@ import { type ReactElement, useEffect, useRef, useState } from "react";
 import { toCallError } from "../../protocol/client/types";
 import { announce, cancelAnnouncement } from "../../state/announcer";
 import { useKeyUi } from "../setup/useKeys";
+import { useConnectorActions, useConnectors } from "../connectors/hooks";
 import { useApp } from "../shell/AppContext";
 import { useCoreState } from "../shell/hooks";
 import { TEXT } from "../../vocabulary";
@@ -23,6 +24,8 @@ export function DeveloperSettings(): ReactElement {
   const debugRequested = debugOn || reason === "vault-unavailable";
   const vaultState = useKeyUi((s) => s.status?.vaultState);
   const canSwitch = core?.client.kind === "tauri";
+  const servers = useConnectors((s) => s.view?.servers ?? null);
+  const connectorActions = useConnectorActions();
   const [tokenState, setTokenState] = useState("Reading…");
   const [busy, setBusy] = useState(false);
   const [permissions, setPermissions] = useState<boolean | null>(null);
@@ -31,6 +34,9 @@ export function DeveloperSettings(): ReactElement {
   // Set when the switch had keyboard focus as the change started: the native confirmation takes focus away and the
   // switch is disabled while it is open, so focus has to be given back when the change ends.
   const refocusPermissions = useRef(false);
+  useEffect(() => {
+    if (servers === null) void connectorActions?.load();
+  }, [servers, connectorActions]);
   useEffect(() => {
     if (!permissionsBusy) return;
     announce(TEXT.developerPermissionsApplying);
@@ -64,7 +70,10 @@ export function DeveloperSettings(): ReactElement {
     setPermissionsBusy(true);
     try {
       const result = await core.run({ type: "developerPermissions", enabled: !permissions });
-      if (result.type === "developerPermissions") setPermissions(result.enabled);
+      if (result.type === "developerPermissions") {
+        setPermissions(result.enabled);
+        void connectorActions?.load();
+      }
     } catch (thrown: unknown) {
       const error = toCallError(thrown).error;
       if (error.code !== "confirmationDeclined")
@@ -134,6 +143,26 @@ export function DeveloperSettings(): ReactElement {
       toasts.push({ kind: "error", bellKind: "failure", text: toCallError(thrown).error.message });
     });
   };
+  const featureState = !canSwitch
+    ? "App window only"
+    : permissions === null
+      ? "Reading…"
+      : permissions
+        ? "On"
+        : "Paused";
+  const commandCount =
+    servers?.filter(
+      (s) =>
+        s.configured &&
+        s.plugin === null &&
+        s.transport === "stdio" &&
+        (permissions ? !s.off : s.errorKind === "developerPermissionsOff"),
+    ).length ?? 0;
+  const commandState = `${featureState}${
+    canSwitch && permissions !== null && commandCount > 0
+      ? ` · ${String(commandCount)} server${commandCount === 1 ? "" : "s"}`
+      : ""
+  }`;
   return (
     <section aria-labelledby="developer-title">
       <h3 id="developer-title">Developer</h3>
@@ -158,6 +187,28 @@ export function DeveloperSettings(): ReactElement {
             }}
           />
         </div>
+      </div>
+      <div role="group" aria-label={TEXT.developerFeaturesLabel}>
+        <dl className="set-facts">
+          <div className="check">
+            <dt>{TEXT.developerFeatureGitPush}</dt>
+            <dd>{featureState}</dd>
+          </div>
+          <div className="check">
+            <dt>{TEXT.developerFeatureGitBranches}</dt>
+            <dd>{featureState}</dd>
+          </div>
+          <div className="check">
+            <dt>{TEXT.developerFeatureCommandServers}</dt>
+            <dd>{commandState}</dd>
+          </div>
+        </dl>
+      </div>
+      <div className="check">
+        <span className="d">{TEXT.developerOffLine}</span>
+      </div>
+      <div className="check">
+        <span className="d">{TEXT.developerOnLine}</span>
       </div>
       <div className="check" data-setting="debug-api">
         <span>

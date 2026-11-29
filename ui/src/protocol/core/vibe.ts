@@ -192,9 +192,13 @@ supported: boolean,
 /**
  * The version-mismatch warning shown before it can be chosen, when the version differs.
  */
-warning: string | null, };
+warning: string | null,
+/**
+ * A structured reason for a selection refusal, when one is known.
+ */
+warningKind?: FailKind, };
 
-export type FailKind = "network" | "refused" | "checksum" | "timeout" | "cancelled" | "step" | "start" | "unsupported" | "disk";
+export type FailKind = "network" | "refused" | "checksum" | "timeout" | "cancelled" | "step" | "start" | "unsupported" | "unproven" | "disk";
 
 export type InstallSource = "private" | "existing";
 

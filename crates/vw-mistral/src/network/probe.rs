@@ -148,14 +148,14 @@ pub fn classify_guarded_probe(
     proxy_lookup_failed: bool,
     proxy_connect_failed: bool,
 ) -> Probe {
-    let guard_502 = probe.kind == ProbeKind::ProxyRefused
-        || (probe.kind == ProbeKind::Reached && probe.status == Some(502));
-    if proxy_lookup_failed && guard_502 {
+    let guard_failure = probe.kind == ProbeKind::ProxyRefused
+        || (probe.kind == ProbeKind::Reached && matches!(probe.status, Some(490 | 491 | 502)));
+    if proxy_lookup_failed && guard_failure {
         Probe {
             kind: ProbeKind::ProxyLookupFailed,
             status: None,
         }
-    } else if proxy_connect_failed && guard_502 {
+    } else if proxy_connect_failed && guard_failure {
         Probe {
             kind: ProbeKind::ProxyUnreachable,
             status: None,
@@ -203,6 +203,22 @@ mod lookup_failure_tests {
         assert_eq!(
             classify_guarded_probe(forwarded_http, false, false),
             forwarded_http
+        );
+        let local_lookup = Probe {
+            kind: ProbeKind::Reached,
+            status: Some(490),
+        };
+        assert_eq!(
+            classify_guarded_probe(local_lookup, true, false).kind,
+            ProbeKind::ProxyLookupFailed
+        );
+        let local_proxy = Probe {
+            kind: ProbeKind::Reached,
+            status: Some(491),
+        };
+        assert_eq!(
+            classify_guarded_probe(local_proxy, false, true).kind,
+            ProbeKind::ProxyUnreachable
         );
     }
 

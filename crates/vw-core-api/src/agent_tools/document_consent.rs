@@ -150,10 +150,7 @@ pub(super) async fn prepare(
             } else { file.path.display().to_string() }}}});
     if !allowed
         && ocr
-        && !matches!(
-            shared.access.remembered(session).as_deref(),
-            Some("auto-approve" | "accept-edits")
-        )
+        && crate::chrome_control::chat_mode(shared, session).as_deref() != Some("auto-approve")
     {
         crate::ask::tool_calls::approve(shared, session, source, call, detail).await?;
     }
@@ -183,8 +180,39 @@ pub(super) async fn prepare(
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[tokio::test]
-    async fn ask_local_documents_run_and_ocr_keeps_its_card() {
+    async fn document_open_reads_a_selected_external_vibe_environment_source() {
+        let f = crate::feature_test_core::Fixture::with_selected_vibe().await;
+        let runtime_file = f.root.join("external/vibe-env/private.pdf");
+        std::fs::write(&runtime_file, b"%PDF-1.7\n").unwrap();
+        f.load("broad", &f.root, &[], false);
+        // Auto approve reaches the file read without a separate OCR prompt.
+        f.core
+            .shared
+            .access
+            .observe_runtime("broad", &json!({"activeAgent":{"name":"auto-approve"}}));
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            prepare(
+                &f.core.shared,
+                "broad",
+                "test",
+                "read",
+                &json!({"path":runtime_file}),
+            ),
+        )
+        .await
+        .expect("document guard check exceeded its five-second bound");
+        // A read: the selected Vibe installation's write rule does not refuse it.
+        if let Err(error) = result {
+            assert!(!error.contains("selected Vibe installation"), "{error}");
+        }
+        f.finish().await;
+    }
+
+    #[tokio::test]
+    async fn accept_edits_local_documents_run_and_ocr_keeps_its_card() {
         let f = crate::feature_test_core::Fixture::new().await;
         let work = f.root.join("work");
         std::fs::create_dir_all(&work).unwrap();
@@ -192,7 +220,7 @@ mod tests {
         f.core.shared.access.observe_request(
             "session/agent/update",
             "s",
-            &json!({"agentName":"ask"}),
+            &json!({"agentName":"accept-edits"}),
         );
         std::fs::write(work.join("notes.txt"), "local document").unwrap();
         let answer = tokio::time::timeout(
@@ -211,6 +239,31 @@ mod tests {
             "a local document must prepare without its own card"
         );
         assert_eq!(f.core.shared.asks.list(), [] as [vw_ask::Ask; 0]);
+        std::fs::write(work.join("scan.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        let shared = f.core.shared.clone();
+        let task = tokio::spawn(async move {
+            prepare(&shared, "s", "s", "read-ocr", &json!({"path":"scan.png"})).await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while crate::ask::tool_calls::open(&f.core.shared).is_empty() {
+                assert!(!task.is_finished(), "OCR must wait for its card");
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        task.abort();
+        let _ = task.await;
+        f.finish().await;
+    }
+
+    #[tokio::test]
+    async fn missing_access_record_still_asks_before_ocr_upload() {
+        let f = crate::feature_test_core::Fixture::new().await;
+        let work = f.root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        f.load("s", &work, &[], true);
+        assert!(f.core.shared.access.remembered("s").is_none());
         std::fs::write(work.join("scan.png"), b"\x89PNG\r\n\x1a\n").unwrap();
         let shared = f.core.shared.clone();
         let task = tokio::spawn(async move {

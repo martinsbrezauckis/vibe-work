@@ -51,11 +51,14 @@ pub const DEFAULT_LONG_METHODS: &[(&str, Duration)] = &[
 pub struct ConnectionConfig {
     /// Stop an attached Vibe session before channel close or process EOF. Enabled by the supervisor;
     /// raw transport peers can leave this off. A failed check makes the process dead for its owner to kill.
-    /// Direct turn/subagent interrupts also use the close budget and a fatal timeout, overriding request options.
+    /// Direct turn/subagent interrupts have a separate finite fatal budget, overriding request options.
     pub interrupt_before_close: bool,
     /// Total budget for draining admitted requests, interrupt acknowledgement and idle verification.
-    /// Also caps direct interrupt requests when `interrupt_before_close` is enabled. Default 5 s.
+    /// Also caps interrupts made *during* channel close. Default 5 s.
     pub close_timeout: Duration,
+    /// Fatal cap for direct app Stop interrupts before channel close. Vibe 3.1.5 may wait five seconds for its
+    /// core turn before interrupt/recovery work, so the default is seven seconds; channel close keeps its own cap.
+    pub direct_interrupt_timeout: Duration,
     /// Longest accepted frame (content bytes, newline excluded). Longer frames are discarded and
     /// reported as a gap. Default 64 MiB: a long session's `session/read` carries its history.
     pub max_frame_bytes: usize,
@@ -82,7 +85,7 @@ pub struct ConnectionConfig {
     pub wedge_methods: Vec<String>,
     /// Methods with their own default timeout instead of `default_timeout` (see
     /// [`DEFAULT_LONG_METHODS`]); a request's own `RequestOptions::timeout` normally wins.
-    /// Opted-in interrupt requests remain capped at `close_timeout`.
+    /// Opted-in interrupt requests remain capped at the appropriate close or direct interrupt budget.
     pub method_timeouts: Vec<(String, Duration)>,
     /// Unanswered requests allowed at once on one channel of a multiplexed process; more wait for a
     /// free slot (inside their own timeout). Default 64. Why: Vibe's `multiplex.py` gives each channel
@@ -97,6 +100,7 @@ impl Default for ConnectionConfig {
         Self {
             interrupt_before_close: false,
             close_timeout: Duration::from_secs(5),
+            direct_interrupt_timeout: Duration::from_secs(7),
             max_frame_bytes: 64 * 1024 * 1024,
             default_timeout: Duration::from_secs(30),
             write_timeout: Duration::from_secs(5),

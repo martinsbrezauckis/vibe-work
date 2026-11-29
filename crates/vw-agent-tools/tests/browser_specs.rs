@@ -37,6 +37,40 @@ fn browser_targets_offer_only_builtin() {
             assert!(description.contains("updatedRefs"));
             assert!(description.contains("YYYY-MM-DD"));
             assert!(description.len() <= 2_020);
+            let edits = vw_vocabulary::label("accessModes", "accept-edits");
+            let full = vw_vocabulary::label("accessModes", "auto-approve");
+            let send_rule = format!("Form sends run without confirmation in {edits} and {full}.");
+            let failures: Vec<_> = [
+                (
+                    "form sends in both modes",
+                    description.contains(send_rule.as_str()),
+                ),
+                (
+                    "no form-send card promise",
+                    !description.contains("explicit form submit and file upload show cards")
+                        && !description.contains("send card"),
+                ),
+                (
+                    "no page-started send hold",
+                    !description.contains("Page-started POSTs during typing or filling wait"),
+                ),
+                (
+                    "upload card remains",
+                    description.contains("File uploads show cards"),
+                ),
+                (
+                    "connected close card remains",
+                    description.contains("Connected close_browser has its own card"),
+                ),
+                (
+                    "vault password consent remains",
+                    description.contains("the user allows the password once or always"),
+                ),
+            ]
+            .into_iter()
+            .filter_map(|(label, passed)| (!passed).then_some(label))
+            .collect();
+            assert!(failures.is_empty(), "{failures:?}: {description}");
         }
         if name == "browser_read" {
             let description = tool["description"].as_str().unwrap();

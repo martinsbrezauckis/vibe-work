@@ -3,6 +3,7 @@
 //! Each test owns its subprocess, storage and page; page scripts are the production scripts.
 #![allow(dead_code)]
 mod faults;
+mod frame_answers;
 mod frame_load;
 mod pointer;
 mod readiness;
@@ -101,6 +102,9 @@ pub struct PageEngine {
     pub silent_inline_children: AtomicBool,
     /// Observations name the main frame's native address so.
     pub main_address: Mutex<Option<String>>,
+    pub capture_page_url: Mutex<Option<String>>,
+    pub capture_main_missing: AtomicBool,
+    pub capture_native_requests: Mutex<Option<Value>>,
     /// Observations name a `data:` frame's native address percent-encoded, as `WebKit` on macOS does.
     pub encoded_data_addresses: AtomicBool,
     /// Every all-frames evaluation answers each child frame as one that could not be evaluated (as the engines
@@ -185,6 +189,9 @@ impl PageEngine {
             duplicate_children: AtomicBool::new(false),
             silent_inline_children: AtomicBool::new(false),
             main_address: Mutex::new(None),
+            capture_page_url: Mutex::new(None),
+            capture_main_missing: AtomicBool::new(false),
+            capture_native_requests: Mutex::new(None),
             encoded_data_addresses: AtomicBool::new(false),
             unreadable_children: AtomicBool::new(false),
             unreadable_children_in_reads: AtomicBool::new(false),
@@ -310,38 +317,6 @@ impl PageEngine {
             .unwrap();
     }
 
-    /// Evaluates through the chosen host transport before applying the test's fault switches.
-    async fn frame_answers(
-        &self,
-        frame: Option<String>,
-        script: &str,
-        input: bool,
-    ) -> Result<Vec<vw_preview::FrameAnswer>, EngineError> {
-        let isolated = self.isolate_scripts.load(Ordering::Relaxed);
-        // The DevTools registry is isolated by construction; page-world fixtures keep their own path.
-        let answers = if cdp_frames() && !self.page_world.load(Ordering::Relaxed) {
-            self.cdp_frames(frame, script.to_owned(), input).await?
-        } else {
-            let value = self
-                .rpc(json!({"op":"frames", "frame":frame, "script":script, "isolated":isolated}))
-                .await?;
-            value
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|v| vw_preview::FrameAnswer {
-                    id: v["id"].as_str().unwrap().into(),
-                    generation: v["generation"].as_u64(),
-                    main: v["main"] == true,
-                    url: v["url"].as_str().unwrap().into(),
-                    origin: v["origin"].as_str().map(str::to_owned),
-                    value: v["value"].as_str().unwrap().into(),
-                })
-                .collect::<Vec<_>>()
-        };
-        Ok(answers)
-    }
-
     /// The fault switches a test set for a whole-page read (observe), applied to the engine's frame answers.
     fn observe_faults(
         &self,
@@ -436,6 +411,12 @@ impl PageEngine {
 }
 
 impl PreviewEngine for PageEngine {
+    fn network_records(&self, _: &MountId) -> EngineFuture<'_, Value> {
+        let records = self.capture_native_requests.lock().unwrap().clone();
+        Box::pin(
+            async move { records.ok_or(EngineError::Unsupported("no native requests".into())) },
+        )
+    }
     fn select_menu_open(&self, _: &MountId) -> EngineFuture<'_, bool> {
         Box::pin(async { Ok(self.select_menu_open.load(Ordering::Relaxed)) })
     }
@@ -742,6 +723,16 @@ impl PageEngine {
             self.report_frame_navigations(&label).await?;
             let pickers = PICKERS.load(Ordering::Relaxed);
             let mut answers = self.frame_answers(frame.clone(), &script, input).await?;
+            if script.contains("fullpageCapture") {
+                if self.capture_main_missing.load(Ordering::Relaxed) {
+                    answers.retain(|answer| !answer.main);
+                } else if let Some(url) = self.capture_page_url.lock().unwrap().clone() {
+                    let value = json!(json!({"url": url}).to_string()).to_string();
+                    for answer in answers.iter_mut().filter(|answer| answer.main) {
+                        answer.value.clone_from(&value);
+                    }
+                }
+            }
             if input && PICKERS.load(Ordering::Relaxed) > pickers {
                 self.hooks()
                     .act_refused(&label, vw_preview::ActRefusal::FilePicker);

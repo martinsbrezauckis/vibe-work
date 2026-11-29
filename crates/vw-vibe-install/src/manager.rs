@@ -174,12 +174,15 @@ impl VibeInstaller {
                     } else {
                         Some(crate::existing::version_warning(&choice.version, &pinned))
                     };
+                    let warning_kind = (choice.version == pinned && warning.is_some())
+                        .then_some(FailKind::Unproven);
                     if let Some(warning) = warning {
                         existing.push(ExistingView {
                             path: choice.path.display().to_string(),
                             warning: Some(warning),
                             version: Some(choice.version),
                             supported: false,
+                            warning_kind,
                         });
                         return InstallPhase::NotInstalled {};
                     }
@@ -388,7 +391,7 @@ impl VibeInstaller {
             if !matches!(
                 state.phase,
                 InstallPhase::Failed {
-                    kind: FailKind::Start | FailKind::Unsupported,
+                    kind: FailKind::Start | FailKind::Unsupported | FailKind::Unproven,
                     ..
                 }
             ) {

@@ -67,6 +67,71 @@
   accent-color: var(--orange);
 }
 
+/* Local skills reuse the Settings form controls; only list and field geometry is local. */
+.own-skills {
+  min-width: 0;
+}
+.own-skills-heading {
+  justify-content: space-between;
+}
+.own-skills-list,
+.own-skills-assets ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.own-skills-list > li {
+  padding: 12px 0;
+  border-bottom: 1px solid var(--line);
+}
+.own-skills-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+}
+.own-skills-row-text {
+  flex: 1 1 240px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.own-skills-row-text .skills-description {
+  margin-top: 4px;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.own-skills-editor {
+  min-width: 0;
+  margin-top: 16px;
+}
+.own-skills-fields {
+  display: grid;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.own-skills-fields .key-field-row {
+  max-width: 100%;
+}
+.own-skills-fields input {
+  min-width: 0;
+  width: min(100%, 500px);
+  box-sizing: border-box;
+}
+.own-skills-assets {
+  margin-top: 12px;
+  overflow-wrap: anywhere;
+}
+.own-skills-assets li {
+  padding: 3px 0;
+}
+.own-skills-readonly pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: inherit;
+}
+
 /* Profile rows (several profiles of one browser) wrap their actions within the Settings column at compact widths. */
 .browser-profile-name {
   min-width: 0;

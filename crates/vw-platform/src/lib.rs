@@ -119,7 +119,10 @@ pub use open_url::{
     LinkOpener, MAX_MAIL_LENGTH, MAX_URL_LENGTH, OpenUrlError, mail_url, open_mail_url,
     open_web_url, web_url,
 };
-pub use paths::{FolderFold, canonical_plain, folder_key, folder_key_for, plain_path, windows_key};
+pub use paths::{
+    FolderFold, canonical_plain, folder_key, folder_key_for, path_with_windows_separators,
+    plain_path, windows_key,
+};
 pub use private_file::{
     PrivateFileError, create_private_new, ensure_private_dir, is_user_only, replace_private,
     replace_private_durable, set_aside, write_private_new,

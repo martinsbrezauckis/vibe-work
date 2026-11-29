@@ -12,7 +12,7 @@
  * rows are ordered by next run, soonest first.
  */
 import type { JsonValue } from "../../../protocol/core";
-import { term } from "../../../vocabulary";
+import { term, TEXT } from "../../../vocabulary";
 import { num, obj, str } from "../../transcript/model/entries";
 
 /** One loop of a session. */
@@ -138,6 +138,6 @@ export function createdNote(row: LoopRow, nowSeconds: number, mode: string): str
 /** The note for `/loop list` (also written when the list is empty). */
 export function listedNote(count: number): string {
   return count === 0
-    ? "No loops in this chat. Add one: /loop 5m <what to repeat>."
+    ? `${TEXT.loopNone} Add one: /loop 5m <what to repeat>.`
     : `${loopCount(count)} in this chat: see the Loops list above the message box.`;
 }

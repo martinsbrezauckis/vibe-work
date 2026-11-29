@@ -354,6 +354,7 @@ pub(crate) fn note_command(shared: &Shared, command: &Command) {
         command,
         Command::ReadStatus {}
             | Command::ReadSession { .. }
+            | Command::ConsumeRelayErrorReceipt { .. }
             | Command::ReadAnomalies { .. }
             | Command::ListCallbacks {}
             | Command::SecretScan {

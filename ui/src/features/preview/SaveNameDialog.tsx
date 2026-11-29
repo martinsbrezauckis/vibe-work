@@ -3,6 +3,7 @@
  * reserves its screen rectangle before the native viewport may appear, so the page cannot paint over the field.
  * Depends on: modal focus, native-layer reservations and the browser choice metadata. Called by: SaveVault.
  */
+import { TEXT } from "../../vocabulary";
 import { Button } from "../../components/Controls";
 import { literalInputProps } from "../../components/inputProps";
 import {
@@ -139,7 +140,7 @@ export function SaveNameDialog({
             data-vault-save-confirm
             disabled={busy || name.trim() === ""}
           >
-            {busy ? "Saving…" : "Save to vault"}
+            {busy ? TEXT.queueEditSaving : "Save to vault"}
           </Button>
         </footer>
       </form>

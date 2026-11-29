@@ -12,6 +12,7 @@
     "third_party/tauri-runtime-wry/",
     "third_party/wry/",
     "third_party/media/",
+    "third_party/zstd/",
     "third_party/shellx-vault/",
     "docs/public/",
     "tests/public/",

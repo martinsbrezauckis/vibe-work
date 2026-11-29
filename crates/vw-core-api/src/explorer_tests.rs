@@ -7,7 +7,10 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 struct Folder(PathBuf);
 impl Folder {
     fn new() -> Self {
-        let p = std::env::temp_dir().canonicalize().unwrap().join(format!(
+        Self::under(&std::env::temp_dir())
+    }
+    fn under(base: &Path) -> Self {
+        let p = base.canonicalize().unwrap().join(format!(
             "vw-files-test-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
@@ -30,11 +33,53 @@ impl Folder {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+    fn plain() -> Self {
+        let folder = Self::new();
+        folder.with_plain_boundary()
+    }
+    fn with_plain_boundary(self) -> Self {
+        // A Git-file boundary prevents an ignored parent checkout from changing
+        // which reader these plain-folder fixtures exercise.
+        std::fs::write(self.0.join(".git"), "not a Git repository\n").unwrap();
+        self
+    }
     fn init(&self) {
         self.git(&["init", "-q"]);
         self.git(&["config", "user.name", "Sample"]);
         self.git(&["config", "user.email", "sample@example.test"]);
     }
+}
+#[test]
+fn plain_folder_under_ignored_checkout_path_uses_filesystem_reader() {
+    let outer = Folder::new();
+    outer.init();
+    std::fs::write(outer.0.join(".gitignore"), "scratch/\n").unwrap();
+    let base = outer.0.join("scratch");
+    std::fs::create_dir_all(&base).unwrap();
+    outer.git(&["check-ignore", "-q", "scratch"]);
+    let f = Folder::under(&base);
+    let inherited = Command::new("git")
+        .arg("-C")
+        .arg(&f.0)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output()
+        .unwrap();
+    assert!(inherited.status.success() && inherited.stdout.starts_with(b"true"));
+    let f = f.with_plain_boundary();
+    std::fs::write(f.0.join("notes.txt"), "hello\n").unwrap();
+    let ExplorerResult::Folder { entries, .. } =
+        crate::explorer_read::folder(&f.0, "", false, 0).unwrap()
+    else {
+        panic!("folder result")
+    };
+    assert!(entries.iter().any(|entry| entry.path == "notes.txt"));
+    let ExplorerResult::Search { hits, .. } =
+        crate::explorer_read::search(&f.0, "hello", None, None).unwrap()
+    else {
+        panic!("search result")
+    };
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].path, "notes.txt");
 }
 impl Drop for Folder {
     fn drop(&mut self) {
@@ -82,7 +127,7 @@ fn name_index_keeps_spaces_unicode_and_git_ignore_rules() {
 }
 #[test]
 fn plain_folders_have_bounded_search_and_cancellation() {
-    let f = Folder::new();
+    let f = Folder::plain();
     std::fs::write(f.0.join("notes.txt"), "hello\n".repeat(800)).unwrap();
     let ExplorerResult::Search { hits, truncated } =
         crate::explorer_read::search(&f.0, "hello", None, None).unwrap()
@@ -152,17 +197,35 @@ fn commit_search_matches_message_or_author() {
 
 #[test]
 fn large_directory_is_paged_and_paths_do_not_traverse() {
-    let f = Folder::new();
+    let f = Folder::plain();
+    // Keep the fixture's Git boundary outside the directory whose page size is checked.
+    let large = f.0.join("large");
+    std::fs::create_dir(&large).unwrap();
     for n in 0..5010 {
-        std::fs::write(f.0.join(format!("f{n}")), "").unwrap();
+        std::fs::write(large.join(format!("f{n}")), "").unwrap();
     }
     let ExplorerResult::Folder { entries, next, .. } =
-        crate::explorer_read::folder(&f.0, "", false, 0).unwrap()
+        crate::explorer_read::folder(&f.0, "large", false, 0).unwrap()
     else {
         panic!()
     };
     assert_eq!(entries.len(), 5000);
     assert_eq!(next, Some(5000));
+    let ExplorerResult::Folder {
+        entries: last,
+        next: None,
+        ..
+    } = crate::explorer_read::folder(&f.0, "large", false, next.unwrap()).unwrap()
+    else {
+        panic!("the second page must finish the directory")
+    };
+    assert_eq!(last.len(), 10);
+    let paths: std::collections::BTreeSet<_> = entries
+        .into_iter()
+        .chain(last)
+        .map(|entry| entry.path)
+        .collect();
+    assert_eq!(paths, (0..5010).map(|n| format!("large/f{n}")).collect());
     for p in ["../file", "/etc/passwd", "src/../../file", ".git/config"] {
         assert!(!crate::explorer_read::relative(p));
     }
@@ -199,7 +262,7 @@ fn git_text_search_returns_lines_and_stops_at_the_cap() {
 #[test]
 fn text_search_in_a_folder_counts_the_cap_there_and_refuses_paths_outside() {
     for git in [true, false] {
-        let f = Folder::new();
+        let f = if git { Folder::new() } else { Folder::plain() };
         if git {
             f.init();
         }

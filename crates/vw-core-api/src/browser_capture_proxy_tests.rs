@@ -20,6 +20,9 @@ use vw_preview::{
 
 use super::{CoreFetch, pinned_direct_addresses};
 
+#[path = "browser_capture_lease_tests.rs"]
+mod lease_tests;
+
 #[test]
 fn private_page_public_answers_use_proxy_and_mixed_answers_stay_local() {
     let public: SocketAddr = "93.184.216.34:443".parse().unwrap();
@@ -125,7 +128,9 @@ async fn fixture(
         })
         .await
         .unwrap();
+    let mount = service.page_mount("capture-page").unwrap();
     let fetch = CoreFetch::new(&core.shared, service).unwrap();
+    fetch.bind_page(&mount).unwrap();
     (core, guard, fetch, engine)
 }
 
@@ -139,6 +144,85 @@ async fn head(stream: &mut tokio::net::TcpStream) -> String {
     .await
     .unwrap();
     String::from_utf8(bytes).unwrap()
+}
+
+async fn expect_stale_media_refused(guard: &NetGuard, fetch: &CoreFetch, session_id: &str) {
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    guard.set_upstream(Upstream::from_values(
+        Some(&format!("http://{}", proxy.local_addr().unwrap())),
+        None,
+        None,
+        None,
+    ));
+    let response = tokio::spawn(async move {
+        if let Ok(Ok((mut stream, _))) =
+            tokio::time::timeout(Duration::from_millis(500), proxy.accept()).await
+        {
+            let _ = head(&mut stream).await;
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nPNG")
+                .await
+                .unwrap();
+            true
+        } else {
+            false
+        }
+    });
+    let reason = fetch
+        .fetch(session_id, "http://public.test/media.png", 4096)
+        .await
+        .unwrap_err();
+    assert!(
+        reason.starts_with("refused:") && reason.contains("page"),
+        "{reason}"
+    );
+    assert!(
+        !response.await.unwrap(),
+        "the proxy received a stale media GET"
+    );
+    assert_eq!(fetch.capture_refusal().as_deref(), Some(reason.as_str()));
+}
+
+#[tokio::test]
+async fn closed_capture_page_refuses_public_media_before_proxy() {
+    let (core, guard, fetch, _) =
+        fixture("capture-close-media", "https://93.184.216.34/", None).await;
+    fetch.service.close("capture-page").await.unwrap();
+    expect_stale_media_refused(&guard, &fetch, "capture-page").await;
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn navigated_capture_page_refuses_public_media_before_proxy() {
+    let (core, guard, fetch, _) =
+        fixture("capture-navigate-media", "https://93.184.216.34/", None).await;
+    let original_mount = fetch.service.page_mount("capture-page").unwrap();
+    fetch
+        .service
+        .open(OpenRequest {
+            session_id: "capture-page".into(),
+            url: "https://93.184.216.35/".parse().unwrap(),
+            allowed_ports: vec![],
+            downloads_dir: None,
+            wait: false,
+            lan: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        fetch.service.page_mount("capture-page"),
+        Some(original_mount)
+    );
+    expect_stale_media_refused(&guard, &fetch, "capture-page").await;
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn unknown_capture_session_refuses_public_media_before_proxy() {
+    let (core, guard, fetch, _) =
+        fixture("capture-unknown-media", "https://93.184.216.34/", None).await;
+    expect_stale_media_refused(&guard, &fetch, "missing-page").await;
+    core.shutdown().await;
 }
 
 #[tokio::test]
@@ -168,6 +252,34 @@ async fn public_media_uses_manual_proxy_for_checked_address() {
     );
     stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 3\r\nConnection: close\r\n\r\nPNG").await.unwrap();
     assert_eq!(response.await.unwrap().unwrap().bytes, b"PNG");
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn pinned_app_media_fetch_keeps_its_live_local_port() {
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = server.local_addr().unwrap().port();
+    let page = format!("http://127.0.0.1:{port}/");
+    let (core, _guard, fetch, _) = fixture("capture-app-media", &page, Some(port)).await;
+    let result = tokio::spawn(async move {
+        fetch
+            .fetch("capture-page", &format!("{page}media.png"), 4096)
+            .await
+    });
+    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(4), server.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        head(&mut stream)
+            .await
+            .starts_with("GET /media.png HTTP/1.1")
+    );
+    stream
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nPNG")
+        .await
+        .unwrap();
+    assert_eq!(result.await.unwrap().unwrap().bytes, b"PNG");
     core.shutdown().await;
 }
 
@@ -231,6 +343,10 @@ async fn two_chats_fetch_public_media_through_separate_checked_proxy_requests() 
         })
         .await
         .unwrap();
+    let second_fetch = CoreFetch::new(&core.shared, service.clone()).unwrap();
+    second_fetch
+        .bind_page(&service.page_mount("second-page").unwrap())
+        .unwrap();
     guard.set_upstream(Upstream::from_values(
         Some(&format!("http://{}", proxy.local_addr().unwrap())),
         None,
@@ -254,7 +370,7 @@ async fn two_chats_fetch_public_media_through_separate_checked_proxy_requests() 
     });
     let (first, second) = tokio::join!(
         fetch.fetch("capture-page", "http://public.test/first.png", 4096),
-        fetch.fetch("second-page", "http://public.test/second.png", 4096),
+        second_fetch.fetch("second-page", "http://public.test/second.png", 4096),
     );
     assert_eq!(first.unwrap().bytes, b"PNG");
     assert_eq!(second.unwrap().bytes, b"PNG");
@@ -435,7 +551,9 @@ async fn public_media_refuses_when_the_guard_is_unavailable() {
         })
         .await
         .unwrap();
+    let mount = service.page_mount("capture-page").unwrap();
     let fetch = CoreFetch::new(&core.shared, service).unwrap();
+    fetch.bind_page(&mount).unwrap();
     let reason = fetch
         .fetch("capture-page", "http://public.test/media.png", 4096)
         .await
@@ -581,6 +699,9 @@ async fn pinned_lan_preview_media_remains_direct_when_proxy_is_dead() {
             .unwrap()
             .page_event(&label, PageEvent::Started(page.parse().unwrap()))
     );
+    fetch
+        .bind_page(&service.page_mount("capture-page").unwrap())
+        .unwrap();
     guard.set_upstream(Upstream::from_values(
         Some("http://127.0.0.1:9"),
         None,

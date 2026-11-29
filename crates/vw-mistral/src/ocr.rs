@@ -213,6 +213,11 @@ async fn ocr_one(
     input: &OcrInput<'_>,
     timeout: Duration,
 ) -> Result<OcrOutput, OcrError> {
+    if crate::network::key_traffic_rejected() {
+        return Err(OcrError::Network(
+            crate::network::REJECTED_SETTINGS_REASON.to_owned(),
+        ));
+    }
     let auth = crate::auth::bearer(key).ok_or(OcrError::MalformedKey)?;
     let body = request_body(input).to_string();
     let response = client

@@ -23,7 +23,7 @@ use vw_preview::Rect;
 
 /// One handbook request. From the Debug API origin, `open`, `plan`, `back`, `forward`, `reload`, `pickSection`,
 /// `addComment`, `deleteComment`, `markSent` and `setSettings` need the native confirmation; reads (`hub`, `page`,
-/// `overview`, `projectHub`, `settings`), `layout`, `cancelPick`, `clearExternal` and `screenshot` run directly. From the app's own window everything runs
+/// `viewer`, `overview`, `projectHub`, `settings`), `layout`, `cancelPick`, `clearExternal` and `screenshot` run directly. From the app's own window everything runs
 /// directly (trusted surface).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -36,6 +36,11 @@ use vw_preview::Rect;
 pub enum PagesRequest {
     /// The session project's live hub: pages by kind, the manifest, the validator's findings (reads only).
     Hub {
+        /// The session.
+        session_id: String,
+    },
+    /// The current viewer and native history availability without rebuilding the project handbook.
+    Viewer {
         /// The session.
         session_id: String,
     },

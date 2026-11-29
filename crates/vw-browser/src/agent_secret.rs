@@ -65,6 +65,9 @@ impl Browser {
         self.reading_ref_allowed(session, &page, &answer.url, Some(reference))
             .map_err(|_| "The page changed; read it and choose the ref again.".to_owned())?;
         self.capture_access(session)?;
+        if answer.status == "protected" {
+            return Err("A card, security code, expiry or PIN field cannot be saved; point at one password or key.".into());
+        }
         if answer.status != "captured" {
             return Err("The element has no capturable value or changed; read the page and point at the value itself.".into());
         }

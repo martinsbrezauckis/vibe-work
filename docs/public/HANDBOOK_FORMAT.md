@@ -469,7 +469,7 @@ pages: in their kind's section, or under `<section id="other">` when they have n
   A page keeps the version it was written to: a `1.0` page stays valid under later 1.x versions and is not
   rewritten just to bump it. A page whose version is newer than the reader's (a `1.3` page in a reader that
   implements 1.2) is read as a newer minor (HB-I01 for what the reader does not know, never E01/E03 for it).
-- Changes to this spec are listed in §13 in Keep a Changelog form.
+- Changes to this spec are listed in §12 in Keep a Changelog form.
 
 ## 10. Validation
 
@@ -541,7 +541,7 @@ How the rules read in the cases the table does not spell out:
 When the index is missing or out of date (E09, W03, W04), Vibe Work shows its own live list built from
 the page heads and says why; it can hand the findings to the agent as a request to fix them.
 
-## 12. Example handbook
+## 11. Example handbook
 
 `handbook.css` is the stylesheet installed by Vibe Work's tool (custom rules may be appended). The index and the plan are shown as
 complete files; the other pages show only their `<main>` sections, with their head values in the
@@ -641,7 +641,7 @@ created / modified`) and these `<main>` sections:
 <section id="overview"><h2>Overview</h2><p>Reader → parser → renderer; each stage streams.</p></section>
 ```
 
-## 13. Changes
+## 12. Changes
 
 ### [1.2] additions – 2026-10-17
 - Added: inline controls in each input box and styling hooks for them (§6.6); a read-only `hb-answers` snapshot a
@@ -678,10 +678,10 @@ created / modified`) and these `<main>` sections:
   plan step markup, Markdown lite pages, linking and index rules, the AGENTS.md pointer, validation
   rules, migration from pre-1.0 pages.
 
-## 14. Built on
+## 13. Built on
 
 Architecture Decision Records (Nygard, 2011) and MADR 4.0 for decisions; Diátaxis for guide, reference
-and explanation; Keep a Changelog 1.1 for the changelog and for §13; Dublin Core terms for
+and explanation; Keep a Changelog 1.1 for the changelog and for §12; Dublin Core terms for
 `dcterms.created` and `dcterms.modified` (names registered for HTML `<meta>`); the HTML standard's
 `description` and `author`; the llms.txt layout for the index; PEP 1 and OpenSpec for the request
 lifecycle; GitHub Spec Kit, OpenSpec and Backlog.md for step ids and step status; the W3C WAI page

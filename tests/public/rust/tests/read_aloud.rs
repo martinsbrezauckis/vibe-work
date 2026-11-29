@@ -9,6 +9,13 @@ use serde_json::json;
 
 #[tokio::test]
 async fn read_aloud_is_announced_and_reports_nobody_listening() {
+    for mode in ["accept-edits", "auto-approve"] {
+        read_aloud_is_announced_and_reports_nobody_listening_in_mode(mode).await;
+        println!("VERIFIED read_aloud_is_announced_and_reports_nobody_listening in {mode}");
+    }
+}
+
+async fn read_aloud_is_announced_and_reports_nobody_listening_in_mode(mode: &str) {
     let list = vw_agent_tools::mcp::tool_list();
     let spec = list
         .as_array()
@@ -25,7 +32,7 @@ async fn read_aloud_is_announced_and_reports_nobody_listening() {
     assert_eq!(spec["inputSchema"]["properties"]["text"]["type"], "string");
     let dirs = Dirs::new("read-aloud-wire");
     let rig = rig(&dirs, "wire").await;
-    let sid = rig.start_session(&dirs.root, "ask").await;
+    let sid = rig.start_session(&dirs.root, mode).await;
     let who = credential_of(&rig.injected(0));
     user_turn(&rig.core, &sid).await;
     let result = call(&who, "read_aloud", json!({"text": "Hello."}))
@@ -48,18 +55,25 @@ async fn read_aloud_is_announced_and_reports_nobody_listening() {
     let debug = client.command(json!({"type":"speech", "request":{"op":"readAloud", "sessionId":sid, "text":"Hello."}})).await;
     assert_eq!(debug["result"]["kind"], "reading");
     assert_eq!(debug["result"]["status"], "nobodyListening");
-    assert!(rig.confirmer.shown().is_empty());
+    assert_only_start_confirmation(&rig, mode);
     rig.core.shutdown().await;
 }
 
 #[tokio::test]
 async fn key_missing_leaves_the_window_quiet() {
+    for mode in ["accept-edits", "auto-approve"] {
+        key_missing_leaves_the_window_quiet_in_mode(mode).await;
+        println!("VERIFIED key_missing_leaves_the_window_quiet in {mode}");
+    }
+}
+
+async fn key_missing_leaves_the_window_quiet_in_mode(mode: &str) {
     let dirs = Dirs::new("read-aloud-no-key");
     let rig = agent_tools::rig_with(&dirs, "no-key", |config| {
         config.read_aloud_available = Some(std::sync::Arc::new(|| true));
     })
     .await;
-    let sid = rig.start_session(&dirs.root, "ask").await;
+    let sid = rig.start_session(&dirs.root, mode).await;
     let who = credential_of(&rig.injected(0));
     user_turn(&rig.core, &sid).await;
     let result = call(&who, "read_aloud", json!({"text":"Hello."}))
@@ -75,6 +89,20 @@ async fn key_missing_leaves_the_window_quiet() {
 
 #[tokio::test]
 async fn explicit_text_is_capped_and_other_sessions_are_refused_without_writing_settings() {
+    for mode in ["accept-edits", "auto-approve"] {
+        explicit_text_is_capped_and_other_sessions_are_refused_without_writing_settings_in_mode(
+            mode,
+        )
+        .await;
+        println!(
+            "VERIFIED explicit_text_is_capped_and_other_sessions_are_refused_without_writing_settings in {mode}"
+        );
+    }
+}
+
+async fn explicit_text_is_capped_and_other_sessions_are_refused_without_writing_settings_in_mode(
+    mode: &str,
+) {
     use common::{fake_mistral, vault::key_service_config};
     use std::sync::Arc;
     use vw_keys::{KeyService, existing::MemoryVibeKeyring};
@@ -99,7 +127,7 @@ async fn explicit_text_is_capped_and_other_sessions_are_refused_without_writing_
         config.read_aloud_available = Some(Arc::new(|| true));
     })
     .await;
-    let sid = rig.start_session(&dirs.root, "ask").await;
+    let sid = rig.start_session(&dirs.root, mode).await;
     let who = credential_of(&rig.injected(0));
     user_turn(&rig.core, &sid).await;
     let mut key_events = service.subscribe();
@@ -162,7 +190,7 @@ async fn explicit_text_is_capped_and_other_sessions_are_refused_without_writing_
         std::fs::read_to_string(settings).unwrap(),
         "{\"narration\":false}"
     );
-    assert!(rig.confirmer.shown().is_empty());
+    assert_only_start_confirmation(&rig, mode);
     rig.core.shutdown().await;
 }
 
@@ -224,7 +252,7 @@ async fn replay_read_it_to_me_calls_the_tool_for_the_previous_reply() {
                 .execute(
                     Origin::Ui,
                     serde_json::from_value::<Command>(
-                        json!({"type":"setAccessMode", "sessionId":sid, "agentName":"ask"}),
+                        json!({"type":"setAccessMode", "sessionId":sid, "agentName":"accept-edits"}),
                     )
                     .unwrap(),
                 )
@@ -324,6 +352,17 @@ async fn execute(
 
 #[tokio::test]
 async fn concurrent_and_sequential_tool_readings_share_one_real_user_turn_budget() {
+    for mode in ["accept-edits", "auto-approve"] {
+        concurrent_and_sequential_tool_readings_share_one_real_user_turn_budget_in_mode(mode).await;
+        println!(
+            "VERIFIED concurrent_and_sequential_tool_readings_share_one_real_user_turn_budget in {mode}"
+        );
+    }
+}
+
+async fn concurrent_and_sequential_tool_readings_share_one_real_user_turn_budget_in_mode(
+    mode: &str,
+) {
     use common::{fake_mistral, vault::key_service_config};
     use std::sync::{
         Arc,
@@ -352,7 +391,7 @@ async fn concurrent_and_sequential_tool_readings_share_one_real_user_turn_budget
         config.read_aloud_available = Some(Arc::new(|| true));
     })
     .await;
-    let sid = rig.start_session(&dirs.root, "ask").await;
+    let sid = rig.start_session(&dirs.root, mode).await;
     let who = credential_of(&rig.injected(0));
     user_turn(&rig.core, &sid).await;
     user_turn(&rig.core, &sid).await;
@@ -434,6 +473,17 @@ async fn concurrent_and_sequential_tool_readings_share_one_real_user_turn_budget
 
 #[tokio::test]
 async fn debug_owner_can_repeat_in_one_turn_and_receives_the_window_busy_refusal() {
+    for mode in ["accept-edits", "auto-approve"] {
+        debug_owner_can_repeat_in_one_turn_and_receives_the_window_busy_refusal_in_mode(mode).await;
+        println!(
+            "VERIFIED debug_owner_can_repeat_in_one_turn_and_receives_the_window_busy_refusal in {mode}"
+        );
+    }
+}
+
+async fn debug_owner_can_repeat_in_one_turn_and_receives_the_window_busy_refusal_in_mode(
+    mode: &str,
+) {
     use common::{fake_mistral, vault::key_service_config};
     use std::sync::Arc;
     use vw_keys::{KeyService, existing::MemoryVibeKeyring};
@@ -458,7 +508,7 @@ async fn debug_owner_can_repeat_in_one_turn_and_receives_the_window_busy_refusal
         config.read_aloud_available = Some(Arc::new(|| true));
     })
     .await;
-    let sid = rig.start_session(&dirs.root, "ask").await;
+    let sid = rig.start_session(&dirs.root, mode).await;
     let who = credential_of(&rig.injected(0));
     user_turn(&rig.core, &sid).await;
     let first = listening_window(&rig.core, true);
@@ -493,7 +543,7 @@ async fn debug_owner_can_repeat_in_one_turn_and_receives_the_window_busy_refusal
             .unwrap()["status"],
         "alreadyRead"
     );
-    assert!(rig.confirmer.shown().is_empty());
+    assert_only_start_confirmation(&rig, mode);
     rig.core.shutdown().await;
     let manual = include_str!("../../../../docs/public/DEBUG_API.md");
     assert!(
@@ -504,4 +554,15 @@ async fn debug_owner_can_repeat_in_one_turn_and_receives_the_window_busy_refusal
         manual.contains("At most 2 requested readings can be outstanding across all sessions"),
         "document the shared window limit"
     );
+}
+
+/// Full access needs its startup consent; reading must never add another dialog.
+fn assert_only_start_confirmation(rig: &agent_tools::Rig, mode: &str) {
+    let shown = rig.confirmer.shown();
+    assert_eq!(shown.len(), usize::from(mode == "auto-approve"));
+    if let Some(start) = shown.first() {
+        assert_eq!(start.method, "session/start");
+        assert_eq!(start.params["agentConfig"]["approvalPolicy"], mode);
+        assert_eq!(start.params["agentConfig"]["cwd"], json!(rig.dirs.root));
+    }
 }

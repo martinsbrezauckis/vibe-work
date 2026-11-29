@@ -3,6 +3,11 @@ Copyright (c) 2026 Martins Brezauckis, MIT License (see LICENSE).
 
 Third-party attributions
 
+Zstandard 1.6.0 (BSD 3-Clause License), Copyright (c) Meta Platforms, Inc. and affiliates.
+The Linux AppImage bundles the shared library built from the signed upstream release.
+The license text is in third_party/zstd/LICENSE. The shipped library's source URL, release signer,
+source and byte hashes accompany the AppImage.
+
 License file paths below are relative to the directory containing this notice. In installed packages,
 that directory is licenses/ within the app's resources. These paths also resolve in the source checkout.
 

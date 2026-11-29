@@ -110,7 +110,8 @@ impl Previews {
                 return;
             }
             let effect = card.pointer("/detail/effect").cloned().unwrap_or_default();
-            let preview = make(&session, &effect).unwrap_or(Value::Null);
+            let source = card["vwSourceSession"].as_str().unwrap_or(&session);
+            let preview = make(source, &effect).unwrap_or(Value::Null);
             let mut items = self.0.lock_or_recover();
             items.push_back((session, id, preview.clone()));
             while items.len() > MAX_KEPT {

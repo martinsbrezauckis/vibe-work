@@ -358,6 +358,9 @@ pub struct PageAnswer {
     /// What a key press did.
     #[serde(default)]
     pub effect: Option<String>,
+    /// The document-start script kept this action's form POST in its current tab.
+    #[serde(default)]
+    pub same_tab_form: bool,
     /// Error text.
     #[serde(default)]
     pub message: Option<String>,

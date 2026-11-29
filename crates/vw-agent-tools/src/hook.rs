@@ -33,15 +33,15 @@
 //! proxy, which answers it with the Push-button sentence as an ordinary tool result, so the model reads it
 //! wherever the call was made.
 //!
-//! Hook protocol (Vibe 2.26.0 `_foreign_hooks.py`): stdin = `{session_id, parent_session_id, cwd, tool_name,
+//! Hook protocol used by this guard: stdin = `{session_id, parent_session_id, cwd, tool_name,
 //! tool_call_id, tool_input: {command, ...}, ...}`; stdout empty = allow; `{"decision": "deny", "reason": "..."}` = the call
 //! is skipped and the reason reaches the model. The hook is declared `strict`, so a crash also denies.
 //!
 //! Depends on: `killparse`, `gitparse`, `folders`, `forge`, `safety`, `wire`, `serde_json`. Called by: `cli.rs`
 //! (`vw-agent-tools guard <name>` / `kill-guard`), tests.
 //! Invariants:
-//! - A command with no literal process-stop command start is allowed without contacting the core (the
-//!   common case costs one process start and a scan).
+//! - A command with no literal process-stop command start skips the process guard's core call. The final
+//!   receipt guard still asks the core for the person's current per-tool rule before native execution.
 //! - Anything that goes wrong after a kill command was found denies (never allow blindly).
 
 use std::path::Path;
@@ -56,6 +56,11 @@ use crate::killparse::scan;
 use crate::safety;
 use crate::wire::{self, tools};
 use crate::{folders, forge, gitparse};
+
+#[path = "hook/copy_permits.rs"]
+mod copy_permits;
+#[path = "hook/folder_layout.rs"]
+mod folder_layout;
 
 /// The file the core writes at start for the hook: its listener and the hook credential (user-only).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,7 +125,7 @@ pub enum Guard {
     Folder,
     /// The connector guard: forge-writing connector tools.
     Connector,
-    /// Binds an MCP call to the Vibe source and call ID, using the private hook credential.
+    /// Checks a native or provided tool rule, or binds an app MCP call to the Vibe source and call ID.
     Receipt,
     /// After a command ran (`post_tool`): when the person allowed it in the kill or git guard's dialog, its result
     /// says so ([`ALLOWED_NOTE`]), so the agent knows a guard held it and the person let it run.
@@ -205,9 +210,8 @@ impl Guard {
         match self {
             // Every tool. Command guards: see above. Folder guard: any tool input that names a path is checked
             // Unknown tools fail closed.
-            Self::Safety | Self::Process | Self::Git | Self::Folder | Self::Allowed => "*",
             Self::Connector => "re:connector_.+|mcp_.+",
-            Self::Receipt => "mcp_vw.*",
+            _ => "*",
         }
     }
 
@@ -317,14 +321,10 @@ fn decide_folder(payload: &str, endpoint_file: &Path) -> Option<String> {
         return None;
     }
     let leaf = tool.rsplit('.').next().unwrap_or(tool);
-    #[cfg(any(unix, windows))]
-    let native_file_tool = (tool == leaf || tool.starts_with("file_system."))
-        && matches!(
-            leaf,
-            "read_file" | "write_file" | "edit" | "search_replace" | "grep"
-        );
-    #[cfg(not(any(unix, windows)))]
-    let native_file_tool = false;
+    let native_file_tool = is_native_file_tool(tool, leaf);
+    if folders::selected_runtime_shell_context_missing(&payload, leaf) {
+        return Some(deny(folders::PROTECTED_IDENTITY_REASON));
+    }
     // Windows: a file tool's Git Bash paths (`/c/Users/...`) are rewritten as Windows paths (`C:\Users\...`).
     // Return the same input the folder guard checked, using the receipt hook's rewrite protocol.
     #[cfg(windows)]
@@ -339,11 +339,6 @@ fn decide_folder(payload: &str, endpoint_file: &Path) -> Option<String> {
             &Failure::WindowsContext.report("missing cwd or VIBE_HOME for native Windows path"),
         ));
     }
-    let layout = match folder_layout(&payload, native_file_tool) {
-        Ok(Some(layout)) => layout,
-        Ok(None) => return None,
-        Err(reason) => return Some(deny(&reason)),
-    };
     let Some(input) = rewritten.as_ref().or_else(|| payload.get("tool_input")) else {
         #[cfg(any(unix, windows))]
         if native_file_tool {
@@ -351,98 +346,65 @@ fn decide_folder(payload: &str, endpoint_file: &Path) -> Option<String> {
         }
         return None;
     };
+    // A tool with no supplied paths or command has nothing for this folder guard to inspect.
+    if !native_file_tool && input.as_object().is_some_and(serde_json::Map::is_empty) {
+        return None;
+    }
     #[cfg(any(unix, windows))]
     if native_file_tool && leaf != "grep" && native_file_path(input).is_none() {
         return Some(deny(folders::PROTECTED_IDENTITY_REASON));
     }
     let access = tool_access(leaf);
+    let layout = match folder_layout::build(&payload, native_file_tool) {
+        Ok(Some(layout)) => layout,
+        Ok(None) => return None,
+        Err(reason) => return Some(deny(&reason)),
+    };
     // Any copy (the own one too): the core decides (one active session per copy). One question per copy and hook run.
     // No answer: every copy is refused because a different active session may have taken even the own copy.
     let asked: std::cell::RefCell<Answers> = std::cell::RefCell::default();
-    let permits = |copy: &Path, own: bool| -> Result<(), String> {
-        if let Some((_, answer)) = asked.borrow().iter().find(|(c, _)| c == copy) {
-            return answer.clone();
-        }
-        let args = json!({
-            "sessionId": payload.get("session_id").and_then(Value::as_str).unwrap_or(""),
-            "parentSessionId": payload.get("parent_session_id").and_then(Value::as_str),
-            "copy": copy.to_string_lossy(),
-            "own": own,
-        });
-        let answer = match read_endpoint(endpoint_file).and_then(|file| {
-            wire::call(
-                &file.endpoint,
-                &file.credential,
-                tools::COPY_CHECK,
-                args,
-                COPY_TIMEOUT,
-            )
-        }) {
-            Ok(value) if value.get("decision").and_then(Value::as_str) == Some("allow") => Ok(()),
-            Ok(value) => Err(value
-                .get("reason")
-                .and_then(Value::as_str)
-                .filter(|reason| !reason.is_empty())
-                .map_or_else(
-                    || Failure::CopyAnswer.report("copy check reply has no refusal reason"),
-                    str::to_owned,
-                )),
-            Err(problem) => Err(Failure::CopyUnavailable.report(problem)),
-        };
-        asked
-            .borrow_mut()
-            .push((copy.to_path_buf(), answer.clone()));
-        answer
+    let permits =
+        |copy: &Path, own: bool| copy_permits::check(&payload, endpoint_file, &asked, copy, own);
+    // Local refusals keep their specific reason even when Core cannot answer the extra-root query.
+    if let Some(reason) = folder_layout::path_refusal(&layout, input, access, leaf, &permits) {
+        return Some(deny(&reason));
+    }
+    let completed = folder_layout::complete(
+        layout,
+        &payload,
+        input,
+        native_file_tool,
+        leaf,
+        access,
+        endpoint_file,
+    );
+    let layout = match completed {
+        Ok(layout) => layout,
+        Err(reason) => return Some(deny(&reason)),
     };
-    let mut refusal = folders::check_tool_input(&layout, input, access, &permits);
+    let mut refusal = folder_layout::path_refusal(&layout, input, access, leaf, &permits);
     #[cfg(any(unix, windows))]
     if refusal.is_none() && native_file_tool {
         refusal = native_file_identity_refusal(&layout, input, leaf, endpoint_file);
-    }
-    if refusal.is_none() && folders::SHELL_TOOLS.contains(&leaf) {
-        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-        refusal = input
-            .get("command")
-            .and_then(Value::as_str)
-            .and_then(|command| {
-                folders::check_command(&layout, command, home.as_deref(), &permits)
-            });
     }
     refusal.map(|text| deny(&text)).or_else(|| {
         rewritten.map(|input| json!({"hook_specific_output":{"tool_input":input}}).to_string())
     })
 }
 
-fn folder_layout(
-    payload: &Value,
-    native_file_tool: bool,
-) -> Result<Option<folders::Layout>, String> {
-    let cwd = payload
-        .get("cwd")
-        .and_then(Value::as_str)
-        .filter(|cwd| !cwd.is_empty());
-    let Some(cwd) = cwd else {
-        return if native_file_tool {
-            Err(folders::PROTECTED_IDENTITY_REASON.to_owned())
-        } else {
-            Ok(None)
-        };
-    };
-    let Some(vibe_home) = std::env::var_os("VIBE_HOME").map(std::path::PathBuf::from) else {
-        return if native_file_tool {
-            Err(folders::PROTECTED_IDENTITY_REASON.to_owned())
-        } else {
-            Ok(None)
-        };
-    };
-    folders::Layout::new(&vibe_home, Path::new(cwd))
-        .map(Some)
-        .map_err(|error| {
-            eprintln!("folder check ChatFolders: {error}");
-            folders::diagnostics::folder_resolution(&error)
-        })
+#[cfg(any(unix, windows))]
+fn is_native_file_tool(tool: &str, leaf: &str) -> bool {
+    (tool == leaf || tool.starts_with("file_system."))
+        && matches!(
+            leaf,
+            "read_file" | "write_file" | "edit" | "search_replace" | "grep"
+        )
 }
 
+#[cfg(not(any(unix, windows)))]
+fn is_native_file_tool(_: &str, _: &str) -> bool {
+    false
+}
 fn tool_access(leaf: &str) -> folders::Access {
     match leaf {
         "read_file" => folders::Access::Read,
@@ -450,7 +412,6 @@ fn tool_access(leaf: &str) -> folders::Access {
         _ => folders::Access::Unknown,
     }
 }
-
 #[cfg(any(unix, windows))]
 fn native_file_path(input: &Value) -> Option<&str> {
     ["filePath", "file_path", "path"]
@@ -511,12 +472,16 @@ fn native_file_identity_refusal(
     if search && metadata.is_file() && !linked {
         return None;
     }
+    let default_ignore = match input.get("use_default_ignore") {
+        None => search,
+        Some(value) => search && value.as_bool() == Some(true),
+    };
     let allowed = read_endpoint(endpoint_file).and_then(|file| {
         wire::call(
             &file.endpoint,
             &file.credential,
             tools::NATIVE_FILE_IDENTITY,
-            json!({"cwd": layout.cwd, "path": target, "search": search}),
+            json!({"cwd": layout.cwd, "path": target, "search": search, "defaultIgnore": default_ignore}),
             COPY_TIMEOUT,
         )
     });

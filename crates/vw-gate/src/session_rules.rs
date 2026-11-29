@@ -1,6 +1,6 @@
 //! Rules applied to forwarded calls that the gate rewrites or tightens: `turn/start` and
 //! `turn/steer` (our own `clientUserMessageId`), `session/delete` (native confirmation),
-//! `session/turn/enqueue` and `session/turn/queue/replace` (our own `entryId` on every user entry
+//! `session/turn/enqueue`, `session/turn/queue/replace` and `session/turn/queue/edit/save` (our own `entryId` on every user entry
 //! keeps a replaced queue item anchored), user content
 //! (`content.rs`: an allowlist of block types, inline bytes only), `session/shellCommand` (running a command needs a native confirmation), and
 //! `session/start|resume|fork|continue` (`agentConfig` filter, headless default).
@@ -9,7 +9,7 @@
 //! Invariants:
 //! - Every user message leaves with a non-empty anchor id: `clientUserMessageId` on `turn/start`
 //!   and `turn/steer`, `entryId` on each `role: "user"` entry of `session/turn/enqueue` and
-//!   `session/turn/queue/replace`. The
+//!   `session/turn/queue/replace` and `session/turn/queue/edit/save`. The
 //!   caller's id is kept when it is usable, otherwise one we generate (rewind and fork
 //!   resolve their anchor by that id, and the ids Vibe mints itself are not resolvable on the
 //!   unified harness).
@@ -67,7 +67,7 @@ pub(crate) fn adjust(
     }
     if matches!(
         method,
-        "session/turn/enqueue" | "session/turn/queue/replace"
+        "session/turn/enqueue" | "session/turn/queue/replace" | "session/turn/queue/edit/save"
     ) {
         return enqueue(method, params);
     }
@@ -176,7 +176,7 @@ fn with_message_id(method: &str, params: &Value) -> Result<Adjusted, GateError> 
     })
 }
 
-/// `session/turn/enqueue` and `session/turn/queue/replace`: make sure every `role: "user"` entry has an
+/// Queue writes, including `session/turn/queue/edit/save`: make sure every `role: "user"` entry has an
 /// `entryId`
 /// (`TurnUserInputEntry.entryId`, `protocol.py` via the generated `TurnInputEntry`). Context
 /// entries carry no anchor and are left alone. The typed check already ran, so `entries` is an
@@ -269,4 +269,25 @@ fn session_entry(
         user_entry_ids: Vec::new(),
         confirm: filtered.confirm,
     })
+}
+
+#[cfg(test)]
+mod queue_edit_tests {
+    use serde_json::json;
+
+    #[test]
+    fn edit_save_supplies_user_entry_anchor() {
+        let params = json!({"sessionId":"s", "queueItemId":"q", "editId":"e", "idempotencyKey":"k", "entries":[{"role":"user", "content":[{"type":"text", "text":"hello"}]}]});
+        let adjusted = super::adjust(
+            "session/turn/queue/edit/save",
+            &params,
+            &super::PickedFolders::default(),
+        )
+        .expect("valid save");
+        assert!(
+            adjusted.params["entries"][0]["entryId"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty())
+        );
+    }
 }

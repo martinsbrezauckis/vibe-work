@@ -245,7 +245,7 @@ async fn form_batch_reads_each_value_and_stops_after_a_reverted_field() {
     ]});
     let receipt = rig
         .browser
-        .fill_form(SESSION, &args, Actor::Agent, &NoNavigation, true)
+        .fill_form(SESSION, &args, Actor::Agent, &NoNavigation)
         .await
         .unwrap();
     assert_eq!(receipt["ok"], false, "{receipt}");
@@ -264,7 +264,7 @@ async fn form_batch_reads_each_value_and_stops_after_a_reverted_field() {
     let malformed = json!({"fields":[{"action":"type","ref":reference("Name"),"text":"Changed"},{"action":"press","ref":reference("Name"),"key":"Enter"}]});
     assert!(
         rig.browser
-            .fill_form(SESSION, &malformed, Actor::Agent, &NoNavigation, true)
+            .fill_form(SESSION, &malformed, Actor::Agent, &NoNavigation)
             .await
             .is_err()
     );
@@ -277,7 +277,7 @@ async fn form_batch_reads_each_value_and_stops_after_a_reverted_field() {
     let success = json!({"fields":[{"action":"type","ref":reference("Name"),"text":"Grace"}]});
     let receipt = rig
         .browser
-        .fill_form(SESSION, &success, Actor::Agent, &NoNavigation, true)
+        .fill_form(SESSION, &success, Actor::Agent, &NoNavigation)
         .await
         .unwrap();
     assert_eq!(receipt["ok"], true, "{receipt}");

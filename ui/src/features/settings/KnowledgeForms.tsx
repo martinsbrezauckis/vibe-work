@@ -14,6 +14,7 @@ import { Selector } from "../../components/Selector";
 import { announce } from "../../state/announcer";
 import { type NewPlace, useKnowledge } from "../../state/useKnowledge";
 import { useApp } from "../shell/AppContext";
+import { toCallError } from "../../protocol/client/types";
 import { ACT_ADD, ACT_CANCEL, ACT_CHOOSE_FOLDER } from "./actionLabels";
 
 /** The `useKnowledge` result the Knowledge base forms read and act on. */
@@ -200,7 +201,7 @@ function ConnectorPick({
 
 /** Add form of the local group: a folder (also a synced cloud drive folder) or an online-only cloud drive. */
 export function AddLocal({ knowledge, onDone }: { knowledge: Knowledge; onDone: () => void }) {
-  const { core } = useApp();
+  const { core, toasts } = useApp();
   const [kind, setKind] = useState<"folder" | "drive">("folder");
   const [name, setName] = useState("");
   const [location, setLocation] = useState("");
@@ -262,7 +263,13 @@ export function AddLocal({ knowledge, onDone }: { knowledge: Knowledge; onDone: 
                   .then((folder) => {
                     if (folder !== null) setLocation(folder);
                   })
-                  .catch(() => undefined);
+                  .catch((thrown: unknown) => {
+                    toasts.push({
+                      kind: "error",
+                      bellKind: "failure",
+                      text: `Folder could not be chosen: ${toCallError(thrown).error.message}`,
+                    });
+                  });
               }}
             >
               {ACT_CHOOSE_FOLDER}

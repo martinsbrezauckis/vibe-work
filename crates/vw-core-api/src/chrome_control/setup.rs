@@ -16,8 +16,10 @@ mod helper_package;
 pub(super) use helper_package::{check_helper_pin, host_manifest, open_helper, packaged_helper};
 #[path = "setup_owner_texts.rs"]
 mod owner_texts;
+#[cfg(test)]
+pub(super) use owner_texts::owner_store_failed;
 pub(super) use owner_texts::{
-    keyring_unavailable, owner_read_failed, owner_read_text, owner_store_failed, owner_store_text,
+    keyring_unavailable, owner_read_failed, owner_read_text, owner_store_text,
 };
 
 /// Chrome Control's native messaging host name (the helper registers under it; the extension connects to it).

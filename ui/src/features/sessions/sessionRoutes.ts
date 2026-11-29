@@ -204,6 +204,9 @@ export function registerSessionRoutes(app: App): () => void {
         case "pin":
           await act.pin(id(), flag(input["pinned"], "pinned"));
           break;
+        case "markUnread":
+          await act.markUnread(id());
+          break;
         case "archive":
           await act.archive(id(), flag(input["archived"], "archived"));
           break;

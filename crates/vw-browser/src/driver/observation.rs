@@ -49,10 +49,6 @@ impl Browser {
 
         let bound = self.bind_read(session_id, by).await?;
         let (mut model, verdict, snapshot) = bound.observe(session_id, options).await?;
-        // A field this read withholds marks its site: raw scripts and raw data reads stay off there.
-        if model.observed_refs().any(|item| item.redacted.is_some()) {
-            self.remember_site_of(&model.url, crate::protected_origins::Why::Seen);
-        }
         let mut host = self.host(session_id);
         if clamped {
             host["outputLimit"] =

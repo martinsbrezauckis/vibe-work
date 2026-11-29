@@ -6,6 +6,44 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
 
+#[path = "windows_switch_tests.rs"]
+mod switches;
+
+#[test]
+fn project_skill_roots_refuse_windows_case_and_junction_spellings() -> std::io::Result<()> {
+    let mut temp = TempTree::new()?;
+    let project = temp.root.join("project");
+    let home = temp.root.join("app-data/vibe-home");
+    std::fs::create_dir_all(project.join(".agents/skills"))?;
+    let layout = Layout::new(&home, &project)?;
+    let permits = |_: &Path, _: bool| Ok(());
+    let mixed = project.join(".AGENTS/SKiLLS/new/SKILL.md");
+    assert!(
+        layout
+            .check(&mixed, &project, Access::Write, &permits)
+            .is_some()
+    );
+    let alias = project.join("alias");
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&alias)
+        .arg(project.join(".agents").join("skills"))
+        .status()?;
+    assert!(status.success(), "junction creation failed: {status}");
+    temp.junctions.push(alias);
+    assert!(
+        layout
+            .check(
+                &project.join("alias/new/SKILL.md"),
+                &project,
+                Access::Write,
+                &permits
+            )
+            .is_some()
+    );
+    Ok(())
+}
+
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 struct TempTree {

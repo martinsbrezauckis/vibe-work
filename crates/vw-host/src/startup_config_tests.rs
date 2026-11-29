@@ -72,6 +72,21 @@ fn launch(mode: &str, input: Option<&[u8]>) -> (Vec<u8>, usize, bool) {
 }
 
 #[test]
+fn a_local_skill_switched_off_stays_off_after_startup_config_healing() {
+    let input = b"disabled_skills = ['wire-personal']\n";
+    for mode in MODES {
+        let (after, _, _) = launch(mode, Some(input));
+        let config: toml::Table = String::from_utf8(after).unwrap().parse().unwrap();
+        let disabled = config
+            .get("disabled_skills")
+            .and_then(toml::Value::as_array)
+            .expect("startup must retain local skill toggles");
+        assert_eq!(disabled.len(), 1, "mode={mode}");
+        assert_eq!(disabled[0].as_str(), Some("wire-personal"), "mode={mode}");
+    }
+}
+
+#[test]
 fn every_step_writes_the_same_bytes_in_one_write() {
     let mut names: Vec<String> = std::fs::read_dir(fixtures())
         .unwrap()

@@ -28,6 +28,13 @@ def runtime():
     row['thinking'] = current['thinking']
     return {'config': {'models': [public(item) for item in rows], 'activeModel': row,
                        'validationWarnings': current['warnings']}}
+def session_state(session_id):
+    current = state()
+    configured = tomllib.loads((home / 'config.toml').read_text()).get('default_approval_policy', 'accept-edits')
+    policy = current.get('session_policies', {}).get(session_id, configured)
+    return {'session': {'id': session_id, 'cwd': str(home.parent), 'status': {'type': 'idle'},
+                        'approvalPolicy': {'name': policy}},
+            'history': [], 'turns': [{'id': 'failed-turn', 'status': 'failed'}]}
 for line in sys.stdin:
     frame = json.loads(line)
     message = frame['message']
@@ -64,6 +71,16 @@ for line in sys.stdin:
     elif method == 'runtime/read':
         result = {'runtime': runtime(),
                   'ready': not (home / 'wait-to-ready').exists() or (home / 'catalog-ready').exists()}
+    elif method == 'session/resume':
+        policy = params.get('agentConfig', {}).get('approvalPolicy')
+        if policy is not None:
+            assert policy in ('accept-edits', 'auto-approve'), policy
+            current = state()
+            current.setdefault('session_policies', {})[params['sessionId']] = policy
+            (home / 'state.json').write_text(json.dumps(current))
+        result = {'state': session_state(params['sessionId'])}
+    elif method == 'session/read':
+        result = {'state': session_state(params['sessionId'])}
     elif method == 'config/reload':
         # A refresh loads the held account catalog before returning the idle runtime.
         (home / 'catalog-ready').write_text('ready')
@@ -86,6 +103,17 @@ for line in sys.stdin:
             current['writes'].append([params['modelAlias'], params['reasoningEffort']])
             (home / 'state.json').write_text(json.dumps(current))
             result = {'runtime': runtime(), 'failures': []}
+    elif method == 'turn/retry':
+        current = state()
+        current.setdefault('retry_requests', []).append({
+            'active': current['active'], 'thinking': current['thinking'],
+            'writes_before_retry': list(current['writes']),
+            'expected_turn_id': params['expectedTurnId']})
+        (home / 'state.json').write_text(json.dumps(current))
+        result = {'lastEventId': 3, 'turn': {
+            'id': 'retry-turn', 'sessionId': params['sessionId'], 'status': 'in_progress',
+            'inputEntryId': None, 'startedAt': 5, 'completedAt': None, 'error': None,
+            'stopReason': None, 'queueItemId': None}}
     else:
         raise AssertionError(method)
     frame['message'] = {'jsonrpc': '2.0', 'id': message['id'], 'result': result}

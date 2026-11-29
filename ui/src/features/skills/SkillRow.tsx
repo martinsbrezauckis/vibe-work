@@ -16,6 +16,8 @@ import type { SkillRow as Row } from "../../protocol/core";
 import { useApp } from "../shell/AppContext";
 import { term, TEXT, wording } from "../../vocabulary";
 import { SKILLS_BUSY } from "../../state/skills";
+import { ownSkillsFor } from "../../state/ownSkills";
+import { summarize } from "../../state/sessionSummary";
 import { InstallOffer, useOfferFocus } from "../connectors/InstallOffer";
 import { useSkillOffers, useSkills } from "./hooks";
 const SOURCES: Readonly<Record<string, string>> = {
@@ -46,7 +48,7 @@ function Changed({ ms }: { ms: number }) {
 
 /** A name opens the full description, versions and source below its row. */
 export function SkillRow({ row }: { row: Row }) {
-  const { skills } = useApp();
+  const { skills, core, shell, projects, toasts } = useApp();
   const display = builtinSkillText(row);
   const s = useSkills((state) => state);
   const expanded = s.expanded.includes(row.name);
@@ -59,6 +61,63 @@ export function SkillRow({ row }: { row: Row }) {
   const problem = useSkillOffers((o) => o.problems[row.name]);
   const focus = useSkillOffers((o) => o.focus);
   const opener = useRef<HTMLButtonElement>(null);
+  const editableOwn =
+    row.installed &&
+    row.skillId === null &&
+    (row.source === "user" || row.source === "project") &&
+    row.scope !== "session" &&
+    row.scope !== "remote" &&
+    row.lockReason !== "Managed by this chat" &&
+    row.lockReason !== "Managed remotely";
+  const openOwn = (): void => {
+    if (core === null) return;
+    const openInScope = async (projectRoot: string | null, show: () => void): Promise<void> => {
+      const own = ownSkillsFor(core, projectRoot);
+      await own.actions.load();
+      const { rows, error } = own.store.get();
+      if (error === null) {
+        const matches = rows.filter((skill) => skill.skillName === row.name);
+        if (matches.length === 1) {
+          const matched = matches[0];
+          if (matched !== undefined) await own.actions.open(matched.name);
+        } else {
+          toasts.push({
+            kind: "error",
+            bellKind: "failure",
+            text: "Choose the skill from the list. This Tools row does not identify one local folder.",
+          });
+        }
+      }
+      show();
+    };
+    if (row.source === "user") {
+      void openInScope(null, () => {
+        shell.actions.openSettings("instructions", "own-skills");
+      });
+      return;
+    }
+    const selected = shell.store.get().selected;
+    const entry = selected === null ? undefined : core.store.get().sessions[selected];
+    const folder =
+      entry === undefined
+        ? shell.store.get().newFolder
+        : summarize(entry, core.store.get().stuck).cwd;
+    const project = projects?.groups.store
+      .get()
+      .data?.projects.find((item) => item.mainFolder === folder);
+    if (folder === null || project === undefined || projects === null) {
+      toasts.push({
+        kind: "error",
+        bellKind: "failure",
+        text: "Choose the project's main folder to edit this skill.",
+      });
+      return;
+    }
+    void openInScope(folder, () => {
+      projects.openSettings(project.id);
+      void projects.open();
+    });
+  };
   useOfferFocus(focus, row.name, "opener", opener);
   return (
     <article className="ui-list-row skills-row" data-item-id={row.name}>
@@ -114,6 +173,11 @@ export function SkillRow({ row }: { row: Row }) {
                   )
                 }
               />
+              {editableOwn && (
+                <LinkButton data-testid="skills.edit-own" onClick={openOwn}>
+                  Edit…
+                </LinkButton>
+              )}
               {row.skillId === null ? null : (
                 <LinkButton
                   data-testid="skills.remove"

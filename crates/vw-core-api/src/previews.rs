@@ -471,10 +471,7 @@ pub(crate) async fn open_for_session(
     let lan = destination == vw_preview::Destination::Lan
         || matches!(url.host(), Some(url::Host::Domain(host)) if matches!(hub.service.check_name(host).await, vw_preview::NameVerdict::LocalNetwork(_)));
 
-    let downloads_dir = shared
-        .names
-        .cwd_of(&shared.store, &owner)
-        .map(|cwd| PathBuf::from(cwd).join("downloads"));
+    let downloads_dir = preview_downloads_dir(shared, &owner, strict)?;
     // Other sessions' servers join the URL rules now, from this open's scan, not at the next re-check: a page's
     // first requests to them go out as it loads (macOS compiles the rules before that) and are not repeated.
     let opened = hub
@@ -490,4 +487,39 @@ pub(crate) async fn open_for_session(
         .await
         .map_err(|e| core_error(&e))?;
     Ok(opened)
+}
+
+/// Agent-opened previews may download files; their destination must pass the same selected
+/// environment check as other agent output folders before the preview engine opens a page.
+fn preview_downloads_dir(
+    shared: &Shared,
+    owner: &str,
+    strict: bool,
+) -> Result<Option<PathBuf>, CoreError> {
+    if strict {
+        let folders = crate::agent_tools::session::folders(shared, owner)
+            .map_err(|reason| CoreError::new(ErrorCode::Denied, reason))?;
+        let Some(cwd) = folders.first() else {
+            return Err(CoreError::new(ErrorCode::Denied, "this chat has no folder"));
+        };
+        let destination = cwd.join("downloads");
+        let resolved = vw_agent_tools::folders::resolve(&destination)
+            .map_err(|e| CoreError::new(ErrorCode::Denied, e.to_string()))?;
+        let policy = crate::read_exclusions::ReadExclusions::for_chat(shared, cwd)
+            .map_err(|e| CoreError::new(ErrorCode::Denied, e))?;
+        if policy.excludes(&destination) || policy.excludes(&resolved) {
+            return Err(CoreError::new(
+                ErrorCode::Denied,
+                vw_agent_tools::folders::PROTECTED_IDENTITY_REASON,
+            ));
+        }
+        crate::agent_tools::session::selected_runtime_write_check(shared, &destination)
+            .map_err(|reason| CoreError::new(ErrorCode::Denied, reason))?;
+        Ok(Some(destination))
+    } else {
+        Ok(shared
+            .names
+            .cwd_of(&shared.store, owner)
+            .map(|cwd| PathBuf::from(cwd).join("downloads")))
+    }
 }

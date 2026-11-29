@@ -51,7 +51,7 @@ mod browser_tests;
 mod browser;
 
 #[path = "pump_callbacks.rs"]
-mod callbacks;
+pub(crate) mod callbacks;
 pub(crate) use callbacks::callback_handler;
 
 /// Items of the lobby or of one session channel, as the forwarders deliver them. `key` is `None`

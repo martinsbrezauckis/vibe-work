@@ -5,9 +5,33 @@ use crate::command::{CommandResult, Origin};
 use crate::core::Core;
 use crate::error::{CoreError, ErrorCode};
 use crate::sessions;
-use serde_json::Value;
+use serde_json::{Value, json};
 use vw_gate::{ConfirmationToken, GateError, Reply, TRUSTED_SURFACE_METHODS};
 
+/// Give a new chat an explicit Accept edits policy when its own-home default is absent or
+/// unreadable. A configured Full default keeps its existing Vibe startup and confirmation path.
+pub(crate) fn explicit_start_policy(home: &std::path::Path, params: &mut Value) {
+    if crate::default_access_config::configured_default(home) == Some("auto-approve") {
+        return;
+    }
+    let Some(root) = params.as_object_mut() else {
+        return;
+    };
+    let config = root.entry("agentConfig").or_insert_with(|| json!({}));
+    if config.is_null() {
+        *config = json!({});
+    }
+    let Some(config) = config.as_object_mut() else {
+        return;
+    };
+    config
+        .entry("approvalPolicy")
+        .or_insert_with(|| json!("accept-edits"));
+}
+
+#[cfg(test)]
+#[path = "dispatch_forward_policy_tests.rs"]
+mod policy_tests;
 #[cfg(test)]
 #[path = "dispatch_forward_switch_tests.rs"]
 mod switch_tests;
@@ -81,8 +105,8 @@ impl Core {
         params: Value,
         token: Option<String>,
     ) -> Result<Reply, CoreError> {
-        self.forward_with_access_switch(origin, method, params, token, false, None)
-            .await
+        // Box forwarding so feature handlers keep its state off the polling worker's stack.
+        Box::pin(self.forward_with_access_switch(origin, method, params, token, false, None)).await
     }
 
     /// [`Self::forward`] for an app continuation: sent only while the chat's Stop generation is still
@@ -93,8 +117,28 @@ impl Core {
         params: Value,
         generation: u64,
     ) -> Result<Reply, CoreError> {
-        self.forward_with_access_switch(Origin::Ui, method, params, None, false, Some(generation))
+        // Background continuations bypass `execute`; keep their send and store effect ahead of an unlock hold too.
+        let _admission = crate::command_admission::read(&self.shared).await?;
+        self.forward_unless_stopped_admitted(method, params, generation)
             .await
+    }
+
+    /// The refresh worker already owns admission through its reload and continuation.
+    pub(crate) async fn forward_unless_stopped_admitted(
+        &self,
+        method: &str,
+        params: Value,
+        generation: u64,
+    ) -> Result<Reply, CoreError> {
+        Box::pin(self.forward_with_access_switch(
+            Origin::Ui,
+            method,
+            params,
+            None,
+            false,
+            Some(generation),
+        ))
+        .await
     }
 
     /// The typed composer switch is the sole route that can use the trusted-window Full access
@@ -172,6 +216,9 @@ impl Core {
             false
         };
         let mut params = params;
+        if method == "session/start" {
+            explicit_start_policy(&self.shared.instructions.own_home, &mut params);
+        }
         let selected = crate::model_choices::selected(&self.shared, method, &mut params);
         if let Some(reply) = crate::stop_tree::interrupt(&self.shared, method, &params).await? {
             return Ok(reply);
@@ -263,6 +310,9 @@ impl Core {
             selected,
         }))
         .await?;
+        if matches!(method, "config/write" | "config/reload" | "session/resume") {
+            crate::ask::tool_calls::invalidate_person_rules(&self.shared);
+        }
         if command_target && let Some(name) = params.get("name").and_then(Value::as_str) {
             crate::command_pause::forget(self.shared.developer_permissions.settings_path(), name);
         }

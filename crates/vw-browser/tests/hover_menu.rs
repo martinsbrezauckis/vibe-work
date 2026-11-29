@@ -124,7 +124,7 @@ async fn hover_over_a_submitter_does_not_send_a_form_or_require_send_permission(
     let target = model.refs.iter().find(|r| r.name == "Submit").unwrap();
     let action = vw_browser::parse(&serde_json::json!({"action":"hover","ref":target.id})).unwrap();
     rig.browser
-        .act_with_sending(SESSION, action, Actor::Agent, &NoNavigation, false)
+        .act(SESSION, action, Actor::Agent, &NoNavigation)
         .await
         .unwrap();
     assert_eq!(rig.engine.eval("sends").await, 0);

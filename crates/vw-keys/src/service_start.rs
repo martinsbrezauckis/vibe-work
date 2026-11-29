@@ -83,6 +83,9 @@ impl KeyService {
         let key = KeyCell::new(KeyState::Missing(KeyNeed::Unlock));
         let hook_events = events.clone();
         let mut proxy_config = config.proxy;
+        let model_guard = network_forwarder.clone();
+        proxy_config.model_route_check =
+            Some(Arc::new(move || model_guard.model_route_admission()));
         let mcp = proxy_config.mcp.clone();
         let mcp_problems = proxy_config.mcp_problems.clone();
         proxy_config.on_wait = Arc::new(move |need| {
@@ -94,16 +97,13 @@ impl KeyService {
             *limits_cell.lock_or_recover() = Some(snapshot);
             let _ = limits_events.send(KeyEvent::RateLimits(Some(snapshot)));
         });
-        let (system_proxy, (proxy, client)) = start_clients(network_forwarder.proxy_url(), async {
-            let proxy = ProxyHandle::start(proxy_config, Arc::clone(&tokens), key.clone())
-                .await
-                .map_err(|e| KeyError::Settings(e.to_string()))?;
-            // No redirects: the key goes only to the host we chose.
-            let client =
-                vw_mistral::ClientSlot::new().map_err(|e| KeyError::Settings(e.to_string()))?;
-            Ok((proxy, client))
-        })
-        .await?;
+        let proxy_tokens = Arc::clone(&tokens);
+        let proxy_key = key.clone();
+        let (system_proxy, (proxy, client)) =
+            start_clients(network_forwarder.proxy_url(), move |owner| {
+                start_model_clients(proxy_config, proxy_tokens, proxy_key, owner)
+            })
+            .await?;
         let service = Arc::new(Self {
             vault,
             proxy_base: proxy.base_url(),
@@ -147,12 +147,32 @@ impl KeyService {
     }
 }
 
-pub(super) async fn start_clients<T>(
+async fn start_model_clients(
+    mut proxy_config: vw_keyproxy::ProxyConfig,
+    tokens: Arc<TokenSlot>,
+    key: KeyCell,
+    owner: vw_mistral::network::SystemProxyLease,
+) -> Result<(ProxyHandle, vw_mistral::ClientSlot), KeyError> {
+    proxy_config.model_relay_owner = Some(owner);
+    let proxy = ProxyHandle::start(proxy_config, tokens, key)
+        .await
+        .map_err(|e| KeyError::Settings(e.to_string()))?;
+    // No redirects: the key goes only to the host we chose.
+    let client = vw_mistral::ClientSlot::new().map_err(|e| KeyError::Settings(e.to_string()))?;
+    Ok((proxy, client))
+}
+
+pub(super) async fn start_clients<T, F, Fut>(
     endpoint: String,
-    start: impl std::future::Future<Output = Result<T, KeyError>>,
-) -> Result<(vw_mistral::network::SystemProxy, T), KeyError> {
+    start: F,
+) -> Result<(vw_mistral::network::SystemProxy, T), KeyError>
+where
+    F: FnOnce(vw_mistral::network::SystemProxyLease) -> Fut,
+    Fut: std::future::Future<Output = Result<T, KeyError>>,
+{
     // Both clients must see this relay during construction. RAII clears it on either failure,
     // cancellation, or unwind, and compare-and-clear preserves a newer service's registration.
     let owner = vw_mistral::network::set_system_proxy(endpoint);
-    Ok((owner, start.await?))
+    let lease = owner.lease();
+    Ok((owner, start(lease).await?))
 }

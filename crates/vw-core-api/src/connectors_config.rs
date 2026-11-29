@@ -84,14 +84,20 @@ fn register_credentials(server: &toml::Table) {
 }
 
 /// The command server's settings for the Tools page: a value that looks like a key is hidden, never copied.
-fn command_view(entry: crate::command_servers_config::CommandEntry) -> CommandConfigView {
+pub(crate) fn command_view(
+    entry: crate::command_servers_config::CommandEntry,
+) -> CommandConfigView {
+    let app_bridge = crate::command_vault_env::binding_id(&entry).is_some();
     CommandConfigView {
         command: entry.command,
         args: entry
             .args
             .into_iter()
-            .map(|arg| {
-                if crate::command_secret::looks_like_secret(None, &arg) {
+            .enumerate()
+            .map(|(index, arg)| {
+                if !(app_bridge && index == 1)
+                    && crate::command_secret::looks_like_secret(None, &arg)
+                {
                     crate::command_secret::HIDDEN_ARGUMENT.to_owned()
                 } else {
                     arg

@@ -5,8 +5,8 @@
 //! the key added.
 //!
 //! Request order (each step refuses before anything leaves the machine):
-//! 1. the path is exactly `/vw-mcp/<id>` (`id`: 1 to 64 of `a-z 0-9 -`), no query → else 404 / 400;
-//! 2. `Authorization: Bearer <token>` is the current proxy token → else 401 (`vibe_work_proxy_token`);
+//! 1. `Authorization: Bearer <token>` is the current proxy token → else 401 (`vibe_work_proxy_token`);
+//! 2. the path is exactly `/vw-mcp/<id>` (`id`: 1 to 64 of `a-z 0-9 -`), no query → else 404 / 400;
 //! 3. the resolver answers the binding (it may first wait while the person answers the core's first-use key dialog):
 //!    unknown → 404, no grant → 403 (`vibe_work_mcp_not_allowed`), vault locked
 //!    or secret gone → 503 at once (Vibe gives a server 10 s to start, `startup_timeout_sec`), no resolver → 503;
@@ -22,8 +22,10 @@
 //!    `Content-Type` becomes a tool error). When the request was one JSON-RPC `tools/call` (its body read whole, up
 //!    to `CALL_PEEK` bytes, before forwarding), each of these three refusals is instead that call's answer: a tool
 //!    result with `isError: true` whose text is the refusal's sentence, because Vibe's MCP client gives the agent
-//!    such a result's text but turns any HTTP error into a fixed sentence. Anything else is streamed back (status, headers minus hop-by-hop and
-//!    `Content-Length`, body) through `vw_secrets::StreamScrub`: the key this forwarder inserted (at any length, the
+//!    such a result's text but turns any HTTP error into a fixed sentence. Other upstream HTTP errors have their
+//!    scrubbed bodies bounded and canonicalized so they cannot claim a relay-owned error type. Successful answers
+//!    are streamed back (status, headers minus hop-by-hop and `Content-Length`, body) through
+//!    `vw_secrets::StreamScrub`: the key this forwarder inserted (at any length, the
 //!    registry's minimum aside) and every other registered stored value are withheld, also
 //!    when the server splits one across two parts of its answer. The person allowed the key to go to this server,
 //!    not to the agent that reads the server's answers.
@@ -158,7 +160,11 @@ impl McpProblems {
 pub type McpResolverSlot = Arc<RwLock<Option<Arc<dyn McpResolver>>>>;
 
 fn error(status: StatusCode, kind: &str, message: &str) -> Response {
-    let body = serde_json::json!({"error": {"type": kind, "message": message}, "object": "error"});
+    let mut body =
+        serde_json::json!({"error": {"type": kind, "message": message}, "object": "error"});
+    if let Some(id) = crate::receipt::issue_receipt(kind, None) {
+        body["error"]["vibe_work_receipt"] = serde_json::Value::String(id);
+    }
     Response::builder()
         .status(status)
         .header(axum::http::header::CONTENT_TYPE, "application/json")
@@ -253,6 +259,14 @@ pub(crate) async fn handle(
     parts: Parts,
     body: Body,
 ) -> Response {
+    if !token_ok(&parts.headers, accepts) {
+        warn!("mcp forwarder: refused a request without the current token");
+        return error(
+            StatusCode::UNAUTHORIZED,
+            "vibe_work_proxy_token",
+            "Vibe Work's MCP forwarder refused this request: it does not carry the current proxy token.",
+        );
+    }
     let Some(id) = binding_id(parts.uri.path()) else {
         return error(
             StatusCode::NOT_FOUND,
@@ -267,14 +281,6 @@ pub(crate) async fn handle(
             StatusCode::BAD_REQUEST,
             "vibe_work_mcp_query",
             "Vibe Work's MCP forwarder takes no query.",
-        );
-    }
-    if !token_ok(&parts.headers, accepts) {
-        warn!("mcp forwarder: refused a request without the current token");
-        return error(
-            StatusCode::UNAUTHORIZED,
-            "vibe_work_proxy_token",
-            "Vibe Work's MCP forwarder refused this request: it does not carry the current proxy token.",
         );
     }
     let (resolver, problems) = (&config.mcp, &config.mcp_problems);
@@ -381,6 +387,9 @@ async fn forward(
             "This MCP server sent your key back in a header of its answer, so Vibe Work did not pass the answer on.",
         );
     }
+    if status.is_client_error() || status.is_server_error() {
+        return relay_upstream_error(response, status, key).await;
+    }
     let mut out = Response::builder().status(status);
     if let Some(out_headers) = out.headers_mut() {
         for (header, v) in response.headers() {
@@ -397,6 +406,59 @@ async fn forward(
                 "The MCP server's answer could not be passed on.",
             )
         })
+}
+
+/// Relay-owned JSON for an MCP upstream HTTP error, after the existing key scrub. The status is
+/// kept, but no upstream representation header is retained after the body has been rewritten.
+async fn relay_upstream_error(
+    response: reqwest::Response,
+    status: StatusCode,
+    key: &str,
+) -> Response {
+    let original_headers = response.headers().clone();
+    let stream = scrubbed(response, key);
+    futures_util::pin_mut!(stream);
+    let mut body = Vec::new();
+    let wire = loop {
+        match stream.next().await {
+            Some(Ok(chunk))
+                if chunk.len()
+                    <= crate::upstream_error::MAX_ERROR_BODY.saturating_sub(body.len()) =>
+            {
+                body.extend_from_slice(&chunk);
+            }
+            Some(_) => break crate::upstream_error::fallback(status),
+            None => break crate::upstream_error::canonicalize(&body, status, &original_headers),
+        }
+    };
+    let mut out = Response::builder().status(status);
+    if let Some(headers) = out.headers_mut() {
+        for (name, value) in &original_headers {
+            if !dropped(name, false, "")
+                && !matches!(
+                    name.as_str(),
+                    "content-type" | "content-encoding" | "content-length" | "transfer-encoding"
+                )
+            {
+                headers.append(name.clone(), value.clone());
+            }
+        }
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        headers.insert(
+            axum::http::header::CONTENT_LENGTH,
+            HeaderValue::from(wire.len()),
+        );
+    }
+    out.body(Body::from(wire)).unwrap_or_else(|_| {
+        error(
+            StatusCode::BAD_GATEWAY,
+            "vibe_work_upstream_unreachable",
+            "The MCP server's answer could not be passed on.",
+        )
+    })
 }
 
 /// True when a header name or value of the server's answer holds the inserted `key` in any form the scrub knows.

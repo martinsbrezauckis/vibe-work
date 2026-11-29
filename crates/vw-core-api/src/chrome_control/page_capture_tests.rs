@@ -39,13 +39,13 @@ async fn webm_recording_bytes_become_a_chat_file() {
 fn page_capture_is_an_ordinary_read_in_all_modes() {
     for action in ["capture.page", "capture.media"] {
         assert_eq!(
-            super::mapping::ask_required("chrome_execute", &json!({"action":action})),
-            Some(Tier::Ask),
+            super::mapping::required("chrome_execute", &json!({"action":action})),
+            Some(Tier::AcceptEdits),
             "{action}"
         );
         assert_eq!(
             super::mapping::required("chrome_execute", &json!({"action":action})),
-            Some(Tier::Ask),
+            Some(Tier::AcceptEdits),
             "{action}"
         );
     }

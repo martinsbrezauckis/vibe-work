@@ -5,6 +5,7 @@
  * Invariants: no side effects; every word shown about a vendor's rule is the catalog's (measured and quoted), never a
  * guess; an entry the core says is not installable on this computer is never offered as installable.
  */
+import { TEXT } from "../../vocabulary";
 import type { InstallProgress, MarketEntryView, MarketView, ServerView } from "../../protocol/core";
 
 /** The filter chips. */
@@ -115,7 +116,7 @@ export function progressText(p: InstallProgress): string {
     case "download": {
       const done = mb(p.done);
       return p.what === ""
-        ? "Starting…"
+        ? TEXT.loopStarting
         : `Downloading ${p.what}${done === null ? "" : ` (${done})`}`;
     }
     case "unpack":

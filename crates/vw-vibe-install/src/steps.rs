@@ -78,7 +78,7 @@ impl Step {
 }
 
 /// Why a step did not succeed. The text follows "<step> did not finish: " in the failure the user sees, so it is a
-/// plain phrase with no Rust formatting (F2 showed "it exited with code Some(2)").
+/// plain phrase with no Rust formatting (for example, avoid "it exited with code Some(2)").
 #[derive(Debug, thiserror::Error)]
 pub enum StepError {
     /// It ran longer than its limit (killed).

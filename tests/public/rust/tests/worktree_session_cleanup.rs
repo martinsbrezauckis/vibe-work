@@ -661,3 +661,81 @@ async fn only_recorded_copies_inside_vibes_folder_are_acted_on() {
         "the outside worktree was touched"
     );
 }
+
+#[tokio::test]
+async fn full_access_keeps_the_exact_file_list_and_removal_dialog() {
+    let repo = TempRepo::with_files(&[("a.txt", "a\n")]);
+    let before = checkout(&repo.root);
+    let rig = rig("worktree-full-access", &repo.data).await;
+    let sid = start_copy(&rig, &repo.root, "main", "vibe/full").await;
+    let path = ready(&rig, &sid).await;
+    exec_as(
+        &rig,
+        Origin::Ui,
+        json!({"type":"setAccessMode", "sessionId":sid, "agentName":"auto-approve"}),
+    )
+    .await
+    .unwrap();
+    let CommandResult::Session { snapshot: full, .. } = exec_as(
+        &rig,
+        Origin::Ui,
+        json!({"type":"readSession", "sessionId":sid}),
+    )
+    .await
+    .unwrap() else {
+        panic!()
+    };
+    assert_eq!(full.access_mode.as_deref(), Some("auto-approve"));
+    turn_with_edits(&rig, &sid, "edit:new.txt").await;
+    let seen = inspect(&rig, &sid).await;
+    assert!(seen.blocked.is_none(), "{seen:?}");
+    assert_eq!(
+        seen.files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect::<Vec<_>>(),
+        ["new.txt"]
+    );
+    assert_eq!(seen.branch_plan, BranchPlan::Deleted);
+    let stale = wt(
+        &rig,
+        Origin::Ui,
+        json!({"op":"remove", "sessionId":sid, "fingerprint":"0000000000000000"}),
+    )
+    .await;
+    assert_eq!(stale.unwrap_err().code, ErrorCode::Stale);
+    assert!(path.join("new.txt").exists());
+    let shown = rig.confirmer.shown().len();
+    rig.confirmer.then(Confirmation::Declined);
+    let declined = wt(
+        &rig,
+        Origin::Ui,
+        json!({"op":"remove", "sessionId":sid, "fingerprint":seen.fingerprint}),
+    )
+    .await;
+    assert_eq!(declined.unwrap_err().code, ErrorCode::ConfirmationDeclined);
+    assert!(path.join("new.txt").exists());
+    let dialog = rig.confirmer.shown()[shown].clone();
+    assert_eq!(dialog.method, "workspace/git/worktrees/remove");
+    assert_eq!(dialog.requester, vw_gate::Requester::Window);
+    let native = vw_host::dialog_text(&dialog).unwrap();
+    assert!(
+        native.contains("new.txt") && native.contains("branch is deleted"),
+        "{native}"
+    );
+    let WorktreesResult::Removed { outcome } = wt(
+        &rig,
+        Origin::Ui,
+        json!({"op":"remove", "sessionId":sid, "fingerprint":seen.fingerprint}),
+    )
+    .await
+    .unwrap() else {
+        panic!()
+    };
+    assert!(outcome.removed && outcome.branch_deleted, "{outcome:?}");
+    assert!(!path.exists());
+    assert_eq!(branches(&repo), ["main"]);
+    assert_eq!(checkout(&repo.root), before);
+    assert!(assert_explicit_removal_parameters(&rig) >= 4);
+    rig.core.shutdown().await;
+}

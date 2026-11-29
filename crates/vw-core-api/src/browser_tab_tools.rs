@@ -20,7 +20,7 @@ fn close_allowed(shared: &Shared, owner: &str, _user_origin: bool) -> Result<(),
         .ok_or_else(|| {
             crate::chrome_control::mode_refusal(
                 "Closing browser tabs",
-                vw_ask::chrome::Tier::Ask,
+                vw_ask::chrome::Tier::AcceptEdits,
                 mode.as_deref().unwrap_or("an unavailable access mode"),
             )
         })?;
@@ -78,6 +78,56 @@ fn list_pages(pages: Vec<PageTab>, cursor: Option<&str>) -> Result<Value, String
         "untrustedPageContent":{"tabs":content},"note":vw_browser::observe::UNTRUSTED_NOTE});
     vw_browser::observe::fit(&mut out, vw_browser::observe::ACT_BUDGET);
     Ok(out)
+}
+
+/// Inspect each requested tab against the current chat registry, without selecting or creating a tab.
+fn inspect_tabs(
+    shared: &Shared,
+    service: &PreviewService,
+    owner: &str,
+    args: &Value,
+) -> Result<Value, String> {
+    if args.get("tab").is_some() {
+        return Err("inspect_tabs takes tabs, not tab".into());
+    }
+    let ids = args["tabs"]
+        .as_array()
+        .filter(|ids| !ids.is_empty() && ids.len() <= 16)
+        .ok_or("inspect_tabs needs 1 to 16 distinct tab IDs")?;
+    let mut seen = std::collections::BTreeSet::new();
+    if !ids.iter().all(|id| {
+        id.as_str()
+            .is_some_and(|id| !id.trim().is_empty() && id.len() <= 64 && seen.insert(id))
+    }) {
+        return Err(
+            "inspect_tabs needs 1 to 16 distinct nonempty tab IDs of at most 64 bytes".into(),
+        );
+    }
+    let mut results = Vec::with_capacity(ids.len());
+    let mut content = Vec::new();
+    let mut partial = false;
+    for id in ids {
+        let key = id.as_str().unwrap_or_default();
+        if let Err(reason) = still_running(shared, owner, owner) {
+            partial = true;
+            results.push(json!({"tab":key,"status":"not_run","reason":reason}));
+            continue;
+        }
+        if let Ok(tab) = current_tab(service, owner, key) {
+            let view = tab.preview.as_ref();
+            let url = view.and_then(|v| v.url.as_deref());
+            results.push(json!({"tab":key,"status":"completed","details":tab_json(&tab)}));
+            content.push(json!({"tab":key,"title":bounded(view.and_then(|v| v.title.as_deref()), 80),
+                "url":url.filter(|url| url.len() <= 256),"urlOmitted":url.is_some_and(|url| url.len() > 256)}));
+        } else {
+            partial = true;
+            results.push(json!({"tab":key,"status":"unavailable","reason":"The tab is unavailable or outside this chat."}));
+        }
+    }
+    Ok(
+        json!({"action":"inspect_tabs","status":if partial {"partial"} else {"completed"},"results":results,
+        "untrustedPageContent":{"tabs":content},"note":vw_browser::observe::UNTRUSTED_NOTE}),
+    )
 }
 
 fn current_tab(service: &PreviewService, owner: &str, key: &str) -> Result<PageTab, String> {
@@ -294,6 +344,10 @@ pub(crate) async fn call(
             add_popup_status(service, owner, &mut result);
             Ok(result)
         }
+        Some("inspect_tabs") => {
+            still_running(shared, owner, owner)?;
+            inspect_tabs(shared, service, owner, args)
+        }
         Some("close_tab") => prepare_close(shared, owner, tab.unwrap_or(""))?.await,
         _ => Err("unknown browser tab action".to_owned()),
     }
@@ -358,7 +412,7 @@ mod tests {
             ("smart-approve", true, true),
             ("auto-approve", true, true),
             ("ask", true, true),
-            ("future-policy", false, false),
+            ("future-policy", true, true),
         ] {
             core.shared.access.observe_request(
                 "session/approvalPolicy/update",
@@ -375,15 +429,10 @@ mod tests {
                 user,
                 "{mode}"
             );
-            if !own {
-                let reason = close_allowed(&core.shared, "s", false).unwrap_err();
-                assert!(
-                    reason.contains(vw_vocabulary::label("accessModes", mode)),
-                    "{reason}"
-                );
-                assert!(
-                    reason.contains("ask the user to change the chat mode"),
-                    "{reason}"
+            if mode == "future-policy" {
+                assert_eq!(
+                    crate::chrome_control::chat_mode(&core.shared, "s").as_deref(),
+                    Some("accept-edits")
                 );
             }
             assert_eq!(core.shared.asks.list(), [] as [vw_ask::Ask; 0]);

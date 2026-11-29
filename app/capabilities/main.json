@@ -6,6 +6,7 @@
   "permissions": [
     "allow-core-execute",
     "allow-desktop-settings",
+    "allow-desktop-startup-accessibility-notice",
     "allow-desktop-attention",
     "allow-desktop-subscribe",
     "allow-desktop-focus-subscribe",

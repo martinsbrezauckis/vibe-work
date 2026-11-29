@@ -12,6 +12,36 @@ fn scratch() -> tempfile::TempDir {
 }
 
 #[test]
+fn fixed_model_and_thinking_refusals_name_the_rejected_choice() {
+    let choices = Choices::load(None);
+    let actual = actual(&json!({"runtime":{"config":{"activeModel":{
+        "alias":"fixed", "name":"fixed-model", "thinking":"off"
+    }}}}))
+    .unwrap();
+    for (params, expected) in [
+        (
+            json!({"modelAlias":"other"}),
+            "This configuration fixes the model for this chat.",
+        ),
+        (
+            json!({"reasoningEffort":"high"}),
+            "This configuration fixes the thinking level for this chat.",
+        ),
+        (
+            json!({"modelAlias":"other", "reasoningEffort":"high"}),
+            "This configuration fixes the model for this chat.",
+        ),
+    ] {
+        let error = choices
+            .accept_pick("chat", &params, actual.clone())
+            .unwrap_err();
+        assert_eq!(error.code, crate::ErrorCode::InvalidParams);
+        assert_eq!(error.message, expected);
+        assert!(choices.records.get("chat").remembered.is_none());
+    }
+}
+
+#[test]
 fn the_resolved_provider_route_changes_identity_without_a_wire_model_change() {
     // activeModel is the shape captured from the pinned 3.1.4 server: provider is absent.
     let runtime = json!({"runtime":{"config":{"activeModel":{

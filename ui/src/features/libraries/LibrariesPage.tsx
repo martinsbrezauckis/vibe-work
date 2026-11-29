@@ -104,8 +104,9 @@ export function LibrariesPage(): ReactElement {
   }, [actions, blocked]);
   const costs = useLibraries((s) => s.costs);
   const error = useLibraries((s) => s.error);
-  const errorMessage = useErrorText(error ?? "");
+  const errorMessage = useErrorText(error ?? "", { sessionId: "view:libraries", rowId: "error" });
   const note = useLibraries((s) => s.note);
+  const selected = useLibraries((s) => s.selected);
   return (
     <div className="cpage lib-page" data-testid="libraries-page">
       <div className="cmain">
@@ -141,7 +142,7 @@ export function LibrariesPage(): ReactElement {
             <NewLibrary />
             <List />
           </div>
-          <LibraryDetail />
+          <LibraryDetail key={selected ?? "none"} />
         </div>
       </div>
       <TextViewer />

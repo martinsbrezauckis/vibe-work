@@ -41,7 +41,10 @@ export function VoiceSettings() {
       .then((list) => {
         if (live) setMics(list);
       })
-      .catch(() => undefined);
+      .catch((thrown: unknown) => {
+        if (live)
+          setProblem(`Microphones could not be listed: ${toCallError(thrown).error.message}`);
+      });
     return () => {
       live = false;
     };

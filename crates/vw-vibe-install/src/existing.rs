@@ -15,7 +15,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use vw_supervisor::{Discovery, canonical_executable};
 
-use crate::view::ExistingView;
+use crate::view::{ExistingView, FailKind};
 
 /// Longest a probe may take.
 pub const PROBE_LIMIT: Duration = Duration::from_secs(25);
@@ -84,6 +84,7 @@ pub async fn find(
             None
         };
         let supported = version.as_deref() == Some(pinned) && guard_warning.is_none();
+        let warning_kind = guard_warning.as_ref().map(|_| FailKind::Unproven);
         let warning = guard_warning.or_else(|| match &version {
             Some(v) if v != pinned => Some(version_warning(v, pinned)),
             None => Some(NOT_AN_APP_SERVER.to_owned()),
@@ -94,6 +95,7 @@ pub async fn find(
             version,
             supported,
             warning,
+            warning_kind,
         });
     }
     out

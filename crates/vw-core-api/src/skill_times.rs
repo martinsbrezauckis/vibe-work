@@ -9,7 +9,8 @@
 //! A local copy is the first `<dir>/<child>/SKILL.md` whose front-matter `name` (else the child folder's name) is the
 //! copy's name, as Vibe matches it. Built-in and plugin copies have no time here, and neither do skills from Vibe's
 //! `skill_paths` setting (Vibe Work never writes it).
-//! Depends on: vw-skills (copy identity), `std::fs`. Called by: `skills_rows` (the list view).
+//! Depends on: vw-skills (copy identity), vw-agent-tools (the shared effective roots), `std::fs`.
+//! Called by: `skills_rows` (the list view).
 //! Invariants: read only (a few `stat`s and the first 4 KiB of candidate files); only regular files are opened or
 //! timed, and an open never waits (a FIFO named `SKILL.md` cannot block the read); a registry id that is not one plain
 //! path segment is never joined into a path; anything not found gives `None`, never an error. The caller runs it off
@@ -22,7 +23,7 @@ use vw_skills::{SkillScope, SkillSource, SkillSummary};
 
 /// The folders searched for one Skills read.
 pub(crate) struct SkillPlaces {
-    project: [PathBuf; 2],
+    project: Vec<PathBuf>,
     global: Vec<PathBuf>,
     store: PathBuf,
 }
@@ -38,14 +39,14 @@ impl SkillPlaces {
                     .filter(|v| !v.is_empty())
                     .map(|home| PathBuf::from(home).join(".agents"))
             });
+        let agents_skills_root = agents_home.map(|home| home.join("skills"));
         Self {
-            project: [
-                folder.join(".vibe").join("skills"),
-                folder.join(".agents").join("skills"),
-            ],
-            global: std::iter::once(vibe_home.join("skills"))
-                .chain(agents_home.map(|home| home.join("skills")))
-                .collect(),
+            project: vw_agent_tools::folders::effective_skill_roots(vibe_home, None, Some(folder)),
+            global: vw_agent_tools::folders::effective_skill_roots(
+                vibe_home,
+                agents_skills_root.as_deref(),
+                None,
+            ),
             store: vibe_home.join("skills-registry-cache").join("store"),
         }
     }

@@ -231,6 +231,51 @@ fn a_test_server_with_another_name_keeps_direct_launch() {
 }
 
 #[test]
+fn a_required_guard_does_not_depend_on_the_server_filename() {
+    let mut fixture = Fixture::new("required-guard-renamed");
+    let renamed = fixture.config.program.with_file_name(if cfg!(windows) {
+        "renamed-server.exe"
+    } else {
+        "renamed-server"
+    });
+    std::fs::rename(&fixture.config.program, &renamed).unwrap();
+    fixture.config.program = renamed.clone();
+    fixture.config.require_guarded_vibe = true;
+    let (argv, guarded) = server_argv(&fixture.config, &renamed).unwrap();
+    assert!(guarded);
+    assert_eq!(argv[1], "-I");
+    assert_eq!(argv[4], crate::ADAPTER_BOOTSTRAP);
+
+    let python = crate::python::server_python(&renamed).unwrap();
+    std::fs::remove_file(python).unwrap();
+    assert!(matches!(
+        server_argv(&fixture.config, &renamed),
+        Err(SupervisorError::UnprovenInterpreter)
+    ));
+}
+
+#[test]
+fn selected_vibe_environment_remains_known_after_the_entry_script_changes() {
+    let fixture = Fixture::new("selected-runtime-cache");
+    let runtime = fixture.root.join("venv").canonicalize().unwrap();
+    let supervisor = crate::Supervisor::start_pending(
+        SupervisorConfig::new(
+            fixture.config.program.clone(),
+            fixture.config.vibe_home.clone(),
+            fixture.root.clone(),
+        ),
+        std::sync::Arc::new(crate::NoSecret),
+        "not started".into(),
+    );
+    assert_eq!(
+        supervisor.selected_vibe_environment(),
+        Some(runtime.clone())
+    );
+    std::fs::remove_file(&fixture.config.program).unwrap();
+    assert_eq!(supervisor.selected_vibe_environment(), Some(runtime));
+}
+
+#[test]
 fn an_unrecognized_windows_server_launcher_is_refused() {
     let fixture = Fixture::new("unrecognized-exe");
     let program = fixture.root.join("vibe-app-server.exe");

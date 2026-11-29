@@ -12,6 +12,14 @@ fn service() -> Arc<Service> {
         tokio::sync::broadcast::channel(4096).0,
     )
 }
+
+#[test]
+fn person_tool_rule_card_cannot_offer_a_session_grant() {
+    let entry = json!({"vwToolAsk":true,"detail":{"kind":"approval",
+        "vwPersonToolRule":true,"effect":{"toolName":"file_system.write_file"},
+        "requiredPermissions":[]}});
+    assert_eq!(grants::scope_of(&entry), grants::Scopeable::No);
+}
 #[tokio::test(start_paused = true)]
 async fn unanswered_cards_wait_past_ten_minutes() {
     let s = service();

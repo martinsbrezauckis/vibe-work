@@ -51,9 +51,17 @@ impl Rig {
         let edge_launches = edge_opened.clone();
         let registry =
             super::super::registry_native_tests::TestRoot::new(&format!("enroll-{name}"));
+        let key_root = std::env::var_os("VW_TEST_ROOT")
+            .map_or_else(std::env::temp_dir, std::path::PathBuf::from)
+            .join(format!("enroll-{name}-keys-{}", std::process::id()));
+        let keys = super::super::owner_credential_tests::memory_keys(&key_root).await;
+        // Enrollment tests start with an already connected owner. A person Connect with a
+        // missing credential intentionally stops the old helper before minting a new owner.
+        keys.create_chrome_owner().await.unwrap();
         let root = format!(r"{}\NativeMessagingHosts", registry.key());
         let edge_root = format!(r"{}\Edge\NativeMessagingHosts", registry.key());
         let core = crate::offline_core::start_with(name, move |config, dir| {
+            config.keys = Some(keys);
             config.chrome_control.windows_registry_root = root;
             config.chrome_control.edge_registry_root = edge_root;
             config.chrome_control.package = Some(dir.join("package"));

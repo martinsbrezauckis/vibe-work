@@ -58,7 +58,7 @@ function Body({ row, sessionId }: { row: Row; sessionId: string }): ReactElement
       );
     }
     case "notice":
-      return <NoticeRow entry={row.entry} />;
+      return <NoticeRow entry={row.entry} sessionId={sessionId} />;
     case "hook":
       return (
         <div className="other-row" data-entry-id={entryId(row.entry)} data-kind="hook-outcome">
@@ -72,7 +72,7 @@ function Body({ row, sessionId }: { row: Row; sessionId: string }): ReactElement
         <DividerRow entry={row.entry} />
       );
     case "turnEnd":
-      return <TurnEndRow turn={row.turn} declined={row.declined} />;
+      return <TurnEndRow turn={row.turn} declined={row.declined} sessionId={sessionId} />;
     case "other":
       return <OtherRow entry={row.entry} />;
   }

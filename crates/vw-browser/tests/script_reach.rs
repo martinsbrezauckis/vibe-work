@@ -1,5 +1,5 @@
 //! A page script on a page without protected fields cannot return a protected value it reached through a frame it
-//! made, and a site where a script reached one, or where one was seen, keeps raw actions off afterwards.
+//! made. A clean page on the same site remains usable after the protected result was withheld.
 //! Real Chromium fixture; the protected page holds synthetic values only.
 //!
 //! PREDICT (written before the fix): the check before dispatch sees only the clean page, so
@@ -14,8 +14,8 @@
 //!   clean page of that site completes;
 //! - (g) after a page read withheld a field value, a raw script on a clean page of that site completes.
 //!
-//! After the fix (a) and (b) fail with the "Result withheld" sentence (the act failed: the script ran), (c) and (f),
-//! (g) are refused before dispatch (nothing ran) with the site sentences, and (d), (e) keep working.
+//! The reach check withholds (a) and (b) after the scripts ran. The current-document guard refuses a raw script
+//! before dispatch on a protected page; clean pages in (c), (f), and (g) work after the site-wide bar is removed.
 //!
 //! PREDICT (added with a stricter rule): a check that only matched loaded documents against the frames still present
 //! lets (h) through: a script that frames the checkout page, copies its values into the page's own text and empties
@@ -35,7 +35,7 @@
 mod support;
 use serde_json::{Value, json};
 use support::{Rig, SESSION};
-use vw_browser::protected_origins::{NOT_RUN_ON_SITE, NOT_RUN_SITE_HAS_FIELD, RESULT_WITHHELD};
+use vw_browser::protected_origins::RESULT_WITHHELD;
 use vw_browser::{ActError, Actor, Outcome, ReadOptions};
 
 struct NoNavigation;
@@ -100,32 +100,28 @@ fn assert_withheld(result: Result<Value, ActError>, count: u64) {
     }
 }
 
-fn assert_refused(result: Result<Value, ActError>, text: &str) {
-    let error = match result {
-        Ok(value) => panic!("ran on a remembered site: {value}"),
-        Err(error) => error,
-    };
-    assert_eq!(error.text, text);
-    assert_eq!(error.outcome, Outcome::Refused, "nothing ran");
-    assert_eq!(error.protected_values_withheld, Some(0));
-}
-
 #[tokio::test]
-async fn a_frame_kept_by_the_script_withholds_its_result_and_the_site_stays_off() {
+async fn a_frame_kept_by_the_script_withholds_its_result_and_the_site_stays_usable() {
     let rig = Rig::new().await;
     // (a)
     assert_withheld(script(&rig, &framing("/protected.html", "")).await, 3);
-    // (c) the same page (its frame is still there) and another page of the site.
-    assert_refused(script(&rig, "1+1").await, NOT_RUN_ON_SITE);
+    // The same page is reloaded after the withheld script, and another clean page stays usable.
+    assert_eq!(
+        script(&rig, "1+1").await.unwrap()["untrustedPageContent"]["value"],
+        2
+    );
     open(&rig, "https://93.184.215.14/other").await;
-    assert_refused(script(&rig, "1+1").await, NOT_RUN_ON_SITE);
-    assert_refused(
+    assert_eq!(
+        script(&rig, "1+1").await.unwrap()["untrustedPageContent"]["value"],
+        2
+    );
+    assert!(
         act(
             &rig,
-            json!({"action":"storage.read","area":"local","keys":["k"]}),
+            json!({"action":"storage.read","area":"local","keys":["k"]})
         )
-        .await,
-        NOT_RUN_ON_SITE,
+        .await
+        .is_ok()
     );
     // (d) another site.
     open(&rig, "https://other.example.test/").await;
@@ -144,7 +140,10 @@ async fn a_frame_removed_before_returning_withholds_the_result() {
         1,
     );
     open(&rig, "https://93.184.215.14/other").await;
-    assert_refused(script(&rig, "1+1").await, NOT_RUN_ON_SITE);
+    assert_eq!(
+        script(&rig, "1+1").await.unwrap()["untrustedPageContent"]["value"],
+        2
+    );
 }
 
 #[tokio::test]
@@ -166,14 +165,17 @@ async fn ordinary_scripts_and_clean_frames_keep_their_results() {
 }
 
 #[tokio::test]
-async fn a_protected_field_seen_before_dispatch_keeps_the_site_off() {
+async fn a_protected_field_seen_before_dispatch_does_not_disable_a_clean_page() {
     let rig = Rig::new().await;
     // (f)
     open(&rig, "https://93.184.215.14/protected.html").await;
     let error = script(&rig, "1+1").await.unwrap_err();
     assert_eq!(error.protected_values_withheld, Some(3));
     open(&rig, "https://93.184.215.14/other").await;
-    assert_refused(script(&rig, "1+1").await, NOT_RUN_SITE_HAS_FIELD);
+    assert_eq!(
+        script(&rig, "1+1").await.unwrap()["untrustedPageContent"]["value"],
+        2
+    );
     open(&rig, "https://other.example.test/").await;
     assert_eq!(
         script(&rig, "1+1").await.unwrap()["untrustedPageContent"]["value"],
@@ -182,7 +184,7 @@ async fn a_protected_field_seen_before_dispatch_keeps_the_site_off() {
 }
 
 #[tokio::test]
-async fn a_field_withheld_by_a_page_read_keeps_the_site_off() {
+async fn a_field_withheld_by_a_page_read_does_not_disable_a_clean_page() {
     let rig = Rig::new().await;
     // (g)
     open(&rig, "https://93.184.215.14/protected.html").await;
@@ -195,7 +197,25 @@ async fn a_field_withheld_by_a_page_read_keeps_the_site_off() {
         assert!(!read.to_string().contains(value), "{read}");
     }
     open(&rig, "https://93.184.215.14/other").await;
-    assert_refused(script(&rig, "1+1").await, NOT_RUN_SITE_HAS_FIELD);
+    assert_eq!(
+        script(&rig, "1+1").await.unwrap()["untrustedPageContent"]["value"],
+        2
+    );
+}
+
+// PREDICT: the base remembers the origin after seeing a protected field and refuses the clean page's script.
+// A clean document on that origin must be usable while a current protected document still withholds its values.
+#[tokio::test]
+async fn protected_page_does_not_lock_clean_page_on_same_origin() {
+    let rig = Rig::new().await;
+    open(&rig, "https://93.184.215.14/protected.html").await;
+    let error = script(&rig, "1+1").await.unwrap_err();
+    assert_eq!(error.protected_values_withheld, Some(3));
+    open(&rig, "https://93.184.215.14/other").await;
+    assert_eq!(
+        script(&rig, "1+1").await.unwrap()["untrustedPageContent"]["value"],
+        2
+    );
 }
 
 #[tokio::test]
@@ -215,7 +235,10 @@ async fn a_frame_emptied_before_returning_withholds_the_result_and_the_page_is_r
     for value in SYNTHETIC {
         assert!(!text.contains(value), "{text}");
     }
-    assert_refused(script(&rig, "1+1").await, NOT_RUN_ON_SITE);
+    assert_eq!(
+        script(&rig, "1+1").await.unwrap()["untrustedPageContent"]["value"],
+        2
+    );
 }
 
 #[tokio::test]

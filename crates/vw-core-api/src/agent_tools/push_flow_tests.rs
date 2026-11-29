@@ -89,6 +89,119 @@ fn settle(f: &crate::feature_test_core::Fixture, id: &str, decision: &str) {
     .unwrap();
 }
 
+fn remote_has_main(f: &crate::feature_test_core::Fixture) -> bool {
+    Command::new("git")
+        .current_dir(f.root.join("remote.git"))
+        .args(["rev-parse", "--verify", "refs/heads/main"])
+        .output()
+        .unwrap()
+        .status
+        .success()
+}
+
+async fn wait_for_push_card(f: &crate::feature_test_core::Fixture) -> vw_ask::Ask {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(ask) = f.core.asks().into_iter().next() {
+                break ask;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn person_never_push_refuses_in_both_modes_before_any_remote_change() {
+    for access in ["accept-edits", "auto-approve"] {
+        let f = fixture().await;
+        mode(&f, "chat", access);
+        std::fs::write(
+            f.root.join("app-data/vibe/config.toml"),
+            "[tools.vw_push]\npermission='never'\n",
+        )
+        .unwrap();
+        let error = crate::ask::tool_calls::permission(
+            &f.core.shared,
+            "chat",
+            "chat",
+            "person-never-push",
+            "push",
+            &json!({}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, "Not run: your rule for mcp_vw.push says Never.");
+        assert!(f.core.asks().is_empty(), "{access}");
+        assert!(!remote_has_main(&f), "{access}");
+        f.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn person_ask_push_denies_then_approves_exactly_once_in_both_modes() {
+    for access in ["accept-edits", "auto-approve"] {
+        let f = fixture().await;
+        mode(&f, "chat", access);
+        std::fs::write(
+            f.root.join("app-data/vibe/config.toml"),
+            "[tools.vw_push]\npermission='ask'\n",
+        )
+        .unwrap();
+        for (call, decision) in [
+            ("person-deny-push", "deny"),
+            ("person-approve-push", "approve"),
+        ] {
+            let shared = f.core.shared.clone();
+            let task = tokio::spawn(async move {
+                crate::ask::tool_calls::permission(
+                    &shared,
+                    "chat",
+                    "chat",
+                    call,
+                    "push",
+                    &json!({}),
+                )
+                .await
+            });
+            let card = wait_for_push_card(&f).await;
+            assert!(
+                !remote_has_main(&f),
+                "{access}: push ran before the person's answer"
+            );
+            settle(&f, &card.id, decision);
+            let allowed = task.await.unwrap();
+            if decision == "deny" {
+                assert!(allowed.is_err(), "{access}");
+                assert!(!remote_has_main(&f), "{access}");
+                continue;
+            }
+            allowed.unwrap();
+            let shared = f.core.shared.clone();
+            let task = tokio::spawn(async move {
+                super::prepare(&shared, "chat", "chat", call, "push", &mut json!({})).await
+            });
+            if access == "accept-edits" {
+                let mode_card = wait_for_push_card(&f).await;
+                assert!(!remote_has_main(&f));
+                settle(&f, &mode_card.id, "approve");
+            }
+            let execution = task.await.unwrap().unwrap().expect("prepared push");
+            let answer = execution.await.unwrap();
+            assert_eq!(answer["status"], "pushed");
+            assert_eq!(
+                git(
+                    &f.root.join("remote.git"),
+                    &["rev-parse", "refs/heads/main"]
+                ),
+                answer["commit"].as_str().unwrap()
+            );
+        }
+        f.finish().await;
+    }
+}
+
 #[tokio::test]
 async fn push_ask_and_accept_edits_have_once_only_cards_then_push() {
     for access in ["ask", "accept-edits"] {

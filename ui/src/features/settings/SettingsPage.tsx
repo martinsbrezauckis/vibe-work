@@ -45,6 +45,7 @@ import { GitSettings } from "./GitSettings";
 import { DeveloperSettings } from "./DeveloperSettings";
 import { ErrorDetailSetting } from "./ErrorDetailSetting";
 import { InstructionsSettings } from "./InstructionsSettings";
+import { OwnSkillsSection } from "./OwnSkillsSection";
 import { MistralLinks } from "./MistralLinkRows";
 import { PrivacySettings } from "./PrivacySettings";
 import { SignedInAccounts } from "./SignedInAccounts";
@@ -141,6 +142,7 @@ function sections(category: string): ReactElement {
       return (
         <>
           <InstructionsSettings />
+          <OwnSkillsSection scope="personal" projectRoot={null} />
           <MistralLinks category="instructions" />
         </>
       );

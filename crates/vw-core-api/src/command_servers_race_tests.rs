@@ -23,7 +23,7 @@ impl Confirmer for Approve {
 #[allow(clippy::too_many_lines)] // The test keeps the forced save, OFF request and two inspections in one visible order.
 async fn off_during_an_approved_save_leaves_the_command_server_paused() {
     let root = std::env::temp_dir().join(format!(
-        "fix18-cmdgate-race-{}-{}",
+        "command-server-save-race-{}-{}",
         std::process::id(),
         vw_changes::now_ms()
     ));

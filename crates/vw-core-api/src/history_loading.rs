@@ -34,6 +34,21 @@ impl HistoryLoading {
         }
     }
 
+    /// A finished live chat can ask its attached backend to delete it before closing its channel.
+    /// A running or approval-blocked chat keeps the existing close-then-lobby delete route.
+    pub(crate) fn completed_idle(&self, id: &str) -> bool {
+        self.store.view(id).is_some_and(|view| {
+            view.state
+                .pointer("/session/status/type")
+                .and_then(Value::as_str)
+                == Some("idle")
+                && view.state["turns"]
+                    .as_array()
+                    .and_then(|turns| turns.last())
+                    .is_some_and(|turn| turn["status"] == "completed")
+        })
+    }
+
     pub(crate) fn start(&self, shared: &Arc<Shared>, id: &str) {
         let mut jobs = self.jobs.lock_or_recover();
         let request = self.store.history_request(id);

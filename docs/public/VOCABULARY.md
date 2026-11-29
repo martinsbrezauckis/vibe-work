@@ -10,11 +10,11 @@ Models use Vibe's reported display name, falling back to the configured alias. D
 
 | ID | Name | Description | Tooltip |
 | --- | --- | --- | --- |
-| `auto-approve` | Full access | Vibe tools run without Vibe's approval card, including outside the folder. Vibe Work's protected actions still need your permission. | Use Full access |
-| `smart-approve` | Smart approve | A model checks each tool call: the calls it judges low-risk run, the others ask. | Use Smart approve access mode |
+| `auto-approve` | Full access | Vibe tools run without asking, including outside the folder, except tools you set to Ask or Never. Vibe Work's protected actions still need your permission. | Use Full access |
+| `smart-approve` | Smart approve | Not offered in Vibe Work. Chats that used it open in Accept edits. | Smart approve is not offered |
 | `accept-edits` | Accept edits | File edits run. Commands and anything outside the folder ask. | Use Accept edits access mode |
-| `ask` | Ask | Asks before tool use. | Use Ask access mode |
-| `plan` | Plan first | Retired in Vibe 3. Saved chats reopen in Ask; ask the agent to write a plan in any access mode. | Plan first was retired in Vibe 3 |
+| `ask` | Ask | Retired in Vibe Work 0.1.20. Chats that used it open in Accept edits. | Ask was retired in Vibe Work 0.1.20 |
+| `plan` | Plan first | Retired in Vibe 3. Saved chats reopen in Accept edits; ask the agent to write a plan in any access mode. | Plan first was retired in Vibe 3 |
 | `explore` | Explore | Explore the project with Vibe's configured profile. | Use Explore access mode |
 
 ## Thinking level

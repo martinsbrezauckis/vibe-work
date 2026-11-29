@@ -72,7 +72,8 @@ async fn every_p2_method_is_refused_without_a_token() {
         .filter(|(_, c)| *c == Class::Confirmed)
         .map(|(m, _)| m)
         .collect();
-    assert_eq!(p2.len(), 18, "confirmed methods changed: {p2:?}");
+    // 19 since local skills: deleting a local skill is confirmed.
+    assert_eq!(p2.len(), 19, "confirmed methods changed: {p2:?}");
     for method in p2 {
         let r = rig.gate.call(method, json!({}), None).await;
         assert!(r.is_err(), "{method}: {r:?}");
@@ -433,7 +434,7 @@ async fn escalations_need_a_token_and_safe_shapes_do_not() {
     let safe: Vec<(&str, Value)> = vec![
         (
             "session/approvalPolicy/update",
-            json!({"sessionId": "s1", "approvalPolicy": "ask"}),
+            json!({"sessionId": "s1", "approvalPolicy": "accept-edits"}),
         ),
         (
             "workspace/git/worktrees/remove",
@@ -443,4 +444,29 @@ async fn escalations_need_a_token_and_safe_shapes_do_not() {
     for (method, params) in safe {
         rig.gate.call(method, params, None).await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn retired_and_empty_access_policies_never_reach_vibe() {
+    let rig = rig();
+    for policy in ["", "ask", "plan", "vw-plan", "smart-approve"] {
+        for (method, params) in [
+            (
+                "session/start",
+                json!({"agentConfig":{"approvalPolicy":policy}}),
+            ),
+            (
+                "session/approvalPolicy/update",
+                json!({"sessionId":"s1", "approvalPolicy":policy}),
+            ),
+        ] {
+            let result = rig.gate.call(method, params, None).await;
+            assert!(
+                matches!(result, Err(GateError::InvalidParams { .. })),
+                "{method} {policy:?}: {result:?}"
+            );
+        }
+    }
+    assert!(rig.transport.frames().is_empty());
+    assert!(rig.confirmer.shown().is_empty());
 }

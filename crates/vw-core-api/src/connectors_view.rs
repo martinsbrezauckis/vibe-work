@@ -127,6 +127,16 @@ pub enum ConnectorsRequest {
         #[serde(default)]
         env: Vec<CommandEnvInput>,
     },
+    /// Binds an existing command server to one saved vault key through a single named environment variable.
+    /// Only the person's Tools window may request this; the native dialog decides the grant.
+    BindCommandVaultKey {
+        /// The existing command server's name.
+        name: String,
+        /// The saved project secret's id (never its value).
+        secret_id: String,
+        /// The environment variable the real server receives.
+        variable: String,
+    },
     /// Starts the sign-in of an added server (`mcp_catalog/login`) in the background: the answer is
     /// immediate, the page address arrives as the `mcp_catalog/authUrl` notice, the outcome as the
     /// `connectorSignIn` event. One at a time (Vibe's callback port is fixed).

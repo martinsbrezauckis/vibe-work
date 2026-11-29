@@ -5,8 +5,7 @@
  * scripts/public/check.sh fails when this file and the Rust types disagree.
  */
 
-import type { ToolsInstallOffer } from "./index";
-
+import type { ToolsInstallOffer } from "./tools_install";
 export type MarketRequest = { "op": "read",
 /**
  * The session whose plugin and skill state is merged in.

@@ -5,6 +5,9 @@ use crate::{Origin, ask::tool_calls};
 use serde_json::{Value, json};
 use vw_platform::sync::LockRecover;
 
+#[path = "agent_firefox_close_mode_tests.rs"]
+mod mode_tests;
+
 fn request() -> Value {
     json!({"action":"close_browser","profileId":"firefox:agent"})
 }
@@ -15,7 +18,30 @@ pub(super) async fn fixture(
     crate::Core,
     std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>>,
 ) {
-    let core = profile_binding_tests::connected(name).await;
+    fixture_impl(name, false).await
+}
+
+pub(super) async fn fixture_with_tools(
+    name: &str,
+) -> (
+    crate::Core,
+    std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>>,
+) {
+    fixture_impl(name, true).await
+}
+
+async fn fixture_impl(
+    name: &str,
+    with_tools: bool,
+) -> (
+    crate::Core,
+    std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>>,
+) {
+    let core = if with_tools {
+        profile_binding_tests::connected_with_tools(name).await
+    } else {
+        profile_binding_tests::connected(name).await
+    };
     assert!(
         core.shared
             .chrome_control
@@ -474,82 +500,7 @@ async fn settings_close_still_uses_the_same_owner_request() {
 }
 
 #[tokio::test]
-async fn ask_needs_a_close_approval_while_accept_edits_and_full_access_run() {
-    for (mode, should_close) in [
-        ("ask", false),
-        ("accept-edits", true),
-        ("auto-approve", true),
-    ] {
-        let (core, calls) = fixture(&format!("firefox-close-mode-{mode}")).await;
-        core.shared
-            .access
-            .observe_request("session/agent/update", "s", &json!({"agentName":mode}));
-        let result = gateway::call(&core.shared, "s", "chrome_session", request()).await;
-        assert_eq!(result.is_ok(), should_close, "{mode}: {result:?}");
-        assert_eq!(
-            calls
-                .lock_or_recover()
-                .iter()
-                .filter(|(tool, args)| tool == "chrome_status" && args["_firefoxWindow"] == "close")
-                .count(),
-            usize::from(should_close)
-        );
-        core.shutdown().await;
-    }
-}
-
-#[tokio::test]
-async fn chrome_and_edge_close_obey_ask_accept_edits_and_full_access() {
-    for profile in ["chrome:work", "edge:work"] {
-        for (mode, should_stop) in [
-            ("ask", false),
-            ("accept-edits", true),
-            ("auto-approve", true),
-        ] {
-            let (core, calls) =
-                fixture(&format!("close-mode-{}-{mode}", profile.replace(':', "-"))).await;
-            let chrome = &core.shared.chrome_control;
-            profile_bindings::remember(chrome, "s", profile, Some("old")).unwrap();
-            chrome
-                .tasks
-                .lock_or_recover()
-                .insert("old".into(), "s".into());
-            chrome
-                .work
-                .lock_or_recover()
-                .open("old", "s", "active", profile, None);
-            core.shared.access.observe_request(
-                "session/agent/update",
-                "s",
-                &json!({"agentName":mode}),
-            );
-            let outcome = gateway::call(
-                &core.shared,
-                "s",
-                "chrome_session",
-                json!({"action":"close_browser","profileId":profile}),
-            )
-            .await;
-            assert_eq!(
-                outcome.is_ok(),
-                should_stop,
-                "{profile} {mode}: {outcome:?}"
-            );
-            assert_eq!(
-                calls
-                    .lock_or_recover()
-                    .iter()
-                    .filter(|(tool, args)| tool == "chrome_session" && args["action"] == "stop")
-                    .count(),
-                usize::from(should_stop)
-            );
-            core.shutdown().await;
-        }
-    }
-}
-
-#[tokio::test]
-async fn ask_card_approves_the_exact_close_before_any_stop_is_sent() {
+async fn accept_edits_card_approves_the_exact_close_before_any_stop_is_sent() {
     let core = super::read_consent_tests::core("agent-close-ask-card").await;
     let calls = test_support::answering(&core.shared, |tool, args| match tool {
         "chrome_session" if args["action"] == "stop" => {
@@ -588,9 +539,9 @@ async fn ask_card_approves_the_exact_close_before_any_stop_is_sent() {
     core.shutdown().await;
 }
 
-/// In Ask mode a subagent (source != owner chat) is refused before any card, like its `stop`.
+/// In Accept edits a subagent (source != owner chat) is refused before any card, like its `stop`.
 #[tokio::test]
-async fn ask_mode_subagent_cannot_request_close_of_its_parents_browser() {
+async fn accept_edits_subagent_cannot_request_close_of_its_parents_browser() {
     let core = super::read_consent_tests::core("agent-close-ask-subagent").await;
     let calls = test_support::answering(
         &core.shared,

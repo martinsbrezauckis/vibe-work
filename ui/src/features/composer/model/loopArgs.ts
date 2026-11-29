@@ -23,7 +23,7 @@ export type LoopCommand =
   | { kind: "cancelAll" };
 
 /** The shape of an interval word: digits and one unit (Vibe: `^(\d+)([smhd])$`, case-insensitive). */
-const INTERVAL = /^\d+[smhd]$/i;
+export const INTERVAL = /^\d+[smhd]$/i;
 /** Vibe's words for removing a loop. */
 const CANCEL = /^(cancel|rm|stop|delete)$/i;
 

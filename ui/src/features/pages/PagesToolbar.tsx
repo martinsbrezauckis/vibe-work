@@ -33,6 +33,8 @@ export function PagesToolbar({
   busy,
   picking,
   prototype,
+  canGoBack = false,
+  canGoForward = false,
   actions,
 }: {
   path: string | null;
@@ -41,6 +43,8 @@ export function PagesToolbar({
   picking: boolean;
   /**: the shown page is a prototype (its own script runs, sandboxed, no network). */
   prototype: boolean;
+  canGoBack?: boolean;
+  canGoForward?: boolean;
   actions: ToolbarActions;
 }): ReactElement {
   const onPage = path !== null;
@@ -63,7 +67,7 @@ export function PagesToolbar({
         data-testid="pages.toolbar-back"
         icon="arrow-left"
         label="Back"
-        disabled={!onPage || busy}
+        disabled={!onPage || busy || !canGoBack}
         onClick={actions.back}
       />
       <IconButton
@@ -71,7 +75,7 @@ export function PagesToolbar({
         data-testid="pages.toolbar-forward"
         icon="arrow-right"
         label="Forward"
-        disabled={!onPage || busy}
+        disabled={!onPage || busy || !canGoForward}
         onClick={actions.forward}
       />
       <IconButton

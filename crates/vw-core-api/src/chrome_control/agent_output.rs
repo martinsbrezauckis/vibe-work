@@ -303,6 +303,26 @@ fn shield(body: &mut Value, prefix: &str, tool: &str, held: &mut Held) {
     }
     let action = body["action"].as_str().unwrap_or_default().to_owned();
     bindings(body, prefix, &[], held);
+    if action == "tabs.inspect_other"
+        && let Some(rows) = body.get_mut("results").and_then(Value::as_array_mut)
+    {
+        for (index, row) in rows.iter_mut().enumerate() {
+            let Some(result) = row.get_mut("result") else {
+                continue;
+            };
+            let item = format!("{prefix}/results/{index}/result");
+            if let Some(guard) = result.get_mut("promptGuard") {
+                hold(guard, format!("{item}/promptGuard"), held);
+            }
+            if let Some(payload) = result.get_mut("untrustedPageContent") {
+                let path = format!("{item}/untrustedPageContent");
+                bindings(payload, &path, &[], held);
+                if let Some(data) = payload.get_mut("data") {
+                    bindings(data, &format!("{path}/data"), &[], held);
+                }
+            }
+        }
+    }
     if let Some(guard) = body.get_mut("promptGuard") {
         // guard_json contains only app-owned signal IDs and channels, never matched page text.
         hold(guard, format!("{prefix}/promptGuard"), held);

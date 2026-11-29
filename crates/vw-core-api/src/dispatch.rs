@@ -19,8 +19,20 @@
 
 use serde_json::{Value, json};
 use tracing::warn;
+#[path = "dispatch_browser_turn.rs"]
+mod browser_turn;
 #[path = "dispatch_forward.rs"]
 mod forward;
+#[cfg(test)]
+#[path = "dispatch_future_size_tests.rs"]
+mod future_size_tests;
+#[path = "dispatch_retry_wait.rs"]
+mod retry_wait;
+#[cfg(test)]
+#[path = "dispatch_retry_wait_test_seam.rs"]
+pub(crate) mod retry_wait_test_seam;
+#[cfg(test)]
+pub(crate) use forward::explicit_start_policy;
 
 use crate::command::{Command, CommandResult, Origin};
 use crate::core::Core;
@@ -28,6 +40,7 @@ use crate::error::{CoreError, ErrorCode, clip};
 use crate::event::CoreEvent;
 use crate::plan::{Planned, plan};
 use crate::sessions;
+use crate::stuck::RetryCancel;
 use crate::view::{AnomalyReport, CallbackInfo};
 
 impl Core {
@@ -42,7 +55,139 @@ impl Core {
         origin: Origin,
         command: Command,
     ) -> Result<CommandResult, CoreError> {
+        if let Command::RetryReopen { session_id } = &command {
+            return match self.shared.stuck.register_retry(session_id) {
+                crate::stuck::RetryRegistration::Running(guard, mut cancel) => {
+                    let result = self
+                        .execute_command_boxed(origin, command, Some(&mut cancel))
+                        .await;
+                    guard.publish(&result);
+                    result
+                }
+                crate::stuck::RetryRegistration::Completed(outcome) => {
+                    crate::stuck::coalesced_result(outcome).await
+                }
+            };
+        }
+        self.execute_command_boxed(origin, command, None).await
+    }
+
+    fn execute_command_boxed<'a>(
+        &'a self,
+        origin: Origin,
+        command: Command,
+        cancel: Option<&'a mut RetryCancel>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<CommandResult, CoreError>> + Send + 'a>,
+    > {
+        Box::pin(self.execute_command(origin, command, cancel))
+    }
+
+    async fn execute_command(
+        &self,
+        origin: Origin,
+        command: Command,
+        mut cancel: Option<&mut RetryCancel>,
+    ) -> Result<CommandResult, CoreError> {
         let name = command.name();
+        let generation = match self
+            .wait_command_ready(&command, None, cancel.as_deref_mut())
+            .await
+        {
+            Ok(generation) => generation,
+            Err(error) => {
+                self.note_failure(origin, name, &error);
+                return Err(error);
+            }
+        };
+        let Some(generation) = generation else {
+            return Box::pin(self.execute_once(origin, command, cancel)).await;
+        };
+        // Each attempt has the full dispatch state. Keep it out of this retry wrapper's future,
+        // which is also polled on the app's default-size worker stacks.
+        let result =
+            Box::pin(self.execute_once(origin, command.clone(), cancel.as_deref_mut())).await;
+        // A holder check can fail before a chat mutation is sent. Retry once after a
+        // newer ready generation; a failed resume or new-session start may have reached
+        // Vibe and is never replayed.
+        let retry = match (&command, &result) {
+            (
+                Command::StartTurn { .. }
+                | Command::RetryReopen { .. }
+                | Command::ContinueInNewSession { .. },
+                Err(CoreError {
+                    code: ErrorCode::ServerUnavailable,
+                    method,
+                    ..
+                }),
+            ) => method.is_none(),
+            _ => false,
+        };
+        if !retry {
+            return result;
+        }
+        if let Err(error) = self
+            .wait_command_ready(&command, Some(generation), cancel.as_deref_mut())
+            .await
+        {
+            self.note_failure(origin, name, &error);
+            return Err(error);
+        }
+        Box::pin(self.execute_once(origin, command, cancel)).await
+    }
+
+    async fn execute_once(
+        &self,
+        origin: Origin,
+        command: Command,
+        mut cancel: Option<&mut RetryCancel>,
+    ) -> Result<CommandResult, CoreError> {
+        let name = command.name();
+        if let Some(error) = crate::stops::stale_interrupt_error(&self.shared, &command) {
+            return Err(error);
+        }
+        #[cfg(test)]
+        if let Command::RetryReopen { session_id } = &command
+            && retry_wait_test_seam::take(session_id)
+        {
+            assert!(self.shared.supervisor.kill_now());
+            return Err(CoreError::new(
+                ErrorCode::ServerUnavailable,
+                "test: first retry lost its server before admission",
+            ));
+        }
+        // Unlock chooses the exclusive hold. RefreshPlugins and marketplace removal await a
+        // cancellation-safe refresh worker, which owns admission across reload and continuation.
+        // The marketplace's other requests keep their command admission.
+        let _admission = if matches!(
+            &command,
+            Command::CancelReopen { .. }
+                | Command::Keys {
+                    request: crate::KeyRequest::UnlockVault { .. }
+                }
+                | Command::RefreshPlugins { .. }
+                | Command::Marketplace {
+                    request: crate::market_view::MarketRequest::Remove { .. }
+                }
+        ) {
+            None
+        } else {
+            let admission = crate::command_admission::read(&self.shared);
+            let guard = if let Some(cancel) = cancel.as_deref_mut() {
+                tokio::select! {
+                    biased;
+                    _ = &mut cancel.receiver => {
+                        let error = crate::stuck::cancelled_retry();
+                        self.note_failure(origin, name, &error);
+                        return Err(error);
+                    }
+                    result = admission => result?,
+                }
+            } else {
+                admission.await?
+            };
+            Some(guard)
+        };
         // A Stop counts before it waits for anything (`stops.rs`).
         let stopping = crate::stops::requested(&self.shared, &command);
         // Calls the Stop ended while the browser was paused answer the agent before the interrupt follows.
@@ -54,7 +199,13 @@ impl Core {
                 .await;
         }
         crate::secret_scan::note_command(&self.shared, &command);
-        crate::paused_tools_commands::note_command(&self.shared, &command);
+        let stale_retry = matches!(&command, Command::Call { method, params, .. }
+            if method == "turn/retry"
+                && params["sessionId"].as_str().is_some_and(|id| self.retry_has_moved(id, params)));
+        // A cached retry is not a new person message and cannot resume a newer turn's tools.
+        if !stale_retry {
+            crate::paused_tools_commands::note_command(&self.shared, &command);
+        }
         // A Debug API pick names its target or is refused by name, before the session lease or any native work.
         let unanswered = match &command {
             Command::AnswerCallback { callback_id, .. } => {
@@ -63,13 +214,23 @@ impl Core {
             _ => Ok(()),
         };
         let lease = match unanswered.and_then(|()| crate::preview_pick::admit(origin, &command)) {
-            Ok(()) => self.session_change_lease(&command).await,
+            Ok(()) => {
+                if let Some(cancel) = cancel.as_deref_mut() {
+                    tokio::select! {
+                        biased;
+                        _ = &mut cancel.receiver => Err(crate::stuck::cancelled_retry()),
+                        result = self.session_change_lease(&command) => result,
+                    }
+                } else {
+                    self.session_change_lease(&command).await
+                }
+            }
             Err(error) => Err(error),
         };
         // Boxed once per command (clippy large_futures): the dispatcher's future holds the state of every command
         // kind and was at the 16 KiB limit; filing hooks in `forward` crossed it.
         let result = match lease {
-            Ok(_lease) => Box::pin(self.dispatch(origin, command)).await,
+            Ok(_lease) => Box::pin(self.dispatch(origin, command, cancel)).await,
             Err(error) => Err(error),
         }
         .map_err(|error| self.not_installed_reason(error));
@@ -121,16 +282,39 @@ impl Core {
         }
     }
 
-    async fn dispatch(&self, origin: Origin, command: Command) -> Result<CommandResult, CoreError> {
+    fn cached_stuck_history(&self, command: &Command) -> Option<Result<CommandResult, CoreError>> {
+        let Command::RefreshSession { session_id } = command else {
+            return None;
+        };
+        if !self.shared.stuck.is_stuck(session_id) {
+            return None;
+        }
+        // No new events can arrive from a channel that could not reopen. Keep its saved
+        // history readable and mark it stale instead of waiting on that wedged server.
+        Some(sessions::snapshot(&self.shared, session_id).map(|snapshot| CommandResult::Session {
+            snapshot,
+            detail: json!({"stale": true, "reason": "Showing the last saved chat history while Vibe recovers."}),
+        }))
+    }
+
+    fn preflight_refusal(&self, command: &Command) -> Option<CoreError> {
+        // Only worktrees start may set an agent worktree; local skills and temporary-chat
+        // folders also have to be refused before any server request is planned.
+        crate::worktrees::raw_worktree_refusal(command)
+            .or_else(|| crate::skills_local::raw_local_skill_refusal(command))
+            .or_else(|| crate::new_chat::start_folder_refusal(&self.shared, command))
+    }
+
+    async fn dispatch(
+        &self,
+        origin: Origin,
+        command: Command,
+        cancel: Option<&mut RetryCancel>,
+    ) -> Result<CommandResult, CoreError> {
         // on the vault the Debug API has the agent's rights only; a user-only vault act it asks for (directly
         // or through a window command under its UI-control capability) is refused here, before anything runs.
         let origin = crate::vault_scope::admit(&self.shared, origin, &command).await?;
-        // only `worktrees start` sets `agentConfig.worktree` (after the preflight and the branch).
-        if let Some(refusal) = crate::worktrees::raw_worktree_refusal(&command) {
-            return Err(refusal);
-        }
-        // no ordinary chat starts in a Temporary chat's own folder (deleted with it) or in a folder that is gone.
-        if let Some(refusal) = crate::new_chat::start_folder_refusal(&self.shared, &command) {
+        if let Some(refusal) = self.preflight_refusal(&command) {
             return Err(refusal);
         }
         if let Some(result) = self.intercept_proxy_write(origin, &command).await {
@@ -138,6 +322,9 @@ impl Core {
         }
         // Calls the core answers itself (`tools/list`; `config/fields/read` without a chat).
         if let Some(result) = self.answered_by_core(origin, &command).await {
+            return result;
+        }
+        if let Some(result) = self.cached_stuck_history(&command) {
             return result;
         }
         match plan(command) {
@@ -189,16 +376,16 @@ impl Core {
                 {
                     message.push(json!({"type": "text", "text": line}));
                 }
-                let mut reply = match self
-                    .forward_with_access_switch(
-                        origin,
-                        &method,
-                        params,
-                        token,
-                        trusted_access_switch,
-                        None,
-                    )
-                    .await
+                // Boxed like `forward`: the forwarding sequence would otherwise sit in this future.
+                let mut reply = match Box::pin(self.forward_with_access_switch(
+                    origin,
+                    &method,
+                    params,
+                    token,
+                    trusted_access_switch,
+                    None,
+                ))
+                .await
                 {
                     Ok(reply) => reply,
                     Err(error) => {
@@ -222,47 +409,28 @@ impl Core {
             }
             // Boxed (clippy large_futures): the local commands' state exceeds 16 KiB when
             // project commands join the other local commands.
-            Planned::Local(command) => Box::pin(self.local(origin, command)).await,
-        }
-    }
-
-    /// Tracks browser use for a submitted or queued turn before forwarding it.
-    fn start_browser_turn(&self, method: &str, params: &Value) -> Option<String> {
-        // The user's next message lifts a Stop of the agent's browser use.
-        let browser_start = matches!(method, "turn/start" | "session/turn/enqueue")
-            .then(|| {
-                params
-                    .get("sessionId")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            })
-            .flatten();
-        if let Some(id) = &browser_start {
-            crate::browser::turn_started(&self.shared, id);
-        }
-        browser_start
-    }
-
-    /// Release browser use after a failed send when no turn is active.
-    async fn release_failed_browser_turn(&self, id: &str) {
-        if let Some(hub) = &self.shared.preview {
-            hub.service.browser_turn_observed(id);
-            let active = self.shared.store.view(id).is_some_and(|view| {
-                view.state["turns"]
-                    .as_array()
-                    .is_some_and(|turns| turns.iter().any(|turn| turn["status"] == "in_progress"))
-            });
-            if !active && let Some(epoch) = hub.service.browser_turn_epoch(id) {
-                crate::browser::turn_ended(&self.shared, id, epoch).await;
+            Planned::Local(command) => {
+                Box::pin(self.local_with_cancel(origin, command, cancel)).await
             }
         }
     }
 
     /// Commands the core answers itself, or with a dedicated gate entry point.
+    #[cfg(test)]
     pub(crate) async fn local(
         &self,
         origin: Origin,
         command: Command,
+    ) -> Result<CommandResult, CoreError> {
+        self.local_with_cancel(origin, command, None).await
+    }
+
+    #[allow(clippy::too_many_lines, reason = "exhaustive local command routing")]
+    async fn local_with_cancel(
+        &self,
+        origin: Origin,
+        command: Command,
+        cancel: Option<&mut RetryCancel>,
     ) -> Result<CommandResult, CoreError> {
         match command {
             Command::GithubReads { request } => self.github_reads(request).await,
@@ -294,6 +462,17 @@ impl Core {
                 snapshot: sessions::snapshot(&self.shared, &session_id)?,
                 detail: Value::Null,
             }),
+            Command::ConsumeRelayErrorReceipt {
+                receipt,
+                session_id,
+                error_type,
+            } => crate::receipt_command::consume(
+                origin,
+                crate::command_origin::debug_api_acts(&self.shared, origin),
+                &receipt,
+                &session_id,
+                &error_type,
+            ),
             Command::AnswerCallback {
                 session_id,
                 callback_id,
@@ -309,6 +488,14 @@ impl Core {
                     .open_callbacks()
                     .into_iter()
                     .map(CallbackInfo::from)
+                    .filter(|callback| {
+                        callback.kind != "approval"
+                            || self
+                                .shared
+                                .asks
+                                .get(&format!("callback:{}", callback.callback_id))
+                                .is_some()
+                    })
                     .chain(crate::ask::tool_calls::open(&self.shared))
                     .collect(),
             }),
@@ -325,7 +512,14 @@ impl Core {
                 })
             }
             Command::ViewSession { session_id } => self.view_session(origin, session_id).await,
-            Command::RetryReopen { session_id } => self.retry_reopen(origin, &session_id).await,
+            Command::RetryReopen { session_id } => {
+                if let Some(cancel) = cancel {
+                    self.retry_reopen_with_cancel(origin, &session_id, cancel)
+                        .await
+                } else {
+                    self.retry_reopen(origin, &session_id).await
+                }
+            }
             Command::CancelReopen { session_id } => Ok(self.cancel_reopen(&session_id)),
             Command::ContinueInNewSession { session_id } => {
                 Box::pin(self.continue_in_new(origin, &session_id)).await
@@ -369,6 +563,34 @@ impl Core {
     #[allow(clippy::too_many_lines, reason = "exhaustive typed command routing")]
     async fn feature(&self, origin: Origin, command: Command) -> Result<CommandResult, CoreError> {
         match command {
+            Command::CancelOrphanedQueueEdit {
+                session_id,
+                queue_item_id,
+            } => {
+                if origin != Origin::Ui {
+                    return Err(CoreError::new(
+                        ErrorCode::Denied,
+                        "Only the app window can recover an edit.",
+                    ));
+                }
+                let edit_id = self
+                    .shared
+                    .queue_edits
+                    .edit_id(&session_id, &queue_item_id)
+                    .ok_or_else(|| {
+                        CoreError::new(ErrorCode::NotFound, "This edit is not tracked by the app.")
+                    })?;
+                self.forward(
+                    origin,
+                    "session/turn/queue/edit/cancel",
+                    json!({
+                        "sessionId": session_id, "queueItemId": queue_item_id, "editId": edit_id
+                    }),
+                    None,
+                )
+                .await?;
+                Ok(CommandResult::Done {})
+            }
             Command::DecideProtectedChange {
                 session_id,
                 proposal_id,
@@ -397,7 +619,9 @@ impl Core {
                     user_entry_ids: Vec::new(),
                 })
             }
-            Command::StopSession { session_id } => crate::stop_tree::stop(self, &session_id).await,
+            Command::StopSession { session_id } => {
+                Box::pin(crate::stop_tree::stop(self, &session_id)).await
+            }
             Command::SetDefaultModel { model_alias } => {
                 crate::default_model::set(&self.shared, &model_alias).await?;
                 Ok(CommandResult::Reply {
@@ -438,6 +662,9 @@ impl Core {
             Command::Connectors { request } => self.connectors(origin, request).await,
             Command::Skills { request } => Ok(CommandResult::Skills {
                 result: self.skills(origin, request).await?,
+            }),
+            Command::SkillsLocal { request } => Ok(CommandResult::SkillsLocal {
+                result: Box::pin(self.skills_local(origin, request)).await?,
             }),
             Command::Marketplace { request } => self.marketplace(origin, request).await,
             Command::Worktrees { request } => Ok(CommandResult::Worktrees {

@@ -79,3 +79,14 @@ async fn control_is_held_until_a_question_or_the_turns_end_releases_it() {
         "the next agent action takes it again"
     );
 }
+
+#[test]
+fn pending_native_input_stays_visible_after_turn_completion() {
+    let sessions = Sessions::default();
+    drop(sessions.begin("waiting", Actor::Agent));
+    assert!(sessions.queue_native_click("waiting"));
+    sessions.cancel_confirmations("waiting");
+    assert!(!sessions.controlled("waiting"));
+    assert!(sessions.state("waiting").pending_native_click.is_some());
+    assert!(sessions.state("other").pending_native_click.is_none());
+}

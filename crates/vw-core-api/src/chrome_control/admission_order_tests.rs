@@ -1,6 +1,6 @@
 //! One admission pass over a reply's invalidators (`PendingCall::finish`): when several fired, the reason the
 //! agent reads keeps the fixed order — profile binding, profile switch, browser switch, the person's Stop — and a
-//! Stop of the whole chat or turn reads "work ended". Guards the single-pass rewrite of `finish` (A2-02).
+//! Stop of the whole chat or turn reads "work ended". Guards the order of `finish` checks.
 use super::{agent_browser::Browser, owner, person_stop, test_support};
 use serde_json::json;
 

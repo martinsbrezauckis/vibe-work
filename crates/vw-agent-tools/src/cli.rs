@@ -6,6 +6,7 @@
 //! - Named `bash` (Windows): the real Git Bash in a kill-on-close job, so Stop ends everything it started (`git_bash`).
 //! - Named `pwsh` or `powershell` (Windows): the same for the real PowerShell (`powershell`).
 //! - `gh-broker <real gh>`: trusted app-only mode, token over stdin and endpoint over stdout.
+//! - `mcp-vault-env <opaque id>`: app-owned stdio bridge for a command server whose key comes from the vault.
 //! - `mcp`: the per-session stdio MCP server (`agentConfig.mcpServers`, name `vw`). Reads the core endpoint and
 //!   the session credential from `VW_AGENT_ENDPOINT` / `VW_AGENT_CREDENTIAL` (set by the core, never in argv).
 //!   `--chrome-catalog` advertises the Chrome tools (the core decides it per chat), `--without-chrome` marks a build
@@ -22,7 +23,7 @@ use std::io::{BufReader, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use crate::{hook, mcp, wire};
+use crate::{hook, mcp, mcp_vault_bridge, wire};
 
 fn mcp_mode(chrome: bool, package: bool) -> ExitCode {
     // This process holds its chat's tool credential (environment and memory). On Linux another
@@ -134,6 +135,20 @@ pub fn run(args: &[String]) -> ExitCode {
                 .any(|arg| arg == wire::CHROME_CATALOG_ARG),
             !args.iter().any(|arg| arg == wire::WITHOUT_CHROME_ARG),
         ),
+        Some("mcp-vault-env") => {
+            let Some(id) = args.get(1) else {
+                eprintln!("Vault command server did not start: its binding id is missing.");
+                return ExitCode::from(1);
+            };
+            let file = endpoint_file(&args[2..], std::env::var_os(hook::ENV_ENDPOINT_FILE));
+            match mcp_vault_bridge::run(id, &file) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(reason) => {
+                    eprintln!("Vault command server did not start: {reason}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         Some("kill-guard") => kill_guard(&args[1..], None),
         Some("guard") => {
             if let Some(guard) = args.get(1).and_then(|name| hook::Guard::from_arg(name)) {
@@ -149,7 +164,7 @@ pub fn run(args: &[String]) -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: vw-agent-tools mcp | vw-agent-tools guard <safety|process|git|folder|connector|receipt|allowed> --endpoint-file <path> | vw-agent-tools kill-guard --endpoint-file <path>"
+                "usage: vw-agent-tools mcp | vw-agent-tools mcp-vault-env <binding id> | vw-agent-tools guard <safety|process|git|folder|connector|receipt|allowed> --endpoint-file <path> | vw-agent-tools kill-guard --endpoint-file <path>"
             );
             ExitCode::from(2)
         }
@@ -172,5 +187,23 @@ mod tests {
             PathBuf::from("explicit.json")
         );
         assert_eq!(endpoint_file(&[], None), PathBuf::new());
+    }
+
+    // PREDICT: the base CLI treats the app-owned command MCP launcher as an unknown mode (exit 2).
+    // A configured vault command must have a value-free refusal when its private endpoint is unavailable.
+    #[test]
+    fn mcp_vault_launcher_refuses_without_a_private_endpoint() {
+        assert_eq!(run(&["mcp-vault-env".into()]), ExitCode::from(1));
+        assert_eq!(
+            run(&["mcp-vault-env".into(), String::new()]),
+            ExitCode::from(1)
+        );
+        assert_eq!(
+            run(&[
+                "mcp-vault-env".into(),
+                "vibe-work-mcp-0000000000000001".into()
+            ]),
+            ExitCode::from(1)
+        );
     }
 }

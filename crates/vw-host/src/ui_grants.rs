@@ -105,6 +105,37 @@ fn project_folder(body: &Value) -> Vec<Grant> {
         .unwrap_or_default()
 }
 
+/// A named own-skill delete. The route may omit scope and use the currently selected UI pane;
+/// when it supplies a scope, the grant pins that exact project root (or personal null).
+fn own_skill_delete(body: &Value) -> Vec<Grant> {
+    let Some(object) = body.as_object() else {
+        return Vec::new();
+    };
+    if object
+        .keys()
+        .any(|key| !matches!(key.as_str(), "action" | "name" | "projectRoot"))
+    {
+        return Vec::new();
+    }
+    let Some(name) = text(body, "name") else {
+        return Vec::new();
+    };
+    let mut pins = vec![
+        ("/type", json!("skillsLocal")),
+        ("/request/op", json!("delete")),
+        ("/request/name", json!(name)),
+    ];
+    match object.get("projectRoot") {
+        None => {}
+        Some(Value::Null) => pins.push(("/request/projectRoot", Value::Null)),
+        Some(Value::String(root)) if !root.is_empty() => {
+            pins.push(("/request/projectRoot", json!(root)));
+        }
+        _ => return Vec::new(),
+    }
+    vec![Grant::new("skills.ownDelete", pins)]
+}
+
 /// A `git` request with `op`, pinned to the body's `sessionId` and `remote` when given.
 fn git(name: &'static str, op: &str, body: &Value) -> Grant {
     let pins = vec![("/type", json!("git")), ("/request/op", json!(op))];
@@ -132,6 +163,7 @@ pub fn for_request(route: &str, body: &Value, facts: Option<&dyn GrantFacts>) ->
         ("projects", "newSession" | "chooseFolder") | ("sessions", "projectStart") => {
             project_folder(body)
         }
+        ("skills", "ownDelete") => own_skill_delete(body),
         // A delete runs without the native confirmation and asks nothing about processes it left running.
         ("sessions", "delete") => text(body, "sessionId")
             .map(|id| {
@@ -291,5 +323,107 @@ fn market(action: &str, body: &Value, facts: Option<&dyn GrantFacts>) -> Vec<Gra
             })
             .unwrap_or_default(),
         _ => Vec::new(),
+    }
+}
+// Append inside ui_grants.rs's test module, or register as a separate module at Debug API stage.
+#[cfg(test)]
+mod own_skills_grant_tests {
+    use super::{Grant, for_request};
+    use serde_json::json;
+
+    #[test]
+    fn own_delete_grants_only_the_named_typed_delete_and_pins_an_explicit_scope() {
+        let grants = for_request(
+            "skills",
+            &json!({"action":"ownDelete", "name":"alpha", "projectRoot":"/picked/project"}),
+            None,
+        );
+        assert_eq!(grants.len(), 1);
+        let grant = &grants[0];
+        assert!(grant.matches(&json!({"type":"skillsLocal","request":{"op":"delete","name":"alpha","projectRoot":"/picked/project"}})));
+        for command in [
+            json!({"type":"skillsLocal","request":{"op":"delete","name":"beta","projectRoot":"/picked/project"}}),
+            json!({"type":"skillsLocal","request":{"op":"write","name":"alpha","projectRoot":"/picked/project"}}),
+            json!({"type":"skillsLocal","request":{"op":"delete","name":"alpha","projectRoot":"/other/project"}}),
+            json!({"type":"skillsLocal","request":{"op":"delete","name":"alpha","projectRoot":null}}),
+            json!({"type":"call","method":"skills/local/delete","params":{"name":"alpha"}}),
+        ] {
+            assert!(
+                !grant.matches(&command),
+                "unrelated command received own-delete authority"
+            );
+        }
+    }
+
+    #[test]
+    fn other_own_actions_and_generic_clicks_gain_no_native_delete_authority() {
+        for action in [
+            "state",
+            "ownList",
+            "ownNew",
+            "ownOpen",
+            "ownType",
+            "ownReview",
+            "ownSave",
+            "ownDiscard",
+            "ownEnable",
+        ] {
+            assert_eq!(
+                for_request("skills", &json!({"action":action,"name":"alpha"}), None),
+                [] as [Grant; 0]
+            );
+        }
+        assert_eq!(
+            for_request("skills", &json!({"action":"ownDelete"}), None),
+            [] as [Grant; 0]
+        );
+        assert_eq!(
+            for_request(
+                "click",
+                &json!({"selector":"[data-testid='settings.own-skill-delete']"}),
+                None
+            ),
+            [] as [Grant; 0]
+        );
+    }
+
+    #[test]
+    fn explicit_personal_scope_is_pinned_and_malformed_scopes_gain_no_grant() {
+        let grants = for_request(
+            "skills",
+            &json!({"action":"ownDelete", "name":"alpha", "projectRoot":null}),
+            None,
+        );
+        assert_eq!(grants.len(), 1);
+        let grant = &grants[0];
+        assert!(grant.matches(&json!({"type":"skillsLocal","request":{"op":"delete","name":"alpha","projectRoot":null}})));
+        assert!(
+            grant.matches(&json!({"type":"skillsLocal","request":{"op":"delete","name":"alpha"}}))
+        );
+        assert!(!grant.matches(&json!({"type":"skillsLocal","request":{"op":"delete","name":"alpha","projectRoot":"/other/project"}})));
+        for value in [json!(false), json!(42), json!([]), json!({}), json!("")] {
+            assert_eq!(
+                for_request(
+                    "skills",
+                    &json!({"action":"ownDelete", "name":"alpha", "projectRoot":value}),
+                    None
+                ),
+                [] as [Grant; 0]
+            );
+        }
+    }
+
+    #[test]
+    fn omitted_scope_uses_the_current_ui_selection_and_is_not_pinned() {
+        let grants = for_request(
+            "skills",
+            &json!({"action":"ownDelete","name":"alpha"}),
+            None,
+        );
+        assert_eq!(grants.len(), 1);
+        let grant = &grants[0];
+        assert!(grant.matches(&json!({"type":"skillsLocal","request":{"op":"delete","name":"alpha","projectRoot":null}})));
+        assert!(grant.matches(&json!({"type":"skillsLocal","request":{"op":"delete","name":"alpha","projectRoot":"/picked/project"}})));
+        assert!(!grant.matches(&json!({"type":"skillsLocal","request":{"op":"delete","name":"beta","projectRoot":null}})));
     }
 }

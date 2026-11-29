@@ -116,6 +116,8 @@ mod output_tests;
 #[cfg(test)]
 mod output_walk_tests;
 mod owner;
+#[cfg(all(test, feature = "your-edge"))]
+mod owner_credential_connect_tests;
 #[cfg(test)]
 mod owner_credential_tests;
 #[cfg(test)]
@@ -282,11 +284,8 @@ pub(crate) use batch::{prepare as prepare_batch, steps as batch_steps};
 pub(crate) use builtin::required as builtin_required;
 /// The built-in browser's action policy (sending, edits, approval tiers, packages).
 pub(crate) use builtin::{
-    SEND_ACTION as BUILTIN_SEND_ACTION, accepts_edits as builtin_accepts_edits,
-    activates_send as builtin_activates_send, approval_tier as builtin_approval_tier,
-    ask_required as builtin_ask_required, check_full as builtin_check_full,
-    explain_form_send as builtin_explain_form_send, may_send as builtin_may_send,
-    package_actions as builtin_package_actions,
+    accepts_edits as builtin_accepts_edits, approval_tier as builtin_approval_tier,
+    check_full as builtin_check_full, package_actions as builtin_package_actions,
 };
 pub(crate) use builtin_share::queue as queue_builtin_share;
 /// The chat mode's authority over browser actions (agent tools, ask cards, model and session changes).
@@ -305,6 +304,9 @@ pub(crate) use interaction_consent::{
 };
 pub(crate) use login::prepare as prepare_login;
 pub(crate) use page_files::save as save_page_file;
+pub(crate) use private_capture::{
+    capture as capture_private_secret, current as private_capture_current,
+};
 pub(crate) use read_consent::{
     needed as read_consent_needed, personal_read, prepare as prepare_read,
 };
@@ -410,6 +412,9 @@ mod page_files;
 mod page_plan;
 mod page_plan_catalog;
 mod page_resources;
+mod private_capture;
+#[cfg(test)]
+mod private_capture_tests;
 #[cfg(feature = "your-safari")]
 mod safari_capture;
 

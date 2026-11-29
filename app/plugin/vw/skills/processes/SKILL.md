@@ -14,6 +14,8 @@ await tools.mcp_vw.process_start({ command: "python3 -m http.server $PORT --bind
 // Windows PowerShell: "python -m http.server $PORT --bind 127.0.0.1"
 ```
 
+Use the user's own Python for these examples, never the selected Vibe installation.
+
 1. `processes_list` lists this chat's processes with their pids, ports and URLs, including servers started earlier that are still running ("started earlier, still running").
    The status bar's running-process count opens Processes. Left running lists agent processes that kept running after their chat was deleted, with its pid, chat title and recorded command when known. Stop ends the process and its children.
 2. `process_start` (`command`, optional chat `cwd` and `port`) starts a detached process that survives Vibe stopping and Quit Vibe Work. A Windows job that forbids breakaway may end processes on Quit; background shell commands and `tools.process.start` do not survive.

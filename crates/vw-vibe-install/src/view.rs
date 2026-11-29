@@ -80,17 +80,23 @@ pub enum FailKind {
     /// Installed, but this Vibe version is not one Vibe Work supports yet (a hand-updated Vibe): its guards refused
     /// the start. Try again starts it again, like [`FailKind::Start`].
     Unsupported,
+    /// The selected Vibe has no proven Python interpreter for the required safety guards.
+    /// The full reason is shown on Setup; Try again only starts Vibe again.
+    Unproven,
     /// The disk or the install folder (permissions, space).
     Disk,
 }
 
 impl FailKind {
     /// The kind of a failed start: [`FailKind::Unsupported`] when the reason is the launcher's refusal of a Vibe
-    /// version outside its guarded list (`vw_supervisor::GUARD_REFUSAL`), else [`FailKind::Start`].
+    /// version outside its guarded list (`vw_supervisor::GUARD_REFUSAL`), [`FailKind::Unproven`]
+    /// when its interpreter cannot carry the guards, else [`FailKind::Start`].
     #[must_use]
     pub fn for_start(error: &str) -> Self {
         if error.starts_with(vw_supervisor::GUARD_REFUSAL) {
             Self::Unsupported
+        } else if error == vw_supervisor::SupervisorError::UnprovenInterpreter.to_string() {
+            Self::Unproven
         } else {
             Self::Start
         }
@@ -180,6 +186,10 @@ pub struct ExistingView {
     pub supported: bool,
     /// The version-mismatch warning shown before it can be chosen, when the version differs.
     pub warning: Option<String>,
+    /// A structured reason for a selection refusal, when one is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub warning_kind: Option<FailKind>,
 }
 
 /// The whole picture.

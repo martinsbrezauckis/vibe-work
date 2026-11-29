@@ -3,6 +3,304 @@
 
 use super::*;
 
+#[path = "selected_runtime_tests.rs"]
+mod runtime;
+
+#[test]
+fn an_unparseable_home_path_keeps_the_own_folder_refusal() -> std::io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().join("vibe-home");
+    let project = temp.path().join("project");
+    std::fs::create_dir_all(&home)?;
+    std::fs::create_dir_all(&project)?;
+    let layout = Layout::new(&home, &project)?;
+    let permits = |_: &Path, _: bool| Ok(());
+    let invalid_home = home.join("x.txt\0code-tail");
+    let reason = layout
+        .check(&invalid_home, &project, Access::Unknown, &permits)
+        .expect("invalid path must be refused");
+    assert!(reason.starts_with("Not run: Vibe Work's own"), "{reason}");
+    let invalid_outside = project.join("x.txt\0code-tail");
+    let reason = layout
+        .check(&invalid_outside, &project, Access::Unknown, &permits)
+        .expect("invalid path must be refused");
+    assert!(reason.contains("could not resolve"), "{reason}");
+    Ok(())
+}
+
+#[test]
+fn an_unreadable_rule_root_keeps_the_own_folder_refusal() -> std::io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().join("vibe-home");
+    let project = temp.path().join("project");
+    std::fs::create_dir_all(&home)?;
+    std::fs::create_dir_all(&project)?;
+    let layout =
+        Layout::new(&home, &project)?.with_rule_roots(&[temp.path().join("broken\0root")])?;
+    let permits = |_: &Path, _: bool| Ok(());
+    let reason = layout
+        .check(
+            &home.join("ordinary.txt"),
+            &project,
+            Access::Write,
+            &permits,
+        )
+        .expect("home path must be refused");
+    assert!(reason.starts_with("Not run: Vibe Work's own"), "{reason}");
+    let reason = layout
+        .check(
+            &project.join("ordinary.txt"),
+            &project,
+            Access::Write,
+            &permits,
+        )
+        .expect("unreadable rule root must refuse write");
+    assert!(
+        reason.contains("could not check the user's tool-rule files"),
+        "{reason}"
+    );
+    Ok(())
+}
+
+#[test]
+fn effective_skill_roots_match_pinned_vibe_order_even_before_creation() {
+    let vibe = Path::new("/home/test/vibe");
+    let agents = Path::new("/home/test/agents/skills");
+    let project = Path::new("/work/project");
+    assert_eq!(
+        effective_skill_roots(vibe, Some(agents), None),
+        [vibe.join("skills"), agents.to_path_buf()]
+    );
+    assert_eq!(
+        effective_skill_roots(vibe, Some(agents), Some(project)),
+        [project.join(".vibe/skills"), project.join(".agents/skills")]
+    );
+    assert!(names_global_agents_skill(
+        &agents.join("new/SKILL.md"),
+        Some(agents)
+    ));
+    assert!(names_global_agents_skill(
+        agents.parent().expect("Agents home"),
+        Some(agents)
+    ));
+}
+
+#[test]
+fn every_project_skill_root_refuses_agent_mutations_but_allows_reads() -> std::io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let project = temp.path().join("project");
+    let home = temp.path().join("app-data/vibe-home");
+    for skill in [".agents/skills/mine/SKILL.md", ".vibe/skills/mine/SKILL.md"] {
+        let file = project.join(skill);
+        std::fs::create_dir_all(file.parent().expect("skill parent"))?;
+        std::fs::write(&file, "---\nname: mine\n---\n")?;
+    }
+    let layout = Layout::new(&home, &project)?;
+    let permits = |_: &Path, _: bool| Ok(());
+    for root in [project.join(".agents"), project.join(".vibe")] {
+        for path in [
+            root.clone(),
+            root.join("skills/mine/SKILL.md"),
+            root.join("skills/new/SKILL.md"),
+        ] {
+            assert!(
+                layout
+                    .check(&path, &project, Access::Read, &permits)
+                    .is_none()
+            );
+            for access in [Access::Write, Access::Unknown] {
+                let reason = layout
+                    .check(&path, &project, access, &permits)
+                    .expect("skill write refused");
+                // The bare `.vibe` folder also holds the person's tool rules; that narrower guard answers first.
+                let rules_folder = path == project.join(".vibe");
+                assert!(
+                    reason.contains(if rules_folder {
+                        "tool rules"
+                    } else {
+                        "propose_protected_change"
+                    }),
+                    "{path:?}: {reason}"
+                );
+            }
+        }
+    }
+    assert!(
+        layout
+            .check(
+                &project.join("src/main.rs"),
+                &project,
+                Access::Write,
+                &permits
+            )
+            .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn skill_roots_are_refused_through_native_imported_and_shell_paths() -> std::io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let project = temp.path().join("project");
+    let home = temp.path().join("app-data/vibe-home");
+    std::fs::create_dir_all(project.join(".agents/skills"))?;
+    let layout = Layout::new(&home, &project)?;
+    let permits = |_: &Path, _: bool| Ok(());
+    let input = serde_json::json!({"file_path": ".agents/skills/new/SKILL.md"});
+    assert!(check_tool_input(&layout, &input, Access::Write, &permits).is_some());
+    let imported = serde_json::json!({"destination": project.join(".agents/skills/new/SKILL.md")});
+    assert!(check_tool_input(&layout, &imported, Access::Unknown, &permits).is_some());
+    let shell = "cat > .agents/skills/new/SKILL.md";
+    assert!(check_command(&layout, shell, Some(temp.path()), &permits).is_some());
+    assert!(check_tool_input(&layout, &input, Access::Read, &permits).is_none());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_alias_into_a_skill_root_is_refused() -> std::io::Result<()> {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir()?;
+    let project = temp.path().join("project");
+    let home = temp.path().join("app-data/vibe-home");
+    let skill = project.join(".agents/skills/mine/SKILL.md");
+    std::fs::create_dir_all(skill.parent().expect("skill parent"))?;
+    std::fs::write(&skill, "---\nname: mine\n---\n")?;
+    symlink(project.join(".agents/skills"), project.join("alias"))?;
+    let layout = Layout::new(&home, &project)?;
+    let permits = |_: &Path, _: bool| Ok(());
+    assert!(
+        layout
+            .check(
+                &project.join("alias/mine/SKILL.md"),
+                &project,
+                Access::Write,
+                &permits
+            )
+            .is_some()
+    );
+    Ok(())
+}
+
+#[test]
+fn ordinary_writes_cannot_change_person_rule_sources_or_their_links() -> std::io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().join("app/vibe-home");
+    let project = temp.path().join("project");
+    let config_dir = project.join(".vibe");
+    std::fs::create_dir_all(&home)?;
+    std::fs::create_dir_all(config_dir.join("agents"))?;
+    let config = config_dir.join("config.toml");
+    let profile = config_dir.join("agents/custom.toml");
+    // The hook's cwd can be the first workspace root while Vibe also loads a second root.
+    let second_project = temp.path().join("second-project");
+    let second_config = second_project.join(".vibe/config.toml");
+    std::fs::create_dir_all(second_config.parent().expect("config parent"))?;
+    std::fs::write(&second_config, "[tools.bash]\npermission='never'\n")?;
+    std::fs::write(&config, "[tools.bash]\npermission='never'\n")?;
+    std::fs::write(&profile, "[tools.write_file]\npermission='ask'\n")?;
+    let hard_link = project.join("config-hard-link.toml");
+    std::fs::hard_link(&config, &hard_link)?;
+    let layout = Layout::new(&home, &project)?;
+    let permits = |_: &Path, _: bool| Ok(());
+    for path in [&config, &profile, &hard_link, &second_config] {
+        assert_eq!(layout.check(path, &project, Access::Read, &permits), None);
+        for access in [Access::Write, Access::Unknown] {
+            let refusal = layout.check(path, &project, access, &permits);
+            assert!(
+                refusal
+                    .as_deref()
+                    .is_some_and(|text| text.contains("tool rules")),
+                "{path:?} {access:?}: {refusal:?}"
+            );
+        }
+    }
+    #[cfg(unix)]
+    {
+        let link = project.join("config-symbolic-link.toml");
+        std::os::unix::fs::symlink(&config, &link)?;
+        assert!(
+            layout
+                .check(&link, &project, Access::Write, &permits)
+                .as_deref()
+                .is_some_and(|text| text.contains("tool rules"))
+        );
+    }
+    assert_eq!(
+        layout.check(
+            &project.join("notes.txt"),
+            &project,
+            Access::Write,
+            &permits
+        ),
+        None
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_rule_sources_and_targets_in_every_workspace_root_refuse_writes() -> std::io::Result<()> {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().join("app/vibe-home");
+    let first = temp.path().join("first");
+    let second = temp.path().join("second");
+    let outside = temp.path().join("outside");
+    for dir in [&home, &first, &second, &outside] {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut pairs = Vec::new();
+    for (named, target) in [
+        (home.join("config.toml"), outside.join("home.toml")),
+        (first.join(".vibe/config.toml"), outside.join("first.toml")),
+        (
+            second.join(".vibe/config.toml"),
+            outside.join("second.toml"),
+        ),
+    ] {
+        std::fs::create_dir_all(named.parent().expect("rule parent"))?;
+        std::fs::write(&target, "[tools.write_file]\npermission='never'\n")?;
+        symlink(&target, &named)?;
+        pairs.push((named, target));
+    }
+    let direct = [
+        home.join("agents/accept-edits.toml"),
+        first.join(".vibe/agents/accept-edits.toml"),
+        second.join(".vibe/agents/accept-edits.toml"),
+    ];
+    for path in &direct {
+        std::fs::create_dir_all(path.parent().expect("profile parent"))?;
+        std::fs::write(path, "[tools.write_file]\npermission='ask'\n")?;
+    }
+    let layout = Layout::new(&home, &first)?.with_rule_roots(&[second])?;
+    let permits = |_: &Path, _: bool| Ok(());
+    let mut admitted = Vec::new();
+    for path in direct
+        .iter()
+        .chain(pairs.iter().flat_map(|(named, target)| [named, target]))
+    {
+        assert_eq!(layout.check(path, &first, Access::Read, &permits), None);
+        let refusal = layout.check(path, &first, Access::Write, &permits);
+        if !refusal
+            .as_deref()
+            .is_some_and(|text| text.contains("tool rules"))
+        {
+            admitted.push(format!("file {path:?}: {refusal:?}"));
+        }
+        let command = format!("cat > {}", path.display());
+        let refusal = check_command(&layout, &command, None, &permits);
+        if !refusal
+            .as_deref()
+            .is_some_and(|text| text.contains("tool rules"))
+        {
+            admitted.push(format!("shell {path:?}: {refusal:?}"));
+        }
+    }
+    assert!(admitted.is_empty(), "admitted rule sources: {admitted:#?}");
+    Ok(())
+}
+
 #[test]
 fn app_settings_containing_developer_permissions_stays_outside_agent_tools() -> std::io::Result<()>
 {
@@ -25,7 +323,7 @@ fn app_settings_containing_developer_permissions_stays_outside_agent_tools() -> 
 }
 
 #[test]
-fn shell_read_of_vibe_home_explains_the_tool_specific_boundary() -> std::io::Result<()> {
+fn unknown_shell_access_to_rule_source_explains_person_boundary() -> std::io::Result<()> {
     let cwd = std::env::current_dir()?;
     let layout = Layout::new(&cwd.join("vibe-home"), &cwd)?;
     let permits = |_: &Path, _: bool| Ok(());
@@ -35,10 +333,77 @@ fn shell_read_of_vibe_home_explains_the_tool_specific_boundary() -> std::io::Res
         .check(&file, &cwd, Access::Unknown, &permits)
         .expect("shell read must be refused");
     assert!(
-        refusal.contains("this tool cannot read or change it"),
+        refusal.contains("this file sets the user's tool rules"),
         "{refusal}"
     );
-    assert!(refusal.contains("read_file"), "{refusal}");
+    assert!(
+        refusal.contains("only the user changes those rules"),
+        "{refusal}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_selected_existing_vibe_environment_refuses_every_use_but_reading() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = dir.path().join("app/vibe-home");
+    let work = dir.path().join("project");
+    let selected = dir.path().join("external/vibe-env");
+    std::fs::create_dir_all(&app)?;
+    std::fs::create_dir_all(&work)?;
+    std::fs::create_dir_all(selected.join("lib"))?;
+    std::fs::write(selected.join("lib/token.txt"), "fixture")?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&work, selected.join("outside"))?;
+    let layout = Layout::new_with_runtime(&app, &work, Some(&selected))?;
+    let permits = |_: &std::path::Path, _: bool| Ok(());
+    for access in [Access::Write, Access::Unknown, Access::Context] {
+        assert!(
+            layout
+                .check(&selected.join("lib/token.txt"), &work, access, &permits)
+                .is_some(),
+            "selected environment allowed {access:?}"
+        );
+    }
+    let input = serde_json::json!({"path":selected.join("lib/token.txt")});
+    assert!(check_tool_input(&layout, &input, Access::Read, &permits).is_none());
+    assert!(check_tool_input(&layout, &input, Access::Write, &permits).is_some());
+    let shell = format!("cat $(find {} -name token.txt)", selected.display());
+    assert!(
+        check_command(&layout, &shell, None, &permits).is_some(),
+        "the shell can name the selected environment through a substitution"
+    );
+    #[cfg(unix)]
+    assert!(
+        layout
+            .check(
+                &selected.join("outside/ordinary.txt"),
+                &work,
+                Access::Write,
+                &permits
+            )
+            .is_some()
+    );
+    assert!(
+        layout
+            .check(&work.join("ordinary.txt"), &work, Access::Read, &permits)
+            .is_none(),
+        "the person's ordinary folder was also refused"
+    );
+    let second_chat = dir.path().join("other-project");
+    std::fs::create_dir_all(&second_chat)?;
+    let second = Layout::new_with_runtime(&app, &second_chat, Some(&selected))?;
+    assert!(
+        second
+            .check(
+                &selected.join("lib/token.txt"),
+                &second_chat,
+                Access::Write,
+                &permits
+            )
+            .is_some()
+    );
+    assert!(Layout::new_with_runtime(&app, &work, Some(std::path::Path::new(""))).is_err());
     Ok(())
 }
 

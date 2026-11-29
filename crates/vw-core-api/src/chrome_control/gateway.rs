@@ -17,6 +17,8 @@ mod scope;
 pub(crate) use args::validate_execute_args;
 pub(super) use args::{validate_public_args, validate_session_args};
 use ownership::lease_refusal;
+#[path = "gateway_inspect.rs"]
+mod inspect;
 #[path = "gateway_steps.rs"]
 mod steps;
 pub(super) use ownership::validate_session;
@@ -54,7 +56,7 @@ async fn call_entry(
 ) -> Result<Value, String> {
     guard_agent_reach(tool, &args)?;
     let browser = agent_browser::selected(shared, session, tool, &args);
-    // Stop points of one call (A2-02): `chrome_execute` here, before anything else answers; `chrome_session` in
+    // Stop points of one call: `chrome_execute` here, before anything else answers; `chrome_session` in
     // `call_selected` after its arguments are checked; both again at every point where the call resumes after a
     // wait (`call_prepared`, `recheck`); the reply is admitted by `PendingCall::finish`.
     if tool == "chrome_execute" {
@@ -121,7 +123,9 @@ async fn call_entry(
                 super::profile_agent::chosen(shared, session, tool, request, result);
                 super::agent_close::hint(shared, tool, request, result);
                 super::agent_close::remember(shared, session, tool, request, result);
-                if super::output_cache::observation(result) {
+                if super::output_cache::observation(result)
+                    || super::output_cache::inspection(result)
+                {
                     super::output_cache::bound(shared, session, request, result)?;
                 }
                 super::output::guard(result);
@@ -291,6 +295,9 @@ pub(super) async fn call_one_inner(
     consent: Option<&super::read_consent::Consent>,
     previous: Option<&str>,
 ) -> Result<Value, String> {
+    if inspect::eligible(tool, &args, previous) {
+        return super::deadline::run(inspect::run(shared, session, tool, args, consent)).await;
+    }
     super::deadline::run(call_one_scoped(
         shared, session, tool, args, consent, previous,
     ))
@@ -456,3 +463,7 @@ mod own_failure_tests;
 #[cfg(test)]
 #[path = "gateway_deadline_tests.rs"]
 mod deadline_tests;
+
+#[cfg(test)]
+#[path = "gateway_inspect_tests.rs"]
+mod inspect_tests;

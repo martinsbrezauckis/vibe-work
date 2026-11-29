@@ -201,6 +201,14 @@ export function fakeClient(kind: CoreClient["kind"] = "fake"): FakeClient {
     ],
     // no session grants unless a test scripts them (the window reads them with the status).
     ["askGrants", { type: "askGrants", grants: [], offers: [], removed: 0 }],
+    // A mounted Settings pane can read an empty own-skills list without every shell fixture scripting one.
+    [
+      "skillsLocal",
+      {
+        type: "skillsLocal",
+        result: { kind: "list", skills: [], reservedNames: [] },
+      },
+    ],
     // nothing is left running unless a test scripts it.
     [
       "processes",

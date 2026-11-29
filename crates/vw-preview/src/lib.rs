@@ -77,7 +77,10 @@ mod url_rules;
 mod viewport;
 mod visibility;
 
-pub use browse::{LoadState, LoopbackGate, SHOTS_BLOCKED, shots_protected};
+pub use browse::{
+    CAPTURE_PAGE_GONE, CaptureDispatch, CapturePage, LoadState, LoopbackGate, SHOTS_BLOCKED,
+    shots_protected,
+};
 pub use cdp_frames::{CDP_EVENTS, CLOSED_ROOTS_LINE, CdpDone, CdpFrames, CdpTransport, FramesDone};
 pub use compose::{PixelRect, canvas, crop, fit, paste};
 pub use console::{
@@ -101,7 +104,7 @@ pub use ids::{LABEL_PREFIX, StorageKey, is_preview_label};
 pub use layout::{DeviceWidth, MIN_SIDE, PARKED_AREA, Placement, Rect, parked, place};
 pub use names::{
     CACHE_CAP, LOOKUP_LIMIT, MAX_LOOKUPS, MAX_QUEUED, MAX_WAITERS, NameResolver, NameStats,
-    NameVerdict, RETRY_AFTER, TTL, UI_WAIT, system_resolver,
+    NameVerdict, RETRY_AFTER, TTL, system_resolver,
 };
 pub use native_click::{
     NativeClickGuard, NativeClickLease, NativeClickPoint, POINT_DISPATCH_LIMIT,

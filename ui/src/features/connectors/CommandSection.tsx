@@ -10,6 +10,7 @@ import { Button } from "../../components/Controls";
 import type { ReactElement } from "react";
 
 import { useApp } from "../shell/AppContext";
+import { toCallError } from "../../protocol/client/types";
 import { ACT_CHOOSE_FOLDER } from "../settings/actionLabels";
 import type { CommandDraft } from "./model/commandDraft";
 
@@ -21,7 +22,7 @@ export function CommandSection({
   draft: CommandDraft;
   onChange: (update: (previous: CommandDraft) => CommandDraft) => void;
 }): ReactElement {
-  const { core } = useApp();
+  const { core, toasts } = useApp();
   /** Applies a change to the latest draft (two quick clicks never overwrite each other). */
   const set = (change: (previous: CommandDraft) => Partial<CommandDraft>) => {
     onChange((previous) => ({ ...previous, ...change(previous) }));
@@ -32,7 +33,13 @@ export function CommandSection({
       .then((folder) => {
         if (folder !== null) set(() => ({ cwd: folder }));
       })
-      .catch(() => undefined);
+      .catch((thrown: unknown) => {
+        toasts.push({
+          kind: "error",
+          bellKind: "failure",
+          text: `Folder could not be chosen: ${toCallError(thrown).error.message}`,
+        });
+      });
   };
   return (
     <>
@@ -116,8 +123,8 @@ export function CommandSection({
       <fieldset className="cchoice">
         <legend>Environment variables</legend>
         <p className="cmuted">
-          Values are saved as plain text in Vibe's settings file. A key or token is refused: use an
-          API key server or the server's own sign-in.
+          Values are saved as plain text in Vibe's settings file. A key or token is refused here;
+          after adding this server, use its saved-key action to bind a vault entry.
         </p>
         {draft.env.map((row, i) => (
           <div className="crow" key={i} data-item-id={`variable-${String(i + 1)}`}>

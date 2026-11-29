@@ -57,6 +57,84 @@ fn a_guard_yes_answers_exactly_its_own_card_once() {
 }
 
 #[test]
+fn a_person_ask_yes_answers_only_the_same_call_tool_and_input_once() {
+    let ledger = Ledger::default();
+    let input = json!({"path":"note.txt","content":"hello"});
+    let effect = json!({"toolName":"file_system.write_file","input":input});
+    ledger.note_person_ask_yes(&["child", "parent"], "call-7", &effect);
+    assert!(!ledger.answer_for_card(&card(
+        "parent",
+        "approval-call-7",
+        "file_system.write_file",
+        &json!({"path":"other.txt","content":"hello"})
+    )));
+    assert!(!ledger.answer_for_card(&card(
+        "other",
+        "approval-call-7",
+        "file_system.write_file",
+        &input
+    )));
+    assert!(!ledger.answer_for_card(&card(
+        "parent",
+        "approval-call-7",
+        "file_system.bash",
+        &input
+    )));
+    assert!(ledger.answer_for_card(&card(
+        "parent",
+        "approval-call-7",
+        "file_system.write_file",
+        &input
+    )));
+    assert!(!ledger.answer_for_card(&card(
+        "parent",
+        "approval-call-7",
+        "file_system.write_file",
+        &input
+    )));
+}
+
+#[test]
+fn a_guard_and_person_yes_together_answer_only_one_vibe_card() {
+    let ledger = Ledger::default();
+    let input = json!({"command":"git fetch"});
+    ledger.guard_said_yes(&["s"], "call-8", "git fetch");
+    ledger.note_person_ask_yes(
+        &["s"],
+        "call-8",
+        &json!({"toolName":"file_system.bash","input":input}),
+    );
+    let callback = card("s", "approval-call-8", "file_system.bash", &input);
+    assert!(ledger.answer_for_card(&callback));
+    assert!(!ledger.answer_for_card(&callback));
+}
+
+#[test]
+fn person_rule_carry_consumes_exactly_one_native_callback_and_its_guard() {
+    let ledger = Ledger::default();
+    let input = json!({"command":"printf checked > result.txt"});
+    let effect = json!({"toolName":"file_system.bash","input":input});
+    ledger.guard_said_yes(&["s"], "call-9", "printf checked > result.txt");
+    ledger.note_person_ask_yes(&["s"], "call-9", &effect);
+    let native = card("s", "approval-call-9-1234abcd", "file_system.bash", &input);
+    assert!(!ledger.take_person_rule_answer(&card(
+        "other",
+        "approval-call-9-1234abcd",
+        "file_system.bash",
+        &input
+    )));
+    assert!(!ledger.take_person_rule_answer(&card(
+        "s",
+        "approval-call-9-1234abcd",
+        "file_system.bash",
+        &json!({"command":"different"})
+    )));
+    assert!(ledger.take_person_rule_answer(&native));
+    assert!(!ledger.take_person_rule_answer(&native));
+    assert!(!ledger.answer_for_card(&native));
+}
+
+#[test]
 fn callback_identity_accepts_only_the_known_call_and_exact_nonce_shape() {
     use super::callback_matches_call;
     assert!(callback_matches_call("approval-call-1", "call-1"));

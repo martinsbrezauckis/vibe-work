@@ -63,6 +63,7 @@ export function createTauriClient(): CoreClient {
       },
       attention: (count) => call("desktop_attention", { count }),
       settings: (enabled) => call("desktop_settings", { enabled: enabled ?? null }),
+      startupAccessibilityNotice: () => call("desktop_startup_accessibility_notice", {}),
       async quit() {
         await call<null>("app_quit", {});
       },

@@ -69,10 +69,16 @@ pub(crate) fn start(
     {
         builder = builder.data_directory(dev.join("webview"));
     }
+    let window_started = std::time::Instant::now();
+    tracing::info!("main window: starting native webview creation");
     let window = live_profile::window(builder, live_root)?
         .on_new_window(|_url, _features| NewWindowResponse::Deny)
         .on_permission_request(|_webview, kind| main_permission(&kind.to_string()))
         .build()?;
+    tracing::info!(
+        elapsed_ms = window_started.elapsed().as_millis(),
+        "main window: native webview created"
+    );
     vw_webview::prepare_child_views(&window)?;
     vw_webview::enable_media_capture(&window)?;
     // A page process that ends under the window is reloaded and the person told (macOS: lib's builder hook).

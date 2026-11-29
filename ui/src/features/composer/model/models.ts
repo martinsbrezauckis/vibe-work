@@ -54,6 +54,30 @@ export function unresolvedDefaultAlias(source: JsonValue | undefined): string | 
   return typeof alias === "string" && alias !== "" ? alias : null;
 }
 
+/** Whether this runtime lacks rows from Mistral's account catalog. */
+export function missingAccountModelRows(source: JsonValue | undefined): boolean {
+  const config = configView(source);
+  const rows = config?.["models"];
+  return !(
+    Array.isArray(rows) &&
+    rows.some((row) => {
+      const origin = obj(row)?.["source"];
+      return origin === "catalog" || origin === "growthbook";
+    })
+  );
+}
+
+/** A local or project model can reuse a saved catalog alias for another backend. */
+export function offeredModelAlias(source: JsonValue | undefined, alias: string): boolean {
+  const rows = configView(source)?.["models"];
+  return Array.isArray(rows) && rows.some((row) => obj(row)?.["alias"] === alias);
+}
+
+/** The existing unfetched-list view, not a diagnosis of network reachability. Used only for conditional copy. */
+export function unfetchedAccountModels(source: JsonValue | undefined): boolean {
+  return configView(source)?.["activeModelPinned"] === false && missingAccountModelRows(source);
+}
+
 function choiceOf(value: JsonValue): ModelChoice | null {
   const m = obj(value);
   const alias = m?.["alias"];
@@ -125,6 +149,24 @@ export function selectedModel(
  * else the session's own `model` / `reasoningEffort` fields.
  */
 export function currentPick(runtime: JsonValue | undefined, session: Obj | undefined): CurrentPick {
+  const unconfirmed = obj(obj(runtime)?.["modelChoiceUnconfirmed"]);
+  const savedAlias = unconfirmed?.["alias"];
+  const savedLabel = unconfirmed?.["displayName"];
+  if (
+    unconfirmed?.["provider"] === "mistral" &&
+    missingAccountModelRows(runtime) &&
+    typeof savedAlias === "string" &&
+    savedAlias !== "" &&
+    !offeredModelAlias(runtime, savedAlias)
+  ) {
+    return {
+      alias: savedAlias,
+      effort: typeof unconfirmed["effort"] === "string" ? unconfirmed["effort"] : null,
+      ...(typeof savedLabel === "string" && savedLabel !== ""
+        ? { modelDisplayName: savedLabel }
+        : {}),
+    };
+  }
   const active = obj(configView(runtime)?.["activeModel"] ?? null);
   const alias = active?.["alias"];
   const thinking = active?.["thinking"];
@@ -211,7 +253,11 @@ export function configuredModelPin(config: JsonValue | undefined): string | null
 }
 
 /** The label for an alias (the alias itself when the model is not configured). */
-export function modelLabel(choices: readonly ModelChoice[], alias: string | null): string {
+export function modelLabel(
+  choices: readonly ModelChoice[],
+  alias: string | null,
+  savedLabel?: string,
+): string {
   if (alias === null) return TEXT.model;
-  return choices.find((c) => c.alias === alias)?.label ?? alias;
+  return savedLabel ?? choices.find((c) => c.alias === alias)?.label ?? alias;
 }

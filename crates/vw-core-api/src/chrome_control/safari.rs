@@ -1,7 +1,7 @@
 //! Optional Safari setup and agent facts. Owns its opt-in marker; the shared helper retains modes and pairing.
 //! Local and public websites use Safari site grants; browser mode, ownership and Stop remain shared.
 use super::{AddonState, AddonView, agent_browser::Browser};
-use crate::{CommandResult, Core, CoreError, core::Shared};
+use crate::{CommandResult, Core, CoreError, Origin, core::Shared};
 use serde_json::{Value, json};
 
 const PAGE_INSTRUCTION: &str = "Safari needs website permission for the site and System Settings > Privacy & Security > Accessibility for native input. Use this chat's owned or handed tabs. Native clicks, keys and drags bring Safari forward and move the real cursor; form setters are untrusted. To confirm the result, read the page.";
@@ -340,16 +340,24 @@ pub(super) async fn repair_connection(shared: &std::sync::Arc<Shared>) {
 }
 
 impl Core {
-    pub(super) async fn safari_enabled(&self, on: bool) -> Result<CommandResult, CoreError> {
+    pub(super) async fn safari_enabled(
+        &self,
+        origin: Origin,
+        on: bool,
+    ) -> Result<CommandResult, CoreError> {
         if !cfg!(all(feature = "your-safari", target_os = "macos")) {
             return Err(super::commands::invalid(&absent()));
         }
         let chrome = &self.shared.chrome_control;
         let _held = chrome.lifecycle.lock().await;
-        self.safari_enabled_held(on).await
+        self.safari_enabled_held(origin, on).await
     }
 
-    async fn safari_enabled_held(&self, on: bool) -> Result<CommandResult, CoreError> {
+    async fn safari_enabled_held(
+        &self,
+        origin: Origin,
+        on: bool,
+    ) -> Result<CommandResult, CoreError> {
         let chrome = &self.shared.chrome_control;
         let dir = chrome
             .dir()
@@ -357,19 +365,9 @@ impl Core {
         if on {
             super::setup::packaged_helper(&chrome.config)
                 .map_err(|e| super::commands::invalid(&e))?;
-            let keys = self.shared.config.keys.as_ref().ok_or_else(|| {
-                super::commands::invalid("Safari pairing needs the system keyring.")
-            })?;
-            if keys
-                .chrome_owner()
+            super::owner::ensure_on_person_connect(&self.shared, origin, Browser::Safari)
                 .await
-                .map_err(|_| super::commands::invalid("The pairing key could not be read."))?
-                .is_none()
-            {
-                keys.create_chrome_owner()
-                    .await
-                    .map_err(|_| super::commands::invalid("The pairing key could not be saved."))?;
-            }
+                .map_err(|reason| super::commands::invalid(&reason))?;
         }
         if on {
             #[cfg(target_os = "macos")]
@@ -413,7 +411,7 @@ impl Core {
         })
     }
 
-    pub(super) async fn safari_remove(&self) -> Result<CommandResult, CoreError> {
+    pub(super) async fn safari_remove(&self, origin: Origin) -> Result<CommandResult, CoreError> {
         if !cfg!(all(feature = "your-safari", target_os = "macos")) {
             return Err(super::commands::invalid(&absent()));
         }
@@ -421,7 +419,7 @@ impl Core {
         let _held = chrome.lifecycle.lock().await;
         super::safari_pairing::revoke(&self.shared).await?;
         super::profiles::remove_browser(chrome, Browser::Safari);
-        self.safari_enabled_held(false).await?;
+        self.safari_enabled_held(origin, false).await?;
         #[cfg(target_os = "macos")]
         super::safari_package::registration(true)
             .await

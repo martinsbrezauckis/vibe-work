@@ -13,6 +13,7 @@
  * Called by: RowView.
  */
 import { Button, Badge } from "../../../components/Controls";
+import { TEXT, wording } from "../../../vocabulary";
 import { type ReactElement, memo } from "react";
 
 import { CopyButton } from "../../../components/CopyButton";
@@ -124,7 +125,7 @@ export const UserRow = memo(function UserRow({
           <Badge
             presentation="loop-label"
             data-loop-id={loop}
-            title={`Sent by a loop${loop === "" ? "" : ` (${loop})`} on its own: you did not type it`}
+            title={wording(TEXT.loopBadgeTooltip, { suffix: loop === "" ? "" : ` (${loop})` })}
           >
             Loop
           </Badge>

@@ -29,8 +29,8 @@
 //! Invariants:
 //! - Settings are applied at the start of the process (and by the Test button, to a throwaway client). A client
 //!   that already exists keeps what it was built with, so a saved change takes effect at the next start.
-//! - A value that cannot be applied (an unreadable certificate, an address that no longer parses) is logged
-//!   without its content and skipped; it never stops a client from being built.
+//! - An invalid selected manual proxy refuses that request type before a direct socket opens.
+//!   Unreadable certificate values are logged without their content and skipped.
 //! - Nothing here logs a proxy address unmasked.
 
 #[cfg(feature = "proxy-transports")]
@@ -45,7 +45,8 @@ mod record;
 mod system;
 
 pub use system::{
-    SystemProxy, clear_system_proxy_if, set_system_proxy, system_proxy_settings, update_route_ready,
+    SystemProxy, SystemProxyLease, clear_system_proxy_if, set_system_proxy, system_proxy_settings,
+    update_route_ready,
 };
 
 use std::fmt;
@@ -99,6 +100,8 @@ pub struct NetworkSettings {
     // Only verified records supply these snapshots; launch never rereads saved CA paths.
     file_certificates: Option<Vec<u8>>,
     dir_certificates: Option<Vec<Vec<u8>>>,
+    /// Runtime-only barrier after a saved record fails authentication. Never persisted.
+    key_traffic_blocked: bool,
 }
 
 impl fmt::Debug for NetworkSettings {
@@ -248,6 +251,7 @@ impl NetworkSettings {
                 .is_none()
                 .then(|| saved.dir_certificates.clone())
                 .flatten(),
+            key_traffic_blocked: saved.key_traffic_blocked || environment.key_traffic_blocked,
         }
     }
 
@@ -323,6 +327,14 @@ impl NetworkSettings {
         system::apply(self, builder)
     }
 
+    /// Stop every new connector socket built from this snapshot after a saved record was rejected.
+    /// The key service rebuilds clients from a fresh snapshot after an authenticated restart or unlock.
+    #[must_use]
+    pub fn block_key_traffic(mut self) -> Self {
+        self.key_traffic_blocked = true;
+        self
+    }
+
     /// The update client's route stays authorized for every new connection, including after a
     /// vault transition or relay shutdown while a check or package download is in progress.
     pub fn apply_update(&self, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
@@ -340,6 +352,31 @@ impl NetworkSettings {
     }
 
     fn apply_values(&self, mut builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+        if self.key_traffic_blocked {
+            builder = builder.connector_layer(tower::filter::FilterLayer::new(|_| {
+                Err(std::io::Error::other(
+                    "saved Network settings were rejected",
+                ))
+            }));
+        }
+        let invalid_http = self
+            .http_proxy
+            .as_deref()
+            .is_some_and(|value| Covers::Http.proxy(value).is_err())
+            || (self.http_proxy.is_none()
+                && self
+                    .all_proxy
+                    .as_deref()
+                    .is_some_and(|value| Covers::All.proxy(value).is_err()));
+        let invalid_https = self
+            .https_proxy
+            .as_deref()
+            .is_some_and(|value| Covers::Https.proxy(value).is_err())
+            || (self.https_proxy.is_none()
+                && self
+                    .all_proxy
+                    .as_deref()
+                    .is_some_and(|value| Covers::All.proxy(value).is_err()));
         if self.has_proxy() {
             let bypass = reqwest::NoProxy::from_string(&with_loopback(
                 self.no_proxy.as_deref().unwrap_or_default(),
@@ -357,10 +394,28 @@ impl NetworkSettings {
                     tracing::warn!(
                         key,
                         address = %mask_proxy_url(address),
-                        "network settings: this proxy address is not usable and is skipped"
+                        "network settings: this proxy address is not usable"
                     );
                 }
             }
+        }
+        if invalid_http || invalid_https {
+            builder = builder.connector_layer(tower::filter::FilterLayer::new(move |request| {
+                let shown = format!("{request:?}");
+                let scheme = shown
+                    .strip_prefix("Unnameable(")
+                    .and_then(|text| text.strip_suffix(')'))
+                    .and_then(|text| reqwest::Url::parse(text).ok())
+                    .map(|url| url.scheme().to_owned());
+                if matches!(scheme.as_deref(), Some("http") if invalid_http)
+                    || matches!(scheme.as_deref(), Some("https") if invalid_https)
+                    || scheme.is_none()
+                {
+                    Err(std::io::Error::other("manual proxy is not valid"))
+                } else {
+                    Ok(request)
+                }
+            }));
         }
         let certificates = self.certificates();
         if certificates.is_empty() {
@@ -430,6 +485,10 @@ fn certificate_files(dir: &Path) -> Result<Vec<Vec<u8>>, String> {
 static CURRENT: RwLock<Option<Arc<NetworkSettings>>> = RwLock::new(None);
 static ROUTE_VERIFIED: AtomicBool = AtomicBool::new(false);
 
+/// Fixed reason for refusing a key-bearing request after the saved route failed verification.
+pub const REJECTED_SETTINGS_REASON: &str =
+    "The saved Network settings could not be verified. Open Network settings and save them again.";
+
 /// Sets the settings every client built from now on uses. Update checks wait for the key service
 /// to accept this snapshot as the user's route.
 pub fn set_current(settings: NetworkSettings) {
@@ -453,6 +512,24 @@ pub fn current() -> Arc<NetworkSettings> {
         .unwrap_or_default()
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Test-only stand-in for the rejected state, scoped to one test's own tasks. Library tests run in parallel in one
+    /// process; a test that rejected the route through the process-wide settings would also reject (or be un-rejected
+    /// by) every other test that sends at that moment.
+    pub(crate) static TEST_KEY_TRAFFIC_REJECTED: Arc<AtomicBool>;
+}
+
+/// Admission check for key-bearing sends, including clients retained after a failed rebuild.
+#[must_use]
+pub fn key_traffic_rejected() -> bool {
+    #[cfg(test)]
+    if let Ok(rejected) = TEST_KEY_TRAFFIC_REJECTED.try_with(|flag| flag.load(Ordering::SeqCst)) {
+        return rejected;
+    }
+    current().key_traffic_blocked
+}
+
 /// Where the core keeps the settings saved in Settings > Network: a file of its own in the app's data folder, next to
 /// its other settings (the core writes it user-only, and never reads Vibe's `.env`; see the module docs).
 #[must_use]
@@ -465,7 +542,12 @@ pub fn settings_file(app_data: &Path) -> PathBuf {
 #[must_use]
 pub fn load_for_launch(file: &Path, key: Option<&NetworkMacKey>) -> LoadedSettings {
     let mut loaded = read_settings(file, key);
-    install_for_launch(&loaded.settings, &NetworkSettings::from_environment());
+    let saved = if loaded.rejected {
+        loaded.settings.clone().block_key_traffic()
+    } else {
+        loaded.settings.clone()
+    };
+    install_for_launch(&saved, &NetworkSettings::from_environment());
     loaded.settings = (*current()).clone();
     loaded
 }

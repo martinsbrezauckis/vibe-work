@@ -97,29 +97,8 @@ pub(super) fn normalize_prefix(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-// Verbatim Windows components recognize only backslashes; Vibe can send forward slashes even with that prefix.
-#[cfg(windows)]
-pub(super) fn normalize_separators(path: &Path) -> PathBuf {
-    use std::os::windows::ffi::{OsStrExt, OsStringExt};
-
-    let units: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .map(|unit| {
-            if unit == u16::from(b'/') {
-                u16::from(b'\\')
-            } else {
-                unit
-            }
-        })
-        .collect();
-    PathBuf::from(std::ffi::OsString::from_wide(&units))
-}
-
-#[cfg(not(windows))]
-pub(super) fn normalize_separators(path: &Path) -> PathBuf {
-    path.to_path_buf()
-}
+// Use the same Windows spelling for rule-root walks and ordinary folder resolution.
+pub(super) use vw_platform::path_with_windows_separators as normalize_separators;
 
 // canonicalize returns verbatim paths, but an ordinary input must keep Win32 filename semantics while probing
 // later components (for example, `worktrees.` can name `worktrees`). Normalize identity only after walking it.

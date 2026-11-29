@@ -1,5 +1,6 @@
 //! Stop generation rules on a core without Vibe: a Stop moves the generation before it waits for any lock, a turn
-//! that ends failed or interrupted invalidates old decisions; Stop settles cards after runtime cancellation.
+//! that ends failed or interrupted invalidates old decisions; Stop wakes held cards after fencing decisions and
+//! sweeps late cards after runtime cancellation.
 use std::{
     future::Future,
     pin::Pin,
@@ -19,6 +20,77 @@ use serde_json::json;
 use vw_ask::{Choice, Outcome};
 
 use crate::{Command, Origin};
+
+/// Quit closes a held person-rule card as Not Run before the core leaves.
+#[tokio::test]
+async fn shutdown_cancels_a_held_person_rule_card() {
+    let core = crate::offline_core::start("quit-person-rule").await;
+    let ask = core.shared.asks.open_own(
+        "approval",
+        Some("chat".into()),
+        vw_ask::Requester::Agent,
+        vec![Choice::Once, Choice::No],
+        Some("callback:vw-tool-pending".into()),
+    );
+    core.shutdown().await;
+    assert!(matches!(
+        core.shared
+            .asks
+            .outcome(&ask.ask.id)
+            .map(|record| record.outcome),
+        Some(Outcome::Cancelled { .. })
+    ));
+}
+
+/// Stop must settle both approvals of the stopped turn before either held hook can be used.
+#[tokio::test]
+async fn stop_settles_two_open_person_rule_cards_and_refuses_late_yes() {
+    let core = crate::offline_core::start("stops-two-person-rules").await;
+    let shared = &core.shared;
+    let first = shared.asks.open_own(
+        "approval",
+        Some("stopped-chat".into()),
+        vw_ask::Requester::Agent,
+        vec![Choice::Once, Choice::No],
+        Some("callback:vw-tool-first".into()),
+    );
+    let second = shared.asks.open_own(
+        "approval",
+        Some("stopped-chat".into()),
+        vw_ask::Requester::Agent,
+        vec![Choice::Once, Choice::No],
+        Some("callback:vw-tool-second".into()),
+    );
+    let other = shared.asks.open_own(
+        "approval",
+        Some("other-chat".into()),
+        vw_ask::Requester::Agent,
+        vec![Choice::Once, Choice::No],
+        None,
+    );
+    let stopping = super::requested(
+        shared,
+        &Command::StopSession {
+            session_id: "stopped-chat".into(),
+        },
+    );
+    for id in [&first.ask.id, &second.ask.id] {
+        assert!(matches!(
+            shared.asks.outcome(id).map(|record| record.outcome),
+            Some(Outcome::Cancelled { .. })
+        ));
+        assert!(
+            shared
+                .asks
+                .reserve(id, vw_ask::AnsweredBy::Person)
+                .is_none(),
+            "a late Yes cannot claim the stopped card"
+        );
+    }
+    assert!(shared.asks.get(&other.ask.id).is_some());
+    super::finished(shared, &stopping, true);
+    assert!(shared.asks.get(&other.ask.id).is_some());
+}
 
 /// A continuation that queued on the chat's send lock before the person's Stop must not be sent: the Stop moves
 /// the generation first and only then waits for the same lock.
@@ -56,14 +128,22 @@ async fn stop_session_moves_the_generation_before_it_waits_for_the_chat_lock() {
     );
 }
 
-/// A parent turn event must not release hooks still owned by its children.
+/// A failed turn leaves its prompt open. A later Stop wakes that chat's prompt before the native interrupt can
+/// wait on the held tool; a second chat's prompt remains answerable.
 #[tokio::test]
-async fn a_failed_turn_invalidates_decisions_without_releasing_held_hooks() {
+async fn stop_wakes_only_its_held_ask_before_native_interrupt() {
     let core = crate::offline_core::start("stops-failed-turn").await;
     let shared = &core.shared;
     let handle = shared.asks.open_own(
         "approval",
         Some("s".into()),
+        vw_ask::Requester::Agent,
+        vec![Choice::Once, Choice::No],
+        None,
+    );
+    let other = shared.asks.open_own(
+        "approval",
+        Some("other-chat".into()),
         vw_ask::Requester::Agent,
         vec![Choice::Once, Choice::No],
         None,
@@ -86,15 +166,21 @@ async fn a_failed_turn_invalidates_decisions_without_releasing_held_hooks() {
             session_id: "s".into(),
         },
     );
+    assert!(super::had_held_ask_at_stop(shared, "s"));
+    assert!(!super::had_held_ask_at_stop(shared, "other-chat"));
     assert!(
-        shared.asks.get(&handle.ask.id).is_some(),
-        "Stop must reach Vibe before settling prompts"
+        matches!(
+            shared.asks.outcome(&handle.ask.id).map(|r| r.outcome),
+            Some(Outcome::Cancelled { .. })
+        ),
+        "Stop must wake its held local approval before waiting for the native interrupt"
+    );
+    assert!(
+        shared.asks.get(&other.ask.id).is_some(),
+        "another chat's approval must remain open"
     );
     super::finished(shared, &stopping, true);
-    assert!(matches!(
-        shared.asks.outcome(&handle.ask.id).map(|r| r.outcome),
-        Some(Outcome::Cancelled { .. })
-    ));
+    assert!(!super::had_held_ask_at_stop(shared, "s"));
 }
 
 /// The tool card's generation is captured when the agent's call is checked; a Stop that lands before the card
@@ -404,9 +490,10 @@ async fn stop_marks_descendants_but_leaves_branches_independent() {
     assert_eq!(super::generation(shared, "branch"), 0);
     assert_eq!(
         shared.asks.list().len(),
-        4,
-        "no held hook released before runtime Stop"
+        1,
+        "owned prompts close before runtime Stop"
     );
+    assert_eq!(shared.asks.list()[0].session.as_deref(), Some("branch"));
     super::finished(shared, &stopping, true);
     assert_eq!(shared.asks.list().len(), 1);
     assert_eq!(shared.asks.list()[0].session.as_deref(), Some("branch"));

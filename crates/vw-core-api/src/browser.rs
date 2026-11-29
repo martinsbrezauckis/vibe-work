@@ -289,6 +289,15 @@ pub(crate) fn stop_for_chat(shared: &Shared, session_id: &str) {
     }
 }
 
+/// Pause fences queued native input for this chat without stopping its browser session.
+pub(crate) fn pause_for_chat(shared: &Shared, session_id: &str) {
+    if let Some(hub) = &shared.preview {
+        for page in std::iter::once(session_id.to_owned()).chain(hub.service.web_tabs(session_id)) {
+            hub.browser.sessions().cancel_actions(&page);
+        }
+    }
+}
+
 /// A completed turn removes eviction protection while keeping the browser document alive.
 pub(crate) async fn turn_ended(shared: &Shared, session_id: &str, epoch: u64) {
     let active = shared.store.view(session_id).is_some_and(|view| {

@@ -1,6 +1,64 @@
 //! Regression tests for `safari.rs`; uses the parent module and is called by Cargo tests.
 use super::*;
 
+// This direct helper-path test must not install Safari's native registration on a Mac test host.
+#[cfg(all(feature = "your-safari", not(target_os = "macos")))]
+#[tokio::test]
+async fn safari_enable_cannot_mint_a_missing_owner_for_debug_api() {
+    let name = "safari-debug-api-owner-mint";
+    let root = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+    let keys = super::super::owner_credential_tests::memory_keys(&root).await;
+    let core = crate::offline_core::start_with(name, |config, dir| {
+        let package = dir.join("package");
+        std::fs::create_dir_all(package.join("bin")).unwrap();
+        std::fs::write(
+            package.join("bin").join(super::super::setup::helper_name()),
+            b"helper",
+        )
+        .unwrap();
+        config.keys = Some(keys.clone());
+        config.chrome_control.package = Some(package);
+        config.chrome_control.user_home = Some(dir.join("home"));
+    })
+    .await;
+    assert!(keys.chrome_owner().await.unwrap().is_none());
+    let result = core
+        .safari_enabled_held(crate::Origin::DebugApi, true)
+        .await;
+    assert!(
+        result.is_err(),
+        "Debug API must not mint the missing Safari owner"
+    );
+    assert!(keys.chrome_owner().await.unwrap().is_none());
+    let driven = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let drive_probe = driven.clone();
+    core.set_window_drive(move || drive_probe.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(
+        core.safari_enabled_held(crate::Origin::Ui, true)
+            .await
+            .is_err()
+    );
+    assert!(keys.chrome_owner().await.unwrap().is_none());
+    driven.store(false, std::sync::atomic::Ordering::SeqCst);
+    // A dummy helper cannot acknowledge availability; pairing-key creation precedes that handoff.
+    let _ = core.safari_enabled_held(crate::Origin::Ui, true).await;
+    let created = keys.chrome_owner().await.unwrap().unwrap();
+    let _calls = core
+        .shared
+        .chrome_control
+        .owner
+        .answering(|_, _| json!({"applied":true}));
+    core.safari_enabled_held(crate::Origin::DebugApi, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        keys.chrome_owner().await.unwrap().unwrap().expose(),
+        created.expose()
+    );
+    core.shutdown().await;
+    keys.shutdown().await;
+}
+
 #[test]
 fn safari_requires_the_containing_apps_release_version() {
     assert_eq!(
@@ -33,7 +91,9 @@ async fn safari_disable_saves_and_delivers_its_switch_without_stopping_other_bro
     std::fs::create_dir_all(dir).unwrap();
     std::fs::write(dir.join("safari-enabled.json"), b"true").unwrap();
     let calls = chrome.owner.answering(|_, _| json!({"applied":true}));
-    core.safari_enabled_held(false).await.unwrap();
+    core.safari_enabled_held(crate::Origin::Ui, false)
+        .await
+        .unwrap();
     assert_eq!(
         std::fs::read(dir.join("safari-enabled.json")).unwrap(),
         b"false"

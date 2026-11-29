@@ -82,6 +82,41 @@ async fn idle_and_slow_clients_cannot_delay_a_real_receipt() {
 }
 
 #[tokio::test]
+async fn a_valid_receipt_can_arrive_after_connect_or_in_two_packets() {
+    let (tracker, _monitor, address, token) = fixture().await;
+    let process = vw_procmon::identity(std::process::id()).unwrap();
+    for prefix_len in [0, 32] {
+        let receipt = serde_json::json!({"session":"arrival", "id":format!("part-{prefix_len}"),
+            "command":"native identity", "pid":process.pid, "startToken":process.start.0});
+        let payload = format!("{token}\n{receipt}\n");
+        let mut socket = TcpStream::connect(&address).await.unwrap();
+        if prefix_len != 0 {
+            socket
+                .write_all(&payload.as_bytes()[..prefix_len])
+                .await
+                .unwrap();
+        }
+        // TCP connect completion does not imply that the sender's first packet is queued.
+        // Yield to the real listener before finishing this otherwise valid receipt.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let sent = socket.write_all(&payload.as_bytes()[prefix_len..]).await;
+        let mut answer = String::new();
+        let read =
+            tokio::time::timeout(Duration::from_secs(1), socket.read_to_string(&mut answer)).await;
+        assert!(
+            sent.is_ok(),
+            "a valid sender was closed before its packet: {sent:?}"
+        );
+        assert!(
+            matches!(read, Ok(Ok(_))),
+            "a valid receipt was dropped: {read:?}"
+        );
+        assert_eq!(answer, "ok\n", "a valid delayed packet must still register");
+    }
+    assert_eq!(tracker.live("arrival").len(), 2);
+}
+
+#[tokio::test]
 async fn oversized_first_line_is_dropped_without_waiting_for_newline() {
     use std::io::Write;
     let (_tracker, monitor, address, token) = fixture().await;

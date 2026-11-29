@@ -22,12 +22,12 @@ fn safe_hard_links_in_realistic_protected_tree_are_searchable() {
     std::fs::create_dir(&project).unwrap();
     let original = project.join("a.txt");
     let alias = project.join("b.txt");
-    std::fs::write(&original, "HARDLINKS3_REALISTIC_MARKER").unwrap();
+    std::fs::write(&original, "LINKED_FILE_REALISTIC_MARKER").unwrap();
     std::fs::hard_link(&original, &alias).unwrap();
     let started = Instant::now();
     let decision = policy.check_opened(&File::open(&alias).unwrap(), &alias, None);
     println!(
-        "HARDLINKS3 50000-entry policy scan: {:?}; result={decision:?}",
+        "linked-file 50000-entry policy scan: {:?}; result={decision:?}",
         started.elapsed()
     );
     let search_started = Instant::now();
@@ -37,7 +37,7 @@ fn safe_hard_links_in_realistic_protected_tree_are_searchable() {
             path: project,
             session_id: None,
         }],
-        &serde_json::from_value(serde_json::json!({"query":"HARDLINKS3_REALISTIC_MARKER"}))
+        &serde_json::from_value(serde_json::json!({"query":"LINKED_FILE_REALISTIC_MARKER"}))
             .unwrap(),
         &|path| !policy.excludes(path),
         &|file, named| policy.check_opened(file, named, Some(deadline)).is_ok(),
@@ -45,17 +45,17 @@ fn safe_hard_links_in_realistic_protected_tree_are_searchable() {
     )
     .unwrap();
     println!(
-        "HARDLINKS3 agent search ({:?}): {search}",
+        "linked-file agent search ({:?}): {search}",
         search_started.elapsed()
     );
     std::fs::remove_dir_all(root).unwrap();
     assert_eq!(decision, Ok(()));
     assert!(
-        search.contains("a.txt:1: HARDLINKS3_REALISTIC_MARKER"),
+        search.contains("a.txt:1: LINKED_FILE_REALISTIC_MARKER"),
         "{search}"
     );
     assert!(
-        search.contains("b.txt:1: HARDLINKS3_REALISTIC_MARKER"),
+        search.contains("b.txt:1: LINKED_FILE_REALISTIC_MARKER"),
         "{search}"
     );
 }

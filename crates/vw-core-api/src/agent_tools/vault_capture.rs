@@ -18,18 +18,19 @@ struct Input {
     name: String,
     #[serde(default)]
     tab: Option<String>,
-    /// Checked by [`check_source`] before anything else; only the built-in browser reaches the capture.
+    #[serde(rename = "sessionId", default)]
+    session_id: Option<String>,
+    #[serde(rename = "tabId", default)]
+    tab_id: Option<u64>,
+    /// Checked by [`check_source`] before anything else.
     #[serde(rename = "target", default)]
-    _target: Option<String>,
+    target: Option<String>,
 }
-/// Saving reads the value inside Vibe Work's own browser only. A ref from the user's own browsers is refused with
-/// the next step instead of a generic failure; no value is read for it.
+/// Only sources with a private, owner-only capture route may enter the pre-tool hook.
 pub(super) fn check_source(args: &Value) -> Result<(), String> {
     use crate::chrome_control::Browser;
     let browser = match args.get("target").and_then(Value::as_str) {
-        None | Some("builtin") => return Ok(()),
-        Some("chrome") => Browser::Chrome,
-        Some("edge") => Browser::Edge,
+        None | Some("builtin" | "chrome" | "edge") => return Ok(()),
         Some("safari") => Browser::Safari,
         Some("firefox") => Browser::Firefox,
         Some(_) => {
@@ -58,8 +59,7 @@ pub(super) fn permission(shared: &Shared, owner: &str) -> Result<EntryPermission
         Some("auto-approve") => Ok(EntryPermission::Allowed),
         Some("ask" | "accept-edits") => Ok(EntryPermission::AskEachTime),
         _ => Err(format!(
-            "This chat mode cannot save secrets; use {}, {} or {}.",
-            vw_vocabulary::label("accessModes", "ask"),
+            "This chat mode cannot save secrets; use {} or {}.",
             vw_vocabulary::label("accessModes", "accept-edits"),
             vw_vocabulary::label("accessModes", "auto-approve"),
         )),
@@ -122,6 +122,12 @@ pub(super) async fn prepare(
         .map_err(|e| vault_error(shared, &e))?;
     let duplicate = plan.duplicate();
     let replace = replace_allowed(shared, owner, keys, &plan).await?;
+    if matches!(input.target.as_deref(), Some("chrome" | "edge")) {
+        return prepare_external(shared, owner, input, default, plan, duplicate, replace).await;
+    }
+    if input.session_id.is_some() || input.tab_id.is_some() {
+        return Err("A built-in browser ref does not take a helper session or tab ID.".into());
+    }
     let hub = crate::previews::hub(shared)
         .map_err(|_| "The browser is unavailable; open a page first.")?;
     let page = crate::browser_tabs::agent_page(&hub.service, owner, input.tab.as_deref())
@@ -163,6 +169,94 @@ pub(super) async fn prepare(
             );
         }
         super::browser_tools::check_current(&shared, &owner, &page)?;
+        let keys = shared
+            .config
+            .keys
+            .as_ref()
+            .ok_or("The vault is unavailable; try again.")?;
+        if choice == CaptureChoice::Replace
+            && !replace_allowed(&shared, &owner, keys, &plan).await?
+        {
+            return Err("The entry's access changed; request the save again.".into());
+        }
+        let stored = keys
+            .store_capture(
+                plan,
+                choice,
+                SecretString::exact(captured.value.as_str()),
+                Some(captured.origin.clone()),
+                default,
+            )
+            .await
+            .map_err(|e| vault_error(&shared, &e))?;
+        shared.emit(crate::CoreEvent::SecretsChanged {});
+        Ok(json!({"name":stored.secret.name,"source":"browser",
+            "permission":vw_vocabulary::label("vaultPermissions", stored.permission.as_str())}))
+    }))
+}
+
+async fn prepare_external(
+    shared: &Arc<Shared>,
+    owner: &str,
+    input: Input,
+    default: EntryPermission,
+    plan: vw_keys::CapturePlan,
+    duplicate: bool,
+    replace: bool,
+) -> Result<Execution, String> {
+    let browser = match input.target.as_deref() {
+        Some("chrome") => crate::chrome_control::Browser::Chrome,
+        Some("edge") => crate::chrome_control::Browser::Edge,
+        _ => return Err("This browser target is invalid.".into()),
+    };
+    if input.tab.is_some() {
+        return Err("A Chrome or Edge ref needs sessionId and tabId, not a built-in tab.".into());
+    }
+    let session = input
+        .session_id
+        .as_deref()
+        .ok_or("A Chrome or Edge ref needs sessionId and tabId from this chat's browser read.")?;
+    let tab = input
+        .tab_id
+        .ok_or("A Chrome or Edge ref needs sessionId and tabId from this chat's browser read.")?;
+    let captured = crate::chrome_control::capture_private_secret(
+        shared,
+        owner,
+        session,
+        tab,
+        &input.reference,
+        browser,
+    )
+    .await?;
+    if input.name.contains(captured.value.as_str()) {
+        return Err("The entry name contains the captured value; choose a different name.".into());
+    }
+    let choice = if duplicate || default != EntryPermission::Allowed {
+        vault_save::ask(
+            shared,
+            owner,
+            &input.name,
+            &captured.origin,
+            duplicate,
+            replace,
+            vw_agent_tools::wire::tools::BROWSER_CAPTURE_SECRET,
+        )
+        .await?
+    } else {
+        CaptureChoice::New
+    };
+    let shared = Arc::downgrade(shared);
+    let owner = owner.to_owned();
+    let session = session.to_owned();
+    Ok(Box::pin(async move {
+        let shared = shared.upgrade().ok_or("Vibe Work closed; try again.")?;
+        crate::agent_access::check(&shared)?;
+        if permission(&shared, &owner)? != default {
+            return Err(
+                "The chat access mode changed; repeat the save under its current mode.".into(),
+            );
+        }
+        crate::chrome_control::private_capture_current(&shared, &owner, &session, browser)?;
         let keys = shared
             .config
             .keys

@@ -10,6 +10,9 @@ use super::{
     gateway, profile_bindings, test_support,
 };
 use crate::{Origin, ask::tool_calls};
+
+#[path = "agent_close_incarnation_mode_tests.rs"]
+mod mode_tests;
 use serde_json::{Value, json};
 use vw_platform::sync::LockRecover;
 
@@ -190,7 +193,7 @@ async fn a_remembered_window_is_not_nominated_when_the_helper_names_no_incarnati
     core.shutdown().await;
 }
 
-/// The same browser incarnation keeps its remembered windows: they are nominated as before (C17J J1/J2), also after the
+/// The same browser incarnation keeps its remembered windows: they are nominated again after the
 /// observer read the same incarnation again, and an unconfirmed close stays remembered for a retry.
 #[tokio::test]
 async fn a_remembered_window_of_the_same_browser_incarnation_is_still_nominated() {
@@ -636,99 +639,6 @@ async fn observer_drop_marks_respect_chat_and_per_chat_caps() {
             "{profile}: {answer}"
         );
     }
-    core.shutdown().await;
-}
-
-/// Edge, mixed-case Chrome UUIDs, and `ask` / `accept-edits` / `auto-approve` access modes preserve the mark until a
-/// real `close_browser` answer runs.
-#[tokio::test]
-async fn edge_uuid_and_access_modes_preserve_and_clear_observer_mark() {
-    let (core, _) = fixture("close-incarnation-observer-variants").await;
-    let upper_uuid = "chrome:AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA";
-    let lower_uuid = "chrome:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-    super::profiles::paired(&core.shared.chrome_control, lower_uuid, None);
-    observed_by_owner(&core, &profile_row(lower_uuid, "u-a"));
-    bind_session(&core, "s", "uuid-s1", lower_uuid);
-    created_by(&core, "s", "uuid-s1", 7);
-    observed_by_owner(&core, &profile_row(lower_uuid, "u-b"));
-
-    open_session(&core, "s", "uuid-s2", lower_uuid, "active");
-    let (uuid_answer, _) = close_chat_with(
-        &core,
-        "s",
-        upper_uuid,
-        live_status("uuid-s2", "s", lower_uuid, Some(9), "u-b"),
-        &[],
-    )
-    .await;
-    assert!(
-        uuid_answer.to_string().contains(MIXED_FAILURE),
-        "{uuid_answer}"
-    );
-
-    // Edge across Ask refusal -> Accept edits -> Full access follow-up.
-    observed_by_owner(&core, &profile_row("edge:work", "edge-a"));
-    bind_session(&core, "s", "edge-s1", "edge:work");
-    created_by(&core, "s", "edge-s1", 7);
-    observed_by_owner(&core, &profile_row("edge:work", "edge-b"));
-
-    core.shared
-        .access
-        .observe_request("session/agent/update", "s", &json!({"agentName":"ask"}));
-    open_session(&core, "s", "edge-s2", "edge:work", "active");
-    let refused = gateway::call(
-        &core.shared,
-        "s",
-        "chrome_session",
-        json!({"action":"close_browser","profileId":"edge:work"}),
-    )
-    .await
-    .unwrap_err();
-    assert!(
-        refused.contains(vw_vocabulary::label("accessModes", "accept-edits"))
-            || refused.contains(vw_vocabulary::label("accessModes", "ask")),
-        "{refused}"
-    );
-
-    core.shared.access.observe_request(
-        "session/agent/update",
-        "s",
-        &json!({"agentName":"accept-edits"}),
-    );
-    let (edge_answer, _) = close_chat_with(
-        &core,
-        "s",
-        "edge:work",
-        live_status("edge-s2", "s", "edge:work", Some(9), "edge-b"),
-        &[],
-    )
-    .await;
-    let edge_text = edge_answer.to_string();
-    assert!(
-        edge_text.contains(vw_vocabulary::texts::EDGE_NAME),
-        "{edge_answer}"
-    );
-    assert!(edge_text.contains(MIXED_FAILURE), "{edge_answer}");
-
-    core.shared.access.observe_request(
-        "session/agent/update",
-        "s",
-        &json!({"agentName":"auto-approve"}),
-    );
-    open_session(&core, "s", "edge-s3", "edge:work", "active");
-    let (edge_second, _) = close_chat_with(
-        &core,
-        "s",
-        "edge:work",
-        live_status("edge-s3", "s", "edge:work", Some(10), "edge-b"),
-        &[],
-    )
-    .await;
-    let text = edge_second.to_string();
-    assert!(
-        text.contains(ALL_CLOSED) && text.contains(REPORTED_EARLIER),
-        "{edge_second}"
-    );
     core.shutdown().await;
 }
 

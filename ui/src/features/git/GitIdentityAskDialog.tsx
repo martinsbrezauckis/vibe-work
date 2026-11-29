@@ -5,6 +5,7 @@
  * Depends on: AppContext (the core), state/gitIdentityAsk, GitIdentityFields, Modal, Controls.
  * Called by: Shell.
  */
+import { TEXT } from "../../vocabulary";
 import type { ReactElement } from "react";
 
 import { Button } from "../../components/Controls";
@@ -61,7 +62,7 @@ export function IdentityAskDialog({ ask }: { ask: IdentityAsk }): ReactElement |
           disabled={state.busy || !validIdentity(state.draft)}
           onClick={() => void ask.save()}
         >
-          {state.busy ? "Saving…" : "Save"}
+          {state.busy ? TEXT.queueEditSaving : "Save"}
         </Button>
       </footer>
     </Modal>

@@ -69,8 +69,12 @@ pub(super) async fn run(
         if body["status"] != "failed" || error["code"] != "CAPABILITY_REQUIRED" {
             return Ok(answer);
         }
+        // Both active modes already carry form-send authority. An older helper's mismatch is a refusal,
+        // never a request for a second card or a replay of page input.
+        if error["details"]["capability"] == "page.commit" {
+            return Ok(answer);
+        }
         let (tier, action) = match error["details"]["capability"].as_str() {
-            Some("page.commit") => (Tier::AcceptEdits, Some("page.commit")),
             Some("page.edit") => (Tier::AcceptEdits, Some("page.type")),
             Some("auth.secrets") => (Tier::FullAccess, Some("page.type")),
             Some("raw.execute") => (Tier::FullAccess, Some("raw.execute")),
@@ -81,11 +85,7 @@ pub(super) async fn run(
                 None,
             ),
         };
-        // In Ask a write card's package carries `page.commit` only when that card named the send, so a send
-        // discovered under any other write card still asks with the send's own card.
-        if consent.is_some_and(|consent| {
-            consent.0 >= tier && (action != Some("page.commit") || consent.sends(&args))
-        }) {
+        if consent.is_some_and(|consent| consent.0 >= tier) {
             return Ok(answer);
         }
         let waiting = clock.map(super::batch_wait::Clock::pause);
@@ -95,13 +95,10 @@ pub(super) async fn run(
         if crate::stops::generation(shared, owner) != generation {
             return Err(crate::stops::APPROVAL_ENDED.into());
         }
-        consent = Some(Consent(
-            consent.map_or(tier, |consent| consent.0.max(tier)),
-            action == Some("page.commit") || consent.is_some_and(|consent| consent.1),
-        ));
+        consent = Some(Consent(consent.map_or(tier, |consent| consent.0.max(tier))));
         super::check::authorize_read(shared, owner, "chrome_execute", &args, consent.as_ref())?;
         super::gateway::validate_session(shared, owner, "chrome_execute", &args)?;
-        // A script-driven click may already have run before its send was blocked. Never replay it.
+        // A script-driven click may already have run before a helper capability refusal. Never replay it.
         if error["details"]["noEffect"] != true {
             return Ok(answer);
         }

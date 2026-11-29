@@ -43,6 +43,8 @@ mod ws_origin;
 
 pub use decide::{LocalRequest, NoLoopback, Scope, ScopeFuture};
 #[cfg(feature = "proxy-transports")]
+pub use guard::ModelRouteLease;
+#[cfg(feature = "proxy-transports")]
 pub use guard::ServiceStreamError;
 pub use guard::{
     CANARY_SUFFIX, LOG_CAP, LOOPBACK_CANARY_PATH, MAX_CONNECTIONS, NetGuard, PageContext, Refusal,

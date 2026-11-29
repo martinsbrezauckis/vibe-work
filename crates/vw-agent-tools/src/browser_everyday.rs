@@ -6,11 +6,21 @@ pub(crate) fn extend(tools: &mut [Value]) {
     let Some(tool) = tools.iter_mut().find(|t| t["name"] == "browser_act") else {
         return;
     };
+    let same_tab = vw_vocabulary::text("browserSameTabFormTool").unwrap_or_default();
+    let description = format!(
+        "{} {same_tab}",
+        tool["description"].as_str().unwrap_or_default()
+    );
+    tool["description"] = json!(description);
     let properties = &mut tool["inputSchema"]["properties"];
     properties["action"]["enum"] =
         json!(crate::browser_input::actions().keys().collect::<Vec<_>>());
     crate::browser_diagnostics::extend(properties);
     for (key, schema) in [
+        (
+            "tabs",
+            json!({"type":"array","minItems":1,"maxItems":16,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":64},"description":"inspect_tabs: explicit built-in tab IDs from list_tabs."}),
+        ),
         (
             "format",
             json!({"type":"string","enum":["gif","webm"],"description":vw_vocabulary::text("browserVideoFormatDescription").unwrap_or_default()}),

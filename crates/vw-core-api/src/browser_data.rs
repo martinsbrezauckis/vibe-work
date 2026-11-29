@@ -55,7 +55,7 @@ pub(crate) fn folder(shared: &Shared, chat: &str) -> Result<Dir, String> {
     {
         return Err(format!(
             "Not saved: saving a file needs {}; omit saveTo for an inline read or ask the user to change this chat's mode.",
-            Tier::Ask.required_label()
+            Tier::AcceptEdits.required_label()
         ));
     }
     let folders = crate::agent_tools::session::folders(shared, chat).map_err(|reason| {
@@ -67,6 +67,35 @@ pub(crate) fn folder(shared: &Shared, chat: &str) -> Result<Dir, String> {
         "Not saved: this chat has no folder. Choose a folder or omit saveTo for an inline read.",
     )?;
     Dir::open_ambient_dir(path,cap_std::ambient_authority()).map_err(|_| "Not saved: the chat folder cannot be opened. Choose an accessible folder or omit saveTo for an inline read.".into())
+}
+
+#[cfg(all(test, unix))]
+mod selected_runtime_tests {
+    #[tokio::test]
+    async fn selected_external_vibe_environment_cannot_receive_browser_export_files() {
+        let f = crate::feature_test_core::Fixture::with_selected_vibe().await;
+        let runtime = f.root.join("external/vibe-env");
+        f.load("inside", &runtime, &[], false);
+        for mode in ["ask", "accept-edits", "auto-approve"] {
+            f.core
+                .shared
+                .access
+                .observe_runtime("inside", &serde_json::json!({"activeAgent":{"name":"lean"},"activeApprovalPolicy":{"name":mode}}));
+            let effective = if mode == "ask" { "accept-edits" } else { mode };
+            assert_eq!(
+                crate::chrome_control::chat_mode(&f.core.shared, "inside").as_deref(),
+                Some(effective),
+                "{mode} should use its recorded access mode"
+            );
+            let error = super::folder(&f.core.shared, "inside")
+                .expect_err("browser export opened the selected Vibe environment");
+            assert!(
+                error.contains("selected Vibe installation"),
+                "{mode}: {error}"
+            );
+        }
+        f.finish().await;
+    }
 }
 
 fn check(collection: &Collection) -> Result<(), String> {

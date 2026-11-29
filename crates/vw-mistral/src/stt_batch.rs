@@ -86,6 +86,11 @@ pub async fn transcribe(
     language: Option<&str>,
     timeout: Duration,
 ) -> Result<Transcript, SpeechError> {
+    if crate::network::key_traffic_rejected() {
+        return Err(SpeechError::Network(
+            crate::network::REJECTED_SETTINGS_REASON.to_owned(),
+        ));
+    }
     let auth = crate::auth::bearer(key).ok_or(SpeechError::MalformedKey)?;
     let (body, content_type) = multipart_body(wav, language)
         .ok_or_else(|| SpeechError::Network("the audio could not be packed".to_owned()))?;
@@ -100,7 +105,17 @@ pub async fn transcribe(
         .timeout(timeout)
         .send()
         .await
-        .map_err(|e| network(&e))?;
+        .map_err(|e| {
+            // Only the transport's proxy-dial cause proves this is a proxy failure. A configured
+            // proxy alone cannot: NO_PROXY, a refused tunnel or target TLS can fail differently.
+            if crate::network::classify_request_error(&e, false)
+                == crate::network::ProbeKind::ProxyUnreachable
+            {
+                SpeechError::ProxyUnreachable
+            } else {
+                network(&e)
+            }
+        })?;
     let status = response.status().as_u16();
     if !(200..300).contains(&status) {
         return Err(status_error(status));

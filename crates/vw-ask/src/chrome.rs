@@ -5,22 +5,122 @@ pub mod actions;
 pub mod keys;
 
 /// Browser authority derived only from the chat's current access mode.
+#[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Tier {
-    /// View, navigate and choose existing options.
-    Ask,
     /// Interact with pages and files without secrets or scripts.
-    AcceptEdits,
+    AcceptEdits = 1,
     /// All browser operations; vault consent remains separate.
-    FullAccess,
+    FullAccess = 2,
+}
+
+#[cfg(test)]
+mod retired_mode_tests {
+    use super::Tier;
+
+    #[test]
+    fn only_accept_edits_and_full_access_have_browser_tiers() {
+        for mode in ["ask", "smart-approve", "plan", "vw-plan", "", "custom"] {
+            assert_eq!(Tier::from_mode(mode), None, "{mode}");
+        }
+        assert_eq!(Tier::from_mode("accept-edits"), Some(Tier::AcceptEdits));
+        assert_eq!(Tier::from_mode("auto-approve"), Some(Tier::FullAccess));
+    }
+}
+
+#[cfg(test)]
+mod full_only_tests {
+    use super::{Tier, actions};
+    use serde_json::json;
+
+    #[test]
+    fn accept_edits_refuses_bookmark_removal() {
+        let args = json!({"action":"bookmarks.remove","args":{"id":"42"}});
+        let reason = actions::check_full(Some("accept-edits"), "chrome_execute", &args)
+            .expect_err("bookmark deletion requires the chat's Full access mode");
+        assert!(
+            reason.contains("Full access") && reason.contains("bookmark"),
+            "{reason}"
+        );
+        assert_eq!(
+            actions::approval_tier(Some("accept-edits"), "chrome_execute", &args),
+            None
+        );
+        assert!(actions::check_full(Some("auto-approve"), "chrome_execute", &args).is_ok());
+    }
+
+    #[test]
+    fn accept_edits_refuses_history_deletion() {
+        let args = json!({"action":"history.delete","args":{"url":"https://example.test/item"}});
+        let reason = actions::check_full(Some("accept-edits"), "chrome_execute", &args)
+            .expect_err("history deletion requires the chat's Full access mode");
+        assert!(
+            reason.contains("Full access") && reason.contains("history"),
+            "{reason}"
+        );
+        assert_eq!(
+            actions::approval_tier(Some("accept-edits"), "chrome_execute", &args),
+            None
+        );
+        assert!(actions::check_full(Some("auto-approve"), "chrome_execute", &args).is_ok());
+    }
+
+    #[test]
+    fn no_full_only_action_can_silently_pass_accept_edits_without_a_card() {
+        for action in actions::action_names() {
+            let args = json!({"action":action,"args":{}});
+            if actions::need("chrome_execute", &args).full_access_only() {
+                for mode in [None, Some("ask"), Some("accept-edits")] {
+                    let reason = actions::check_full(mode, "chrome_execute", &args)
+                        .expect_err("a Full-only action must refuse below Full access");
+                    assert!(
+                        reason.starts_with("Not run:") && reason.contains(Tier::FullAccess.label()),
+                        "{action} in {mode:?}: {reason}"
+                    );
+                    assert_eq!(
+                        actions::approval_tier(mode, "chrome_execute", &args),
+                        None,
+                        "{action} in {mode:?} must refuse without offering a card"
+                    );
+                }
+            }
+        }
+        for args in [
+            json!({"action":"cookies.change","args":{"operation":"clear"}}),
+            json!({"action":"storage.change","args":{"operation":"clear"}}),
+            json!({"action":"network.headers","args":{"unredacted":true}}),
+        ] {
+            assert!(actions::need("chrome_execute", &args).full_access_only());
+            assert!(actions::check_full(Some("accept-edits"), "chrome_execute", &args).is_err());
+        }
+        assert_eq!(Tier::from_mode("accept-edits"), Some(Tier::AcceptEdits));
+    }
+
+    #[test]
+    fn bookmark_edits_and_history_reads_remain_allowed_in_accept_edits() {
+        for args in [
+            json!({"action":"bookmarks.edit","args":{"id":"42","title":"New title"}}),
+            json!({"action":"history.read","args":{"text":"example"}}),
+        ] {
+            assert!(!actions::need("chrome_execute", &args).full_access_only());
+            assert_eq!(
+                actions::required("chrome_execute", &args),
+                Some(Tier::AcceptEdits)
+            );
+            assert!(actions::check_full(Some("accept-edits"), "chrome_execute", &args).is_ok());
+            assert_eq!(
+                actions::approval_tier(Some("accept-edits"), "chrome_execute", &args),
+                None
+            );
+        }
+    }
 }
 impl Tier {
     /// Unknown and planning modes offer no browser authority.
     #[must_use]
     pub fn from_mode(mode: &str) -> Option<Self> {
         match mode {
-            "ask" => Some(Self::Ask),
-            "accept-edits" | "smart-approve" => Some(Self::AcceptEdits),
+            "accept-edits" => Some(Self::AcceptEdits),
             "auto-approve" => Some(Self::FullAccess),
             _ => None,
         }
@@ -31,7 +131,6 @@ impl Tier {
         vw_vocabulary::label(
             "accessModes",
             match self {
-                Self::Ask => "ask",
                 Self::AcceptEdits => "accept-edits",
                 Self::FullAccess => "auto-approve",
             },
@@ -40,13 +139,8 @@ impl Tier {
     /// The modes that include an operation at this tier, e.g. "Accept edits or Full access".
     #[must_use]
     pub fn required_label(self) -> String {
-        let (ask, edits, full) = (
-            Self::Ask.label(),
-            Self::AcceptEdits.label(),
-            Self::FullAccess.label(),
-        );
+        let (edits, full) = (Self::AcceptEdits.label(), Self::FullAccess.label());
         match self {
-            Self::Ask => format!("{ask}, {edits} or {full}"),
             Self::AcceptEdits => format!("{edits} or {full}"),
             Self::FullAccess => full.to_owned(),
         }
@@ -96,7 +190,12 @@ impl Need {
     /// A tool approval cannot authorize these operations below the chat's Full access mode.
     #[must_use]
     pub fn full_access_only(self) -> bool {
-        matches!(self, Self::SecretRead(_) | Self::ClearSiteData)
+        matches!(
+            self,
+            Self::SecretRead(_)
+                | Self::ClearSiteData
+                | Self::Group(Group::SiteData | Group::Scripts | Group::RemoveData)
+        )
     }
 
     /// Explain a Full-only refusal and the person's next step, when this need has one.
@@ -108,6 +207,18 @@ impl Need {
                 let full = Tier::FullAccess.label();
                 Some(format!(
                     "Not run: clearing this site's data needs {full}, because it can sign the user out and remove saved work; ask the user to switch this chat to {full} if the task needs it."
+                ))
+            }
+            Self::Group(Group::RemoveData) => {
+                let full = Tier::FullAccess.label();
+                Some(format!(
+                    "Not run: removing bookmarks or history needs {full}, because it deletes saved browser data; ask the user to switch this chat to {full} if the task needs it."
+                ))
+            }
+            Self::Group(Group::SiteData | Group::Scripts) => {
+                let full = Tier::FullAccess.label();
+                Some(format!(
+                    "Not run: this browser action needs {full}; ask the user to switch this chat to {full} if the task needs it."
                 ))
             }
             _ => None,

@@ -41,7 +41,7 @@ pub(crate) async fn before(
 ) -> Result<(), CoreError> {
     if !matches!(
         method,
-        "turn/start" | "session/turn/enqueue" | "session/turn/queue/resume"
+        "turn/start" | "turn/retry" | "session/turn/enqueue" | "session/turn/queue/resume"
     ) {
         return Ok(());
     }
@@ -79,7 +79,7 @@ pub(crate) async fn before(
             match crate::model_check::account_models_unavailable_reason(shared, &runtime["config"])
             {
                 Some(crate::model_check::AccountModelsUnavailableReason::NotFetched) => {
-                    "The saved model for this chat cannot be checked because Vibe Work could not reach Mistral. Check the network or proxy settings, then try Send again."
+                    vw_vocabulary::texts::OFFLINE_MODEL_LIST_REFUSAL
                 }
                 _ => {
                     "The saved model for this chat cannot be checked until a Mistral key is ready. Unlock the vault or add a Mistral key, then try Send again."

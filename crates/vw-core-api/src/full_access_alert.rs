@@ -1,8 +1,9 @@
 //! The full-access alert (`AlertKind::BypassToolPermissions`): raised once when the user raises a session,
 //! or the default profile for new sessions, from a lower mode to Full access.
 //!
-//! Full access is `auto-approve` by name, or a profile Vibe reports as running every tool without asking
-//! (`bypassToolPermissions`: a custom profile TOML can redefine a name such as `ask`). Reopening a session
+//! Full access is `auto-approve` by name, or a profile Vibe reports with `bypassToolPermissions` set
+//! (a custom profile TOML can redefine a name such as `ask`). Personal Ask and Never tool rules still apply.
+//! Reopening a session
 //! puts its mode back and raises nothing (`restore.rs` never calls here); a session that starts under a
 //! Full access default raises nothing either (a start is not a switch).
 //!
@@ -50,7 +51,7 @@ impl Core {
     }
 
     /// After an accepted write of the default profile for new sessions: records whether the new default
-    /// runs every tool without asking and raises the full-access alert once when it was not so before.
+    /// is Full access and raises the alert once when the previous default was lower.
     /// `auto-approve` is Full access by name. For another profile, written without a confirmation, the
     /// only answer Vibe gives is the runtime of a session that runs it: the writing session's runtime is
     /// read when that session runs the profile just made the default; otherwise it counts as not Full.
@@ -92,14 +93,14 @@ impl Core {
             self.shared.emit(CoreEvent::Alert {
                 session_id: session_id.map(str::to_owned),
                 kind: AlertKind::BypassToolPermissions,
-                message: "The default access mode for new chats runs every tool without asking (its profile turns tool permissions off).".to_owned(),
+                message: "The default access mode for new chats runs tools without asking, except tools you set to Ask or Never.".to_owned(),
             });
         }
     }
 
     /// Raises the full-access alert after the user's switch of a session to Full access from a lower
     /// mode (the caller checked the mode before). Selecting `auto-approve` is Full access; another profile
-    /// counts when Vibe reports that it runs every tool without asking, which is read only after a
+    /// counts when Vibe reports `bypassToolPermissions`, which is read only after a
     /// switch that needed no confirmation. A failed read is logged, not raised: the switch itself worked.
     /// Never called for reopening a session (its access mode is put back, not chosen); a default write
     /// goes to `default_written`.
@@ -139,13 +140,13 @@ impl Core {
             self.shared.emit(CoreEvent::Alert {
                 session_id: Some(session_id.to_owned()),
                 kind: AlertKind::BypassToolPermissions,
-                message: "This access mode runs every tool without asking (its profile turns tool permissions off).".to_owned(),
+                message: "This access mode runs tools without asking, except tools you set to Ask or Never.".to_owned(),
             });
         }
     }
 }
 
-/// True when a runtime snapshot says its profile runs every tool without asking.
+/// True when a runtime snapshot reports the profile bypass flag.
 fn bypasses(runtime: &Value) -> bool {
     runtime
         .get("bypassToolPermissions")
@@ -154,7 +155,7 @@ fn bypasses(runtime: &Value) -> bool {
 }
 
 /// Whether the session of a switch already runs in Full access: the profile this core last saw for it
-/// is `auto-approve`, or Vibe's latest runtime for that profile runs every tool without asking.
+/// is `auto-approve`, or the latest runtime snapshot marks the profile as Full access.
 pub(crate) fn in_full_access(shared: &Shared, params: &Value) -> bool {
     let Some(id) = params.get("sessionId").and_then(Value::as_str) else {
         return false;

@@ -134,7 +134,7 @@ pub(crate) async fn set(shared: &Shared, alias: &str) -> Result<(), CoreError> {
         .gate
         .call("config/read", json!({}), None)
         .await
-        .map_err(|error| CoreError::from_gate("config/read", &error))?;
+        .map_err(|error| crate::config_validation::from_gate(shared, "config/read", &error))?;
     if !offered(&reply.result, alias) {
         return Err(refused("Choose a model offered by Vibe"));
     }

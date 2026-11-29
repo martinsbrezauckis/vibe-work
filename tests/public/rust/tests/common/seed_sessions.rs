@@ -92,6 +92,9 @@ async fn setup_core(
     }
     let mut config = vw_core_api::CoreConfig::default();
     config.sessions_dir = Some(dir.join("setup-core/sessions"));
+    // Seeding is outside the fault under test. Allow a cold real server enough time to
+    // become ready when the test host is busy.
+    config.connection_wait = Duration::from_secs(30);
     let secret = model.route(&mut server).await;
     Core::start(server, secret, ApproveAll, config)
         .await
@@ -239,7 +242,9 @@ async fn populate(
             continue;
         }
         let folder: PathBuf = match s["cwd"].as_str() {
-            Some(cwd) if Path::new(cwd).is_dir() => PathBuf::from(cwd),
+            Some(cwd) if Path::new(cwd).is_absolute() && Path::new(cwd).is_dir() => {
+                PathBuf::from(cwd)
+            }
             // One component at a time: a `/` kept inside the path on Windows made the recorded folder differ from the
             // one Vibe reports (`...\\seed\\work/alpha`).
             Some(cwd) => cwd
@@ -256,9 +261,31 @@ async fn populate(
         if let Err(e) = core.register_picked_folder(&folder) {
             fail(&format!("seed: {e:?}"));
         }
+        let registered = folder.canonicalize().unwrap();
+        let agent_config = json!({"cwd": folder, "trustWorkspace": true});
+        let wire_cwd = Path::new(agent_config["cwd"].as_str().unwrap());
+        assert!(
+            wire_cwd.is_absolute(),
+            "seed {seed_id} cwd must be absolute"
+        );
+        assert!(
+            core.is_picked_folder(wire_cwd),
+            "seed {seed_id}: input cwd={:?}, chosen={folder:?}, absolute={}, registered canonical={registered:?}, wire cwd={wire_cwd:?}, wire canonical={:?}, gate picked=false",
+            s["cwd"],
+            folder.is_absolute(),
+            wire_cwd.canonicalize()
+        );
+        if s["cwd"] == "/w" {
+            let unpicked = folder.with_file_name("w-unpicked-sibling");
+            std::fs::create_dir_all(&unpicked).unwrap();
+            assert!(
+                !core.is_picked_folder(&unpicked),
+                "an unpicked sibling must not inherit the seed's picked-folder permission"
+            );
+        }
         let sid = match run(
             core,
-            json!({"type": "startSession", "agentConfig": {"cwd": folder, "trustWorkspace": true}}),
+            json!({"type": "startSession", "agentConfig": agent_config}),
         )
         .await
         {
@@ -316,11 +343,11 @@ async fn populate(
             }
         }
         let agent = s["agent"]["name"].as_str();
-        // Older fixtures named the approval mode as the agent. Keep their intended
-        // selected mode while 3.1.4 stores the real agent and policy separately.
+        // Older fixtures named the approval mode as the agent. Seed with a current
+        // policy; tests of historical saved access write their old record after setup.
         let legacy_policy = agent.and_then(|name| match name {
-            "ask" | "accept-edits" | "smart-approve" | "auto-approve" => Some(name),
-            "plan" | "vw-plan" => Some("ask"),
+            "auto-approve" => Some("auto-approve"),
+            "ask" | "accept-edits" | "smart-approve" | "plan" | "vw-plan" => Some("accept-edits"),
             _ => None,
         });
         if let Some(agent) = agent.filter(|agent| *agent != "custom" && legacy_policy.is_none()) {
@@ -333,6 +360,11 @@ async fn populate(
             .unwrap();
         }
         if let Some(policy) = legacy_policy.or_else(|| s["approvalPolicy"]["name"].as_str()) {
+            let policy = if policy == "auto-approve" {
+                "auto-approve"
+            } else {
+                "accept-edits"
+            };
             call(
                 core,
                 "session/approvalPolicy/update",

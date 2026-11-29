@@ -27,6 +27,15 @@ pub fn server_python(server: &Path) -> Option<PathBuf> {
     }
 }
 
+/// The environment containing the selected server's interpreter. The supervisor caches this
+/// before launch so an entry script changed later cannot remove the agent guard.
+pub(crate) fn server_environment(server: &Path) -> Option<PathBuf> {
+    server_python(server)?
+        .parent()?
+        .parent()
+        .map(Path::to_path_buf)
+}
+
 #[cfg(not(windows))]
 fn unix_shebang_python(server: &Path) -> Option<PathBuf> {
     use std::io::Read;

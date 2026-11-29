@@ -4,7 +4,7 @@
  * a project config folder Vibe ignores because it is marked untrusted (`workspace/trust/untrustedConfig`), and a model
  * the organization's admin config enforces (`config/fields/read`: `active_model` whose top layer is `admin`).
  * Depends on: coreStore (the sessions' runtime snapshots and the typed `call` command), toastStore, the vocabulary,
- * thinkingLevels (the retired Large 4 alias rule), keyStore/keyReadiness (the composer's key guard).
+ * keyStore/keyReadiness (the composer's key guard).
  * Called by: createApp (wiring), useShellWiring (`start`).
  * Invariants:
  * - One plain line per problem, naming the file (or folder, or model) and what is wrong; never explanatory prose.
@@ -13,18 +13,23 @@
  *   again, also in later runs. Closing its toast is not dismissing it. A changed message is a new problem.
  * - One alert per model: a warning about a model that a model-fallback alert of this run names is not shown, and
  *   leaves the bell (without counting as dismissed) when that alert arrives after it.
- * - Vibe's warning about Vibe Work's retired `large-4` alias is not shown while the list offers the one catalog Large 4
- *   a chat on that alias is put back on (`retiredAliasSettled`); Core alerts itself if that fails.
+ * - Core removes the retired app seed's stale warning only after proving its migration. Remaining warnings about
+ *   `large-4` stay visible: an alias and an offered catalog model do not prove who owned the missing choice.
+ * - A Core-marked Mistral catalog choice keeps its offline explanation in the composer instead of a false fallback bell.
  * - Model warnings wait while the Mistral key is unread or unusable; a later usable key reads each attached chat's
  *   runtime once and waits for Core's checked restore outcome before judging warnings hidden during the lock.
  * - Reads only sessions that already have a runtime (their channel is open); the trust read runs once per folder
  *   and the admin read once per app run. A failed read shows nothing (it is retried on a later run).
  */
+import {
+  missingAccountModelRows,
+  offeredModelAlias,
+  unfetchedAccountModels,
+} from "../features/composer/model/models";
 import type { JsonValue } from "../protocol/core";
 import { TEXT, wording } from "../vocabulary";
 import type { CoreController } from "./coreStore";
 import type { Toasts } from "./toastStore";
-import { retiredAliasSettled } from "./thinkingLevels";
 import type { KeyController } from "./keyStore";
 import { keyReadiness } from "./keyReadiness";
 
@@ -83,16 +88,13 @@ export function isConfigProblem(runtime: JsonValue | undefined, message: string)
 }
 
 /**
- * True for Vibe's warning that the retired `large-4` alias is not available while `runtime`'s list offers the one
- * catalog Large 4 Core puts such a chat back on without a notice (`retiredAliasSettled`): no bell entry, no notice.
+ * True only when Core checked the warning's exact alias as the current available model. A catalog replacement
+ * alone cannot settle another alias's warning; Core owns the retired app seed's provenance-bound projection.
  */
 export function settledModelWarning(runtime: JsonValue | undefined, message: string): boolean {
   const alias = MODEL_WARNING.exec(oneLine(message))?.[1];
   const models = list(obj(obj(runtime)?.["config"])?.["models"]).map(obj);
-  return (
-    alias !== undefined &&
-    (retiredAliasSettled(alias, models) || checkedActiveModelWarning(runtime, alias, models))
-  );
+  return alias !== undefined && checkedActiveModelWarning(runtime, alias, models);
 }
 
 /** A completed Core restore and Vibe's effective model/catalog settle an earlier fallback warning. */
@@ -154,6 +156,19 @@ export function runtimeProblems(runtime: JsonValue | undefined, keyUsable = true
     );
     const alias = MODEL_WARNING.exec(warning)?.[1];
     if (alias === undefined) return [shown];
+    const unconfirmed = obj(root?.["modelChoiceUnconfirmed"]);
+    const fallbackStart = `Model '${alias}' is not available — running '`;
+    const fallbackEnd = "'. Pick another model to stop this notice.";
+    if (
+      alias === unconfirmed?.["alias"] &&
+      unconfirmed["provider"] === "mistral" &&
+      missingAccountModelRows(runtime) &&
+      !offeredModelAlias(runtime, alias) &&
+      warning.startsWith(fallbackStart) &&
+      warning.endsWith(fallbackEnd) &&
+      warning.length > fallbackStart.length + fallbackEnd.length
+    )
+      return [];
     if (!keyUsable) return [];
     if (settledModelWarning(runtime, warning)) return [];
     const display = list(config?.["models"])
@@ -162,6 +177,10 @@ export function runtimeProblems(runtime: JsonValue | undefined, keyUsable = true
     return [
       {
         ...shown,
+        text:
+          warning.includes("' is not available") && unfetchedAccountModels(runtime)
+            ? `${TEXT.offlineStartRestart} ${shown.text}`
+            : shown.text,
         models: typeof display === "string" && display !== "" ? [alias, display] : [alias],
       },
     ];

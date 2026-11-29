@@ -175,6 +175,11 @@ pub async fn speak(
     voice: &str,
     timeout: Duration,
 ) -> Result<Speech, SpeechError> {
+    if crate::network::key_traffic_rejected() {
+        return Err(SpeechError::Network(
+            crate::network::REJECTED_SETTINGS_REASON.to_owned(),
+        ));
+    }
     let auth = crate::auth::bearer(key).ok_or(SpeechError::MalformedKey)?;
     let response = client
         .post(format!(
@@ -267,6 +272,11 @@ pub async fn voices(
     let mut out: Vec<Voice> = Vec::new();
     let mut offset = 0usize;
     while offset < 1_000 {
+        if crate::network::key_traffic_rejected() {
+            return Err(SpeechError::Network(
+                crate::network::REJECTED_SETTINGS_REASON.to_owned(),
+            ));
+        }
         let response = client
             .get(format!(
                 "{}/v1/audio/voices?limit=100&offset={offset}&type=all",

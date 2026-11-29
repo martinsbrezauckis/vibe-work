@@ -50,6 +50,7 @@ import { ChromeTabPicker } from "./ChromeTabPicker";
 import { BrowserTabEntry } from "./BrowserTabEntry";
 import { LoopsStrip } from "./LoopsStrip";
 import { useAutoHeight } from "./autoHeight";
+import { useQueueEdit } from "./useQueueEdit";
 import { ComposerTools } from "./ComposerTools";
 import { NONE, useComposerState } from "./hooks";
 import { configuredModeId, currentModeId, modeOf, offeredModes } from "./model/access";
@@ -136,7 +137,7 @@ export default function Composer({ sessionId }: { sessionId: string }): ReactEle
   const skills = useComposerState((s) => s.skills[sessionId]);
   const menu = useComposerState((s) => (s.menu?.sessionId === sessionId ? s.menu.kind : null));
   const slashIndex = useComposerState((s) => s.slashIndex);
-  const editing = useComposerState((s) => (s.editing?.sessionId === sessionId ? s.editing : null));
+  const editing = useComposerState((s) => s.editingBySession[sessionId] ?? null);
   const config = useComposerState((s) => s.config);
   const defaultReasoning = useComposerState((s) => s.defaultReasoning);
   const actions = composer.actions;
@@ -165,6 +166,28 @@ export default function Composer({ sessionId }: { sessionId: string }): ReactEle
   const running = activeTurnId !== null;
   const inputWaiting = waitingForInput(state, activeTurnId);
   const queued = useMemo(() => queuedTurns(state), [state]);
+  const queueSnapshot = state?.["turnQueue"];
+  const queueObject =
+    typeof queueSnapshot === "object" && queueSnapshot !== null && !Array.isArray(queueSnapshot)
+      ? queueSnapshot
+      : null;
+  const snapshotEdit = queueObject?.["editing"];
+  const snapshotObject =
+    typeof snapshotEdit === "object" && snapshotEdit !== null && !Array.isArray(snapshotEdit)
+      ? snapshotEdit
+      : null;
+  const heldQueueId =
+    typeof snapshotObject?.["queueItemId"] === "string" ? snapshotObject["queueItemId"] : null;
+  const queueEditor = useQueueEdit(
+    sessionId,
+    core,
+    composer,
+    editing,
+    queued,
+    running,
+    queueObject !== null && Array.isArray(queueObject["items"]),
+    heldQueueId,
+  );
   // The `/` menu lists the session's commands and skills: the new-chat view has none until its chat starts.
   const items = useMemo(
     () => (isNew ? null : menuItems(draft, skills ?? NONE)),
@@ -273,20 +296,18 @@ export default function Composer({ sessionId }: { sessionId: string }): ReactEle
       <NarrationBar />
       <QueueList
         items={queued}
-        editing={editing}
-        onEdit={(item) => {
-          composer.setEditing({ sessionId, queueItemId: item.id, text: item.text });
-        }}
+        editing={queueEditor.visible}
+        opening={queueEditor.opening}
+        held={queueEditor.visible === null ? heldQueueId : null}
+        saving={queueEditor.saving}
+        saveError={queueEditor.error}
+        turnEnded={queueEditor.ended}
+        onEdit={queueEditor.open}
         onChange={(text) => {
           if (editing !== null) composer.setEditing({ ...editing, text });
         }}
-        onSave={() => {
-          if (editing === null) return;
-          void actions.replaceQueued(sessionId, editing.queueItemId, editing.text);
-        }}
-        onCancel={() => {
-          composer.setEditing(null);
-        }}
+        onSave={queueEditor.save}
+        onCancel={queueEditor.cancel}
         onRemove={(id) => void actions.removeQueued(sessionId, id)}
       />
       {problem === null ? null : (
@@ -296,7 +317,9 @@ export default function Composer({ sessionId }: { sessionId: string }): ReactEle
           onRetry={() => void actions.retry(sessionId, "")}
         />
       )}
-      {isNew ? null : <LoopsStrip sessionId={sessionId} running={running} mode={mode} />}
+      {isNew ? null : (
+        <LoopsStrip sessionId={sessionId} running={running} turnId={activeTurnId} mode={mode} />
+      )}
       <div
         data-testid="composer.composer-on-drag-over-surface-1"
         className={`composer lvl-${mode?.level ?? "neutral"}${running ? " running" : ""}`}
@@ -505,7 +528,7 @@ export default function Composer({ sessionId }: { sessionId: string }): ReactEle
               })}
           mode={mode}
           modes={offeredModes(runtime)}
-          modelLabel={modelLabel(models, pick.alias)}
+          modelLabel={modelLabel(models, pick.alias, pick.modelDisplayName)}
           effort={pick.effort}
           alias={pick.alias}
           models={models}

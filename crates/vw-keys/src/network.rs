@@ -137,10 +137,6 @@ pub(crate) fn launch(
             &forwarder::public(&environment, guard),
         )
     };
-    network::install_for_launch(
-        &forwarder::public(&loaded.settings, guard),
-        &forwarder::public(&environment, guard),
-    );
     let state = if needs_unlock && !open {
         State::Waits(NetworkWait::ProxySignIn)
     } else if loaded.rejected && locked {
@@ -154,6 +150,11 @@ pub(crate) fn launch(
     } else {
         State::Used
     };
+    let mut saved = forwarder::public(&loaded.settings, guard);
+    if loaded.rejected {
+        saved = saved.block_key_traffic();
+    }
+    network::install_for_launch(&saved, &forwarder::public(&environment, guard));
     network::authorize_update_route(state == State::Used);
     Ok(Network {
         state,
@@ -229,6 +230,15 @@ impl KeyService {
     /// checked now. If it passes it is applied, and the key-bearing clients are built again before the key is read
     /// into the proxy (the caller refreshes the key after this).
     pub(crate) async fn network_unlocked(&self) {
+        let _ = self
+            .network_unlocked_with(&vw_mistral::ClientSlot::rebuild)
+            .await;
+    }
+
+    async fn network_unlocked_with<F>(&self, rebuild: &F) -> bool
+    where
+        F: Fn(&vw_mistral::ClientSlot) -> Result<(), vw_mistral::ClientError>,
+    {
         let (vault, copy) = (self.vault(), !self.lock_on_quit());
         let state = self.network.clone();
         let transition = self.network_use.clone();
@@ -253,20 +263,51 @@ impl KeyService {
             Ok::<_, KeyError>(rejected)
         })
         .await;
-        let rejected = checked.ok().and_then(Result::ok).unwrap_or(true);
+        let rejected = if let Ok(Ok(rejected)) = checked {
+            rejected
+        } else {
+            self.network.lock_or_recover().state = State::Rejected;
+            network::set_current(NetworkSettings::default().block_key_traffic());
+            network::authorize_update_route(false);
+            self.network_forwarder.set_enabled(false);
+            self.vibe_forwarder.set_enabled(false);
+            true
+        };
         if !rejected {
             self.refresh_browser_guards();
-            let proxy = self.proxy.lock().await;
-            let built = proxy
-                .as_ref()
-                .map_or(Ok(()), |proxy| proxy.client().rebuild());
-            if let Err(error) = built.and_then(|()| self.client.rebuild()) {
-                tracing::warn!(%error, "network settings: a client was not built again");
-            }
         }
+        let proxy = self.proxy.lock().await;
+        let model_ready = if let Some(proxy) = proxy.as_ref() {
+            match rebuild(proxy.client()) {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::warn!(%error, "network settings: the model client was not built again");
+                    false
+                }
+            }
+        } else {
+            true
+        };
+        let direct_ready = match rebuild(&self.client) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(%error, "network settings: a key client was not built again");
+                false
+            }
+        };
+        drop(proxy);
+        if !model_ready || !direct_ready {
+            self.network.lock_or_recover().state = State::Rejected;
+            network::set_current(NetworkSettings::default().block_key_traffic());
+            network::authorize_update_route(false);
+            self.network_forwarder.set_enabled(false);
+            self.vibe_forwarder.set_enabled(false);
+        }
+        let activated = !rejected && model_ready && direct_ready;
         let _ = self
             .events
-            .send(KeyEvent::NetworkSettingsChecked(!rejected));
+            .send(KeyEvent::NetworkSettingsChecked(activated));
+        activated
     }
 
     pub(crate) fn stop_authenticated_network(&self) {
@@ -316,6 +357,20 @@ impl KeyService {
         dotenv: PathBuf,
         changed: Vec<String>,
     ) -> Result<(), KeyError> {
+        self.network_saved_with(file, dotenv, changed, vw_mistral::ClientSlot::rebuild)
+            .await
+    }
+
+    pub(crate) async fn network_saved_with<F>(
+        &self,
+        file: PathBuf,
+        dotenv: PathBuf,
+        changed: Vec<String>,
+        rebuild: F,
+    ) -> Result<(), KeyError>
+    where
+        F: Fn(&vw_mistral::ClientSlot) -> Result<(), vw_mistral::ClientError>,
+    {
         let (vault, copy) = (self.vault(), !self.lock_on_quit());
         self.network.lock_or_recover().dotenv.clone_from(&dotenv);
         let guard = self.network_forwarder.clone();
@@ -355,6 +410,14 @@ impl KeyService {
             Ok(())
         })
         .await??;
+        if self.network_settings_rejected() {
+            let activated = self.network_unlocked_with(&rebuild).await;
+            if !activated || self.network_settings_rejected() {
+                return Err(KeyError::Settings(
+                    "The saved Network settings could not be activated.".into(),
+                ));
+            }
+        }
         Ok(())
     }
 

@@ -17,10 +17,9 @@ export interface LevelRow {
 /** The Chrome Control rows' words while it is not set up. */
 const CHROME_NOT_SET_UP = TEXT.chromeNotSetUp;
 
-/** "Ask: asks before tool use." for an access mode id; `null` = Vibe's own default. */
+/** The saved access mode in a Safety row; a missing value uses the core's Accept edits default. */
 function accessLine(mode: string | null): string {
-  if (mode === null) return `${TEXT.accessDefaultFallback}.`;
-  const t = term("accessModes", mode);
+  const t = term("accessModes", mode === null ? "accept-edits" : mode);
   const description = t.description === "" ? TEXT.customAccessDescription : t.description;
   return `${t.name}: ${description.charAt(0).toLowerCase()}${description.slice(1)}`;
 }

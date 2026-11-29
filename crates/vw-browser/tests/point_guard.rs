@@ -60,12 +60,11 @@ async fn prepared(frame: bool) -> (Rig, String) {
 
 async fn act(rig: &Rig, id: &str, action: &str) -> vw_browser::ActError {
     rig.browser
-        .act_with_sending(
+        .act(
             SESSION,
             vw_browser::parse(&json!({"action":action,"ref":id,"x":50,"y":40})).unwrap(),
             Actor::Agent,
             &NoNavigation,
-            false,
         )
         .await
         .expect_err("swapped target was accepted")

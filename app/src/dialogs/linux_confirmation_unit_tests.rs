@@ -386,7 +386,7 @@ fn the_window_shows_answers_and_closes_when_its_request_is_dropped() {
     the_declining_button_is_the_default(&app, &text);
     real_keys_reach_the_buttons(&app, &text);
     // A screen reader's press through the accessibility tree: only where a script provides the probe and an
-    // accessibility bus (the private native_confirm_atspi_linux.sh).
+    // accessibility bus (supplied through VW_ATSPI_PROBE).
     if let Ok(probe) = std::env::var("VW_ATSPI_PROBE") {
         screen_reader_presses(&app, &text, &probe);
     }

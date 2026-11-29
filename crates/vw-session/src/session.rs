@@ -146,8 +146,7 @@ impl SessionEntry {
         backlog.dedup_by_key(|(id, _)| *id);
         // A held event past a hole (an event between the watermark and it never arrived) re-opens the gap when
         // replayed, which asks for another read: right while Vibe's read is merely behind the live stream (the
-        // next read catches up). Vibe 3's deferred copy setup numbers events its reads do not reflect (reads stay
-        // at watermark 0 while event 2 was seen), and re-opening the same gap on every read would spend the resync
+        // next read catches up). Re-opening the same gap on every lagging read would spend the resync
         // budget until the session paused (`ResyncPaused`). So: the first read
         // that finds a given hole replays as before; a second read that answers the same watermark for the same
         // held event cannot help, and only the run continuing the watermark is replayed (the rest is dropped;
@@ -161,8 +160,7 @@ impl SessionEntry {
         if hole.is_some() && hole == self.hole_read {
             backlog.truncate(contiguous);
             self.hole_read = None;
-            // Safety net: a read that lagged twice catches up on one later read; Vibe's copy setup reads 0 again
-            // and settles with nothing held.
+            // Safety net: one later read can still catch up after two lagging reads.
             self.reread_later = true;
         } else {
             self.hole_read = hole;

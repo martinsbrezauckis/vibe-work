@@ -23,7 +23,9 @@
 //! client's own removal call is refused (`worktrees::raw_worktree_refusal`) and the gate refuses defaults.
 
 use std::fmt::Write as _;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use vw_worktrees::{Decision, Inspection, Record};
@@ -35,11 +37,37 @@ use crate::worktrees::{blocking, core_error, find_path};
 use crate::worktrees_view::{BranchPlan, RemoveOutcome, WorktreeInspection};
 
 const METHOD: &str = "workspace/git/worktrees/remove";
+
+async fn probe_until_unheld<F, Fut>(
+    mut probe: F,
+    wait: Duration,
+) -> Result<(String, u32), CoreError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<(String, u32), CoreError>>,
+{
+    let mut result = probe().await?;
+    if result.0 != "kept_in_use" || result.1 != 1 {
+        return Ok(result);
+    }
+    // A session-less Vibe probe counts the owning chat until its closing channel releases the
+    // holder. Wait only while that single ambiguous holder remains; Vibe rechecks before removal.
+    let deadline = tokio::time::Instant::now() + wait;
+    while tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        result = probe().await?;
+        if result.0 != "kept_in_use" || result.1 != 1 {
+            break;
+        }
+    }
+    Ok(result)
+}
 fn held_copy_reason(held: u32) -> String {
-    format!(
-        "{held} other {} this copy; it was not removed.",
-        if held == 1 { "chat uses" } else { "chats use" }
-    )
+    match held {
+        0 => "Vibe could not confirm that this copy is free; it was not removed.".to_owned(),
+        1 => "A chat still uses this copy; it was not removed.".to_owned(),
+        count => format!("{count} chats still use this copy; it was not removed."),
+    }
 }
 fn names(paths: &[String]) -> String {
     paths
@@ -295,6 +323,15 @@ impl Core {
         Ok(())
     }
 
+    async fn ensure_unheld_after_close(&self, origin: Origin, path: &str) -> Result<(), CoreError> {
+        let (outcome, held) =
+            probe_until_unheld(|| self.vibe_probe(origin, path), Duration::from_secs(30)).await?;
+        if outcome == "kept_in_use" {
+            return Err(CoreError::new(ErrorCode::Denied, held_copy_reason(held)));
+        }
+        Ok(())
+    }
+
     /// `worktrees remove`.
     ///
     /// # Errors
@@ -363,10 +400,7 @@ impl Core {
             )?;
         }
         self.shared.channels.close(&target.session_id).await;
-        let (outcome, held) = self.vibe_probe(origin, &path_text).await?;
-        if outcome == "kept_in_use" {
-            return Err(CoreError::new(ErrorCode::Denied, held_copy_reason(held)));
-        }
+        self.ensure_unheld_after_close(origin, &path_text).await?;
         let reply = self
             .forward(origin, METHOD, params, Some(token.as_str().to_owned()))
             .await?;
@@ -407,6 +441,10 @@ impl Core {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "worktrees_remove_tests.rs"]
+mod tests;
 
 /// A never-run chat can start automatic cleanup when its channel closes. The reaper's
 /// lock is not a session holder; wait briefly for that already-started removal, without retrying a write.

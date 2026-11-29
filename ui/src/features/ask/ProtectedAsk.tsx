@@ -32,7 +32,58 @@ import { useWho } from "./useWho";
 /** "change to Vibe's folder (3 files)": the summary the audit row names. */
 function protectedSummary(p: ProtectedChangeView): string {
   const n = p.files.length;
-  return `change to Vibe's folder (${String(n)} ${n === 1 ? "file" : "files"})`;
+  const area =
+    "targetRoot" in p && typeof p.targetRoot === "string" ? "protected skills" : "Vibe's folder";
+  return `change to ${area} (${String(n)} ${n === 1 ? "file" : "files"})`;
+}
+
+/** Show the skill operation even when the person's review is collapsed. */
+function skillAction(p: ProtectedChangeView, path: string, kind: string): string | null {
+  const parts = path.replaceAll("\\", "/").split("/");
+  if (parts.at(-1) !== "SKILL.md" || parts.length < 2) return null;
+  const root = "targetRoot" in p && typeof p.targetRoot === "string" ? p.targetRoot : "";
+  if (parts.at(-3) !== "skills" && !root.replaceAll("\\", "/").endsWith("/skills")) {
+    return null;
+  }
+  const name = parts.at(-2);
+  if (!name) return null;
+  if (kind === "add") return `New skill ${name}`;
+  if (kind === "remove") return `Delete skill ${name}`;
+  return null;
+}
+
+function plainDisplayRoot(root: string): string {
+  // Saved Windows reviews may predate the core's plain targetRoot serialization.
+  const drive = /^\\\\\?\\([A-Za-z]:\\.*)$/u.exec(root)?.[1];
+  if (drive === undefined || root.length > 260) return root;
+  const parts = drive.slice(3).split("\\");
+  if (parts.length === 1 && parts[0] === "") return drive;
+  const reserved = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])[ .]*(?:\..*)?$/iu;
+  const invalid = /[<>:"/\\|?*]/u;
+  if (
+    parts.some(
+      (part) =>
+        part.length === 0 ||
+        part.length > 255 ||
+        part.endsWith(".") ||
+        part.endsWith(" ") ||
+        reserved.test(part) ||
+        invalid.test(part) ||
+        Array.from(part).some((char) => char.charCodeAt(0) < 32),
+    )
+  )
+    return root;
+  return drive;
+}
+
+function targetPath(p: ProtectedChangeView, path: string): string {
+  const root = "targetRoot" in p && typeof p.targetRoot === "string" ? p.targetRoot : null;
+  if (!root) return path;
+  const displayedRoot = plainDisplayRoot(root);
+  const windows = /^[A-Za-z]:[\\/]/u.test(displayedRoot) || displayedRoot.startsWith("\\\\");
+  const separator = windows ? "\\" : "/";
+  const relative = windows ? path.replaceAll("/", "\\") : path;
+  return `${displayedRoot.replace(/[\\/]+$/u, "")}${separator}${relative}`;
 }
 
 /** The audit row of a decided review, from the review's own status and the core's record. */
@@ -46,7 +97,7 @@ function protectedAudit(
     case "applied":
       return {
         square: "ok",
-        text: `Allowed once: ${summary} · ${whoAnswered(record, via)}${p.files.some((f) => f.path.startsWith("skills/")) ? ". New chats use it." : ""}`,
+        text: `Allowed once: ${summary} · ${whoAnswered(record, via)}${("targetRoot" in p && typeof p.targetRoot === "string") || p.files.some((f) => f.path.startsWith("skills/")) ? ". New chats use it." : ""}`,
       };
     case "declined":
       if (p.stopped) return { square: "warn", text: `Stopped: ${summary}` };
@@ -100,7 +151,10 @@ function ProtectedFiles({
         <div key={file.path} className="protected-file">
           <div className="fh">
             <Badge>{file.kind === "add" ? "Add" : file.kind === "edit" ? "Edit" : "Remove"}</Badge>
-            <span className="fh-path">{visibleText(file.path)}</span>
+            {skillAction(p, file.path, file.kind) ? (
+              <span>{visibleText(skillAction(p, file.path, file.kind) ?? "")}</span>
+            ) : null}
+            <span className="fh-path">{visibleText(targetPath(p, file.path))}</span>
             <span className="fh-stat">{protectedSize(file)}</span>
           </div>
           {file.diff === null || (!full && index >= 3) ? null : (
@@ -171,11 +225,14 @@ export function ProtectedAsk({
   const focusInside = useCardClose(closedLine !== null, sessionId, closedLine?.text ?? null);
   if (closedLine !== null) return <DecidedProtected p={p} line={closedLine} />;
   const disabled = held || applying;
+  const skillRoot = "targetRoot" in p && typeof p.targetRoot === "string";
   return (
     <AskCard
       id={key}
       className="protected-change"
-      question="Allow this change to Vibe's folder?"
+      question={
+        skillRoot ? "Allow this protected skill change?" : "Allow this change to Vibe's folder?"
+      }
       who={who.text}
       whoTitle={who.title}
       reason={`Reason: ${p.reason}`}
@@ -193,7 +250,7 @@ export function ProtectedAsk({
     >
       {p.note ? <p className="reason protected-note">{visibleText(p.note)}</p> : null}
       <ProtectedFiles p={p} full={full} inlineShowAll={false} />
-      {pending ? <span className="sr">Vibe proposes a change to its folder.</span> : null}
+      {pending ? <span className="sr">Vibe proposes {protectedSummary(p)}.</span> : null}
     </AskCard>
   );
 }

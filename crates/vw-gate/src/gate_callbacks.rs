@@ -1,6 +1,8 @@
-//! Picked folders and open callbacks on the gate: registering a natively picked folder, and the callback
-//! book (register, validate and send an answer, close by callback or session).
+//! Picked folders, current local-skill project roots and open callbacks on the gate.
+//! Depends on: gate state and callback book. Called by: core folder admission and callback paths.
+use std::collections::HashSet;
 use std::path::Path;
+use std::path::PathBuf;
 
 use serde_json::{Value, json};
 use tracing::warn;
@@ -13,6 +15,45 @@ use crate::transport::Transport;
 use super::{Gate, log_refusal};
 
 impl<T: Transport, C: Confirmer> Gate<T, C> {
+    /// Replaces the exact app-known project folders allowed by `skills/local/*` calls. This list
+    /// has no effect on workspace trust or the native folder picker. Core refreshes it from its
+    /// current saved projects and loaded chats before each local-skill call.
+    ///
+    /// # Errors
+    /// [`GateError::InvalidFolder`] when any folder is missing or is not a directory; an invalid
+    /// refresh clears earlier roots so a removed project cannot retain access.
+    pub fn set_local_skill_project_roots(&self, roots: &[PathBuf]) -> Result<(), GateError> {
+        self.state().local_skill_roots.clear();
+        let mut checked = HashSet::new();
+        if roots.len() > 1024 {
+            return Err(GateError::InvalidFolder {
+                path: "project store".to_owned(),
+                reason: "too many project folders".to_owned(),
+            });
+        }
+        for root in roots {
+            let shown = root.display().to_string();
+            if !root.is_absolute() {
+                return Err(GateError::InvalidFolder {
+                    path: shown,
+                    reason: "not an absolute folder".to_owned(),
+                });
+            }
+            let canonical = root.canonicalize().map_err(|e| GateError::InvalidFolder {
+                path: shown.clone(),
+                reason: e.to_string(),
+            })?;
+            if !canonical.is_dir() {
+                return Err(GateError::InvalidFolder {
+                    path: shown,
+                    reason: "not a directory".to_owned(),
+                });
+            }
+            checked.insert(canonical);
+        }
+        self.state().local_skill_roots = checked;
+        Ok(())
+    }
     /// Records a folder the user picked in a native dialog. Only such folders (and folders inside
     /// them) can be trusted through the gate.
     ///
@@ -94,15 +135,23 @@ impl<T: Transport, C: Confirmer> Gate<T, C> {
         callback_id: &str,
         output: Value,
     ) -> Result<Value, GateError> {
-        if let Err(fault) = self
-            .state()
-            .callbacks
-            .claim(session_id, callback_id, &output)
-        {
-            let error = GateError::Callback(fault);
-            log_refusal("answer_callback", "callback/result", &error);
-            return Err(error);
-        }
+        self.answer_callback_with_claim_guard(session_id, callback_id, output, || Ok(()))
+            .await
+    }
+
+    /// Answers a callback while `guard` holds an external decision fence through the
+    /// synchronous claim. The guard is released before the wire send is awaited.
+    ///
+    /// # Errors
+    /// The guard's refusal or the same callback and transport errors as [`Self::answer_callback`].
+    pub async fn answer_callback_with_claim_guard<G>(
+        &self,
+        session_id: &str,
+        callback_id: &str,
+        output: Value,
+        guard: impl FnOnce() -> Result<G, GateError>,
+    ) -> Result<Value, GateError> {
+        self.claim_callback_with_guard(session_id, callback_id, &output, guard)?;
         let params = json!({
             "sessionId": session_id,
             "result": {"callbackId": callback_id, "output": output},
@@ -119,6 +168,28 @@ impl<T: Transport, C: Confirmer> Gate<T, C> {
                 Err(error.into())
             }
         }
+    }
+
+    fn claim_callback_with_guard<G>(
+        &self,
+        session_id: &str,
+        callback_id: &str,
+        output: &Value,
+        guard: impl FnOnce() -> Result<G, GateError>,
+    ) -> Result<(), GateError> {
+        let _guard = guard().inspect_err(|error| {
+            log_refusal("answer_callback", "callback/result", error);
+        })?;
+        if let Err(fault) = self
+            .state()
+            .callbacks
+            .claim(session_id, callback_id, output)
+        {
+            let error = GateError::Callback(fault);
+            log_refusal("answer_callback", "callback/result", &error);
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Forgets a callback the server closed (cancelled, expired, or its turn ended).

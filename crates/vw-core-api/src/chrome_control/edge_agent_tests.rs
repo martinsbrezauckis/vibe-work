@@ -119,8 +119,28 @@ pub(super) async fn fixture_with(
     profiles: Value,
     configure: impl FnOnce(&mut super::setup::ChromeControlConfig),
 ) -> crate::Core {
+    fixture_impl(name, profiles, false, configure).await
+}
+
+pub(super) async fn fixture_with_tools(name: &str, profiles: Value) -> crate::Core {
+    fixture_impl(name, profiles, true, |_| {}).await
+}
+
+async fn fixture_impl(
+    name: &str,
+    profiles: Value,
+    with_tools: bool,
+    configure: impl FnOnce(&mut super::setup::ChromeControlConfig),
+) -> crate::Core {
     let core = crate::offline_core::start_with(name, |config, dir| {
         config.chrome_control.package = Some(dir.join("package"));
+        if with_tools {
+            config.agent_tools = Some(crate::AgentToolsConfig::new(
+                dir.join("tools"),
+                dir.join("agent-tools-data"),
+                None,
+            ));
+        }
         let root = dir.join("install");
         vw_vibe_install::extension_store::save_record(
             &root,

@@ -20,9 +20,11 @@ use windows::Win32::Networking::WinHttp::{
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
+use super::state::{Discovery, Signals};
 use super::windows_policy::{FAILED, Failure, Mode, Policy};
 
 static POLICY: OnceLock<Policy> = OnceLock::new();
+static LAST_CONFIG: OnceLock<Mutex<Option<super::ProxyFingerprint>>> = OnceLock::new();
 type Waiters = Mutex<HashMap<usize, mpsc::Sender<Result<(), Failure>>>>;
 static WAITERS: OnceLock<Waiters> = OnceLock::new();
 static NEXT: AtomicUsize = AtomicUsize::new(1);
@@ -85,7 +87,54 @@ fn fingerprint_string(value: PWSTR) -> Result<Option<Vec<u8>>, &'static str> {
     Err(FAILED)
 }
 
+struct Snapshot {
+    fingerprint: super::ProxyFingerprint,
+    signals: Signals,
+}
+
+fn configuration_fingerprint() -> Result<super::ProxyFingerprint, &'static str> {
+    Ok(snapshot()?.fingerprint)
+}
+
 pub(super) fn fingerprint() -> Result<super::ProxyFingerprint, &'static str> {
+    Ok(POLICY
+        .get_or_init(Policy::default)
+        .watcher_fingerprint(configuration_fingerprint()?))
+}
+
+pub(super) fn observe() -> Result<super::ProxyObservation, &'static str> {
+    let snapshot = snapshot()?;
+    let last = LAST_CONFIG.get_or_init(|| Mutex::new(None));
+    let mut previous = last.lock_or_recover();
+    if previous.as_ref() != Some(&snapshot.fingerprint) {
+        POLICY.get_or_init(Policy::default).invalidate();
+    }
+    *previous = Some(snapshot.fingerprint.clone());
+    drop(previous);
+    let policy = POLICY.get_or_init(Policy::default);
+    let (pool_eligible, route_revision) = policy.observation();
+    let discovery = if snapshot.signals.discovery == Discovery::Unknown {
+        if pool_eligible {
+            Discovery::AbsentFresh
+        } else {
+            Discovery::Unknown
+        }
+    } else {
+        Discovery::Off
+    };
+    let global_direct = Signals {
+        discovery,
+        ..snapshot.signals
+    }
+    .global_direct();
+    Ok(super::ProxyObservation {
+        fingerprint: snapshot.fingerprint,
+        global_direct,
+        route_revision,
+    })
+}
+
+fn snapshot() -> Result<Snapshot, &'static str> {
     // SAFETY: each WinHTTP call initializes its output; Ie and Info release all returned strings.
     unsafe {
         let mut ie = Ie(WINHTTP_CURRENT_USER_IE_PROXY_CONFIG::default());
@@ -129,7 +178,23 @@ pub(super) fn fingerprint() -> Result<super::ProxyFingerprint, &'static str> {
         if fields.iter().flatten().map(Vec::len).sum::<usize>() > 1024 * 1024 {
             return Err(FAILED);
         }
-        Ok(super::ProxyFingerprint(fields))
+        let manual = got_ie && !ie.0.lpszProxy.is_null()
+            || got_default
+                && (info.0.dwAccessType != WINHTTP_ACCESS_TYPE_NO_PROXY
+                    || !info.0.lpszProxy.is_null());
+        Ok(Snapshot {
+            fingerprint: super::ProxyFingerprint(fields),
+            signals: Signals {
+                manual,
+                pac: got_ie && !ie.0.lpszAutoConfigUrl.is_null(),
+                discovery: if got_ie && ie.0.fAutoDetect.as_bool() {
+                    Discovery::Unknown
+                } else {
+                    Discovery::Off
+                },
+                unknown: !got_ie || !got_default,
+            },
+        })
     }
 }
 
@@ -148,6 +213,34 @@ pub(super) fn resolve(url: &str) -> Result<Vec<String>, &'static str> {
             || manual_or_default(url, got_ie.then_some(&ie.0)),
         )
     }
+}
+
+pub(super) fn refresh_discovery_if_due(revoke: impl FnMut()) -> bool {
+    POLICY.get_or_init(Policy::default).refresh(
+        || {
+            // SAFETY: IE owns the returned strings through this bounded WinHTTP probe.
+            unsafe {
+                let before = configuration_fingerprint().map_err(|_| Failure::Internal)?;
+                let mut ie = Ie(WINHTTP_CURRENT_USER_IE_PROXY_CONFIG::default());
+                if WinHttpGetIEProxyConfigForCurrentUser(&raw mut ie.0).is_err()
+                    || !ie.0.fAutoDetect.as_bool()
+                    || !ie.0.lpszAutoConfigUrl.is_null()
+                {
+                    return Err(Failure::Internal);
+                }
+                if before != configuration_fingerprint().map_err(|_| Failure::Internal)? {
+                    return Err(Failure::Internal);
+                }
+                let result = automatic("https://api.mistral.ai/v1/chat/completions", &ie.0);
+                let after = configuration_fingerprint().map_err(|_| Failure::Internal)?;
+                if before != after {
+                    return Err(Failure::Internal);
+                }
+                result
+            }
+        },
+        revoke,
+    )
 }
 
 fn manual_or_default(

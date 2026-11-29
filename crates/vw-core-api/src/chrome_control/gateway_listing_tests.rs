@@ -126,11 +126,7 @@ async fn the_tool_list_is_the_same_for_every_chat_and_switch_state() {
             );
             assert_eq!(super::list(shared), full, "{mode} {enabled}");
             let refused = super::super::check::authorize(shared, "s", "chrome_status", &json!({}));
-            assert_eq!(
-                refused.is_err(),
-                !enabled || mode == "future-policy",
-                "{mode} {enabled}: {refused:?}"
-            );
+            assert_eq!(refused.is_err(), !enabled, "{mode} {enabled}: {refused:?}");
         }
     }
     core.shutdown().await;

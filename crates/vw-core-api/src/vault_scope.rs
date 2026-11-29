@@ -126,6 +126,7 @@ pub const ACTS: &[(&str, VaultAccess)] = &[
         VaultAccess::Dialog(crate::mcp_keys::METHOD),
     ),
     ("connectors.addKeyServer.newSecret", VaultAccess::UserOnly),
+    ("connectors.bindCommandVaultKey", VaultAccess::UserOnly),
     (
         "connectors.allowServerKey",
         VaultAccess::Dialog(crate::mcp_keys::METHOD),
@@ -156,7 +157,7 @@ pub const AGENT_ONLY_DIALOG_METHODS: &[&str] = &[
 /// Debug API): giving an MCP server a vault key, storing a captured key, filling a vault login into a page,
 /// running a command with a secret. These are the methods of the [`VaultAccess::Dialog`] lines plus
 /// native-only methods without a Debug-accessible dialog line ([`AGENT_ONLY_DIALOG_METHODS`]); the private test
-/// `vw_dv1_vault_scope` fails when the two lists drift in either direction.
+/// The method-set check fails when the two lists drift in either direction.
 pub const DIALOG_METHODS: &[&str] = &[
     crate::mcp_keys::METHOD,
     crate::browser_secret::METHOD,
@@ -223,6 +224,7 @@ fn connectors_act(request: &ConnectorsRequest) -> Option<&'static str> {
         | ConnectorsRequest::CancelSignIn {}
         | ConnectorsRequest::SignOutServer { .. }
         | ConnectorsRequest::SetServerOff { .. } => None,
+        ConnectorsRequest::BindCommandVaultKey { .. } => Some("connectors.bindCommandVaultKey"),
     }
 }
 
@@ -359,9 +361,16 @@ async fn is_key_server(shared: &Shared, name: &str) -> Result<bool, CoreError> {
         .iter()
         .any(|s| {
             s.name == name
-                && s.address
+                && (s
+                    .address
                     .as_deref()
                     .is_some_and(|a| a.contains(vw_keyproxy::MCP_PREFIX))
+                    || s.command_config.as_ref().is_some_and(|config| {
+                        config
+                            .args
+                            .first()
+                            .is_some_and(|arg| arg == "mcp-vault-env")
+                    }))
         });
     if forwarded {
         return Ok(true);

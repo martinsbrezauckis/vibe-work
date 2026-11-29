@@ -89,10 +89,12 @@ mod command_servers;
 mod command_servers_config;
 #[cfg(test)]
 mod command_servers_race_tests;
+mod command_vault_env;
 mod date_text;
 mod developer_permissions;
 mod project_mcp;
 mod read_exclusions;
+mod receipt_command;
 #[cfg(test)]
 mod refresh_notice_tests;
 #[cfg(test)]
@@ -102,6 +104,7 @@ pub use chrome_control::{
     ChromeControlRequest, ChromeControlView, ChromeSelection, ChromeSetupView, ChromeShareKind,
     ChromeTab, ChromeWorkView, ProfileState, SafariView,
 };
+mod command_admission;
 mod command_decode;
 mod config_validation;
 mod confirmer;
@@ -116,6 +119,7 @@ mod context_composition;
 mod core;
 mod core_config;
 mod core_viewers;
+mod default_access_config;
 mod default_model;
 mod default_recovery;
 mod detached_fields;
@@ -293,6 +297,7 @@ mod prompt_history_command;
 mod prompt_history_session_tests;
 mod provider_errors;
 mod pump;
+mod queue_edit_locks;
 mod queue_return;
 mod read_aloud;
 mod recovery;
@@ -343,12 +348,20 @@ mod session_readonly;
 mod session_tools;
 mod session_tools_view;
 mod sessions;
+#[cfg(test)]
+mod simple_stop_tests;
 mod skill_times;
 mod skills;
+mod skills_local;
+#[cfg(test)]
+mod skills_local_tests;
+mod skills_local_view;
 mod skills_rows;
 mod skills_view;
 mod speech;
 mod speech_view;
+#[cfg(all(test, target_os = "linux"))]
+mod stop_spawn_fallback_tests;
 mod stop_tree;
 #[cfg(test)]
 mod stop_tree_tests;
@@ -474,6 +487,9 @@ pub use secrets_view::{
 pub use session_tools_view::{
     SessionExcerptView, SessionExportView, SessionToolsRequest, SessionToolsResult,
 };
+pub use skills_local_view::{
+    LocalSkillSummary, LocalSkillView, SkillsLocalApplied, SkillsLocalRequest, SkillsLocalResult,
+};
 pub use skills_view::{
     SkillDetail, SkillIssue, SkillRow, SkillsAction, SkillsRequest, SkillsResult, SkillsView,
 };
@@ -572,3 +588,6 @@ pub use feedback_view::{
     FeedbackDraft, FeedbackKind, FeedbackReport, FeedbackRequest, FeedbackScreenshot,
     FeedbackSystem, FeedbackView,
 };
+
+#[cfg(test)]
+mod queue_edit_shutdown_tests;

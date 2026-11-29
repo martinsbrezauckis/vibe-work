@@ -38,7 +38,6 @@ impl Browser {
         args: &Value,
         by: Actor,
         nav: &dyn Navigate,
-        allow_send: bool,
     ) -> Result<Value, String> {
         let actions = parse_form(args)?;
         for action in &actions {
@@ -49,12 +48,9 @@ impl Browser {
         let mut fields = Vec::new();
         for (index, action) in actions.into_iter().enumerate() {
             let reference = action.reference().unwrap_or_default().to_owned();
-            // Owned: `Action::name` borrows the action, which moves into `act_with_sending` below.
+            // Owned: `Action::name` borrows the action, which moves into `act` below.
             let name = action.name().to_owned();
-            match self
-                .act_with_sending(session, action, by, nav, allow_send)
-                .await
-            {
+            match self.act(session, action, by, nav).await {
                 Ok(receipt) if receipt["ok"] == true => {
                     fields.push(json!({"ref":reference,"action":name,
                     "result":receipt["result"],"target":receipt["untrustedPageContent"]["target"]}));

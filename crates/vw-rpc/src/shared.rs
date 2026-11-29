@@ -75,6 +75,8 @@ pub(crate) struct Shared {
     /// when the last app handle disappears while interrupt/close acknowledgements are in flight.
     owner: Mutex<std::sync::Weak<crate::connection::Tasks>>,
     pub(crate) process: Option<std::sync::Weak<Shared>>,
+    /// Once the multiplexed process dies, keep that fact on the channel even after its parent drops.
+    process_dead: AtomicBool,
     pub(crate) close_done: watch::Sender<bool>,
     pub(crate) config: ConnectionConfig,
     pub(crate) counters: Counters,
@@ -133,6 +135,7 @@ impl Shared {
         Self {
             owner: Mutex::new(std::sync::Weak::new()),
             process: None,
+            process_dead: AtomicBool::new(false),
             close_done: watch::Sender::new(false),
             config,
             counters: Counters::default(),
@@ -177,7 +180,7 @@ impl Shared {
         let (tx, rx) = oneshot::channel();
         let stops = if self.config.interrupt_before_close
             && self.channel_id.is_some()
-            && method == "session/stop"
+            && matches!(method, "session/stop" | "session/delete")
         {
             params["sessionId"]
                 .as_str()
@@ -245,6 +248,20 @@ impl Shared {
             );
             return;
         };
+        let deleted = method == "session/delete"
+            && outcome.is_ok()
+            && stops.is_some()
+            && state.attached == stops;
+        if deleted {
+            state.closing = true;
+            if state
+                .pending
+                .values()
+                .all(|pending| matches!(pending.method.as_str(), "session/read" | "runtime/read"))
+            {
+                state.attached = None;
+            }
+        }
         if attaches && let Ok(value) = &outcome {
             match value
                 .pointer("/state/session/id")
@@ -260,7 +277,8 @@ impl Shared {
             // session identity there is no safe interrupt target for a graceful channel close.
             state.uncertain = true;
         }
-        let stopped = outcome.is_ok()
+        let stopped = method == "session/stop"
+            && outcome.is_ok()
             && stops
                 .as_deref()
                 .is_some_and(|id| state.attached.as_deref() == Some(id))
@@ -276,6 +294,9 @@ impl Shared {
             state.closing = true;
         }
         drop(state);
+        if deleted && let Some(owner) = self.owner() {
+            crate::connection::Connection::from_parts(self.clone(), owner).start_close();
+        }
         if stopped {
             crate::close::acknowledged_stop(self.clone());
         }
@@ -352,6 +373,15 @@ impl Shared {
             stderr_lines_kept = report.stderr_tail.len(),
             "server connection dead"
         );
+        // Publish a channel failure to its process before waking channel listeners. A listener
+        // may otherwise classify this channel as an isolated close and discard another chat's
+        // restart binding while the process death is still in flight.
+        if self.config.interrupt_before_close && report.cause != DeathCause::ClosedByClient {
+            self.process_dead.store(true, Ordering::Release);
+            if let Some(process) = self.process.as_ref().and_then(std::sync::Weak::upgrade) {
+                process.mark_dead(report.cause.clone(), report.exit);
+            }
+        }
         for (_, pending) in waiters {
             let _ = pending
                 .tx
@@ -359,19 +389,26 @@ impl Shared {
         }
         locked(&self.subscribers).clear();
         self.death_tx.send_replace(Some(report.clone()));
-        // A dead channel cannot acknowledge an interrupt. Propagate uncertainty synchronously,
-        // before its last handle can abort the writer, so the owner kills the shared process.
-        if self.config.interrupt_before_close
-            && report.cause != DeathCause::ClosedByClient
-            && let Some(process) = self.process.as_ref().and_then(std::sync::Weak::upgrade)
-        {
-            process.mark_dead(report.cause.clone(), report.exit);
-        }
         report
     }
 
     pub(crate) fn death(&self) -> Option<DeathReport> {
         locked(&self.state).dead.clone()
+    }
+
+    pub(crate) fn process_died(&self) -> bool {
+        self.channel_id.is_some()
+            && (self.process_dead.load(Ordering::Acquire)
+                || self
+                    .process
+                    .as_ref()
+                    .and_then(std::sync::Weak::upgrade)
+                    .is_some_and(|process| process.death().is_some()))
+    }
+
+    pub(crate) fn mark_process_dead(&self, report: &DeathReport) {
+        self.process_dead.store(true, Ordering::Release);
+        self.mark_dead(report.cause.clone(), report.exit);
     }
 
     pub(crate) fn death_watch(&self) -> watch::Receiver<Option<DeathReport>> {

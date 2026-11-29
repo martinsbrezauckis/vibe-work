@@ -19,8 +19,7 @@ pub struct Rig {
 }
 
 /// The seeded stored sessions `old-1`..`old-4` (no custom agent).
-/// Four stored chats in Ask. Every turn records the session's approval policy, and a reopened chat runs in
-/// that record; the seeds pin Ask so their turns keep asking (the seed default would be `accept-edits`).
+/// Four historical Ask records. Reopen migrates them to Accept edits.
 pub fn default_seed() -> Vec<Value> {
     (1..=4)
         .map(|n| {
@@ -168,10 +167,11 @@ impl Rig {
             .map(|c| c.channel_id)
     }
 
+    /// Starts a new chat in the first offered access mode.
     pub async fn start(&self) -> String {
         match self
             .run(Command::StartSession {
-                agent_config: Some(json!({"approvalPolicy":"ask"})),
+                agent_config: Some(json!({"approvalPolicy":"accept-edits"})),
             })
             .await
             .unwrap()
@@ -185,7 +185,7 @@ impl Rig {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         self.run(Command::StartTurn {
             session_id: sid.to_owned(),
-            message: vec![json!({"type": "text", "text": format!("go {sid}-{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))})],
+            message: vec![json!({"type": "text", "text": format!("vw-bash: printf 'scripted tool\\n' > approval-{}.txt", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))})],
             client_user_message_id: None,
         })
         .await

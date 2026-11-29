@@ -246,11 +246,14 @@ pub fn shortened_dialog_text(request: &ConfirmationRequest, step: ShortStep) -> 
 /// The buttons of `step`, first to last; the last declines and is the default (Return) on every OS
 /// ([`dialog_buttons`]), so Return never approves and never pages on. The overview offers only [`SHOW_FULL`] and
 /// Cancel (or only [`CLOSE`] when too long to page), a page that is not the last offers [`NEXT_PART`] and Cancel, and
-/// only the last page offers the plain approval (`Allow once` / `Continue`; never "always" on a shortened request).
+/// only the last page offers the plain approval (`Allow once` / `Continue` / `Delete skill`;
+/// never "always" on a shortened request).
 #[must_use]
 pub fn shortened_buttons(request: &ConfirmationRequest, step: ShortStep) -> Vec<String> {
     let pages = full_pages(request).unwrap_or(0);
-    let (allow, refuse) = if request.always.is_some() {
+    let (allow, refuse) = if request.method == "skills/local/delete" {
+        (DELETE_SKILL, "Cancel")
+    } else if request.always.is_some() {
         (once_label(request), DONT_ALLOW)
     } else {
         (CONTINUE, "Cancel")
@@ -272,7 +275,9 @@ pub fn shortened_answer(
     pressed: Option<&str>,
 ) -> ShortOutcome {
     let pages = full_pages(request).unwrap_or(0);
-    let allow = if request.always.is_some() {
+    let allow = if request.method == "skills/local/delete" {
+        DELETE_SKILL
+    } else if request.always.is_some() {
         once_label(request)
     } else {
         CONTINUE
@@ -310,6 +315,8 @@ fn once_label(request: &ConfirmationRequest) -> &'static str {
 pub const DONT_ALLOW: &str = "Don't allow";
 /// The approving button of a two-button confirmation.
 pub const CONTINUE: &str = "Continue";
+/// The approving answer for deleting one local skill after its exact folder was disclosed.
+pub const DELETE_SKILL: &str = "Delete skill";
 /// The buttons of the built-in browser's Local Network Access question (Block declines and is the default).
 pub const LOCAL_NETWORK_ALLOW: &str = "Allow";
 /// See [`LOCAL_NETWORK_ALLOW`].
@@ -321,11 +328,15 @@ pub const LOCAL_NETWORK_BLOCK: &str = "Block";
 /// - A request that offers "always": `Allow once` / the request's `always` label / `Don't allow`.
 /// - An MCP server's key ("always" is the recommended choice): the
 ///   `always` label / `Allow until Vibe Work closes` / `Don't allow`.
+/// - Local-skill deletion: `Delete skill` / `Cancel`.
 /// - Otherwise `Continue` / `Cancel`.
 ///
 /// The pressed label decides the answer ([`dialog_answer`]), so the order never changes what a label means.
 #[must_use]
 pub fn dialog_buttons(request: &ConfirmationRequest) -> Vec<String> {
+    if request.method == "skills/local/delete" {
+        return vec![DELETE_SKILL.to_owned(), "Cancel".to_owned()];
+    }
     if request.method == vw_core_api::BROWSER_PAIRING_DIALOG_METHOD {
         return vec![
             vw_vocabulary::texts::CONNECTOR_CONNECT.to_owned(),
@@ -408,6 +419,13 @@ pub fn dialog_heading(text: &str) -> (String, String) {
 /// closed: anything that is not exactly an approving label of this request declines.
 #[must_use]
 pub fn dialog_answer(request: &ConfirmationRequest, pressed: Option<&str>) -> Confirmation {
+    if request.method == "skills/local/delete" {
+        return if pressed == Some(DELETE_SKILL) {
+            Confirmation::Approved
+        } else {
+            Confirmation::Declined
+        };
+    }
     if request.method == vw_core_api::BROWSER_PAIRING_DIALOG_METHOD {
         return if pressed == Some(vw_vocabulary::texts::CONNECTOR_CONNECT) {
             Confirmation::Approved
@@ -466,5 +484,90 @@ impl SharedConfirmer {
 impl Confirmer for SharedConfirmer {
     fn confirm(&self, request: &ConfirmationRequest) -> impl Future<Output = Confirmation> + Send {
         (self.0)(request.clone())
+    }
+}
+
+#[cfg(test)]
+mod own_skills_tests {
+    use super::{
+        ShortOutcome, ShortStep, dialog_answer, dialog_buttons, full_pages, shortened_answer,
+        shortened_buttons, system_dialog_order,
+    };
+    use vw_gate::{Confirmation, ConfirmationRequest, Requester};
+
+    #[test]
+    fn local_skill_delete_uses_specific_native_approval_and_cancel_default() {
+        let request = ConfirmationRequest {
+            method: "skills/local/delete".to_owned(),
+            summary: "Delete the skill “wire-personal”?".to_owned(),
+            params: serde_json::json!({"name":"wire-personal","projectRoot":null}),
+            requester: Requester::Window,
+            always: None,
+        };
+        let buttons = dialog_buttons(&request);
+        assert_eq!(buttons, ["Delete skill", "Cancel"]);
+        assert_eq!(buttons.last().map(String::as_str), Some("Cancel"));
+        assert_eq!(system_dialog_order(&buttons), ["Cancel", "Delete skill"]);
+        assert_eq!(
+            dialog_answer(&request, Some("Delete skill")),
+            Confirmation::Approved
+        );
+        for pressed in [
+            Some("Continue"),
+            Some("Cancel"),
+            Some("Delete"),
+            Some(""),
+            None,
+        ] {
+            assert_eq!(
+                dialog_answer(&request, pressed),
+                Confirmation::Declined,
+                "unexpected approval for {pressed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_skill_delete_never_offers_an_always_answer() {
+        let request = ConfirmationRequest {
+            method: "skills/local/delete".to_owned(),
+            summary: "Delete the skill “wire-personal”?".to_owned(),
+            params: serde_json::json!({"name":"wire-personal"}),
+            requester: Requester::DebugApi,
+            always: Some("Always delete".to_owned()),
+        };
+        assert_eq!(dialog_buttons(&request), ["Delete skill", "Cancel"]);
+        assert_eq!(
+            dialog_answer(&request, Some("Always delete")),
+            Confirmation::Declined
+        );
+    }
+
+    #[test]
+    fn long_local_skill_delete_approves_only_after_all_pages_with_specific_label() {
+        let request = ConfirmationRequest {
+            method: "skills/local/delete".to_owned(),
+            summary: format!("Delete the skill “wire-personal”?\n\n{}", "a".repeat(1300)),
+            params: serde_json::json!({"name":"wire-personal"}),
+            requester: Requester::Window,
+            always: None,
+        };
+        let last = ShortStep::Page(full_pages(&request).expect("long request"));
+        assert_eq!(
+            shortened_buttons(&request, last),
+            ["Delete skill", "Cancel"]
+        );
+        assert_eq!(
+            shortened_answer(&request, last, Some("Delete skill")),
+            ShortOutcome::Done(Confirmation::Approved)
+        );
+        assert_eq!(
+            shortened_answer(&request, last, Some("Continue")),
+            ShortOutcome::Done(Confirmation::Declined)
+        );
+        assert_eq!(
+            shortened_answer(&request, ShortStep::Overview, Some("Delete skill")),
+            ShortOutcome::Done(Confirmation::Declined)
+        );
     }
 }

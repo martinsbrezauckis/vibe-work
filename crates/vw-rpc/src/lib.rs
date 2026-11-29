@@ -36,6 +36,8 @@ mod close_runtime_tests;
 mod close_tests;
 mod config;
 mod connection;
+#[cfg(test)]
+mod delete_close_tests;
 mod error;
 mod framing;
 mod handler;
@@ -51,7 +53,7 @@ mod writer;
 pub use config::{
     ConnectionConfig, DEFAULT_LONG_METHODS, DEFAULT_WEDGE_METHODS, RequestOptions, TimeoutPolicy,
 };
-pub use connection::{Connection, ConnectionBuilder, Subscription, TransportStats, WeakConnection};
+pub use connection::{Connection, ConnectionBuilder, Subscription, TransportStats};
 pub use error::{DeathCause, DeathReport, ExitInfo, RpcError};
 pub use framing::{BoundedLine, encode_frame, read_bounded_line};
 pub use handler::{HandlerError, HandlerFuture, ServerRequestHandler};

@@ -330,7 +330,7 @@ export function registerSettingsRoutes(app: App): () => void {
       default:
         throw new UiControlError(
           "invalidParams",
-          "action must be read, open, close, category, search, statusUsage, instructions, errorDetail, cliSharing, sendTo, allowed or chrome",
+          "action must be read, open, close, category, search, statusUsage, openHtmlMarkdownAs, markVibeLines, saveBeforeSend, instructions, errorDetail, cliSharing, sendTo, allowed or chrome",
         );
     }
     return read(app, instructions);

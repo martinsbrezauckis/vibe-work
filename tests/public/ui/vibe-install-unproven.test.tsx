@@ -14,13 +14,16 @@ import { renderShell } from "./support/renderShell";
 const REFUSAL =
   "This Vibe installation cannot run with Vibe Work's safety guards: choose Install Vibe for Vibe Work, or a Vibe installed in its own Python environment.";
 
-function failed(error: string): InstallView {
+function failed(
+  error: string,
+  kind: "start" | "unproven" = "start",
+): InstallView {
   return {
     pinnedVersion: "3.1.5",
     phase: {
       state: "failed",
       step: "Start Vibe",
-      kind: "start",
+      kind,
       error,
       outputTail: "",
     },
@@ -37,7 +40,10 @@ function failed(error: string): InstallView {
   };
 }
 
-async function show(error: string): Promise<void> {
+async function show(
+  error: string,
+  kind: "start" | "unproven" = "start",
+): Promise<void> {
   const rig = await renderShell({
     setup: (client) => {
       client.answer("readStatus", {
@@ -52,7 +58,7 @@ async function show(error: string): Promise<void> {
       });
       client.answerWith("vibe", () => ({
         type: "vibeInstall",
-        view: failed(error),
+        view: failed(error, kind),
       }));
     },
   });
@@ -62,7 +68,7 @@ async function show(error: string): Promise<void> {
 }
 
 test("an unguardable Vibe start shows and announces its refusal once", async () => {
-  await show(REFUSAL);
+  await show(REFUSAL, "unproven");
   expect(await screen.findByText(REFUSAL)).toBeVisible();
   expect(announcerStore.get().assertive).toBe(REFUSAL);
   expect(screen.queryByText(/Try again keeps the install/)).toBeNull();
@@ -91,7 +97,8 @@ test("an unguardable existing install has an unknown version and cannot be selec
         path: "/opt/unguarded/vibe-app-server",
         version: null,
         supported: false,
-        warning: REFUSAL,
+        warning: "The chosen Vibe cannot use the required safety guards.",
+        warningKind: "unproven",
       },
       {
         path: "/opt/unanswered/vibe-app-server",
@@ -131,7 +138,11 @@ test("an unguardable existing install has an unknown version and cannot be selec
   if (guarded === null || unanswered === null)
     throw new Error("existing row missing");
   expect(within(guarded).getByText("(version unknown)")).toBeVisible();
-  expect(within(guarded).getByText(REFUSAL)).toBeVisible();
+  expect(
+    within(guarded).getByText(
+      "The chosen Vibe cannot use the required safety guards.",
+    ),
+  ).toBeVisible();
   expect(
     within(guarded).queryByRole("button", { name: "Use this one" }),
   ).toBeNull();

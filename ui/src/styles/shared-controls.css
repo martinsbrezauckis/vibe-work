@@ -335,6 +335,7 @@ select:disabled {
 .path-line {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
   min-width: 0;
 }
@@ -344,6 +345,9 @@ select:disabled {
 }
 .path-line > .ibtn {
   flex: none;
+}
+.path-line > .key-problem {
+  flex-basis: 100%;
 }
 
 /* Shared pointer and keyboard action menus. */

@@ -12,10 +12,11 @@ import { UiControlError } from "../../state/uiControl";
 import { bodyObject } from "../../state/uiControlBody";
 import type { Git } from "../../state/git";
 import type { App } from "../shell/AppContext";
-import { barShown } from "./model";
+import { barShown, branchOf } from "./model";
+import { prPresentation } from "./prPresentation";
 
 const ACTIONS =
-  "state, reload, selectRepo, openCommit, setMessage, toggleFile, runHooks, commit, push, openPr, setPr, createPr, refreshCard, sendChecks, sendReview, openBring, bringIn, askVibe or close";
+  "state, reload, selectRepo, openCommit, setMessage, toggleFile, runHooks, commit, push, openPr, setPr, createPr, card, list, prList, refreshCard, sendChecks, sendReview, openBring, bringIn, askVibe or close";
 
 function text(value: unknown, name: string): string {
   if (typeof value !== "string")
@@ -27,6 +28,24 @@ function text(value: unknown, name: string): string {
 function state(git: Git, sessionId: string) {
   const s = git.store.get();
   const status = s.status[sessionId] ?? null;
+  const summaryFor = (id: string) => {
+    const view = s.status[id];
+    const github =
+      view?.available === true &&
+      view.state?.remotes.some((remote) => remote.forge?.kind === "gitHub") === true;
+    const card = s.cards[id]?.card ?? view?.pr ?? null;
+    const branch = view === undefined ? null : branchOf(view);
+    return prPresentation(
+      github ? (s.lists[id]?.cards ?? (card?.head === branch ? [card] : [])) : [],
+    );
+  };
+  const chip = summaryFor(sessionId);
+  const marks = Object.fromEntries(
+    Object.keys(s.status).map((id) => {
+      const mark = summaryFor(id);
+      return [id, { count: mark.count, phrase: mark.phrase, tone: mark.rowTone }];
+    }),
+  );
   const dialog = s.dialog !== null && s.dialog.sessionId === sessionId ? s.dialog : null;
   return {
     sessionId,
@@ -35,6 +54,9 @@ function state(git: Git, sessionId: string) {
     shown: barShown(status ?? undefined),
     status,
     card: s.cards[sessionId] ?? null,
+    list: s.lists[sessionId] ?? null,
+    chip: { text: chip.text, tone: chip.tone, count: chip.count, set: chip.cards },
+    marks,
     busy: s.busy[sessionId] === true,
     notice: s.notice[sessionId] ?? null,
     output: s.output[sessionId] ?? null,
@@ -149,6 +171,24 @@ export function registerGitRoute(app: App, git: Git): () => void {
       case "createPr":
         await git.createPr();
         break;
+      case "card":
+        await git.card(sessionId, true);
+        break;
+      case "list":
+        await git.list(sessionId, true);
+        break;
+      case "prList": {
+        const current = git.store.get();
+        const one = current.cards[sessionId]?.card ?? current.status[sessionId]?.pr ?? null;
+        const summary = prPresentation(
+          current.lists[sessionId]?.cards ?? (one === null ? [] : [one]),
+        );
+        git.openPrList(sessionId, summary.expandNumber);
+        if (app.shell.store.get().selected !== sessionId)
+          app.shell.actions.selectSession(sessionId);
+        app.shell.actions.openTab("changes");
+        break;
+      }
       case "refreshCard":
         await git.card(sessionId, true);
         break;

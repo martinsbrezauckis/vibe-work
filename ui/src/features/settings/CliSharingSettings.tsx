@@ -6,7 +6,7 @@
  * saved `share` flag; a change applies at the next start and the row says so; the warning
  * shows only when both versions are known and differ; nothing is shown outside the app window.
  */
-import { Switch } from "../../components/Controls";
+import { LinkButton, Switch } from "../../components/Controls";
 import { useCallback, useEffect, useState } from "react";
 
 import type { CliSharingView } from "../../protocol/client/types";
@@ -19,6 +19,8 @@ export function CliSharingSettings() {
   const available = core !== null && core.client.kind !== "debug-api";
   const [view, setView] = useState<CliSharingView | null>(null);
   const [saving, setSaving] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [retry, setRetry] = useState(0);
 
   useEffect(() => {
     if (core === null || !available) return;
@@ -26,13 +28,18 @@ export function CliSharingSettings() {
     core.client
       .cliSharing()
       .then((v) => {
-        if (live) setView(v);
+        if (live) {
+          setView(v);
+          setLoadError(null);
+        }
       })
-      .catch(() => undefined);
+      .catch((thrown: unknown) => {
+        if (live) setLoadError(toCallError(thrown).error.message);
+      });
     return () => {
       live = false;
     };
-  }, [core, available]);
+  }, [core, available, retry]);
 
   const flip = useCallback(() => {
     if (core === null || view === null || saving) return;
@@ -76,6 +83,20 @@ export function CliSharingSettings() {
           onClick={flip}
         />
       </div>
+      {loadError !== null && (
+        <p className="key-problem" role="alert">
+          CLI sharing could not be read: {loadError}.{" "}
+          <LinkButton
+            data-testid="settings.cli-sharing-retry"
+            onClick={() => {
+              setLoadError(null);
+              setRetry((n) => n + 1);
+            }}
+          >
+            Try again
+          </LinkButton>
+        </p>
+      )}
       {view?.versionMismatch === true && (
         <p className="key-field-hint ui-help" role="status" data-testid="cli-version-warning">
           Version mismatch: CLI {view.cliVersion} · Vibe Work {view.bundledVersion}

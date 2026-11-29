@@ -1,4 +1,5 @@
 /** Git identity in app settings, read and explicitly saved through the core; mounted by SettingsPage. */
+import { TEXT } from "../../vocabulary";
 import { GithubReadsSettings } from "./GithubReadsSettings";
 import { Button } from "../../components/Controls";
 import { ACT_SAVE } from "./actionLabels";
@@ -38,7 +39,7 @@ function IdentitySettings({ identity }: { identity: ReturnType<typeof gitIdentit
             disabled={state.busy || state.view === null || (!empty && !validIdentity(state.draft))}
             onClick={() => void identity.save()}
           >
-            {state.busy ? "Saving…" : ACT_SAVE}
+            {state.busy ? TEXT.queueEditSaving : ACT_SAVE}
           </Button>
         </div>
         {state.saved && (

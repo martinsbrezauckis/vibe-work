@@ -109,7 +109,7 @@ pub(crate) async fn page_result(
         facts: Box::new(facts),
         attached,
         detached,
-        viewer: service.view(session_id),
+        viewer: service.view_with_history(session_id).await,
     })
 }
 

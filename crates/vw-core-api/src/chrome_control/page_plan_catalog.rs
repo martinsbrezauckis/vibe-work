@@ -94,7 +94,7 @@ pub(super) fn decorate(result: &mut Value, requested: Option<&str>) {
                     )
                 } else if super::extension_state::NAMES.contains(name) {
                     json!(
-                        "Read extension grants/inventory or create, list and clear this chat’s named browser notifications. Notification changes read back the actual ID; sending a notification asks in Ask."
+                        "Read extension grants/inventory or create, list and clear this chat’s named browser notifications. Notification changes read back the actual ID."
                     )
                 } else {
                     json!(

@@ -3,16 +3,31 @@
 //! Depends on: `serde_json`. Called by: privileged (`session/agent/update`, `config/write`),
 //! `agent_config` (`agentConfig`), core confirmer (Debug API exception).
 //! Only the listed agents and policies are accepted.
-//! `lean` "requires installation" and is not accepted. `smart-approve` is a
-//! Mistral dark launch: Vibe lists it in `runtime.approvalPolicies` only for users in the experiment, the access
-//! menu offers it only then, and Vibe itself refuses the switch for everyone else ("not
-//! available"). It asks for risky calls, so it needs no confirmation (like `accept-edits`).
+//! `lean` "requires installation" and is not accepted. Retired policies are read only at the
+//! core's saved-record boundary; they are never accepted for a new gate call.
 //! Invariant: selecting the policy that approves everything is an escalation and needs a token.
 
 use serde_json::Value;
 
 /// The approval policies the app may select.
-pub(crate) const POLICIES: [&str; 4] = ["ask", "accept-edits", "auto-approve", "smart-approve"];
+pub(crate) const POLICIES: [&str; 2] = ["accept-edits", "auto-approve"];
+
+/// Resolves a saved policy from an earlier Vibe Work version. This table is the sole mapping for
+/// persisted global access modes; current calls still use `POLICIES` and reject retired names.
+#[must_use]
+pub fn saved_policy(name: &str) -> Option<&'static str> {
+    const SAVED: [(&str, &str); 6] = [
+        ("ask", "accept-edits"),
+        ("vw-plan", "accept-edits"),
+        ("plan", "accept-edits"),
+        ("smart-approve", "accept-edits"),
+        ("accept-edits", "accept-edits"),
+        ("auto-approve", "auto-approve"),
+    ];
+    SAVED
+        .iter()
+        .find_map(|(old, current)| (*old == name).then_some(*current))
+}
 
 /// Agents Vibe Work can select. The optional `lean` agent needs an installation and is not offered.
 pub(crate) const AGENTS: [&str; 2] = ["default", "explore"];
@@ -71,4 +86,16 @@ pub fn full_access_escalation(method: &str, params: &Value) -> bool {
             || config.get("agent").and_then(Value::as_str) == Some("auto-approve")
             || config.get("autoApprove").and_then(Value::as_bool) == Some(true)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_two_current_access_policies_are_selectable() {
+        assert!(super::is_policy("accept-edits"));
+        assert!(super::is_policy("auto-approve"));
+        for retired in ["ask", "vw-plan", "plan", "smart-approve"] {
+            assert!(!super::is_policy(retired), "{retired} is retired");
+        }
+    }
 }

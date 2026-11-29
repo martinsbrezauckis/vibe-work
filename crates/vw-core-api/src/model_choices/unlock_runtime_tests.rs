@@ -2,223 +2,31 @@
 //! The parent module supplies the isolated Vibe launch; the key service and HTTP fixture hold no real credentials.
 use super::*;
 use std::fmt::Write as _;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use std::sync::atomic::Ordering;
+
+#[path = "unlock_model_api_tests.rs"]
+mod model_api;
+use model_api::LocalModelApi;
+
+#[path = "offline_start_runtime_tests.rs"]
+mod offline_start_runtime_tests;
+#[path = "schedguard_runtime_tests.rs"]
+mod schedguard_runtime_tests;
+
+#[path = "permission_runtime_tests.rs"]
+mod permission_runtime_tests;
 
 const SAVED: &str = "unlockpick-local-saved";
 const OTHER: &str = "unlockpick-local-other";
 const TEST_KEY: &str = "unlockpick-test-key-0000000000000000";
 
+#[path = "unlock_runtime_approval_fixture.rs"]
+mod approval_fixture;
+
 #[path = "defaultpin_restart_runtime_tests.rs"]
 mod defaultpin_restart_runtime_tests;
 #[path = "unlock_catalog_runtime_tests.rs"]
 mod unlock_catalog_runtime_tests;
-
-fn local_completion(request: &Value) -> (&'static str, &'static str, String) {
-    let model = request["model"].as_str().unwrap_or(SAVED);
-    let last = request["messages"]
-        .as_array()
-        .and_then(|all| all.last())
-        .cloned();
-    // A marked first message asks for a file write, so an Ask chat waits on an approval card.
-    let approval =
-        last.is_some_and(|m| m["role"] == "user" && m.to_string().contains("defaultpin-approval"));
-    let delta = if approval {
-        json!({"role":"assistant","content":"","tool_calls":[{"id":"call_dp1","type":"function","index":0,
-            "function":{"name":"write_file","arguments":"{\"path\":\"dp.txt\",\"content\":\"x\"}"}}]})
-    } else {
-        json!({"role":"assistant","content":"OK"})
-    };
-    if request["stream"] == true {
-        let chunk = json!({"id":"unlockpick-local","object":"chat.completion.chunk","created":1,
-            "model":model,"choices":[{"index":0,"delta":delta,"finish_reason":if approval {"tool_calls"} else {"stop"}}],
-            "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}});
-        (
-            "200 OK",
-            "text/event-stream",
-            format!("data: {chunk}\n\ndata: [DONE]\n\n"),
-        )
-    } else {
-        let answer = json!({"id":"unlockpick-local","object":"chat.completion","created":1,
-            "model":model,"choices":[{"index":0,"message":{"role":"assistant","content":"OK"},
-            "finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}});
-        ("200 OK", "application/json", answer.to_string())
-    }
-}
-
-fn local_catalog() -> (&'static str, &'static str, String) {
-    let models = [SAVED, OTHER, "mistral-large-4-0", "zai-glm-5-3-flash"].map(|id| {
-        json!({"id":id,"label":id,"provider":"mistral",
-            "max_context_length":32768,
-            "capabilities":{"completion_chat":true,"function_calling":true},
-            "parameters":{"reasoning":["none","low","high"]}})
-    });
-    (
-        "200 OK",
-        "application/json",
-        json!({"models":models}).to_string(),
-    )
-}
-
-struct LocalModelApi {
-    base: String,
-    requests: Arc<Mutex<Vec<Value>>>,
-    routes: Arc<Mutex<Vec<String>>>,
-    authorized_saved: Arc<AtomicU64>,
-    authorized_other: Arc<AtomicU64>,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl LocalModelApi {
-    async fn start() -> Self {
-        Self::start_with_catalog(false).await
-    }
-
-    async fn start_with_catalog(catalog: bool) -> Self {
-        Self::start_with_catalog_on(catalog, "127.0.0.1:0").await
-    }
-
-    async fn start_with_catalog_on(catalog: bool, bind: &str) -> Self {
-        let listener = TcpListener::bind(bind).await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let routes = Arc::new(Mutex::new(Vec::new()));
-        let authorized_saved = Arc::new(AtomicU64::new(0));
-        let authorized_other = Arc::new(AtomicU64::new(0));
-        let captured = Arc::clone(&requests);
-        let seen_routes = Arc::clone(&routes);
-        let saved_auth = Arc::clone(&authorized_saved);
-        let other_auth = Arc::clone(&authorized_other);
-        let task = tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                let captured = Arc::clone(&captured);
-                let seen_routes = Arc::clone(&seen_routes);
-                let saved_auth = Arc::clone(&saved_auth);
-                let other_auth = Arc::clone(&other_auth);
-                tokio::spawn(async move {
-                    let mut input = Vec::new();
-                    let mut buffer = [0_u8; 8192];
-                    let header = loop {
-                        let Ok(n) = stream.read(&mut buffer).await else {
-                            return;
-                        };
-                        if n == 0 || input.len() + n > 262_144 {
-                            return;
-                        }
-                        input.extend_from_slice(&buffer[..n]);
-                        if let Some(end) = input.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
-                            break end + 4;
-                        }
-                    };
-                    let headers = String::from_utf8_lossy(&input[..header]).into_owned();
-                    let route = headers.lines().next().unwrap_or_default();
-                    let method_path = route
-                        .split_whitespace()
-                        .take(2)
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    seen_routes.lock().unwrap().push(method_path);
-                    let length = headers
-                        .lines()
-                        .find_map(|line| {
-                            line.to_ascii_lowercase()
-                                .strip_prefix("content-length:")
-                                .and_then(|value| value.trim().parse::<usize>().ok())
-                        })
-                        .unwrap_or(0);
-                    while input.len() < header + length {
-                        let Ok(n) = stream.read(&mut buffer).await else {
-                            return;
-                        };
-                        if n == 0 || input.len() + n > 262_144 {
-                            return;
-                        }
-                        input.extend_from_slice(&buffer[..n]);
-                    }
-                    let (status, content_type, body) = if route.starts_with("POST ") {
-                        // Retain only the match, never a credential header or its value.
-                        let has_test_key = headers.lines().any(|line| {
-                            line.trim()
-                                .eq_ignore_ascii_case(&format!("authorization: Bearer {TEST_KEY}"))
-                        });
-                        if let Ok(body) =
-                            serde_json::from_slice::<Value>(&input[header..header + length])
-                        {
-                            if has_test_key && body["model"] == SAVED {
-                                saved_auth.fetch_add(1, Ordering::Relaxed);
-                            }
-                            if has_test_key && body["model"] == OTHER {
-                                other_auth.fetch_add(1, Ordering::Relaxed);
-                            }
-                            let response = local_completion(&body);
-                            captured.lock().unwrap().push(body);
-                            response
-                        } else {
-                            ("400 Bad Request", "application/json", "{}".to_owned())
-                        }
-                    } else if catalog && route.starts_with("GET /v1/model-catalog?") {
-                        local_catalog()
-                    } else {
-                        ("200 OK", "application/json", json!({"data":[]}).to_string())
-                    };
-                    let reply = format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = stream.write_all(reply.as_bytes()).await;
-                });
-            }
-        });
-        Self {
-            base,
-            requests,
-            routes,
-            authorized_saved,
-            authorized_other,
-            task,
-        }
-    }
-
-    async fn wait_for_model_request(&self) -> Value {
-        self.wait_for(SAVED).await
-    }
-
-    async fn wait_for(&self, model: &str) -> Value {
-        let answer = tokio::time::timeout(Duration::from_secs(15), async {
-            loop {
-                if let Some(request) = self
-                    .requests
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .find(|request| request["model"] == model)
-                    .cloned()
-                {
-                    return request;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await;
-        answer.unwrap_or_else(|_| {
-            let observed: Vec<(Value, Value)> = self
-                .requests
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|request| {
-                    (
-                        request["model"].clone(),
-                        request["reasoning_effort"].clone(),
-                    )
-                })
-                .collect();
-            panic!("no local request for model {model}; observed model/effort pairs: {observed:?}")
-        })
-    }
-}
 
 fn key_config(root: &Path, api: &LocalModelApi) -> vw_keys::KeyServiceConfig {
     std::fs::create_dir_all(root).unwrap();
@@ -302,9 +110,16 @@ fn write_local_rows(root: &Path, include_choices: bool, full_access: bool) {
         "enable_telemetry = false\nenable_otel = false\nenable_connectors = false\n\
          enable_model_catalog = false\nactive_model = 'mistral-large-4-0'\n",
     );
-    if full_access {
-        config.push_str("default_approval_policy = 'auto-approve'\n");
-    }
+    writeln!(
+        config,
+        "default_approval_policy = '{}'",
+        if full_access {
+            "auto-approve"
+        } else {
+            "accept-edits"
+        }
+    )
+    .unwrap();
     if include_choices {
         for alias in [SAVED, OTHER] {
             write!(
@@ -326,16 +141,22 @@ async fn offered(core: &crate::Core, id: &str, alias: &str) -> bool {
 }
 
 async fn wait_for_offer(core: &crate::Core, id: &str, api: &LocalModelApi) {
-    let result = tokio::time::timeout(Duration::from_secs(15), async {
+    // Subscribe before the first read: a catalog update between the read and the
+    // subscription must still wake this waiter. The event is only a wake-up; the
+    // actual offered model remains the completion condition.
+    let mut events = core.subscribe(Some(id.to_owned()));
+    // A saved chat may be detached: session/ready/wait requires an attached
+    // server root. Its actual model offer is the readiness condition here.
+    let offered_after_ready = tokio::time::timeout(Duration::from_secs(90), async {
         loop {
             if offered(core, id, SAVED).await {
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            events.next().await.expect("core ended before model offer");
         }
     })
     .await;
-    if result.is_err() {
+    if offered_after_ready.is_err() {
         let runtime = call(core, "runtime/read", json!({"sessionId":id})).await;
         let models: Vec<(Value, Value)> = runtime["runtime"]["config"]["models"]
             .as_array()
@@ -407,13 +228,15 @@ async fn wait_completed(core: &crate::Core, id: &str) {
 
 #[tokio::test]
 async fn pinned_315_remembered_choice_runs_after_locked_cold_reopen_and_unlock() {
-    for generic in [false, true] {
-        locked_reopen_and_unlock(generic).await;
+    for policy in ["accept-edits", "auto-approve"] {
+        for generic in [false, true] {
+            locked_reopen_and_unlock(generic, policy).await;
+        }
     }
 }
 
 #[allow(clippy::too_many_lines)] // Cold restart, unlock and a completed provider turn share one disposable setup.
-async fn locked_reopen_and_unlock(generic: bool) {
+async fn locked_reopen_and_unlock(generic: bool, policy: &str) {
     let api = LocalModelApi::start().await;
     let base = std::env::var_os("VW_TEST_ROOT").map_or_else(std::env::temp_dir, PathBuf::from);
     std::fs::create_dir_all(&base).unwrap();
@@ -422,27 +245,13 @@ async fn locked_reopen_and_unlock(generic: bool) {
     std::fs::create_dir_all(&work).unwrap();
     std::fs::create_dir_all(root.path().join("vibe-home")).unwrap();
     std::fs::create_dir_all(root.path().join("home")).unwrap();
-    write_local_rows(root.path(), true, false);
+    write_local_rows(root.path(), true, policy == "auto-approve");
     let keys = isolated_keys(root.path(), &api).await;
     let core = keyed_core(root.path(), &work, &keys).await;
     core.register_picked_folder(&work).unwrap();
-    let session = core
-        .execute(
-            crate::Origin::Ui,
-            crate::Command::StartSession {
-                agent_config: Some(
-                    json!({"cwd":work,"approvalPolicy":"ask","trustWorkspace":true}),
-                ),
-            },
-        )
-        .await
-        .unwrap();
-    let crate::CommandResult::Session { snapshot, .. } = session else {
-        panic!("expected session")
-    };
-    let id = snapshot.session_id;
+    let id = defaultpin_restart_runtime_tests::new_chat(&core, &work, policy).await;
     let active = call(&core, "runtime/read", json!({"sessionId":id})).await;
-    assert_eq!(active["runtime"]["activeApprovalPolicy"]["name"], "ask");
+    assert_eq!(active["runtime"]["activeApprovalPolicy"]["name"], policy);
     wait_for_offer(&core, &id, &api).await;
     core.execute(
         crate::Origin::Ui,
@@ -498,7 +307,7 @@ async fn locked_reopen_and_unlock(generic: bool) {
     keys.lock();
     core.shutdown().await;
     drop(keys);
-    write_local_rows(root.path(), false, false);
+    write_local_rows(root.path(), false, policy == "auto-approve");
     let keys = restarted_keys(root.path(), &api).await;
     assert!(!keys.speech_available());
     let core = keyed_core(root.path(), &work, &keys).await;
@@ -523,7 +332,7 @@ async fn locked_reopen_and_unlock(generic: bool) {
         "{snapshot:?}"
     );
     let active = call(&core, "runtime/read", json!({"sessionId":id})).await;
-    assert_eq!(active["runtime"]["activeApprovalPolicy"]["name"], "ask");
+    assert_eq!(active["runtime"]["activeApprovalPolicy"]["name"], policy);
     assert!(
         !offered(&core, &id, SAVED).await,
         "locked cold reopen must lack the account row"
@@ -536,7 +345,7 @@ async fn locked_reopen_and_unlock(generic: bool) {
     )
     .await
     .unwrap();
-    write_local_rows(root.path(), true, false);
+    write_local_rows(root.path(), true, policy == "auto-approve");
     call(
         &core,
         "config/reload",
@@ -594,7 +403,7 @@ async fn locked_reopen_and_unlock(generic: bool) {
     assert_eq!(saved(root.path(), &id), expected);
     assert_eq!(saved_bytes(root.path()), expected_bytes);
     eprintln!(
-        "PINNED_315_UNLOCKPICK generic={generic} alias={SAVED} effort=low request={}",
+        "PINNED_315_UNLOCKPICK policy={policy} generic={generic} alias={SAVED} effort=low request={}",
         request["model"]
     );
     core.shutdown().await;
@@ -790,7 +599,7 @@ async fn pinned_315_two_saved_chats_wait_for_new_key_then_send_their_own_choices
     assert!(api.authorized_other.load(Ordering::Relaxed) >= 1);
     assert_eq!(saved_bytes(root.path()), before_bytes);
     eprintln!(
-        "PINNED_315_UNLOCKPICK_TWO_CHATS no-key-add-key ask/accept/full distinct-models-and-effort"
+        "PINNED_315_UNLOCKPICK_TWO_CHATS no-key-add-key accept/full distinct-models-and-effort"
     );
     core.shutdown().await;
     api.task.abort();

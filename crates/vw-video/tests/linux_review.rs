@@ -1,5 +1,5 @@
 //! Linux review acceptance for generated codec fixtures: actual sandboxed sheets, out-of-order seeks and cuts.
-//! The native runner supplies `linux_formats.py` output and, optionally, an installed package helper.
+//! The native runner supplies codec fixtures and, optionally, an installed package helper.
 #![cfg(all(target_os = "linux", feature = "helper"))]
 use serde_json::{Value, json};
 use std::path::Path;
@@ -24,7 +24,7 @@ async fn review(path: &Path, selection: Value) -> Result<vw_video::protocol::Rep
 }
 
 #[tokio::test]
-#[ignore = "requires linux_formats.py fixtures and working Linux isolation"]
+#[ignore = "requires codec fixtures and working Linux isolation"]
 async fn every_codec_delivers_a_sheet_with_correct_out_of_order_presentation_times() {
     let root =
         std::path::PathBuf::from(std::env::var_os("VW_VIDEO_FORMATS").expect("Linux formats"));

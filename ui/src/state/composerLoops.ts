@@ -14,12 +14,15 @@
  * - A background read (`loadLoops`) never raises a toast or a note: a session whose channel is closed simply keeps
  *   the list it had.
  */
+import { TEXT, wording } from "../vocabulary";
 import type { JsonValue } from "../protocol/core";
 import { toCallError } from "../protocol/client/types";
 import { LOOP_USAGE, type LoopCommand, parseLoopArgs } from "../features/composer/model/loopArgs";
 import {
   type LoopRow,
   createdNote,
+  everyText,
+  nextText,
   listedNote,
   loopCount,
   loopRows,
@@ -106,6 +109,93 @@ export function createLoopActions(deps: LoopDeps) {
         if (reading.get(sessionId) === read) reading.delete(sessionId);
       });
       return read;
+    },
+
+    /** Starts one loop through Vibe; busy chats retain their pending state until the turn ends. */
+    async runLoop(
+      sessionId: string,
+      row: LoopRow,
+      running: boolean,
+      turnId: string | null,
+    ): Promise<boolean> {
+      if (composer.store.get().loopRuns[sessionId]?.[row.id] !== undefined) return false;
+      composer.setLoopRun(sessionId, row.id, {
+        status: "calling",
+        nextFireAt: row.nextFireAt,
+        turnId,
+      });
+      changed(sessionId);
+      try {
+        const due = replyLoop(await call("loops/run", { sessionId, loopId: row.id }));
+        if (due !== null) {
+          const rows = composer.store.get().loops[sessionId] ?? [];
+          composer.setLoops(
+            sessionId,
+            rows.map((item) => (item.id === due.id ? due : item)),
+          );
+        }
+        composer.setLoopRun(sessionId, row.id, {
+          status: running ? "waiting" : "starting",
+          nextFireAt: due?.nextFireAt ?? row.nextFireAt,
+          turnId,
+        });
+        composer.note(
+          sessionId,
+          wording(running ? TEXT.loopRunBusyNote : TEXT.loopRunIdleNote, { id: row.id }),
+        );
+        return true;
+      } catch (thrown) {
+        composer.setLoopRun(sessionId, row.id, null);
+        const error = toCallError(thrown).error;
+        if (error.code !== "accessModeUnverified")
+          toasts.push({ kind: "error", bellKind: "failure", text: error.message });
+        await actions.loadLoops(sessionId, true);
+        return false;
+      }
+    },
+
+    /** Saves a loop and returns an inline error, or null after the confirmed update. */
+    async updateLoop(
+      sessionId: string,
+      row: LoopRow,
+      prompt: string,
+      interval?: string,
+    ): Promise<string | null> {
+      changed(sessionId);
+      try {
+        const result = replyLoop(
+          await call("loops/update", {
+            sessionId,
+            loopId: row.id,
+            prompt,
+            ...(interval === undefined ? {} : { interval }),
+          }),
+        );
+        if (result !== null) {
+          const held = composer.store.get().loops[sessionId] ?? [];
+          composer.setLoops(
+            sessionId,
+            held.map((item) => (item.id === result.id ? result : item)),
+          );
+        }
+        await actions.loadLoops(sessionId, true);
+        const updated =
+          (composer.store.get().loops[sessionId] ?? []).find((item) => item.id === row.id) ??
+          result;
+        if (updated !== null) {
+          const mode = deps.mode(sessionId);
+          composer.note(
+            sessionId,
+            `${wording(TEXT.loopChangedNote, { id: updated.id, prompt: shortPrompt(updated.prompt), every: everyText(updated), next: nextText(updated, now()) })} ${modeClause(mode.id, mode.label)}`,
+          );
+        }
+        return null;
+      } catch (thrown) {
+        await actions.loadLoops(sessionId, true);
+        return refusedInput(thrown)
+          ? wording(TEXT.loopUnchanged, { message: toCallError(thrown).error.message })
+          : TEXT.loopSaveFailed;
+      }
     },
 
     /** Deletes one loop (`loops/delete`) and reads the list again. Returns whether Vibe deleted it. */

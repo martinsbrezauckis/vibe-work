@@ -1,4 +1,4 @@
-//! macOS: a sharp snapshot of a zoomed `WKWebView` (block ): the viewport rendered at one point per CSS pixel
+//! macOS: a sharp snapshot of a zoomed `WKWebView`: the viewport rendered at one point per CSS pixel
 //! (`WKSnapshotConfiguration.snapshotWidth` = the CSS viewport width, [`super::sharp::snapshot_width`]), so a 1280 px
 //! Desktop page shown in a 640 pt panel gives a 1280 pt picture (2560 px on a Retina screen) instead of 640 pt.
 //! Nothing about the webview changes (no zoom reset, no resize): nothing to restore after a Stop or a timeout.

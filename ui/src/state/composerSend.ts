@@ -26,7 +26,6 @@ import {
   classify,
   displayContent,
   queueEntries,
-  retryPrompt,
   turnContent,
 } from "../features/composer/model/message";
 import {
@@ -43,6 +42,8 @@ import {
 } from "./composerStore";
 import type { CoreController } from "./coreStore";
 import { cardIdOf, hostOf } from "../features/ask/waiting";
+import { arr, obj, str } from "../features/transcript/model/entries";
+import { TEXT } from "../vocabulary";
 
 /** How a message leaves: a new turn, into the running turn, or after it. */
 export type SendMode = "send" | "steer" | "queue";
@@ -62,6 +63,9 @@ export type SendOutcome =
   | { ok: true; kind: "turn" | "steer" | "queue" | "shell" | "command"; result?: CommandResult }
   | { ok: false; kind: string; message: string };
 
+/** A successful retry stays reserved until the failed turn changes, including while its snapshot is in flight. */
+export type RetryAttempts = Map<string, { turnId: string; outcome: Promise<SendOutcome> }>;
+
 /** The send-side actions. `runCommand` handles `/name` (composerSession). */
 export function createSendActions(deps: {
   core: CoreController;
@@ -69,6 +73,8 @@ export function createSendActions(deps: {
   runCommand: (sessionId: string, name: string, args: string) => Promise<SendOutcome>;
   /** Shared by the user's and the Debug API's action sets, so their sends of one session stay in order. */
   chains: Map<string, Promise<unknown>>;
+  /** Shared across window and Debug API action sets. */
+  retries?: RetryAttempts;
   /** Readiness can change while a send waits for lazy loading or its previous send. */
   keyGuard?: (() => string | null) | undefined;
   /**
@@ -85,6 +91,8 @@ export function createSendActions(deps: {
   isTemporary?: ((sessionId: string) => boolean) | undefined;
 }) {
   const { core, composer, runCommand, chains, afterTurn } = deps;
+  const retries: RetryAttempts =
+    deps.retries ?? new Map<string, { turnId: string; outcome: Promise<SendOutcome> }>();
   const entry = (id: string) => core.store.get().sessions[id];
   const running = (id: string): string | null => {
     const e = entry(id);
@@ -182,7 +190,8 @@ export function createSendActions(deps: {
     content: SentContent,
   ): Promise<SendOutcome> => {
     const previous = chains.get(sessionId) ?? Promise.resolve();
-    const next = previous.then(async () => {
+    const retry = retries.get(sessionId)?.outcome;
+    const next = Promise.all([previous, retry]).then(async () => {
       const outcome = await deliver(sessionId, wanted, content);
       if (
         outcome.ok &&
@@ -231,7 +240,7 @@ export function createSendActions(deps: {
     if (composer.store.get().compacting[sessionId] === true) {
       if (content.restoreOnFailure !== false)
         composer.restore(sessionId, text, context, images, content.literal, content.by);
-      composer.note(sessionId, "Context compaction is running. Stop it or wait before sending.");
+      composer.note(sessionId, "Context compaction is running. Use Stop or wait before sending.");
       return { ok: false, kind: "busy", message: "Context compaction is running." };
     }
     const blocked = deps.keyGuard?.() ?? null;
@@ -272,7 +281,7 @@ export function createSendActions(deps: {
         composer.restore(sessionId, text, context, images, content.literal, content.by);
       return fail(sessionId, "documents", toCallError(error));
     }
-    const turnId = running(sessionId);
+    const turnId = core.store.get().server.phase === "running" ? running(sessionId) : null;
     // Separate button requests must not become a steer if the session started working meanwhile.
     if (content.restoreOnFailure === false && turnId !== null)
       return { ok: false, kind: "busy", message: "The agent is working; try when it is done" };
@@ -330,6 +339,9 @@ export function createSendActions(deps: {
       };
     } catch (thrown) {
       const error = toCallError(thrown);
+      // A refused steer can name a turn from before a restart. Re-read it for the person's next Send.
+      if (mode === "steer")
+        void core.run({ type: "refreshSession", sessionId }).catch(() => undefined);
       composer.setResend(sessionId, MAYBE_DELIVERED.has(error.error.code) ? keys : null);
       if (content.restoreOnFailure === false) return fail(sessionId, mode, error);
       if (
@@ -397,34 +409,57 @@ export function createSendActions(deps: {
         return false;
       }
     },
-    /**
-     * Retry an unfinished response with Vibe's continue prompt. Like Vibe's own /retry,
-     * a completed response has nothing to continue and must never receive this warning.
-     */
-    async retry(sessionId: string, instructions: string): Promise<SendOutcome> {
-      const intent = classify(instructions, 0, 0);
-      if (intent.kind === "command") return runCommand(sessionId, intent.name, intent.args);
+    /** Retries Vibe's failed turn; the server owns eligibility, instructions and duplicate protection. */
+    retry(sessionId: string, instructions: string): Promise<SendOutcome> {
       const blocked = deps.keyGuard?.() ?? null;
-      if (blocked !== null) return { ok: false, kind: "key", message: blocked };
-      if (lastTurnProblem(entry(sessionId)?.state ?? null) === null) {
+      if (blocked !== null) return Promise.resolve({ ok: false, kind: "key", message: blocked });
+      const state = entry(sessionId)?.state ?? null;
+      const turns = arr(state?.["turns"]);
+      const expectedTurnId = str(obj(turns.at(-1))?.["id"] ?? null);
+      if (lastTurnProblem(state) === null || expectedTurnId === null || expectedTurnId === "") {
         const message =
           "No failed or interrupted response to retry. Send a new message to ask for another answer.";
         composer.note(sessionId, message);
-        return { ok: false, kind: "retry", message };
+        return Promise.resolve({ ok: false, kind: "retry", message });
       }
-      try {
-        const result = await call("turn/start", {
-          sessionId,
-          injected: true,
-          message: [{ type: "text", text: retryPrompt(instructions) }],
-        });
-        return { ok: true, kind: "turn", result };
-      } catch (thrown) {
-        return fail(sessionId, "retry", toCallError(thrown));
-      }
+      const previous = retries.get(sessionId);
+      if (previous?.turnId === expectedTurnId) return previous.outcome;
+      const idempotencyKey = `vw-idem-${randomHex(12)}`;
+      // Reserve before invoking the core: row, slash and Debug API requests can arrive together.
+      const outcome = Promise.resolve().then(async (): Promise<SendOutcome> => {
+        const held = deps.keyGuard?.() ?? null;
+        if (held !== null) return { ok: false, kind: "key", message: held };
+        composer.setSending(sessionId, true);
+        try {
+          const result = await call("turn/retry", {
+            sessionId,
+            expectedTurnId,
+            idempotencyKey,
+            ...(instructions.trim() === "" ? {} : { instructions: instructions.trim() }),
+          });
+          composer.note(sessionId, null);
+          afterTurn(sessionId);
+          return { ok: true, kind: "turn", result };
+        } catch (thrown) {
+          return fail(sessionId, "retry", toCallError(thrown));
+        } finally {
+          composer.setSending(sessionId, false);
+        }
+      });
+      retries.set(sessionId, { turnId: expectedTurnId, outcome });
+      void outcome.then((result) => {
+        if (!result.ok && retries.get(sessionId)?.outcome === outcome) retries.delete(sessionId);
+      });
+      return outcome;
     },
     /** Saves an edited queued turn: its text blocks are replaced, everything else is kept. */
-    async replaceQueued(sessionId: string, queueItemId: string, text: string): Promise<boolean> {
+    async replaceQueued(
+      sessionId: string,
+      queueItemId: string,
+      text: string,
+      heldEditId?: string,
+      retryKey?: string,
+    ): Promise<boolean> {
       if (classify(text, 0, 0).kind === "command") {
         composer.note(
           sessionId,
@@ -451,21 +486,56 @@ export function createSendActions(deps: {
         );
         return { ...e, content: [{ type: "text", text }, ...rest] };
       });
+      const editId = heldEditId ?? crypto.randomUUID();
+      const idempotencyKey = retryKey ?? crypto.randomUUID();
+      let started = heldEditId !== undefined;
+      // Route saves have no inline editor: claim the lock before its first server snapshot arrives.
+      if (heldEditId === undefined) composer.queueEditSaves.set(editId, { sessionId, queueItemId });
       try {
-        await call("session/turn/queue/replace", { sessionId, queueItemId, entries });
-        composer.setEditing(null);
+        if (!started) {
+          await call("session/turn/queue/edit/start", { sessionId, queueItemId, editId });
+          started = true;
+        }
+        await call("session/turn/queue/edit/save", {
+          sessionId,
+          queueItemId,
+          editId,
+          idempotencyKey,
+          entries,
+        });
+        composer.clearEditing(sessionId);
         return true;
       } catch (thrown) {
-        if (queuedEntries(sessionId, queueItemId) === null) {
+        let releaseFailed = false;
+        const uncertainStart = !started && MAYBE_DELIVERED.has(toCallError(thrown).error.code);
+        if (
+          heldEditId === undefined &&
+          (started || MAYBE_DELIVERED.has(toCallError(thrown).error.code))
+        ) {
+          try {
+            await call("session/turn/queue/edit/cancel", { sessionId, queueItemId, editId });
+          } catch {
+            releaseFailed = true;
+          }
+        }
+        if (
+          toCallError(thrown).error.code === "notFound" ||
+          toCallError(thrown).error.serverCode === "not_found" ||
+          queuedEntries(sessionId, queueItemId) === null
+        ) {
           composer.restoreQueueEdit(sessionId, text, queueItemId);
           composer.note(
             sessionId,
             "This queued message is no longer waiting. Your edit is in the message box.",
           );
-        } else {
-          fail(sessionId, "queue", toCallError(thrown));
+        } else if (heldEditId === undefined) {
+          if (releaseFailed || uncertainStart)
+            composer.note(sessionId, TEXT.queueEditReleaseUnknown);
+          else fail(sessionId, "queue", toCallError(thrown));
         }
         return false;
+      } finally {
+        composer.queueEditSaves.delete(editId);
       }
     },
     /** Removes a queued turn before it starts. */

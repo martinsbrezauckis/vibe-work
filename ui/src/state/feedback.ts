@@ -71,6 +71,7 @@ export function createFeedback(core: Pick<CoreController, "run" | "listen" | "tr
   const store = createStore<{
     view: FeedbackView | null;
     draft: FeedbackDraft;
+    openedDraft: FeedbackDraft;
     busy: boolean;
     sending: boolean;
     capturing: boolean;
@@ -82,6 +83,7 @@ export function createFeedback(core: Pick<CoreController, "run" | "listen" | "tr
   }>({
     view: null,
     draft: emptyFeedback(),
+    openedDraft: emptyFeedback(),
     busy: false,
     sending: false,
     capturing: false,
@@ -95,6 +97,7 @@ export function createFeedback(core: Pick<CoreController, "run" | "listen" | "tr
     store.set((s) => ({
       ...s,
       view,
+      openedDraft: s.view?.draft == null && view.draft != null ? view.draft : s.openedDraft,
       draft: prepared
         ? (view.review?.draft ?? view.draft ?? s.draft)
         : s.view?.draft != null

@@ -67,15 +67,16 @@ where
     M: RequestMethod,
     M::Params: DeserializeOwned + Serialize,
 {
-    if M::NAME == "loops/create" {
-        // This client creates interval loops; clock schedules have no reviewed client flow.
+    if M::NAME == "loops/create" || M::NAME == "loops/update" {
+        // This client only creates or edits interval loops; clock schedules remain unavailable.
         if params.get("cron").is_some() {
             return Err("clock schedules are not available here".to_owned());
         }
-        if params
-            .get("interval")
-            .and_then(Value::as_str)
-            .is_none_or(|interval| interval.trim().is_empty())
+        if (M::NAME == "loops/create" || params.get("interval").is_some())
+            && params
+                .get("interval")
+                .and_then(Value::as_str)
+                .is_none_or(|interval| interval.trim().is_empty())
         {
             return Err("a non-empty interval is required".to_owned());
         }
@@ -192,12 +193,40 @@ macro_rules! deny {
 /// justifies forwarding it anyway. A test fails if this list and the report disagree.
 pub const FORWARDED_WITHOUT_UNIFIED_EVIDENCE: &[(&str, &str)] = &[
     (
+        "loops/run",
+        "Vibe 3.1.5's loop run operation is exposed by the client; its pinned runtime's single due timestamp is covered by the loop probe",
+    ),
+    (
+        "loops/update",
+        "Vibe 3.1.5's loop update operation is exposed by the client; the pinned runtime's interval update is covered by the loop probe",
+    ),
+    (
+        "session/turn/queue/edit/start",
+        "Session-scoped queue edit lock; the older bench predates this method.",
+    ),
+    (
+        "session/turn/queue/edit/save",
+        "Session-scoped queue edit save; the existing queue content and anchor checks also apply.",
+    ),
+    (
+        "session/turn/queue/edit/cancel",
+        "Session-scoped queue edit cancellation; the older bench predates this method.",
+    ),
+    (
+        "session/turn/queue/edit/abandon",
+        "Session-scoped queue edit release; the older bench predates this method.",
+    ),
+    (
         "session/context/read",
         "real pinned unified-server context read through the core: unmeasured and measured sums, file content, unchanged history and no model request; the older bench predates this method",
     ),
     (
         "session/lease/subscribe",
-        "real unified-server regression vw_se1_holder covers foreign ownership, refusal before resume, release and our own server; the older bench predates this use",
+        "unified-server regression covers foreign ownership, refusal before resume, release and our own server; the older bench predates this use",
+    ),
+    (
+        "session/markAsUnseen",
+        "user-initiated counterpart of markAsSeen with only a session id; the unified bench predates this method",
     ),
     (
         "session/rewind",
@@ -205,7 +234,7 @@ pub const FORWARDED_WITHOUT_UNIFIED_EVIDENCE: &[(&str, &str)] = &[
     ),
     (
         "session/subagents/interrupt",
-        "not covered by the bench; interrupts owned children through their parent runtime; real unified-harness child and sibling isolation is exercised by vw_l13m_tree_loops",
+        "not covered by the bench; interrupts owned children through their parent runtime; child and sibling isolation is exercised by integration tests",
     ),
     (
         "session/subagents/read",
@@ -214,6 +243,10 @@ pub const FORWARDED_WITHOUT_UNIFIED_EVIDENCE: &[(&str, &str)] = &[
     (
         "session/turn/queue/steer",
         "not covered by the bench; sibling of the queue ops that pass on unified; params are three ids",
+    ),
+    (
+        "turn/retry",
+        "real pinned Vibe 3.1.5 turn retry through the core with a local provider covers a failed turn, saved model and thinking, and an idempotent duplicate; the older bench predates this method",
     ),
 ];
 
@@ -224,11 +257,11 @@ static TABLE: &[Row] = &[
     deny!("projects/list", NoEvidence),
     deny!("projects/remove", NoEvidence),
     deny!("projects/rename", NoEvidence),
-    deny!("skills/local/delete", NoUserInterface),
-    deny!("skills/local/list", NoEvidence),
-    deny!("skills/local/read", NoEvidence),
-    deny!("skills/local/setEnabled", NoUserInterface),
-    deny!("skills/local/write", NoUserInterface),
+    p2!("skills/local/delete", SkillsLocalDelete),
+    p1!("skills/local/list", SkillsLocal),
+    p1!("skills/local/read", SkillsLocal),
+    p1!("skills/local/setEnabled", SkillsLocal),
+    p1!("skills/local/write", SkillsLocal),
     deny!("skills/deleteLocal", NoUserInterface),
     deny!("storage/leftovers/clean", NoUserInterface),
     deny!("storage/sessions/delete", NoUserInterface),
@@ -244,10 +277,13 @@ static TABLE: &[Row] = &[
     deny!("imports/discover", NoUserInterface),
     deny!("imports/start", NoUserInterface),
     deny!("imports/read", NoUserInterface),
-    deny!("session/turn/queue/edit/start", NoUserInterface),
-    deny!("session/turn/queue/edit/save", NoUserInterface),
-    deny!("session/turn/queue/edit/cancel", NoUserInterface),
-    deny!("session/turn/queue/edit/abandon", NoUserInterface),
+    fwd!("session/turn/queue/edit/start", SessionTurnQueueEditStart),
+    fwd!("session/turn/queue/edit/save", SessionTurnQueueEditSave),
+    fwd!("session/turn/queue/edit/cancel", SessionTurnQueueEditCancel),
+    fwd!(
+        "session/turn/queue/edit/abandon",
+        SessionTurnQueueEditAbandon
+    ),
     // Native subagent lifecycle and the Usage screen's per-subagent ledger.
     fwd!("session/subagents/interrupt", SessionSubagentsInterrupt),
     fwd!("session/subagents/read", SessionSubagentsRead),
@@ -301,10 +337,9 @@ static TABLE: &[Row] = &[
     fwd!("loops/create", LoopsCreate),
     fwd!("loops/delete", LoopsDelete),
     fwd!("loops/list", LoopsList),
-    // Vibe 3.1.5 added direct execution and mutation. The app only exposes its reviewed
-    // create, list, clear and delete flows.
-    deny!("loops/run", NoUserInterface),
-    deny!("loops/update", NoUserInterface),
+    // Vibe 3.1.5 adds direct execution and interval-only mutation for the Loops list.
+    fwd!("loops/run", LoopsRun),
+    fwd!("loops/update", LoopsUpdate),
     p2_add!("mcp/add", McpAdd),
     p2!("mcp/login", McpLogin),
     p1!("mcp/logout", McpNamed),
@@ -372,7 +407,7 @@ static TABLE: &[Row] = &[
     fwd!("session/list", SessionList),
     fwd!("session/log/read", SessionLogRead),
     fwd!("session/markAsSeen", SessionMarkAsSeen),
-    deny!("session/markAsUnseen", NoUserInterface),
+    fwd!("session/markAsUnseen", SessionMarkAsUnseen),
     // MCP Apps have no approved app bridge or user interaction here.
     deny!("session/mcpApp/callTool", NoUserInterface),
     deny!("session/mcpApp/readResource", NoUserInterface),
@@ -423,8 +458,7 @@ static TABLE: &[Row] = &[
     fwd!("session/turn/queue/steer", SessionTurnQueueSteer),
     fwd!("session/turn/queue/resume", SessionTurnQueueResume),
     fwd!("turn/interrupt", TurnInterrupt),
-    // The app's reviewed retry continues through `turn/start`.
-    deny!("turn/retry", NoUserInterface),
+    fwd!("turn/retry", TurnRetry),
     fwd!("turn/start", TurnStart),
     fwd!("turn/steer", TurnSteer),
     // Vibe Work's own speech controls do not call the new server voice methods.
@@ -501,4 +535,63 @@ pub fn classified_methods() -> impl Iterator<Item = (&'static str, Class)> {
 #[must_use]
 pub fn forwarded_without_unified_evidence() -> &'static [(&'static str, &'static str)] {
     FORWARDED_WITHOUT_UNIFIED_EVIDENCE
+}
+
+#[cfg(test)]
+mod turn_retry_tests {
+    use super::{Class, classify, typed};
+    use serde_json::json;
+    use vw_protocol::request;
+
+    #[test]
+    fn retry_requires_the_failed_turn_and_keeps_only_protocol_fields() {
+        assert_eq!(classify("turn/retry"), Some(Class::Forwarded));
+        let check = typed::<request::TurnRetry>;
+        assert!(
+            check(&json!({"sessionId":"s", "expectedTurnId":"t", "idempotencyKey":"click"}))
+                .is_ok()
+        );
+        assert!(check(&json!({"sessionId":"s", "idempotencyKey":"click"})).is_err());
+        assert!(check(&json!({"sessionId":"s", "expectedTurnId":"t", "message":[]})).is_err());
+    }
+}
+
+#[cfg(test)]
+mod loops_run_update_tests {
+    use super::{Class, classify, typed};
+    use serde_json::json;
+    use vw_protocol::request;
+
+    #[test]
+    fn run_and_update_are_forwarded() {
+        for method in ["loops/run", "loops/update"] {
+            assert_eq!(classify(method), Some(Class::Forwarded), "{method}");
+        }
+    }
+
+    #[test]
+    fn update_allows_interval_only_and_refuses_cron() {
+        let check = typed::<request::LoopsUpdate>;
+        assert!(check(&json!({"sessionId":"s", "loopId":"l", "prompt":"x"})).is_ok());
+        assert!(check(&json!({"sessionId":"s", "loopId":"l"})).is_err());
+        assert!(
+            check(&json!({"sessionId":"s", "loopId":"l", "prompt":"x", "extra":true})).is_err()
+        );
+        let run = typed::<request::LoopsRun>;
+        assert!(run(&json!({"sessionId":"s", "loopId":"l"})).is_ok());
+        assert!(run(&json!({"sessionId":"s", "loopId":"l", "extra":true})).is_err());
+        assert!(
+            check(&json!({"sessionId":"s", "loopId":"l", "prompt":"x", "interval":"5m"})).is_ok()
+        );
+        assert!(
+            check(&json!({"sessionId":"s", "loopId":"l", "prompt":"x", "cron":"* * * * *"}))
+                .is_err()
+        );
+        assert!(
+            check(&json!({"sessionId":"s", "loopId":"l", "prompt":"x", "interval":""})).is_err()
+        );
+        assert!(
+            check(&json!({"sessionId":"s", "loopId":"l", "prompt":"x", "interval":null})).is_err()
+        );
+    }
 }

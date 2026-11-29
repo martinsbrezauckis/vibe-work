@@ -299,7 +299,7 @@ async fn uncertain_delete_preserves_dropped_mark_across_edge_ask_and_second_chat
     );
     profile_bindings::mark_uncertain(chrome, "s", None, Some("edge:work"));
 
-    // Ask mode approval card runs the uncertain delete; the mark must stay.
+    // A legacy Ask policy maps to Accept edits; an uncertain delete retains its mark.
     core.shared.access.observe_request(
         "session/approvalPolicy/update",
         "s",

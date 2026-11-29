@@ -3,6 +3,8 @@
 use crate::{core::Shared, error::CoreError};
 use serde_json::json;
 use std::collections::BTreeSet;
+use std::time::Duration;
+use vw_rpc::Inbound;
 
 /// Cached ownership, including callbacks that arrived before their child summary.
 pub(crate) fn family(shared: &Shared, root: &str) -> Vec<String> {
@@ -155,6 +157,9 @@ pub(crate) async fn cancel_cards(shared: &Shared, ids: &[String]) -> bool {
 /// Stop the owned descendants while their root channel still exists. It must happen before closing the root.
 pub(crate) async fn descendants(shared: &Shared, session: &str) -> Result<(), CoreError> {
     let ids = family(shared, session);
+    // A child may be waiting on its native card. Settle that callback on the parent's channel
+    // before asking Vibe to interrupt the family, or the interrupt can wait on the held answer.
+    cancel_cards(shared, &ids).await;
     if ids.len() > 1 && shared.channels.has_channel(session) {
         const METHOD: &str = "session/subagents/interrupt";
         let reply = shared
@@ -178,7 +183,6 @@ pub(crate) async fn descendants(shared: &Shared, session: &str) -> Result<(), Co
             ));
         }
     }
-    cancel_cards(shared, &ids).await;
     Ok(())
 }
 
@@ -241,18 +245,45 @@ pub(crate) async fn stop_with<T>(
     answer: impl std::future::Future<Output = Result<T, CoreError>>,
 ) -> Result<T, CoreError> {
     let shared = &core.shared;
+    // A chat channel can be gone while its native lease is still held. Capture the process
+    // now in that case too; a fallback must never select a replacement after awaiting Stop.
+    let recovery = shared
+        .channels
+        .bound(&shared.channels.canonical(session))
+        .or_else(|| shared.supervisor.current());
     if owner(shared, session).is_some() {
         child(shared, session).await?;
         answer.await
     } else {
         let canonical = shared.channels.canonical(session);
-        let _held = crate::dispatch_compaction::stop_lock(shared, &canonical).await;
+        let held = loop {
+            let held = crate::dispatch_compaction::stop_lock(shared, &canonical).await;
+            if held.is_some() || crate::stops::compacting(shared, &canonical) {
+                break held;
+            }
+            // Compaction ended before its bypass was consumed. Reacquire ordinary send admission.
+        };
+        let had_channel = shared.channels.has_channel(&canonical);
+        let compacting = held.is_none();
         let snapshot = crate::sessions::snapshot(shared, &canonical)?;
         // Quiesce the parent's turn before enumerating its children: it must not spawn a new one between the
-        // subagent interrupt and channel close. Compaction keeps its existing close-without-waiting policy.
-        if !crate::stops::compacting(shared, &canonical)
+        // subagent interrupt and channel close. Compaction keeps its close-without-waiting policy.
+        if !compacting
             && let Some(turn) = snapshot.state["session"]["status"]["activeTurnId"].as_str()
         {
+            // A held native guard needs its cancelled answer before an interrupt can overtake the hook. This
+            // barrier is scoped to this chat; another chat's permission dialog does not hold its Stop.
+            if crate::stops::had_held_ask_at_stop(shared, &canonical) {
+                if !shared
+                    .guard_asks
+                    .wait_session_drained(&[session, &canonical], Duration::from_secs(10))
+                    .await
+                {
+                    return Err(stop_restart(recovery.as_ref()));
+                }
+                // The answer still travels app -> hook process -> native runtime after leaving our guard table.
+                tokio::time::sleep(crate::paused_tools::HELD_ANSWER_LEAD).await;
+            }
             crate::stops::ends_turn(shared, &canonical, turn);
             let result = shared
                 .gate
@@ -267,9 +298,151 @@ pub(crate) async fn stop_with<T>(
         let answered = answer.await;
         // A failed callback delivery still stops the tree; its reservation records the unconfirmed answer.
         descendants(shared, &canonical).await?;
-        shared.channels.close(&canonical).await;
+        // Begin watching while the root channel can still own the native lease. A later empty snapshot could
+        // also mean that Vibe's first lease scan failed, so it cannot prove release of a bound chat.
+        let had_channel = had_channel || shared.channels.has_channel(&canonical);
+        let receipt = if answered.is_ok() && (had_channel || shared.supervisor.current().is_some())
+        {
+            Some(subscribe_for_release(shared, &canonical).await)
+        } else {
+            None
+        };
+        // Native Stop can close the channel while compaction still owns the runtime. Its ACK alone does not
+        // prove lease release; if the independent watch loses that proof, retire the captured runtime.
+        let native_stop = if had_channel && answered.is_ok() {
+            Some(
+                shared
+                    .gate
+                    .call("session/stop", json!({"sessionId":canonical}), None)
+                    .await,
+            )
+        } else {
+            None
+        };
+        let closed = shared.channels.close(&canonical).await;
+        let release = async {
+            if let Some(result) = native_stop {
+                let reply = result.map_err(|_| release_unconfirmed())?;
+                if reply.result["closed"] != true {
+                    return Err(CoreError::bad_result("session/stop", "closed"));
+                }
+            }
+            if closed && receipt.is_none() {
+                return Err(release_unconfirmed());
+            }
+            if let Some(receipt) = receipt {
+                let receipt = receipt?;
+                if (had_channel || closed) && !receipt.held {
+                    return Err(release_unconfirmed());
+                }
+                wait_for_native_release(receipt, &canonical).await?;
+            }
+            Ok(())
+        }
+        .await;
+        if answered.is_ok() && release.is_err() {
+            return Err(stop_restart(recovery.as_ref()));
+        }
         answered
     }
+}
+
+struct ReleaseWatch {
+    _channel: vw_supervisor::OpenedChannel,
+    events: vw_rpc::Subscription,
+    held: bool,
+}
+
+/// Subscribe before closing the root channel. Vibe sends the initial snapshot in the response and publishes
+/// subsequent changes only after that response, while `events` already buffers notifications.
+async fn subscribe_for_release(shared: &Shared, session: &str) -> Result<ReleaseWatch, CoreError> {
+    const WAIT: Duration = Duration::from_secs(10);
+    let check = async {
+        let channel = shared
+            .supervisor
+            .open_channel(WAIT)
+            .await
+            .map_err(|_| release_unconfirmed())?;
+        let events = channel.conn.subscribe();
+        let snapshot = channel
+            .conn
+            .request("session/lease/subscribe", json!({}))
+            .await
+            .map_err(|_| release_unconfirmed())?;
+        let rows = snapshot["held"]
+            .as_array()
+            .ok_or_else(release_unconfirmed)?;
+        let mut held = false;
+        for row in rows {
+            let id = row["sessionId"].as_str().ok_or_else(release_unconfirmed)?;
+            if id == session {
+                held = !row
+                    .get("leaseHolder")
+                    .ok_or_else(release_unconfirmed)?
+                    .is_null();
+                break;
+            }
+        }
+        Ok(ReleaseWatch {
+            _channel: channel,
+            events,
+            held,
+        })
+    };
+    tokio::time::timeout(WAIT, check)
+        .await
+        .unwrap_or_else(|_| Err(release_unconfirmed()))
+}
+
+/// A channel-close ACK is insufficient. Wait for Vibe's own lease poll to report the release, then Stop can
+/// report success. A failed later scan emits no false release event, and a lost stream fails closed.
+async fn wait_for_native_release(mut watch: ReleaseWatch, session: &str) -> Result<(), CoreError> {
+    if !watch.held {
+        return Ok(());
+    }
+    let check = async {
+        loop {
+            match watch.events.recv().await {
+                Some(Inbound::Notification(event))
+                    if event.method == "session/lease/updated"
+                        && event.params["sessionId"].as_str() == Some(session) =>
+                {
+                    match event.params.get("leaseHolder") {
+                        Some(holder) if holder.is_null() => return Ok(()),
+                        Some(_) => {}
+                        None => return Err(release_unconfirmed()),
+                    }
+                }
+                Some(Inbound::Notification(event)) if event.method == "session/lease/ended" => {
+                    return Err(release_unconfirmed());
+                }
+                None => return Err(release_unconfirmed()),
+                Some(_) => {}
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), check)
+        .await
+        .unwrap_or_else(|_| Err(release_unconfirmed()))
+}
+
+fn release_unconfirmed() -> CoreError {
+    CoreError::new(
+        crate::ErrorCode::Timeout,
+        "Vibe Work could not confirm that this chat is released yet. Try again in a moment.",
+    )
+}
+
+/// Retire only the process captured before Stop awaited anything. A replacement is unrelated.
+/// The supervisor owns restart; this error does not claim elapsed time or an ongoing restart.
+fn stop_restart(captured: Option<&vw_rpc::Connection>) -> CoreError {
+    if let Some(connection) = captured {
+        connection.abort_close();
+    }
+    CoreError::new(
+        crate::ErrorCode::ServerUnavailable,
+        crate::error::STOP_UNCONFIRMED_MESSAGE,
+    )
 }
 
 /// A turn may settle after the snapshot but before Vibe receives Stop. Preserve every other failure,
@@ -340,8 +513,74 @@ pub(crate) fn cancel_late(
     }
     let shared = shared.clone();
     let session = session.to_owned();
-    tokio::spawn(async move {
-        cancel_cards(&shared, &[session]).await;
-    });
+    tokio::spawn(cancel_late_cards(shared, session));
     true
+}
+
+pub(crate) async fn cancel_late_cards(shared: std::sync::Arc<Shared>, session: String) {
+    let _admission = shared.supervisor.admission().await;
+    cancel_cards(&shared, &[session]).await;
+}
+
+#[cfg(test)]
+mod wedge_message_tests {
+    #[tokio::test]
+    async fn recovery_fences_only_the_captured_process() {
+        fn process() -> (
+            vw_rpc::Multiplexer,
+            vw_rpc::Connection,
+            tokio::io::DuplexStream,
+        ) {
+            let (client, peer) = tokio::io::duplex(4096);
+            let (read, write) = tokio::io::split(client);
+            let mux = vw_rpc::MultiplexerBuilder::new(vw_rpc::ConnectionConfig {
+                interrupt_before_close: true,
+                ..Default::default()
+            })
+            .start(read, write);
+            let connection = mux.open_channel().unwrap();
+            (mux, connection, peer)
+        }
+        let core = crate::offline_core::start("captured-stop-process").await;
+        let (old, captured, _old_peer) = process();
+        let (replacement, _new_connection, _new_peer) = process();
+        // The old supervisor connection may already have gone away when its Stop finishes.
+        // Recovery must still act only on the snapshot it captured, never a fresh process.
+        let error = super::stop_restart(Some(&captured));
+        let old_fenced = old.death().is_some();
+        let new_alive = replacement.death().is_none();
+        core.shutdown().await;
+        assert!(old_fenced, "recovery ignored the captured old process");
+        assert!(
+            new_alive,
+            "recovery retired an unrelated replacement process"
+        );
+        assert_eq!(
+            error.message,
+            "Vibe Work could not confirm that this chat's work has ended. Check the chat when it reconnects."
+        );
+    }
+
+    #[test]
+    fn a_wedged_stop_reports_one_plain_recovery_sentence() {
+        let report = vw_rpc::DeathReport {
+            cause: vw_rpc::DeathCause::Wedged {
+                method: "turn/interrupt".into(),
+                id: 11,
+                after: std::time::Duration::from_secs(7),
+            },
+            exit: None,
+            stderr_tail: vec![],
+        };
+        let error = super::interrupt_finished(Err(vw_gate::GateError::Transport(
+            vw_rpc::RpcError::ServerDead(Box::new(report)),
+        )))
+        .unwrap_err();
+        assert_eq!(error.code, crate::ErrorCode::ServerUnavailable);
+        assert_eq!(error.method.as_deref(), Some("turn/interrupt"));
+        assert_eq!(
+            error.message,
+            "Stop took too long, so Vibe is restarting; try this chat again when it reconnects."
+        );
+    }
 }

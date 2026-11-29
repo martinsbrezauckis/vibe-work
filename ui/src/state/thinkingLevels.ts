@@ -95,27 +95,6 @@ function catalogTwins(rows: readonly Row[], inUse: string | null): ReadonlySet<R
 }
 
 /**
- * True when Vibe's warning that the retired `large-4` alias "is not available" needs no notice: the list has no row
- * of that alias and exactly one catalog Large 4 (not a preview), the model Core puts such a chat back on without a
- * notice (`crates/vw-core-api/src/model_choices/retired.rs`). Core alerts on its own when that does not work.
- */
-export function retiredAliasSettled(alias: string, rows: readonly Row[]): boolean {
-  if (alias !== OWN_ALIAS || rows.some((row) => row?.["alias"] === OWN_ALIAS)) return false;
-  const catalog = rows.filter((row) => {
-    const label = row?.["displayName"];
-    const id = row?.["alias"];
-    return (
-      row?.["source"] === "catalog" &&
-      isLarge4(row) &&
-      typeof id === "string" &&
-      id !== "" &&
-      !(typeof label === "string" && label.toLowerCase().includes("preview"))
-    );
-  });
-  return catalog.length === 1;
-}
-
-/**
  * True for a non-catalog Large 4 model row (`ModelConfigView`: `name`, `provider`, `thinkingLevels`) whose report
  * offers Off or no levels: High is its only true choice there. Catalog rows use their reported levels.
  */

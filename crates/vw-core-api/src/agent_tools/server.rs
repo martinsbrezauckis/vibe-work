@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, tcp::OwnedWriteHalf};
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
@@ -26,9 +26,13 @@ use vw_agent_tools::wire::{self, Answer, Request, tools as names};
 
 use crate::core::Shared;
 
+#[path = "browser_tab_tools_filter.rs"]
+mod browser_tab_tools_filter;
+
 const REFUSED: &str = "refused: unknown or expired Vibe Work credential";
 // Leave time for the 50 s sidecar deadline and Vibe's 60 s MCP deadline to receive the refusal.
 const BROWSER_CALL_TIMEOUT: Duration = Duration::from_secs(40);
+const MCP_VAULT_BRIDGE: &str = "mcp_vault_bridge";
 
 /// Starts the accept loop on the tools' listener. `None` when the listener was already taken.
 pub(crate) fn spawn_server(shared: &Arc<Shared>) -> Option<JoinHandle<()>> {
@@ -73,12 +77,26 @@ async fn accept_loop(listener: TcpListener, shared: Weak<Shared>) {
 }
 
 async fn serve_one(stream: TcpStream, shared: Weak<Shared>) {
-    let (read, mut write) = stream.into_split();
+    let (read, write) = stream.into_split();
     let limit = u64::try_from(wire::MAX_PROPOSAL_LINE + 1).unwrap_or(u64::MAX);
-    let mut reader = BufReader::new(read.take(limit));
+    let mut reader = BufReader::new(read);
     let mut line = String::new();
-    let read = tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line)).await;
-    let (answer, filter_page_answer, connected_tool) = match read {
+    let read = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut bounded = (&mut reader).take(limit);
+        bounded.read_line(&mut line).await
+    })
+    .await;
+    if let Ok(Ok(n)) = read
+        && n > 0
+        && n <= wire::MAX_LINE
+        && line.ends_with('\n')
+        && let Ok(request) = serde_json::from_str::<Request>(&line)
+        && request.tool == MCP_VAULT_BRIDGE
+    {
+        super::mcp_vault_server::serve(reader, write, shared, request).await;
+        return;
+    }
+    let (answer, filter_page_answer, connected_tool, builtin_inspection) = match read {
         Ok(Ok(n)) if n > 0 && n <= wire::MAX_PROPOSAL_LINE && line.ends_with('\n') => {
             match serde_json::from_str::<Request>(&line) {
                 Ok(request)
@@ -89,6 +107,7 @@ async fn serve_one(stream: TcpStream, shared: Weak<Shared>) {
                                 == format!("mcp_vw.{}", names::PROPOSE_PROTECTED_CHANGE)) =>
                 {
                     let browser_answer = names::BROWSER_TOOLS.contains(&request.tool.as_str());
+                    let builtin_inspection = requests_builtin_inspection(&request);
                     let connected_tool = names::CHROME_TOOLS
                         .iter()
                         .copied()
@@ -118,6 +137,8 @@ async fn serve_one(stream: TcpStream, shared: Weak<Shared>) {
                             request.tool.as_str(),
                             names::GIT_CHECK
                                 | names::TOOL_RECEIPT
+                                | names::TOOL_POLICY
+                                | names::RULE_ROOTS
                                 | names::KILL_CHECK
                                 | names::CHROME_CHECK
                                 | names::PROCESS_START
@@ -138,13 +159,43 @@ async fn serve_one(stream: TcpStream, shared: Weak<Shared>) {
                     } else {
                         answer(&shared, request).await
                     };
-                    (answer, filter_page_answer, connected_tool)
+                    (
+                        answer,
+                        filter_page_answer,
+                        connected_tool,
+                        builtin_inspection,
+                    )
                 }
-                Ok(_) | Err(_) => (Answer::Error("bad request".to_owned()), false, None),
+                Ok(_) | Err(_) => (Answer::Error("bad request".to_owned()), false, None, false),
             }
         }
-        _ => (Answer::Error("bad request".to_owned()), false, None),
+        _ => (Answer::Error("bad request".to_owned()), false, None, false),
     };
+    write_answer(
+        write,
+        answer,
+        filter_page_answer,
+        connected_tool,
+        builtin_inspection,
+    )
+    .await;
+}
+
+fn requests_builtin_inspection(request: &Request) -> bool {
+    request.tool == names::BROWSER_ACT
+        && (request.args["action"] == "inspect_tabs"
+            || request.args["steps"]
+                .as_array()
+                .is_some_and(|steps| steps.iter().any(|step| step["action"] == "inspect_tabs")))
+}
+
+async fn write_answer(
+    mut write: OwnedWriteHalf,
+    answer: Answer,
+    filter_page_answer: bool,
+    connected_tool: Option<&str>,
+    builtin_inspection: bool,
+) {
     if let Ok(text) = serde_json::to_vec(&answer) {
         // No stored secret leaves through an agent tool answer, in any form `vw-secrets` searches
         // (a `secret_run`'s output, a page that shows a stored key, a process's output). The marker is plain ASCII
@@ -164,7 +215,7 @@ async fn serve_one(stream: TcpStream, shared: Weak<Shared>) {
         if filter_page_answer {
             let mut filtered = serde_json::from_slice::<Answer>(&text)
                 .unwrap_or_else(|_| Answer::Error("browser answer withheld".to_owned()));
-            filter_browser_answer(&mut filtered, connected_tool);
+            filter_browser_answer(&mut filtered, connected_tool, builtin_inspection);
             text = serde_json::to_vec(&filtered)
                 .unwrap_or_else(|_| b"{\"error\":\"browser answer withheld\"}".to_vec());
         }
@@ -174,13 +225,19 @@ async fn serve_one(stream: TcpStream, shared: Weak<Shared>) {
     }
 }
 
-fn filter_browser_answer(answer: &mut Answer, connected_tool: Option<&str>) {
+fn filter_browser_answer(
+    answer: &mut Answer,
+    connected_tool: Option<&str>,
+    builtin_inspection: bool,
+) {
     match answer {
         Answer::Ok(value) => {
             if let Some(tool) = connected_tool {
                 if let Err(reason) = crate::chrome_control::filter_agent_answer(value, tool) {
                     *answer = Answer::Error(reason.to_owned());
                 }
+            } else if builtin_inspection {
+                browser_tab_tools_filter::filter(value);
             } else {
                 vw_browser::filter_agent_output(value);
             }
@@ -223,6 +280,18 @@ where
     }
 }
 
+async fn hook_receipt(shared: &Arc<Shared>, args: &Value) -> Result<Value, String> {
+    let source = args["session_id"].as_str().unwrap_or_default();
+    let owner = args["parent_session_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .unwrap_or(source);
+    let ticket = crate::stops::hook_ticket(shared, source, owner)?;
+    let result = crate::ask::tool_calls::receipts::issue(shared, args).await;
+    crate::stops::hook_ticket_still(shared, source, owner, ticket)?;
+    result
+}
+
 async fn answer(shared: &Weak<Shared>, request: Request) -> Answer {
     let Some(shared) = shared.upgrade() else {
         return Answer::Error("Vibe Work is shutting down".to_owned());
@@ -234,7 +303,10 @@ async fn answer(shared: &Weak<Shared>, request: Request) -> Answer {
     let tool = request.tool.as_str();
     let outcome = match holder {
         Some(Holder::Hook) if tool == names::TOOL_RECEIPT => {
-            crate::ask::tool_calls::receipts::issue(&shared, &request.args).await
+            hook_receipt(&shared, &request.args).await
+        }
+        Some(Holder::Hook) if matches!(tool, names::TOOL_POLICY | names::RULE_ROOTS) => {
+            super::hook_rules::answer(&shared, tool, &request.args).await
         }
         // The Chrome tool list is the MCP server's own tools/list step, not a tool call: it carries no pre-tool hook
         // receipt (tools::call requires one and refused it, so sessions got no Chrome tools) and grants nothing;
@@ -342,9 +414,14 @@ fn native_file_identity(shared: &Shared, args: &Value) -> bool {
         return false;
     };
     if args["search"] == true {
-        policy
-            .check_native_search(std::path::Path::new(path))
-            .is_ok()
+        // A missing or malformed option cannot prove that grep will skip ignored paths.
+        let default_ignore = args["defaultIgnore"].as_bool().unwrap_or(false);
+        let path = std::path::Path::new(path);
+        if default_ignore {
+            policy.check_native_search(path).is_ok()
+        } else {
+            policy.check_native_search_with_ignore(path, false).is_ok()
+        }
     } else {
         policy
             .check_native_alias(std::path::Path::new(path))
@@ -372,6 +449,61 @@ fn log(tool: &str, session: Option<&str>, outcome: &Result<Value, String>) {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn builtin_inspection_keeps_tab_ids_when_page_mentions_a_key() {
+        let id = "web-page-aB3cD4eF5gH6iJ7kL8mN9o";
+        let mut answer = Answer::Ok(serde_json::json!({"action":"inspect_tabs","results":[
+            {"tab":id,"status":"unavailable","reason":"The tab is unavailable or outside this chat."}],
+            "untrustedPageContent":{"tabs":[{"title":"API key","text":"secret-example-token-123456"}]}}));
+        filter_browser_answer(&mut answer, None, true);
+        let Answer::Ok(value) = answer else {
+            panic!("unexpected error")
+        };
+        assert_eq!(value["results"][0]["tab"], id, "{value}");
+        assert!(!value.to_string().contains("secret-example-token-123456"));
+        let mut other = Answer::Ok(
+            serde_json::json!({"action":"inspect_tabs","results":[{"tab":id}],
+            "untrustedPageContent":{"title":"API key"}}),
+        );
+        filter_browser_answer(&mut other, None, false);
+        let Answer::Ok(other) = other else {
+            panic!("unexpected error")
+        };
+        assert_ne!(
+            other["results"][0]["tab"], id,
+            "unrelated tools must keep the ordinary filter"
+        );
+    }
+
+    #[test]
+    fn builtin_inspection_keeps_tab_ids_when_page_mentions_a_key_batch_receipt() {
+        let rows: Vec<_> = (0..100).map(|id| serde_json::json!({"tabId":id,"result":{
+            "status":"failed","reason":"TARGET_CLOSED","untrustedPageContent":{"error":{"message":"x".repeat(400)}}}})).collect();
+        let mut answer = serde_json::json!({"vwMcpResult":{"isError":false,"content":[],"structuredContent":{
+            "status":"stopped","steps":[{"step":1,"result":{"action":"tabs.inspect_other","status":"partial","results":rows}}]}}});
+        crate::chrome_control::filter_agent_answer(&mut answer, "chrome_execute").unwrap();
+        let body = &answer["vwMcpResult"]["structuredContent"];
+        assert_eq!(
+            body["steps"][0]["result"]["results"]
+                .as_array()
+                .map(Vec::len),
+            Some(100),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn connected_inspection_keeps_document_binding_when_page_mentions_a_key() {
+        let document = "doc-aB3cD4eF5gH6iJ7kL8mN9oP1qR2sT3";
+        let mut answer = serde_json::json!({"vwMcpResult":{"isError":false,"content":[],"structuredContent":{
+            "action":"tabs.inspect_other","status":"completed","results":[{"tabId":7,"result":{"status":"completed",
+                "untrustedPageContent":{"data":{"tabs":[{"tabId":7,"documentId":document,"title":"API key"}]}}}}]}}});
+        crate::chrome_control::filter_agent_answer(&mut answer, "chrome_execute").unwrap();
+        let observed = &answer["vwMcpResult"]["structuredContent"]["results"][0]["result"]["untrustedPageContent"]
+            ["data"]["tabs"][0]["documentId"];
+        assert_eq!(observed, document, "{answer}");
+    }
 
     struct Cancelled(Arc<AtomicBool>);
 

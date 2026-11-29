@@ -106,13 +106,14 @@ export function sessionKind(grant: GrantShape): string {
 /** The status line after one entry of a kind is revoked. */
 export const REVOKED_ONE = {
   session: "Revoked. Vibe asks again next time.",
-  rule: "Revoked. New chats ask again. A chat that is open now may keep using it until it ends.",
+  rule: "Revoked. New chats use their access level unless you set this tool to Ask or Never. A chat that is open now may keep using it until it ends.",
   vault: "Revoked.",
 } as const;
 
 /** The status line after a group's bulk revoke. */
 export function revokedMany(kind: "session" | "rule" | "vault", n: number): string {
-  if (kind === "rule") return `Revoked ${String(n)}. Vibe asks again before each.`;
+  if (kind === "rule")
+    return `Revoked ${String(n)}. New chats use their access level unless a tool has its own Ask or Never rule.`;
   if (kind === "session") return `Revoked ${String(n)}. Vibe asks again next time.`;
   return `Revoked ${String(n)}.`;
 }

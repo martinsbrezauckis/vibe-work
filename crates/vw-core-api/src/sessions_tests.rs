@@ -1,4 +1,4 @@
-//! The store effect of an accepted `turn/start` on a core without Vibe: the chat reads running from Vibe's reply on,
+//! The store effect of an accepted `turn/start` or `turn/retry` on a core without Vibe: the chat reads running from Vibe's reply on,
 //! before Vibe's own events for the turn arrive (they can lag the reply by tens of seconds).
 //! Also checks result projection and observation for bounded same-session resumes and authoritative replacements.
 use serde_json::{Value, json};
@@ -9,7 +9,7 @@ fn idle() -> Value {
         "status":{"type":"idle"}}, "eventId":3, "turns":[{"id":"t1", "status":"completed"}], "history":[]})
 }
 
-/// Vibe 3.0.3's `turn/start` reply (golden capture).
+/// The turn shape from Vibe 3.0.3's `turn/start` reply (golden capture), also used by 3.1.5 retry.
 fn reply(turn: &str) -> Value {
     json!({"lastEventId":3, "turn":{"id":turn, "sessionId":"s", "status":"in_progress", "inputEntryId":null,
         "startedAt":5, "completedAt":null, "error":null, "stopReason":null, "queueItemId":null}})
@@ -31,22 +31,23 @@ fn running_turn(state: &Value) -> Option<String> {
 }
 
 #[tokio::test]
-async fn an_accepted_turn_start_makes_the_chat_read_running_before_vibes_events() {
+async fn an_accepted_start_or_retry_makes_the_chat_read_running_before_vibes_events() {
     let core = crate::offline_core::start("accepted-turn").await;
     let shared = &core.shared;
     let _ = shared.store.load(idle(), LoadKind::New).unwrap();
-    for (turn, params) in [
+    for (method, turn, params) in [
         (
+            "turn/start",
             "t2",
             json!({"sessionId":"s", "input":[{"type":"text","text":"hi"}]}),
         ),
-        // The composer's retry is an injected turn: the same reply, the same rule.
         (
+            "turn/retry",
             "t3",
-            json!({"sessionId":"s", "input":[{"type":"text","text":"continue"}], "injected":true}),
+            json!({"sessionId":"s", "expectedTurnId":"t2", "idempotencyKey":"click"}),
         ),
     ] {
-        super::observe(shared, "turn/start", &params, &reply(turn))
+        super::observe(shared, method, &params, &reply(turn))
             .await
             .unwrap();
         let state = super::snapshot(shared, "s").unwrap().state;
@@ -65,7 +66,11 @@ async fn an_accepted_turn_start_makes_the_chat_read_running_before_vibes_events(
         );
         // Vibe ends the turn; the next accepted start is listed again.
         let mut done = reply(turn)["turn"].clone();
-        done["status"] = json!("completed");
+        done["status"] = json!(if method == "turn/start" {
+            "failed"
+        } else {
+            "completed"
+        });
         let view = shared.store.view("s").unwrap();
         let next = view.last_event_id + 1;
         let _ = shared.store.apply(vw_session::Notification::new(

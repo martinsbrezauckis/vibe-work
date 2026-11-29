@@ -54,6 +54,24 @@ pub fn open_metadata(path: &std::path::Path) -> io::Result<File> {
         .open(path)
 }
 
+/// Like [`open_metadata`], but opens a link or junction ITSELF instead of what it points to (the Windows form of
+/// `symlink_metadata`), so a caller comparing identities can tell that a folder was swapped for a link.
+///
+/// # Errors
+/// The operating system could not open the named entry for metadata access.
+#[cfg(windows)]
+pub fn open_metadata_no_follow(path: &std::path::Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+
+    std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+}
+
 /// Returns the opened file's volume/object identity and hard-link count, without reading its bytes.
 ///
 /// # Errors

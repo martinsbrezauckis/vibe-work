@@ -59,7 +59,10 @@ function Contents({ kinds, children }: { kinds: readonly string[]; children: Rea
 export function LocalPlugins(): ReactElement | null {
   const actions = useMarketActions();
   const view = useMarket((s) => s.view);
-  const discoveryMessage = useErrorText(view?.discoveryError ?? "");
+  const discoveryMessage = useErrorText(view?.discoveryError ?? "", {
+    sessionId: "view:localPlugins",
+    rowId: "discoveryError",
+  });
   const search = useMarket((s) => s.search);
   const filter = useMarket((s) => s.filter);
   if (view === null) return null;

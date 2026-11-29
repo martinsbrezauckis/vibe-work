@@ -104,13 +104,6 @@ pub(super) async fn prepare(
             .await
             .map(Some);
     }
-    if crate::chrome_control::builtin_activates_send(args)
-        && crate::chrome_control::chat_mode(shared, owner).as_deref() == Some("ask")
-    {
-        return super::browser_sending::prepare(shared, owner, source, call, args)
-            .await
-            .map(Some);
-    }
     if args["action"]
         .as_str()
         .is_some_and(|action| action.starts_with("window."))
@@ -180,11 +173,7 @@ pub(crate) async fn call(
     tool: &str,
     args: Value,
 ) -> Result<Value, String> {
-    let allow_send = crate::chrome_control::builtin_may_send(
-        crate::chrome_control::chat_mode(shared, session_id).as_deref(),
-        &args,
-    );
-    let mut answer = call_with_sending(shared, session_id, tool, args, allow_send).await?;
+    let mut answer = call_inner(shared, session_id, tool, args).await?;
     shared.browser_ref_origins.note(
         session_id,
         None,
@@ -194,12 +183,11 @@ pub(crate) async fn call(
     Ok(answer)
 }
 
-pub(super) async fn call_with_sending(
+async fn call_inner(
     shared: &Arc<Shared>,
     session_id: &str,
     tool: &str,
     args: Value,
-    allow_send: bool,
 ) -> Result<Value, String> {
     validate_call(shared, session_id, tool, &args)?;
     let tab = match args.get("tab") {
@@ -213,7 +201,7 @@ pub(super) async fn call_with_sending(
     if tool == names::BROWSER_ACT
         && matches!(
             args.get("action").and_then(Value::as_str),
-            Some("list_tabs" | "close_tab")
+            Some("list_tabs" | "inspect_tabs" | "close_tab")
         )
     {
         return crate::browser_tab_tools::call(shared, session_id, &args, tab).await;
@@ -266,9 +254,7 @@ pub(super) async fn call_with_sending(
     }
     match tool {
         names::BROWSER_READ => read_page(shared, session_id, &page, &args, driver).await,
-        names::BROWSER_ACT => {
-            act_on_page(shared, session_id, &page, driver, args, allow_send).await
-        }
+        names::BROWSER_ACT => act_on_page(shared, session_id, &page, driver, args).await,
         names::BROWSER_CAPTURE => capture_page(shared, session_id, &page, driver, args).await,
         _ => Err("unknown tool".to_owned()),
     }
@@ -307,7 +293,7 @@ fn validate_call(
     target(shared.chrome_control.config.available(), args)?;
     if tool == names::BROWSER_ACT {
         crate::chrome_control::builtin_check_full(
-            shared.access.remembered(session_id).as_deref(),
+            crate::chrome_control::chat_mode(shared, session_id).as_deref(),
             args,
         )?;
     }
@@ -339,17 +325,13 @@ async fn act_on_page(
     page: &str,
     driver: &vw_browser::Browser,
     args: Value,
-    allow_send: bool,
 ) -> Result<Value, String> {
     if args["action"] == "form" {
         let nav = CoreNav {
             shared: shared.clone(),
             strict: true,
         };
-        let mut receipt = driver
-            .fill_form(page, &args, Actor::Agent, &nav, allow_send)
-            .await?;
-        crate::chrome_control::builtin_explain_form_send(&mut receipt);
+        let mut receipt = driver.fill_form(page, &args, Actor::Agent, &nav).await?;
         attach_tab(shared, page, &mut receipt);
         return Ok(receipt);
     }
@@ -368,9 +350,7 @@ async fn act_on_page(
     };
     check_agent(shared, session_id)?;
     shared.browser_dialogs.check()?;
-    let result = driver
-        .act_with_sending(page, action, Actor::Agent, &nav, allow_send)
-        .await;
+    let result = driver.act(page, action, Actor::Agent, &nav).await;
     let mut receipt = match result {
         Err(error) if args["action"] == "navigate" && super::browser_waiting::busy(&error.text) => {
             return super::browser_waiting::receipt(shared, page);
@@ -515,6 +495,35 @@ async fn read_page(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn sendfree_mode_missing_does_not_block_ordinary_acts_at_execution() {
+        let fixture = crate::feature_test_core::Fixture::new().await;
+        fixture.load("s", &fixture.root.join("work"), &[], true);
+        assert_eq!(fixture.core.shared.access.remembered("s"), None);
+        for args in [
+            json!({"action":"click","ref":"r"}),
+            json!({"action":"list_tabs"}),
+        ] {
+            assert_eq!(
+                validate_call(&fixture.core.shared, "s", names::BROWSER_ACT, &args),
+                Ok(()),
+                "{args}"
+            );
+        }
+        let secret = validate_call(
+            &fixture.core.shared,
+            "s",
+            names::BROWSER_ACT,
+            &json!({"action":"raw.execute","expression":"1+1"}),
+        )
+        .unwrap_err();
+        assert!(
+            secret.contains(vw_vocabulary::label("accessModes", "auto-approve")),
+            "raw browser action must require the Full access mode"
+        );
+        fixture.finish().await;
+    }
 
     #[test]
     fn selectors_cannot_search_for_stored_values() {

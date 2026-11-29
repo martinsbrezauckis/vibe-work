@@ -49,6 +49,7 @@ pub(crate) fn run(
                 .filter(|place| !place.is_empty())
                 .unwrap_or(DEFAULT_PLACE);
             if shared.paused_tools.pause(&chat, BROWSER, place) {
+                crate::browser::pause_for_chat(shared, &chat);
                 // The turn may have ended between the check above and the pause.
                 turn_finished(shared, &chat);
                 crate::chrome_control::sync_frames(shared, &chat);
@@ -87,10 +88,11 @@ pub(crate) fn turn_finished(shared: &Shared, session: &str) {
     }
 }
 
-/// The `Call` methods that carry a message the person sends into a chat (the composer's send, steer, queue and "send
-/// now" of a queued message). An edit or removal of a queued message is not a new message.
-const MESSAGE_METHODS: [&str; 4] = [
+/// The `Call` methods by which the person resumes work in a chat (send, retry, steer, queue and
+/// "send now" of a queued message). An edit or removal of a queued message does not resume work.
+const MESSAGE_METHODS: [&str; 5] = [
     "turn/start",
+    "turn/retry",
     "turn/steer",
     "session/turn/enqueue",
     "session/turn/queue/steer",

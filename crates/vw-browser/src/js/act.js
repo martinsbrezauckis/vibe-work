@@ -12,7 +12,7 @@
   /* global dragTo -- Inserted by the script assembler. */
   __VW_COMMON__;
   __VW_NATIVE_CLICK__;
-  /* global postsForm, implicitSubmission, submitWithOutcome -- Inserted by the script assembler. */
+  /* global implicitSubmission, submitWithOutcome -- Inserted by the script assembler. */
   // eslint-disable-next-line no-undef -- Expanded by the Rust script assembler.
   __VW_SENDING__;
   const result = (status, extra) =>
@@ -20,10 +20,12 @@
       status,
       url: String(location.href).slice(0, 2000),
       ...extra,
+      ...(status === "done" && ENV?.takeSameTabForm?.() ? { sameTabForm: true } : {}),
     });
   // Bound to the mount the action was authorized for: another mount's document has no environment
   // under this accessor, so nothing is done there ("stale": read again).
   if (!ENV) return result("stale");
+  ENV.takeSameTabForm?.();
   const authPage = authorizationPage();
   // The host approved one document and one ref. Every mutating route, including Enter and form submit, passes
   // through here before any event reaches the page. A changed document must be observed and classified again.
@@ -447,11 +449,6 @@
     }
     // A second host call reads the settled state. It sends no input, focus or scroll events.
     if (REQ.postconditionOnly) return postcondition(el, target);
-    if (!REQ.nativeUser && REQ.allowSend === false &&
-      (((action === "click" || action === "check" && checkedState(el) !== (REQ.checked !== false)) && postsForm(el)) ||
-       (action === "press" && ["Enter", "Space", " "].includes(REQ.key) && postsForm(el, REQ.key === "Enter"))))
-      return result("sendRequired", {target});
-    if (REQ.permissionCheckOnly) return result("done", {target});
     if (action === "type") {
       const wanted = requestedValue(el, String(REQ.text || ""));
       if (wanted.status) return result(wanted.status, { target, kind: wanted.kind });
@@ -573,6 +570,7 @@
       }
       const answer = JSON.parse(postcondition(el, target));
       if (answer.status === "done" && REQ.submit) answer.effect = press(el, "Enter");
+      if (answer.status === "done" && ENV.takeSameTabForm?.()) answer.sameTabForm = true;
       return JSON.stringify(answer);
     }
     if (action === "select") {

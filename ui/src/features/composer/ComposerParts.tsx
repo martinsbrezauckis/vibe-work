@@ -8,10 +8,12 @@
  * button instead of its text.
  */
 import { Badge, Button } from "../../components/Controls";
-import type { ReactElement } from "react";
+import { type ReactElement, useEffect, useRef } from "react";
 
 import { Icon } from "../../components/Icon";
 import { Walker } from "../../components/Walker";
+import { TEXT, wording } from "../../vocabulary";
+import { useAutoHeight } from "./autoHeight";
 import type { ContextItem, ImageItem } from "./model/message";
 import type { QueuedTurn } from "./model/session";
 import type { CodeRef } from "../files/model/context";
@@ -76,6 +78,11 @@ export function QueueList({
   onSave,
   onCancel,
   onRemove,
+  opening = null,
+  held = null,
+  saving = false,
+  saveError = false,
+  turnEnded = false,
 }: {
   items: readonly QueuedTurn[];
   editing: { queueItemId: string; text: string } | null;
@@ -84,49 +91,70 @@ export function QueueList({
   onSave: () => void;
   onCancel: () => void;
   onRemove: (id: string) => void;
+  opening?: string | null;
+  held?: string | null;
+  saving?: boolean;
+  saveError?: boolean;
+  turnEnded?: boolean;
 }): ReactElement | null {
   if (items.length === 0) return null;
   return (
     <ol className="queue" aria-label="Queued messages">
       {items.map((item, i) => (
-        <li data-item-id={item.id} key={item.id} className="queue-item" data-queue-id={item.id}>
+        <li
+          data-item-id={item.id}
+          key={item.id}
+          className="queue-item"
+          data-queue-id={item.id}
+          data-state={editing?.queueItemId === item.id ? "editing" : undefined}
+        >
           <span className="queue-n">{String(i + 1)}</span>
           {editing?.queueItemId === item.id ? (
             <>
-              <input
-                data-testid="composer.composer-parts-on-change"
-                className="queue-edit"
-                aria-label="Edit the queued message"
-                title="Edit the queued message"
-                value={editing.text}
-                onChange={(e) => {
-                  onChange(e.target.value);
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") onSave();
-                  if (e.key === "Escape") onCancel();
-                }}
+              <span role="img" aria-label={TEXT.queueEditLock} title={TEXT.queueEditLock}>
+                <Icon name="lock" size={12} />
+              </span>
+              <QueueField
+                itemId={item.id}
+                n={i + 1}
+                text={editing.text}
+                saving={saving}
+                onChange={onChange}
+                onSave={onSave}
+                onCancel={onCancel}
               />
               <Button
                 data-testid="composer.composer-parts-mini-2"
+                data-item-id={item.id}
                 type="button"
                 appearance="compact"
                 title="Save queued message (Enter)"
                 aria-label="Save queued message (Enter)"
                 onClick={onSave}
+                disabled={saving}
               >
-                Save
+                {saving ? TEXT.queueEditSaving : "Save"}
               </Button>
               <Button
                 data-testid="composer.composer-parts-mini-3"
+                data-item-id={item.id}
                 type="button"
                 appearance="compact"
                 title="Cancel queued message edit (Escape)"
                 aria-label="Cancel queued message edit (Escape)"
                 onClick={onCancel}
+                disabled={saving}
               >
                 Cancel
               </Button>
+              {turnEnded ? (
+                <span className="queue-edit-hint">{TEXT.queueEditTurnEnded}</span>
+              ) : null}
+              {saveError ? (
+                <span className="key-problem queue-edit-hint" role="alert">
+                  {TEXT.queueEditSaveError}
+                </span>
+              ) : null}
             </>
           ) : (
             <>
@@ -138,18 +166,28 @@ export function QueueList({
               </span>
               <Button
                 data-testid="composer.composer-parts-on-edit"
+                data-item-id={item.id}
                 type="button"
                 appearance="compact"
-                title="Edit queued message"
-                aria-label="Edit queued message"
+                title={
+                  held === item.id
+                    ? TEXT.queueEditHeld
+                    : editing !== null || opening !== null || held !== null
+                      ? TEXT.queueEditOther
+                      : wording(TEXT.queueEditName, { n: String(i + 1) })
+                }
+                aria-label={wording(TEXT.queueEditName, { n: String(i + 1) })}
+                disabled={editing !== null || opening !== null || held !== null}
+                aria-busy={opening === item.id || undefined}
                 onClick={() => {
                   onEdit(item);
                 }}
               >
-                Edit
+                {opening === item.id ? TEXT.queueEditOpening : "Edit"}
               </Button>
               <button
                 data-testid="composer.composer-parts-on-remove"
+                data-item-id={item.id}
                 type="button"
                 className="ibtn sm"
                 aria-label="Remove the queued message"
@@ -165,6 +203,61 @@ export function QueueList({
         </li>
       ))}
     </ol>
+  );
+}
+
+function QueueField({
+  itemId,
+  n,
+  text,
+  saving,
+  onChange,
+  onSave,
+  onCancel,
+}: {
+  itemId: string;
+  n: number;
+  text: string;
+  saving: boolean;
+  onChange: (text: string) => void;
+  onSave: () => void;
+  onCancel: () => void;
+}): ReactElement {
+  const field = useRef<HTMLTextAreaElement>(null);
+  useAutoHeight(field, text, 6);
+  useEffect(() => {
+    const el = field.current;
+    if (el === null) return;
+    el.focus();
+    el.setSelectionRange(el.value.length, el.value.length);
+  }, []);
+  const name = wording(TEXT.queueEditName, { n: String(n) });
+  return (
+    <textarea
+      ref={field}
+      rows={1}
+      data-testid="composer.queue-edit-field"
+      data-item-id={itemId}
+      className="queue-edit"
+      aria-label={name}
+      title={name}
+      value={text}
+      readOnly={saving}
+      onChange={(event) => {
+        onChange(event.target.value);
+      }}
+      onKeyDown={(event) => {
+        if (saving) return;
+        if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+          event.preventDefault();
+          onSave();
+        }
+        if (event.key === "Escape") {
+          event.preventDefault();
+          onCancel();
+        }
+      }}
+    />
   );
 }
 

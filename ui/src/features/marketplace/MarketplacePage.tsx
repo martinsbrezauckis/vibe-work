@@ -88,7 +88,10 @@ export function MarketplacePage(): ReactElement {
   const servers = useServers();
   const shown = marketGroups(view, filter, search, servers);
   const problem = error ?? view?.error ?? null;
-  const errorMessage = useErrorText(problem ?? "");
+  const errorMessage = useErrorText(problem ?? "", {
+    sessionId: "view:marketplace",
+    rowId: "error",
+  });
   return (
     <div
       className={`cpage ${selected === null ? "" : "has-detail"}`}

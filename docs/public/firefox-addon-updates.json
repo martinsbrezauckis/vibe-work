@@ -3,9 +3,9 @@
     "browser-control@vibework.app": {
       "updates": [
         {
-          "version": "0.1.8",
-          "update_link": "https://github.com/martinsbrezauckis/vibe-work/releases/download/v0.1.19/vibe-work-firefox-0.1.8.xpi",
-          "update_hash": "sha256:089e71f90fd5d573056bfb9fb78787d26e1509e6098f37a74e5e4a9a2e1dde03",
+          "version": "0.1.9",
+          "update_link": "https://github.com/martinsbrezauckis/vibe-work/releases/download/v0.1.20/vibe-work-firefox-0.1.9.xpi",
+          "update_hash": "sha256:f8eb96945270797aaf742c097365b1fbd9a6d25d9f7e1765e447d45717148a20",
           "applications": {
             "gecko": {
               "strict_min_version": "153.0"

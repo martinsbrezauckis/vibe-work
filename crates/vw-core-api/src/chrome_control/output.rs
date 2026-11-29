@@ -106,7 +106,9 @@ pub(super) fn sync_text(result: &mut Value) {
 pub(super) fn limit(body: &Value) -> usize {
     if body["steps"].is_array() {
         GROUP_LIMIT
-    } else if body["action"] == "page.read" || body["untrustedPageContent"]["action"] == "page.read"
+    } else if (body["action"] == "tabs.inspect_other" && body["results"].is_array())
+        || body["action"] == "page.read"
+        || body["untrustedPageContent"]["action"] == "page.read"
     {
         READ_LIMIT
     } else {
@@ -115,8 +117,97 @@ pub(super) fn limit(body: &Value) -> usize {
 }
 
 pub(super) fn guard(result: &mut Value) {
+    if result["structuredContent"]["action"] == "tabs.inspect_other"
+        && result["structuredContent"]["results"].is_array()
+    {
+        guard_inspection(result);
+        return;
+    }
+    if super::output_cache::inspection(result) {
+        guard_inspection_batch(result);
+        return;
+    }
     let limit = limit(&result["structuredContent"]);
     guard_with_limit(result, limit, &limit_note(limit));
+}
+
+// Remove page-derived details as a group so the output limit describes every omitted tab.
+fn discard_inspection_details(body: &mut Value) -> bool {
+    let Some(rows) = body["results"].as_array_mut() else {
+        return false;
+    };
+    let mut omitted = false;
+    for row in rows {
+        if let Some(item) = row["result"].as_object_mut() {
+            omitted |= item.remove("untrustedPageContent").is_some();
+            item.remove("promptGuard");
+        }
+    }
+    omitted
+}
+
+// The flat form preserves every tab ID, status and reason when nested rows exceed the output budget.
+fn flatten_inspection(body: &mut Value) {
+    let Some(rows) = body["results"].as_array_mut() else {
+        return;
+    };
+    for row in rows {
+        let Some(fields) = row.as_object_mut() else {
+            continue;
+        };
+        if let Some(Value::Object(item)) = fields.remove("result") {
+            for (name, value) in item {
+                fields.insert(name, value);
+            }
+        }
+    }
+    body["resultFormat"] = json!("flat");
+}
+
+// A batch can contain an inspection as one step. Preserve its tab outcomes while trimming page details.
+fn guard_inspection_batch(result: &mut Value) {
+    let body = &mut result["structuredContent"];
+    if !fits(body, GROUP_LIMIT) {
+        let mut omitted = false;
+        if let Some(steps) = body["steps"].as_array_mut() {
+            for step in steps {
+                if step["result"]["action"] == "tabs.inspect_other" {
+                    omitted |= discard_inspection_details(&mut step["result"]);
+                }
+            }
+        }
+        if omitted {
+            body["outputLimit"] = json!(
+                "Tab details were omitted to fit the output. Inspect tabs individually for their details."
+            );
+        }
+        if !fits(body, GROUP_LIMIT)
+            && let Some(steps) = body["steps"].as_array_mut()
+        {
+            for step in steps {
+                if step["result"]["action"] == "tabs.inspect_other" {
+                    flatten_inspection(&mut step["result"]);
+                }
+            }
+        }
+    }
+    sync_text(result);
+}
+
+// Keep every requested id, outcome and reason. Only page-derived details may be omitted to fit the tool budget.
+fn guard_inspection(result: &mut Value) {
+    let body = &mut result["structuredContent"];
+    if !fits(body, READ_LIMIT) {
+        if discard_inspection_details(body) {
+            body["outputLimit"] = json!(
+                "Tab details were omitted to fit the output. Inspect tabs individually for their details."
+            );
+        }
+        if !fits(body, READ_LIMIT) {
+            flatten_inspection(body);
+        }
+    }
+    sync_text(result);
 }
 
 /// The status's index tables: other fields hold positions into them (`{"list":n}`, capability, mode and row indexes),

@@ -339,7 +339,7 @@
       "id": "page.click",
       "tool": "chrome_page_click",
       "capability": "page.interact",
-      "description": "Click an observed element in the active tab; POST needs sending permission. Partial observation does not mean input failed: inspect the receipt before retrying.",
+      "description": "Click an observed element. Form POST sends under the chat mode without another confirmation. If observation is partial, inspect the receipt before retrying.",
       "inputSchema": {
         "type": "object",
         "properties": {

@@ -64,7 +64,7 @@ type GuardRefusal = Omit<CoreRefusal, "guard"> & { guard: GuardKind; fullText?: 
 /** The name of each guard in Security lines and guard toasts. */
 export const GUARD_NAMES: Record<GuardKind, string> = {
   ask: "Permission prompts",
-  // Not "Ask": that is the canonical name of an access mode (vocabulary check).
+  // This is a guard category, separate from the retired global Ask mode.
   never: "Never setting",
   git: "Git guard",
   folder: "Folder guard",
@@ -183,7 +183,7 @@ export function notificationFor(event: CoreEvent, core?: CoreState): ToastSpec |
         return {
           kind: "error",
           bellKind: "failure",
-          text: `Vibe could not be restarted: ${event.status.reason}`,
+          text: "Vibe stopped after repeated failures; send a message or choose Retry to start it again.",
         };
       }
       return null;

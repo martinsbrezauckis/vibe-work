@@ -1,8 +1,8 @@
 //! Rate-limit headroom read from Mistral's answers.
 //!
-//! Mistral answers chat completions with five `x-ratelimit-*` headers (checked live;
-//! `GET /v1/models` carries none). The proxy reads **only those five header names** from an upstream
-//! answer, never a body and never any other header, parses each as an unsigned integer and offers
+//! The proxy reads **only four `x-ratelimit-*` header names** from upstream chat answers;
+//! `GET /v1/models` carries none. It never reads a body or any other header for rate limits,
+//! parses each as an unsigned integer and offers
 //! one [`RateLimits`] snapshot per answer that carried at least one of them to [`LimitsGate`] (latest wins; a field
 //! missing from an answer is `None`, nothing is carried over from older answers).
 //!
@@ -79,7 +79,7 @@ fn consistent(limit: Option<u64>, remaining: Option<u64>) -> (Option<u64>, Optio
 
 impl RateLimits {
     /// Reads the snapshot out of an upstream answer's headers; `None` when the answer carried none of
-    /// the five usable values (so such an answer never replaces an earlier snapshot).
+    /// the four usable values (so such an answer never replaces an earlier snapshot).
     #[must_use]
     pub fn from_headers(headers: &HeaderMap, observed_at_ms: i64) -> Option<Self> {
         let (tokens_limit, tokens_remaining) = consistent(

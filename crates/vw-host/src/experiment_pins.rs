@@ -77,12 +77,7 @@ fn migrate_approval_policy(doc: &mut DocumentMut, expected: &mut Table) {
     let legacy_policy = expected
         .get("default_agent")
         .and_then(Value::as_str)
-        .and_then(|name| match name {
-            "ask" | "accept-edits" | "smart-approve" | "auto-approve" => Some(name),
-            // Vibe 3.1.4 removes the built-in plan agent and maps it to Ask.
-            "plan" | "vw-plan" => Some("ask"),
-            _ => None,
-        })
+        .and_then(vw_gate::saved_policy)
         .map(str::to_owned);
     if let Some(policy) = legacy_policy {
         if !doc.contains_key("default_approval_policy") {
@@ -103,6 +98,31 @@ fn migrate_approval_policy(doc: &mut DocumentMut, expected: &mut Table) {
     if !doc.contains_key("default_agent") {
         doc["default_agent"] = value("default");
         expected.insert("default_agent".into(), Value::String("default".into()));
+    }
+    // Normalize an explicit retired or invalid scalar before launch too. Keep its personal
+    // comments, and use the same saved-policy matrix as chat migration.
+    let normalized = expected
+        .get("default_approval_policy")
+        .and_then(Value::as_str)
+        .map(|policy| vw_gate::saved_policy(policy).unwrap_or("accept-edits"));
+    if let Some(policy) = normalized
+        && doc
+            .get("default_approval_policy")
+            .and_then(toml_edit::Item::as_str)
+            != Some(policy)
+    {
+        let decor = doc
+            .get("default_approval_policy")
+            .and_then(toml_edit::Item::as_value)
+            .map(|item| item.decor().clone());
+        doc["default_approval_policy"] = value(policy);
+        if let (Some(decor), Some(item)) = (decor, doc["default_approval_policy"].as_value_mut()) {
+            *item.decor_mut() = decor;
+        }
+        expected.insert(
+            "default_approval_policy".into(),
+            Value::String(policy.into()),
+        );
     }
     if !doc.contains_key("default_approval_policy") {
         doc["default_approval_policy"] = value("accept-edits");
@@ -326,6 +346,24 @@ mod vibe_314_policy_tests {
     use super::with_pins_off;
 
     #[test]
+    fn retired_explicit_defaults_are_normalized_before_launch() {
+        for retired in ["ask", "plan", "vw-plan", "smart-approve"] {
+            let input = format!(
+                "default_agent = 'default'\ndefault_approval_policy = '{retired}' # personal\n"
+            );
+            let (updated, outcome) = with_pins_off(&input);
+            assert!(outcome.skipped.is_none(), "{retired}: {outcome:?}");
+            let updated = updated.unwrap();
+            let parsed: toml::Table = updated.parse().unwrap();
+            assert_eq!(
+                parsed["default_approval_policy"].as_str(),
+                Some("accept-edits")
+            );
+            assert!(updated.contains("# personal"), "{updated}");
+        }
+    }
+
+    #[test]
     fn legacy_access_defaults_become_policies_without_losing_custom_agents() {
         for policy in ["ask", "accept-edits", "smart-approve", "auto-approve"] {
             let input = format!("default_agent = '{policy}'\n");
@@ -334,7 +372,12 @@ mod vibe_314_policy_tests {
             let updated = updated.expect("the old default must migrate");
             let parsed: toml::Table = updated.parse().expect("valid TOML");
             assert_eq!(parsed["default_agent"].as_str(), Some("default"));
-            assert_eq!(parsed["default_approval_policy"].as_str(), Some(policy));
+            let expected = if policy == "auto-approve" {
+                "auto-approve"
+            } else {
+                "accept-edits"
+            };
+            assert_eq!(parsed["default_approval_policy"].as_str(), Some(expected));
             assert!(!parsed.contains_key("experimental_enable_local_projects"));
         }
 
@@ -352,14 +395,17 @@ mod vibe_314_policy_tests {
         assert_eq!(parsed["default_agent"].as_str(), Some("default"));
         assert_eq!(
             parsed["default_approval_policy"].as_str(),
-            Some("smart-approve"),
+            Some("accept-edits"),
             "an explicit policy must win over a legacy agent-name alias"
         );
 
         let (updated, _) = with_pins_off("default_agent = 'plan'\n");
         let parsed: toml::Table = updated.unwrap().parse().unwrap();
         assert_eq!(parsed["default_agent"].as_str(), Some("default"));
-        assert_eq!(parsed["default_approval_policy"].as_str(), Some("ask"));
+        assert_eq!(
+            parsed["default_approval_policy"].as_str(),
+            Some("accept-edits")
+        );
     }
 
     #[test]
@@ -382,23 +428,22 @@ mod vibe_314_policy_tests {
             assert_eq!(parsed["default_agent"].as_str(), Some("default"));
             assert_eq!(
                 parsed["default_approval_policy"].as_str(),
-                Some(if explicit.is_empty() {
-                    "ask"
-                } else {
-                    "smart-approve"
-                })
+                Some("accept-edits")
             );
             assert!(with_pins_off(&updated).0.is_none());
         }
     }
 
     #[test]
-    fn removed_vw_plan_agent_becomes_ask_policy() {
+    fn removed_vw_plan_agent_becomes_accept_edits_policy() {
         let (updated, outcome) = with_pins_off("default_agent = 'vw-plan'\n");
         assert!(outcome.skipped.is_none());
         let parsed: toml::Table = updated.unwrap().parse().unwrap();
         assert_eq!(parsed["default_agent"].as_str(), Some("default"));
-        assert_eq!(parsed["default_approval_policy"].as_str(), Some("ask"));
+        assert_eq!(
+            parsed["default_approval_policy"].as_str(),
+            Some("accept-edits")
+        );
 
         let (updated, outcome) =
             with_pins_off("default_agent = 'vw-plan'\ndefault_approval_policy = 'auto-approve'\n");

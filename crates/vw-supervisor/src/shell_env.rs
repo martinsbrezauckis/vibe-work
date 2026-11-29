@@ -73,20 +73,51 @@ mod tests {
         );
     }
 
-    /// The same as Vibe runs an agent command (`<bash> -c <command>`, `BASH_ENV` set by the builder): the variable
-    /// the server has is gone inside the command.
+    /// The same as Vibe runs an agent command (`<bash> -c <command>`): the variable the server has is gone.
     #[cfg(unix)]
     #[test]
     fn an_agent_bash_command_no_longer_sees_it() {
-        let home = scratch("bash");
+        assert_agent_bash("bash", std::env::vars_os().collect());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_ssh_test_runner_does_not_change_agent_shell_startup() {
+        for name in ["SSH_CLIENT", "SSH2_CLIENT"] {
+            assert_agent_bash(
+                name,
+                vec![
+                    (name.into(), "127.0.0.1 1000 22".into()),
+                    ("SHLVL".into(), "0".into()),
+                ],
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    fn assert_agent_bash(case: &str, parent: Vec<(std::ffi::OsString, std::ffi::OsString)>) {
+        let home = scratch(case);
         prepare(&home).unwrap();
+        let env = crate::env::build_env(&crate::env::EnvPlan {
+            parent,
+            extra: &[],
+            vibe_home: &home,
+            home: Some(&home),
+            key: None,
+            mcp_token: None,
+        })
+        .unwrap();
+        // Match the launcher: inherited SSH_CLIENT/SSH2_CLIENT with SHLVL=0 make Bash read .bashrc
+        // instead of BASH_ENV. The app clears the environment and passes only the builder's variables.
         let out = std::process::Command::new("/bin/bash")
             .args(["-c", "printf '%s' \"${GIT_REDIRECT_STDIN-unset}\""])
-            .env("BASH_ENV", path(&home))
+            .env_clear()
+            .envs(env)
             .env(vw_agent_tools::agent_env::GIT_STDIN_VAR, "NUL")
             .output()
             .unwrap();
         std::fs::remove_dir_all(&home).unwrap();
-        assert_eq!(String::from_utf8_lossy(&out.stdout), "unset");
+        assert!(out.status.success(), "{case}: {out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "unset", "{case}");
     }
 }

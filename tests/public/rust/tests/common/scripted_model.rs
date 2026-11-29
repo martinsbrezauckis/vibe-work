@@ -436,6 +436,27 @@ fn pick(inner: &mut Inner, s: &Seen) -> Reply {
                 fill_strings(&mut call.args, &fill);
             }
         }
+        // JSON fixture files cannot know the disposable session folder in advance.
+        // Expand only their explicit cwd placeholder; malformed arguments stay malformed.
+        for call in &mut reply.tools {
+            fill_strings(&mut call.args, &|text| {
+                if text.contains("${cwd}") {
+                    let cwd = s.cwd.as_deref().expect("${cwd} needs a session cwd");
+                    assert!(
+                        std::path::Path::new(cwd).is_absolute(),
+                        "${cwd} needs an absolute cwd"
+                    );
+                    *text = if let Some(path) = text.strip_prefix("${cwd}/") {
+                        std::path::Path::new(cwd)
+                            .join(path)
+                            .to_string_lossy()
+                            .into_owned()
+                    } else {
+                        text.replace("${cwd}", cwd)
+                    };
+                }
+            });
+        }
         return reply;
     }
     inner.script.default.clone().unwrap_or_else(|| Reply {
@@ -524,14 +545,13 @@ fn edit_calls(s: &Seen, turn: u64) -> Vec<Call> {
         .filter_map(|word| word.strip_prefix("edit:"))
         .filter(|rel| !rel.is_empty() && !rel.contains("..") && !rel.starts_with('/'))
         .map(|rel| {
-            let previous = s
-                .cwd
-                .as_ref()
-                .and_then(|cwd| std::fs::read_to_string(std::path::Path::new(cwd).join(rel)).ok())
-                .unwrap_or_default();
+            let cwd = s.cwd.as_deref().expect("edit:<path> needs a session cwd");
+            let file_path = std::path::Path::new(cwd).join(rel);
+            assert!(file_path.is_absolute(), "edit:<path> needs an absolute session cwd: {cwd}");
+            let previous = std::fs::read_to_string(&file_path).unwrap_or_default();
             Call {
                 name: "write_file".to_owned(),
-                args: json!({"path": rel, "content": format!("{previous}edited in scripted-turn-{turn}\n")}),
+                args: json!({"path": file_path, "content": format!("{previous}edited in scripted-turn-{turn}\n")}),
             }
         })
         .collect()

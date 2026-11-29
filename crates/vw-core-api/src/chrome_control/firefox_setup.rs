@@ -1,7 +1,7 @@
 //! Explicit Firefox add-on registration and removal. Uses the shared helper receipt and person-confirmed offers.
 use super::{agent_browser::Browser, commands::invalid, setup};
 use crate::install_offers::{OfferKey, ToolsInstallOffer};
-use crate::{CommandResult, Core, CoreError};
+use crate::{CommandResult, Core, CoreError, Origin};
 use serde_json::json;
 use vw_platform::sync::LockRecover;
 
@@ -29,7 +29,11 @@ impl Core {
         )
     }
 
-    pub(super) async fn firefox_setup(&self, offer_id: String) -> Result<CommandResult, CoreError> {
+    pub(super) async fn firefox_setup(
+        &self,
+        origin: Origin,
+        offer_id: String,
+    ) -> Result<CommandResult, CoreError> {
         let chrome = &self.shared.chrome_control;
         let _held = chrome.lifecycle.lock().await;
         self.shared.install_offers.take(
@@ -40,30 +44,10 @@ impl Core {
         let state = chrome
             .dir()
             .ok_or_else(|| invalid(vw_vocabulary::texts::CHROME_NO_APP_FOLDER))?;
-        let keys = self
-            .shared
-            .config
-            .keys
-            .as_ref()
-            .ok_or_else(|| invalid(vw_vocabulary::texts::CHROME_NEEDS_KEYRING))?;
-        if keys
-            .chrome_owner()
-            .await
-            .map_err(|error| {
-                invalid(&super::setup::owner_read_text(
-                    super::agent_browser::Browser::Firefox,
-                    &error,
-                ))
-            })?
-            .is_none()
-        {
-            keys.create_chrome_owner().await.map_err(|error| {
-                invalid(&super::setup::owner_store_text(
-                    super::agent_browser::Browser::Firefox,
-                    &error,
-                ))
-            })?;
-        }
+        let recovered =
+            super::owner::ensure_on_person_connect(&self.shared, origin, Browser::Firefox)
+                .await
+                .map_err(|reason| invalid(&reason))?;
         setup::install_for(
             &chrome.config,
             state,
@@ -77,14 +61,19 @@ impl Core {
         super::start_owner_for(&self.shared, Some(NAME)).await;
         super::switches::deliver(&self.shared).await?;
         if super::firefox_sharing::PAGE_SHARING_AVAILABLE {
-            return self.firefox_addons();
+            return self
+                .firefox_addons()
+                .map(|result| Self::with_credential_notice(result, recovered));
         }
         super::owner::publish(&self.shared);
-        Ok(CommandResult::ChromeControl {
-            view: super::commands::view(&self.shared),
-            offer: None,
-            hint: None,
-        })
+        Ok(Self::with_credential_notice(
+            CommandResult::ChromeControl {
+                view: super::commands::view(&self.shared),
+                offer: None,
+                hint: None,
+            },
+            recovered,
+        ))
     }
 
     pub(super) fn firefox_addons(&self) -> Result<CommandResult, CoreError> {

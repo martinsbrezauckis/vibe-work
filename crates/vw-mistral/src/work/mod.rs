@@ -133,6 +133,11 @@ pub(crate) async fn send(
     call: ApiCall<'_>,
     max: usize,
 ) -> Result<(u16, Vec<u8>), WorkError> {
+    if crate::network::key_traffic_rejected() {
+        return Err(WorkError::Network(
+            crate::network::REJECTED_SETTINGS_REASON.to_owned(),
+        ));
+    }
     let auth = crate::auth::bearer(call.key).ok_or(WorkError::MalformedKey)?;
     let url = format!("{}{}", api_base.trim_end_matches('/'), call.path);
     let mut request = client

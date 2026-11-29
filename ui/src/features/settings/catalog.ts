@@ -480,6 +480,13 @@ export const SETTINGS_INDEX: readonly SettingEntry[] = [
     keywords: "agents.md agents md prompt rules custom system personal",
   },
   {
+    id: "own-skills",
+    category: "instructions",
+    label: "Your skills",
+    description: "Skills you wrote, personal and per project. Vibe offers them in chats.",
+    keywords: "skill skills SKILL.md custom command slash",
+  },
+  {
     id: "knowledge-mistral",
     category: "knowledge",
     label: "Knowledge base · In your Mistral account",
@@ -617,7 +624,8 @@ export const SETTINGS_INDEX: readonly SettingEntry[] = [
     category: "developer",
     label: TEXT.developerPermissionsName,
     description: TEXT.developerPermissionsDescription,
-    keywords: "agent push git developer permissions full access restricted",
+    keywords:
+      "agent push git developer permissions full access restricted branch rebase reset command MCP server",
   },
   {
     id: "debug-api",

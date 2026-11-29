@@ -238,7 +238,7 @@ async fn pin_high_turn(core: &Core, id: &str) {
                 .and_then(|turn| turn["status"].as_str())
         });
         if status == Some("completed") {
-            eprintln!("THINKRESTORE_314_TURN completed id={id} high");
+            eprintln!("THINKRESTORE_314_TURN completed high");
             return;
         }
         assert!(

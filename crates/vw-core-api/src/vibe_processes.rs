@@ -81,22 +81,34 @@ impl VibeProcesses {
             // The port stays one of Vibe Work's own (refused for every browser page) until the listener closes.
             let _own = own;
             let mut clients = tokio::task::JoinSet::new();
+            let mut headers = tokio::task::JoinSet::new();
             loop {
                 tokio::select! {
-                    // Reap completed work even while the accept queue stays busy.
-                    biased;
+                    // Fairly reap both bounded sets while the accept queue is busy.
                     _ = clients.join_next(), if !clients.is_empty() => {}
+                    ready = headers.join_next(), if !headers.is_empty() => {
+                        if let Some(Ok(Ok(socket))) = ready {
+                            receive_client(&mut clients, socket, &held, &registrations);
+                        }
+                    }
                     accepted = listener.accept() => {
                         let Ok((socket, _)) = accepted else { break };
-                        let Ok(socket) = authenticate(socket, &token) else { continue };
-                        if clients.len() >= 16 {
-                            continue;
+                        match begin_authentication(socket, &token) {
+                            Ok(Authentication::Ready(socket)) => {
+                                // A complete valid header does not need a pending slot,
+                                // even while idle local peers occupy all of them.
+                                receive_client(&mut clients, socket, &held, &registrations);
+                            }
+                            Ok(Authentication::Pending(header)) if headers.len() < 128 => {
+                                let token = token.clone();
+                                headers.spawn(async move {
+                                    tokio::time::timeout(Duration::from_millis(75),
+                                        header.authenticate(&token)).await
+                                        .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
+                                });
+                            }
+                            _ => {}
                         }
-                        let (records, registry) = (held.clone(), registrations.clone());
-                        clients.spawn(async move {
-                            let _ = tokio::time::timeout(Duration::from_secs(5),
-                                receive(socket, records, registry)).await;
-                        });
                     }
                 }
             }
@@ -155,22 +167,74 @@ impl Drop for VibeProcesses {
     }
 }
 
-/// No task, timer, buffer growth or waiting slot exists before authentication.
-/// The token and newline must already be queued; even a partial header is dropped.
-/// The launcher sends header + receipt together and retries arrival/fragmentation races.
-fn authenticate(socket: TcpStream, token: &str) -> std::io::Result<TcpStream> {
+fn receive_client(
+    clients: &mut tokio::task::JoinSet<()>,
+    socket: TcpStream,
+    records: &Records,
+    registry: &OwnProcessRegistry,
+) {
+    if clients.len() >= 16 {
+        return;
+    }
+    let (records, registry) = (records.clone(), registry.clone());
+    clients.spawn(async move {
+        let _ =
+            tokio::time::timeout(Duration::from_secs(5), receive(socket, records, registry)).await;
+    });
+}
+
+enum Authentication {
+    Ready(TcpStream),
+    Pending(PendingHeader),
+}
+
+struct PendingHeader {
+    socket: TcpStream,
+    bytes: [u8; 65],
+    filled: usize,
+}
+
+impl PendingHeader {
+    async fn authenticate(mut self, token: &str) -> std::io::Result<TcpStream> {
+        self.socket
+            .read_exact(&mut self.bytes[self.filled..])
+            .await?;
+        validate_header(&self.bytes, token)?;
+        Ok(self.socket)
+    }
+}
+
+/// Fixed-size header acquisition has its own bounded capacity and 75 ms deadline.
+/// No receipt parsing, OS lookup or ownership publication happens before authentication.
+fn begin_authentication(socket: TcpStream, token: &str) -> std::io::Result<Authentication> {
     // Tokio's accepted stream may not yet have cached readiness. Read the underlying
     // nonblocking socket once so already-queued bytes work on every platform.
     let mut socket = socket.into_std()?;
     let mut header = [0_u8; 65];
-    let read = std::io::Read::read(&mut socket, &mut header)?;
-    if read != header.len()
-        || header[64] != b'\n'
-        || !bool::from(header[..64].ct_eq(token.as_bytes()))
-    {
+    let read = match std::io::Read::read(&mut socket, &mut header) {
+        Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+        Ok(read) => read,
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => 0,
+        Err(error) => return Err(error),
+    };
+    let socket = TcpStream::from_std(socket)?;
+    if read == header.len() {
+        validate_header(&header, token)?;
+        Ok(Authentication::Ready(socket))
+    } else {
+        Ok(Authentication::Pending(PendingHeader {
+            socket,
+            bytes: header,
+            filled: read,
+        }))
+    }
+}
+
+fn validate_header(header: &[u8; 65], token: &str) -> std::io::Result<()> {
+    if header[64] != b'\n' || !bool::from(header[..64].ct_eq(token.as_bytes())) {
         return Err(std::io::ErrorKind::PermissionDenied.into());
     }
-    TcpStream::from_std(socket)
+    Ok(())
 }
 
 async fn receive(
@@ -341,5 +405,56 @@ mod tests {
         );
         assert!(tracker.live("one").is_empty());
         assert!(vw_procmon::is_alive(own));
+    }
+
+    #[tokio::test]
+    async fn concurrent_chats_register_independent_native_processes() {
+        let monitor = vw_procmon::ProcMon::new(vw_procmon::ProcMonConfig::default()).unwrap();
+        let mut config = vw_supervisor::SupervisorConfig::new(
+            "/unused".into(),
+            "/unused".into(),
+            "/unused".into(),
+        );
+        let tracker = VibeProcesses::start(&mut config, &monitor).await.unwrap();
+        let mut first = sleeping_child();
+        let mut second = sleeping_child();
+        let first_identity = vw_procmon::identity(first.id().unwrap()).unwrap();
+        let second_identity = vw_procmon::identity(second.id().unwrap()).unwrap();
+        let (_, token) = config
+            .extra_env
+            .last()
+            .unwrap()
+            .1
+            .to_str()
+            .unwrap()
+            .split_once(':')
+            .unwrap();
+        let receipt = |session: &str, process: ProcessRef| {
+            serde_json::json!({
+                "token":token, "session":session, "id":"background", "command":"test process",
+                "pid":process.pid, "startToken":process.start.0,
+            })
+        };
+        let (one, two) = tokio::join!(
+            send(&config, receipt("first-chat", first_identity)),
+            send(&config, receipt("second-chat", second_identity)),
+        );
+        let first_live = tracker.live("first-chat");
+        let second_live = tracker.live("second-chat");
+        let first_registered = monitor.registry().for_session("first-chat");
+        let second_registered = monitor.registry().for_session("second-chat");
+        first.kill().await.unwrap();
+        second.kill().await.unwrap();
+        first.wait().await.unwrap();
+        second.wait().await.unwrap();
+        assert_eq!((one.as_str(), two.as_str()), ("ok\n", "ok\n"));
+        assert_eq!(first_live.len(), 1);
+        assert_eq!(second_live.len(), 1);
+        assert_eq!(first_live[0].process, first_identity);
+        assert_eq!(second_live[0].process, second_identity);
+        assert_eq!(first_registered.len(), 1);
+        assert_eq!(second_registered.len(), 1);
+        assert_eq!(first_registered[0].process, first_identity);
+        assert_eq!(second_registered[0].process, second_identity);
     }
 }

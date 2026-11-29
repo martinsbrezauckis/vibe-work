@@ -35,14 +35,22 @@ pub(crate) fn forked(
         return;
     };
     let choices = &shared.model_choices;
-    let choice = choices.records.get(source).expected().or_else(|| {
+    let record = choices.records.get(source);
+    let choice = record.expected().or_else(|| {
         shared
             .store
             .view(source)
             .and_then(|view| super::recorded(&view.state["session"]))
     });
     if let Some(choice) = choice
-        && let Err(error) = choices.records.update(id, |record| record.accepted(choice))
+        && let Err(error) = choices.records.update(id, |inherited| {
+            inherited.accepted(choice);
+            inherited.retired_seed = if record.fallback.is_none() {
+                record.retired_seed.clone()
+            } else {
+                None
+            };
+        })
     {
         tracing::warn!(%error, "branch model choice could not be saved");
     }

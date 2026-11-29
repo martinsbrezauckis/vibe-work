@@ -98,13 +98,6 @@ pub fn copy_script() -> String {
     )
 }
 
-/// The script that describes the page's selection now, or answers "cancelled" without one: never an overlay, never
-/// a wait for a click (a web page in the Browser tab, after its own menu's Point Vibe at this).
-#[must_use]
-pub fn selection_script() -> String {
-    selection_script_from(None)
-}
-
 /// Reads the isolated browser menu's saved selection when present, otherwise the current engine selection.
 #[must_use]
 pub fn selection_script_from(page: Option<&str>) -> String {

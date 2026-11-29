@@ -18,8 +18,11 @@
  */
 import type { Command, JsonValue, ProcessesResult } from "../protocol/core";
 import { CoreCallError, toCallError } from "../protocol/client/types";
+import { TEXT, wording } from "../vocabulary";
+import { announce } from "./announcer";
 import { currentModeId } from "../features/composer/model/access";
 import type { CoreController } from "./coreStore";
+import { sessionTitle, summarize } from "./sessionSummary";
 import { reportMissingChat } from "./sessionOpenError";
 import { createStore } from "./createStore";
 import type { Shell } from "./shellStore";
@@ -41,7 +44,10 @@ export function createSessionActions(deps: {
   afterDelete?: ((id: string) => Promise<ProcessesResult | null>) | undefined;
 }) {
   const { core, shell, toasts } = deps;
-  const seenInFlight = new Set<string>();
+  const seenInFlight = new Map<string, Promise<void>>();
+  const keepUnread = new Set<string>();
+  const markingUnread = new Set<string>();
+  let selectionEpoch = 0;
   const trustGuidance = createStore<string | null>(null);
   // Ids whose last mark-as-seen failed: not retried by the watcher (no error loop), only by opening.
   const seenFailed = new Set<string>();
@@ -78,20 +84,25 @@ export function createSessionActions(deps: {
     return typeof value === "number" ? value : null;
   };
 
-  const markSeen = async (id: string): Promise<void> => {
-    if (core.store.get().held[id] !== undefined) return;
+  const markSeen = (id: string): Promise<void> => {
+    if (core.store.get().held[id] !== undefined) return Promise.resolve();
+    const pending = seenInFlight.get(id);
+    if (pending !== undefined) return pending;
     const entry = entryOf(id);
-    if (entry?.session["isUnseen"] !== true || seenInFlight.has(id) || seenFailed.has(id)) return;
-    seenInFlight.add(id);
-    try {
-      await call("session/markAsSeen", { sessionId: id });
-      core.patchSession(id, { isUnseen: false });
-    } catch (thrown) {
-      seenFailed.add(id);
-      fail(thrown);
-    } finally {
-      seenInFlight.delete(id);
-    }
+    if (entry?.session["isUnseen"] !== true || seenFailed.has(id)) return Promise.resolve();
+    const work = (async () => {
+      try {
+        await call("session/markAsSeen", { sessionId: id });
+        core.patchSession(id, { isUnseen: false });
+      } catch (thrown) {
+        seenFailed.add(id);
+        fail(thrown);
+      } finally {
+        seenInFlight.delete(id);
+      }
+    })();
+    seenInFlight.set(id, work);
+    return work;
   };
 
   const actions = {
@@ -162,6 +173,8 @@ export function createSessionActions(deps: {
 
     /** Selects a session, loads its stored state if the app only has the listing row, marks it seen. */
     async open(id: string): Promise<void> {
+      selectionEpoch += 1;
+      keepUnread.delete(id);
       seenFailed.delete(id);
       shell.actions.selectSession(id);
       const entry = entryOf(id);
@@ -187,6 +200,60 @@ export function createSessionActions(deps: {
         if (typeof named === "string") core.patchSession(id, { title: named });
       } catch (thrown) {
         fail(thrown);
+      }
+    },
+
+    /** Marks a chat unread only after Vibe accepts the change. */
+    async markUnread(id: string): Promise<void> {
+      const epoch = selectionEpoch;
+      const selected = shell.store.get().selected === id;
+      const pendingSeen = seenInFlight.get(id);
+      if (pendingSeen !== undefined) await pendingSeen;
+      const state = core.store.get();
+      const entry = entryOf(id);
+      if (entry === undefined || markingUnread.has(id)) return;
+      const parent = Object.values(state.subagentCards).find(
+        (card) => card.sessionId === id,
+      )?.parentSessionId;
+      if (
+        state.held[id] !== undefined ||
+        (parent !== undefined && state.held[parent] !== undefined)
+      )
+        return;
+      const summary = summarize(entry, state.stuck);
+      if (
+        summary.archived ||
+        summary.localOnly ||
+        summary.neverRan ||
+        summary.stuck ||
+        summary.unread
+      )
+        return;
+      const title = sessionTitle(entry.session);
+      markingUnread.add(id);
+      try {
+        await call("session/markAsUnseen", { sessionId: id });
+        if (selected && shell.store.get().selected === id && epoch === selectionEpoch)
+          keepUnread.add(id);
+        core.patchSession(id, { isUnseen: true });
+        announce(wording(TEXT.markedChatUnread, { title }));
+      } catch {
+        // Vibe can publish its committed state before the reply. If that update arrived, a lost
+        // reply must not claim the chat is unchanged or immediately clear the confirmed mark.
+        if (entryOf(id)?.session["isUnseen"] === true) {
+          if (selected && shell.store.get().selected === id && epoch === selectionEpoch)
+            keepUnread.add(id);
+          announce(wording(TEXT.markedChatUnread, { title }));
+        } else {
+          toasts.push({
+            kind: "error",
+            bellKind: "failure",
+            text: wording(TEXT.markChatUnreadFailed, { title }),
+          });
+        }
+      } finally {
+        markingUnread.delete(id);
+        if (shell.store.get().selected === id && !keepUnread.has(id)) void markSeen(id);
       }
     },
 
@@ -455,9 +522,16 @@ export function createSessionActions(deps: {
      * that finishes in the session you are looking at must not leave a dot). Returns a stop function.
      */
     watchSeen(focused: () => boolean): () => void {
+      let previous = shell.store.get().selected;
       const check = (): void => {
         const id = shell.store.get().selected;
-        if (id !== null && focused()) void markSeen(id);
+        if (id !== previous) {
+          if (previous !== null) keepUnread.delete(previous);
+          previous = id;
+          selectionEpoch += 1;
+        }
+        if (id !== null && focused() && !keepUnread.has(id) && !markingUnread.has(id))
+          void markSeen(id);
       };
       const offCore = core.store.subscribe(check);
       const offShell = shell.store.subscribe(check);

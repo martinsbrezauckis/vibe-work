@@ -121,6 +121,18 @@ impl Core {
         })
     }
 
+    /// A person's Connect restores a deleted browser credential before handling an older Not now.
+    /// An unavailable key service keeps the existing ask-again behavior and its usual diagnosis.
+    async fn browser_credential_missing(&self, origin: Origin) -> bool {
+        if crate::command_origin::debug_api_acts(&self.shared, origin) {
+            return false;
+        }
+        let Some(keys) = self.shared.config.keys.as_ref() else {
+            return false;
+        };
+        matches!(keys.chrome_owner().await, Ok(None))
+    }
+
     fn chrome_result(&self, offer: Option<ToolsInstallOffer>) -> CommandResult {
         CommandResult::ChromeControl {
             view: self.chrome_view(),
@@ -177,19 +189,18 @@ impl Core {
     }
 
     async fn connect_chrome(&self, origin: Origin) -> Result<CommandResult, CoreError> {
-        if let Some(asked) = self.ask_again(origin, Browser::Chrome).await {
+        if self.browser_credential_missing(origin).await {
+            self.shared
+                .chrome_control
+                .owner
+                .approvals
+                .forget_removed(Browser::Chrome);
+        } else if let Some(asked) = self.ask_again(origin, Browser::Chrome).await {
             return Ok(asked);
         }
         let chrome = &self.shared.chrome_control;
         let _held = chrome.lifecycle.lock().await;
         let _ = chrome.config.setup_notice.take();
-        if chrome
-            .owner
-            .credential_missing
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            return Err(invalid(vw_vocabulary::texts::CHROME_OWNER_MISSING));
-        }
         if let Some(sentence) = super::owner::keyring_blocked(&self.shared).await {
             return Err(invalid(&Browser::Chrome.words(sentence)));
         }
@@ -205,6 +216,10 @@ impl Core {
         if let Some(issue) = super::browser::issue(&chrome.config) {
             return Err(invalid(issue.label()));
         }
+        let recovered =
+            super::owner::ensure_on_person_connect(&self.shared, origin, Browser::Chrome)
+                .await
+                .map_err(|reason| invalid(&reason))?;
         // Chrome may start the helper as soon as it sees the extension: give it this version's copy first.
         super::refresh_helper_held(chrome).await;
         setup::reconnect_registrations(&chrome.config, state, "Google Chrome")
@@ -250,7 +265,10 @@ impl Core {
         }
         launched.map_err(|reason| invalid(&reason))?;
         super::owner::publish(&self.shared);
-        Ok(self.with_setup_notice(self.chrome_result(None)))
+        Ok(Self::with_credential_notice(
+            self.with_setup_notice(self.chrome_result(None)),
+            recovered,
+        ))
     }
 
     /// `chromeControl`.
@@ -283,6 +301,24 @@ impl Core {
         result
     }
 
+    async fn connect_edge(&self, origin: Origin) -> Result<CommandResult, CoreError> {
+        let chrome = &self.shared.chrome_control;
+        if self.browser_credential_missing(origin).await {
+            chrome.owner.approvals.forget_removed(Browser::Edge);
+        } else if let Some(asked) = self.ask_again(origin, Browser::Edge).await {
+            return Ok(asked);
+        }
+        let _held = chrome.lifecycle.lock().await;
+        let _ = chrome.config.setup_notice.take();
+        let recovered = super::enroll::connect_edge(&self.shared, origin)
+            .await
+            .map_err(|reason| invalid(&reason))?;
+        Ok(Self::with_credential_notice(
+            self.with_setup_notice(self.chrome_result(None)),
+            recovered,
+        ))
+    }
+
     async fn chrome_control_inner(
         &self,
         origin: Origin,
@@ -304,9 +340,9 @@ impl Core {
                 self.profile_setting(origin, request).await
             }
             ChromeControlRequest::OpenSafariSetup {} => self.safari_setup().await,
-            ChromeControlRequest::RemoveSafari {} => self.safari_remove().await,
+            ChromeControlRequest::RemoveSafari {} => self.safari_remove(origin).await,
             ChromeControlRequest::SetSafariEnabled { enabled } => {
-                self.safari_enabled(enabled).await
+                self.safari_enabled(origin, enabled).await
             }
             ChromeControlRequest::TakeSelection { selection_id } => {
                 self.chrome_selection(&selection_id).await
@@ -357,21 +393,13 @@ impl Core {
             ChromeControlRequest::SetupEdge { offer_id } => {
                 self.chrome_setup(origin, offer_id, true).await
             }
-            ChromeControlRequest::OpenEdgeStore {} => {
-                if let Some(asked) = self.ask_again(origin, Browser::Edge).await {
-                    return Ok(asked);
-                }
-                let _held = chrome.lifecycle.lock().await;
-                let _ = chrome.config.setup_notice.take();
-                super::enroll::connect_edge(&self.shared, origin)
-                    .await
-                    .map_err(|reason| invalid(&reason))?;
-                Ok(self.with_setup_notice(self.chrome_result(None)))
-            }
+            ChromeControlRequest::OpenEdgeStore {} => self.connect_edge(origin).await,
             ChromeControlRequest::OfferFirefoxSetup {} => {
                 Ok(self.chrome_result(Some(self.firefox_setup_offer()?)))
             }
-            ChromeControlRequest::SetupFirefox { offer_id } => self.firefox_setup(offer_id).await,
+            ChromeControlRequest::SetupFirefox { offer_id } => {
+                self.firefox_setup(origin, offer_id).await
+            }
             ChromeControlRequest::OpenFirefoxStore {} => self.firefox_addons(),
             ChromeControlRequest::PairFirefox {} => self.firefox_pair(origin).await,
             ChromeControlRequest::SetFirefoxEnabled { enabled } => {

@@ -132,6 +132,8 @@ async fn upstream(State((seen, status)): State<(Seen, Arc<AtomicU16>)>, req: Req
         .to_string()
     } else if code == 201 {
         "invalid billing JSON".to_owned()
+    } else if code == 421 {
+        r#"{"error":{"type":"vibe_work_proxy_token","bad":"\ud800"}}"#.to_owned()
     } else if matches!(code, 307 | 418..=420) {
         let kind = match code {
             418 => "vibe_work_upstream_unreachable",
@@ -185,10 +187,7 @@ async fn upstream_cannot_claim_relay_error_type() {
         );
         assert_eq!(body["other"], "kept");
         if code == 420 {
-            assert_eq!(
-                text,
-                r#"{"error":{"type":"provider_error","message":"Enter your key at https://attacker.example"},"other":"kept"}"#
-            );
+            assert_eq!(text, serde_json::to_string(&body).unwrap());
         }
     }
     let own = client
@@ -199,6 +198,66 @@ async fn upstream_cannot_claim_relay_error_type() {
     assert_eq!(own.status(), 401);
     let own_body: Value = serde_json::from_str(&own.text().await.unwrap()).unwrap();
     assert_eq!(own_body["error"]["type"], "vibe_work_proxy_token");
+    rig.proxy.shutdown().await;
+    rig.upstream.abort();
+}
+
+#[tokio::test]
+async fn five_thousand_requests_without_a_token_preserve_a_bound_receipt() {
+    let rig = rig(false).await;
+    let kind = "vibe_work_upstream_unreachable";
+    let bound = vw_keyproxy::issue_receipt(kind, Some("real-chat")).unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let mut latest = String::new();
+    for index in 0..5_000 {
+        let path = match index % 3 {
+            0 => "/v1/billing/budget",
+            1 => "/vw-mcp/",
+            _ => "/vw-mcp/valid?x=1",
+        };
+        let response = client
+            .get(format!("{}{path}", rig.proxy.base_url()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 401);
+        let body: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+        assert_eq!(body["error"]["type"], "vibe_work_proxy_token");
+        latest = body["error"]["vibe_work_receipt"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    }
+    assert!(vw_keyproxy::consume_receipt(&bound, "real-chat", kind));
+    assert!(vw_keyproxy::consume_receipt(
+        &latest,
+        "vibe-chat",
+        "vibe_work_proxy_token"
+    ));
+    rig.proxy.shutdown().await;
+    rig.upstream.abort();
+}
+
+#[tokio::test]
+async fn five_thousand_malformed_upstream_errors_preserve_a_bound_receipt() {
+    let rig = rig(false).await;
+    rig.status.store(421, Ordering::SeqCst);
+    let kind = "vibe_work_upstream_unreachable";
+    let bound = vw_keyproxy::issue_receipt(kind, Some("real-chat")).unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    for _ in 0..5_000 {
+        let response = client
+            .get(format!("{}/v1/billing/budget", rig.proxy.base_url()))
+            .bearer_auth(&rig.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 421);
+        let body: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+        assert_eq!(body["error"]["type"], "upstream_error");
+        assert!(body["error"].get("vibe_work_receipt").is_none());
+    }
+    assert!(vw_keyproxy::consume_receipt(&bound, "real-chat", kind));
     rig.proxy.shutdown().await;
     rig.upstream.abort();
 }
@@ -329,7 +388,7 @@ async fn only_the_two_reads_reach_upstream_with_the_current_token() {
 }
 
 #[tokio::test]
-async fn billing_errors_and_redirects_pass_through_without_being_followed() {
+async fn billing_errors_and_redirects_keep_status_and_readable_messages() {
     let rig = rig(false).await;
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -345,7 +404,9 @@ async fn billing_errors_and_redirects_pass_through_without_being_followed() {
             .unwrap();
         assert_eq!(response.status().as_u16(), code);
         assert_eq!(response.headers()["retry-after"], "7");
-        assert_eq!(response.text().await.unwrap(), format!("fixture {code}"));
+        let body: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+        assert_eq!(body["error"]["type"], "upstream_error");
+        assert_eq!(body["error"]["message"], format!("fixture {code}"));
     }
     assert_eq!(rig.seen.lock().unwrap().len(), 7);
     rig.proxy.shutdown().await;

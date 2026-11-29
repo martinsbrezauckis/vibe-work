@@ -117,6 +117,7 @@ mod tests {
                 session_id: session.into(),
                 turn_id: Some("turn".into()),
                 reason: "Requested change".into(),
+                target_root: None,
                 created_at_ms: at,
                 decided_at_ms: None,
                 status: ProtectedChangeStatus::Pending,

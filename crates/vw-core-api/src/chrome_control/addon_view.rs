@@ -130,7 +130,7 @@ pub(crate) fn view_for(
         S::ChromeClosed => (
             "Connected when {browser} is open",
             None,
-            "{yourBrowser} is paired but {browser} is not open. Call chrome_session with action open and profileId {browser}; Vibe Work opens it (card first in Ask). Do not start the browser with process or shell tools: the app's launcher leaves the browser open after Vibe Work quits.",
+            "{yourBrowser} is paired but {browser} is not open. Call chrome_session with action open and profileId {browser}; Vibe Work opens it. Do not start the browser with process or shell tools: the app's launcher leaves the browser open after Vibe Work quits.",
         ),
         S::EnableInChrome => (
             "Enable in {browser}",

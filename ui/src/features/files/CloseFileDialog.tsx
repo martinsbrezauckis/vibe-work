@@ -2,6 +2,7 @@
  * A close decision for an unsaved file. Uses the app dialog frame; the buttons run `decideClose`, the same
  * function as the `ui/editors` route's `closeDialog`. Called by file tabs and the close shortcut.
  */
+import { TEXT } from "../../vocabulary";
 import { createPortal } from "react-dom";
 import { useState } from "react";
 import { Button } from "../../components/Controls";
@@ -80,7 +81,7 @@ export function CloseFileDialog({
             decide("save");
           }}
         >
-          {busy ? "Saving…" : "Save and close"}
+          {busy ? TEXT.queueEditSaving : "Save and close"}
         </Button>
       </footer>
     </Modal>,

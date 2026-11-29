@@ -269,6 +269,12 @@ impl Core {
         let err = |e: PagesError| core_error(&e);
         let result = match request {
             PagesRequest::Hub { session_id } => self.pages_hub(&service, &session_id).await?,
+            PagesRequest::Viewer { session_id } => {
+                self.project_of(&session_id)?;
+                PagesResult::Viewer {
+                    viewer: service.view_with_history(&session_id).await,
+                }
+            }
             PagesRequest::Overview {} => self.overview(&service).await?,
             PagesRequest::ProjectHub { project } => self.project_hub(&service, &project).await?,
             PagesRequest::Page { session_id, path } => {
@@ -342,7 +348,7 @@ impl Core {
             PagesRequest::ClearExternal { session_id } => {
                 service.clear_external(&session_id);
                 PagesResult::Viewer {
-                    viewer: service.view(&session_id),
+                    viewer: service.view_with_history(&session_id).await,
                 }
             }
             PagesRequest::Screenshot { session_id } => {
@@ -390,7 +396,7 @@ impl Core {
             .await
             .map_err(|e| core_error(&e))?;
         Ok(PagesResult::Viewer {
-            viewer: service.view(session_id),
+            viewer: service.view_with_history(session_id).await,
         })
     }
 }

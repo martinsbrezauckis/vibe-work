@@ -81,6 +81,8 @@ impl PagesService {
                 tokio::time::timeout(self.config.load_wait, loads.wait_for(|n| *n > before)).await;
         }
         self.shared.changed(Some(session));
-        self.view(session).ok_or(PagesError::NotShown)
+        self.view_with_history(session)
+            .await
+            .ok_or(PagesError::NotShown)
     }
 }

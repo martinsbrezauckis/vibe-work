@@ -22,6 +22,7 @@ use crate::safety_view::SafetyResult;
 use crate::search_view::SearchResult;
 use crate::secrets_view::SecretsResult;
 use crate::session_tools_view::SessionToolsResult;
+use crate::skills_local_view::SkillsLocalResult;
 use crate::skills_view::SkillsResult;
 use crate::speech_view::SpeechResult;
 use crate::terminal_view::TerminalResult;
@@ -72,6 +73,11 @@ pub enum CommandResult {
         /// pure reads.
         detail: Value,
     },
+    /// Whether the relay issued this receipt for the selected chat and error type.
+    RelayErrorReceipt {
+        /// True only for a matching receipt, once before expiry.
+        valid: bool,
+    },
     /// A forwarded call (turns, model pick, access mode, `call`, callback answers).
     Reply {
         /// The server's result.
@@ -103,6 +109,11 @@ pub enum CommandResult {
     },
     /// A one-way operation succeeded (nothing else is returned).
     Done {},
+    /// Vault unlock succeeded, while saved-default confirmation remains pending.
+    RecoveryNotice {
+        /// Plain words to show with the unlock result.
+        message: String,
+    },
     /// Every `vibe` op: the install view after it ran.
     VibeInstall {
         /// Phase, offer, existing installs.
@@ -217,6 +228,11 @@ pub enum CommandResult {
     Skills {
         /// The skills response.
         result: SkillsResult,
+    },
+    /// `skillsLocal`.
+    SkillsLocal {
+        /// The local-skill operation's answer.
+        result: SkillsLocalResult,
     },
     /// The reviewed Tools marketplace.
     Marketplace {

@@ -44,7 +44,7 @@ export function AccessMenu({
       includeValueInName
       dataChip="access"
       label={TEXT.accessMode}
-      {...(defaultLabel === undefined ? {} : { hint: `New chats start in ${defaultLabel}` })}
+      {...(defaultLabel === undefined ? {} : { hint: `New chats start in ${defaultLabel}.` })}
       title={wording(TEXT.accessChoose, {
         name:
           currentLabel ?? modes.find((mode) => mode.id === current)?.label ?? TEXT.accessUnknown,
@@ -56,7 +56,7 @@ export function AccessMenu({
         label: mode.label,
         description: mode.description,
         tooltip: mode.tooltip,
-        tone: mode.level === "yolo" ? "never" : mode.level === "safe" ? "allowed" : "neutral",
+        tone: mode.level === "yolo" ? "never" : "neutral",
         dataMode: mode.id,
       }))}
       onChange={onPick}

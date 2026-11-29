@@ -251,6 +251,11 @@ impl Reader {
     pub(crate) fn enabled(&self) -> bool {
         self.lock().view.enabled
     }
+    /// Whether the person's opt-in has a usable gh reader at this moment.
+    pub(crate) fn on(&self) -> bool {
+        let state = self.lock();
+        state.view.enabled && state.view.status == Status::On
+    }
     pub(crate) fn shutdown(&self) {
         let mut state = self.lock();
         state.closed = true;

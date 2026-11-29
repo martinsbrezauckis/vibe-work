@@ -120,32 +120,23 @@ async fn a_refresh_waiting_for_one_chat_does_not_hold_the_shared_mutation_lock()
     let calls: Calls = Arc::default();
     chat(&core, "idle", 1, false, false, &calls, ok);
     let chat_lock = core.shared.plugin_refresh.lock("idle").await;
-    let started = Arc::new(tokio::sync::Notify::new());
-    let notified = started.clone();
-    let shared = core.shared.clone();
-    let refresh = tokio::spawn(async move {
-        notified.notify_one();
-        Core { shared }
-            .forward(
-                Origin::Ui,
-                "mcp_catalog/refresh",
-                json!({"sessionId":"idle"}),
-                None,
-            )
-            .await
-    });
-    started.notified().await;
-    let mutation = tokio::time::timeout(
-        std::time::Duration::from_millis(200),
-        core.shared.developer_permissions.mutation_lock(),
-    )
-    .await
-    .expect("a refresh waiting for a chat must not block the switch or another chat's mutation");
+    let refresh_core = Core {
+        shared: core.shared.clone(),
+    };
+    let refresh = refresh_core.forward(
+        Origin::Ui,
+        "mcp_catalog/refresh",
+        json!({"sessionId":"idle"}),
+        None,
+    );
+    tokio::pin!(refresh);
+    assert_pending(refresh.as_mut()).await;
+    let mutation = frozen(core.shared.developer_permissions.mutation_lock()).await;
     // Recheck authority after the chat wait: an enabled row is unsafe if OFF was published meanwhile.
     core.shared.developer_permissions.set_for_test(false);
     drop(mutation);
     drop(chat_lock);
-    let error = refresh.await.unwrap().unwrap_err();
+    let error = refresh.await.unwrap_err();
     assert_eq!(error.code, crate::ErrorCode::Denied);
     assert_eq!(count(&calls, None, "mcp_catalog/refresh"), 0);
     core.shutdown().await;

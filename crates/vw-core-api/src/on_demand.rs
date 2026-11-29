@@ -38,7 +38,7 @@ impl ToolSet {
     /// Vibe's tool-filter pattern for the set's tools: a `re:` full match on the display name `{server}_{tool}`,
     /// normalised (`_mcp_naming.py:137-170`). Chrome Control's server `chrome-control` shows as
     /// `chrome_control_chrome_*`; the headless browser's server `browser` (all its tools are `browser_*`) as
-    /// `browser_browser_*`. Measured on Vibe 2.26.1 (`live_brw1_on_demand`).
+    /// `browser_browser_*`. The filter matches the server's normalized tool names.
     pub(crate) fn pattern(self) -> &'static str {
         match self {
             Self::HeadlessBrowser => "re:browser_browser_.+",
@@ -380,7 +380,7 @@ pub(crate) fn observe(shared: &Arc<Shared>, change: &vw_session::Change) {
     }
     let (shared, id) = (shared.clone(), session_id.clone());
     tokio::spawn(async move {
-        let _ = switch(shared, id, true).await;
+        let _ = switch(shared, id, true, false).await;
     });
 }
 
@@ -390,7 +390,15 @@ pub(crate) async fn switch(
     shared: Arc<Shared>,
     id: String,
     wait: bool,
+    admitted: bool,
 ) -> Result<(), crate::error::CoreError> {
+    // Keep admission ahead of the chat lock, as Core::execute does. A pump-triggered switch can
+    // reopen a saved-loop chat; RefreshPlugins already supplied admission to its worker.
+    let _admission = if admitted {
+        None
+    } else {
+        Some(shared.supervisor.admission().await)
+    };
     let deadline = Instant::now() + QUIET_WAIT;
     let held = loop {
         let held = shared.plugin_refresh.lock(&id).await;
@@ -435,10 +443,10 @@ pub(crate) async fn switch(
     let params =
         json!({"sessionId": id, "message": [{"type": "text", "text": text}], "injected": true});
     // A Stop since the turn asked for the tools keeps this continuation from being sent (`stops.rs`).
-    if let Err(error) = core
-        .forward_unless_stopped("turn/start", params, pending.generation)
-        .await
-    {
+    let continuation_result = core
+        .forward_unless_stopped_admitted("turn/start", params, pending.generation)
+        .await;
+    if let Err(error) = continuation_result {
         if crate::stops::refused_as_stopped(&error) {
             info!(
                 session_id = id,

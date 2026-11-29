@@ -51,6 +51,9 @@ impl DelegationAuthorizer for NativeDelegation {
             && (actor != vw_browser::Actor::Agent
                 || (shared.browser_settings.enabled()
                     && shared.asks.question_hold(&owner).is_none()
+                    && !shared
+                        .paused_tools
+                        .is_paused(&owner, crate::paused_tools::BROWSER)
                     && crate::browser_tabs::agent_page_allowed(&hub.service, &owner, page_key)))
     }
 

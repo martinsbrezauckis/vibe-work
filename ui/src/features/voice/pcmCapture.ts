@@ -190,13 +190,10 @@ export const prepareCapture = async ({
 
 /** The microphones the system lists (labels only after the user allowed the microphone once). */
 export async function listMicrophones(): Promise<{ id: string; label: string }[]> {
-  let devices: MediaDeviceInfo[];
-  try {
-    // `mediaDevices` is missing outside a secure context (typed as always present).
-    devices = await navigator.mediaDevices.enumerateDevices();
-  } catch {
-    return [];
-  }
+  // `mediaDevices` is missing outside a secure context (typed as always present).
+  const mediaDevices = (navigator as { mediaDevices?: MediaDevices }).mediaDevices;
+  if (!mediaDevices) throw new Error("Microphone access is unavailable in this window.");
+  const devices = await mediaDevices.enumerateDevices();
   return devices
     .filter((d) => d.kind === "audioinput" && d.deviceId !== "" && d.deviceId !== "default")
     .map((d, i) => ({ id: d.deviceId, label: d.label || `Microphone ${String(i + 1)}` }));

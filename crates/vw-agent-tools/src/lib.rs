@@ -49,6 +49,7 @@ pub mod killparse;
 mod killparse_cmds;
 mod killparse_shell;
 pub mod mcp;
+mod mcp_vault_bridge;
 mod msys_paths;
 pub mod output;
 pub mod powershell;

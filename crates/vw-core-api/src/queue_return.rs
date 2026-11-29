@@ -83,40 +83,53 @@ pub(crate) fn observe(shared: &Arc<Shared>, change: &vw_session::Change) {
     if queue["paused"] != true || items.is_empty() {
         return;
     }
-    let items = shared.queue_returns.begin(session_id, items);
+    let (shared, session_id) = (shared.clone(), session_id.clone());
+    tokio::spawn(return_items(shared, session_id, items));
+}
+
+pub(crate) async fn return_items(shared: Arc<Shared>, session_id: String, items: Vec<Value>) {
+    let _admission = shared.supervisor.admission().await;
+    let items = shared.queue_returns.begin(&session_id, items);
     if items.is_empty() {
         return;
     }
-    let (shared, session_id) = (shared.clone(), session_id.clone());
-    tokio::spawn(async move {
-        let mut returned = Vec::new();
-        for item in items {
-            let Some(id) = item["id"].as_str() else {
-                continue;
-            };
-            match shared
-                .channels
-                .request(
-                    "session/turn/queue/remove",
-                    json!({"sessionId": session_id, "queueItemId": id}),
-                )
-                .await
-            {
-                Ok(_) => returned.push(item),
-                // A refused removal remains retryable; never claim that its item was returned.
-                Err(error) => {
-                    warn!(session_id, %error, "queue: a queued message could not be taken back");
-                }
+    let mut returned = Vec::new();
+    for item in items {
+        let Some(id) = item["id"].as_str() else {
+            continue;
+        };
+        match shared
+            .channels
+            .request(
+                "session/turn/queue/remove",
+                json!({"sessionId": session_id, "queueItemId": id}),
+            )
+            .await
+        {
+            Ok(_) => returned.push(item),
+            // A refused removal remains retryable; never claim that its item was returned.
+            Err(error) => {
+                warn!(session_id, %error, "queue: a queued message could not be taken back");
             }
         }
-        shared.queue_returns.finish(&session_id, &returned);
-        if !returned.is_empty() {
-            shared.emit(crate::event::CoreEvent::QueueReturned {
-                session_id,
-                items: returned,
-            });
-        }
-    });
+    }
+    shared.queue_returns.finish(&session_id, &returned);
+    if !returned.is_empty() {
+        shared.emit(crate::event::CoreEvent::QueueReturned {
+            session_id,
+            items: returned,
+        });
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn running(shared: &Shared, session: &str) -> bool {
+    shared
+        .queue_returns
+        .0
+        .lock_or_recover()
+        .running
+        .contains(session)
 }
 
 #[cfg(test)]

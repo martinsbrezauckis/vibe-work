@@ -211,3 +211,61 @@ async fn a_web_tab_the_person_selected_stays_and_the_screenshot_asks_them() {
     assert_eq!(selected(&core).as_deref(), Some(web.as_str()));
     core.shutdown().await;
 }
+
+/// PREDICT: an unavailable page fails the whole multi-tab inspection before this change.
+#[tokio::test]
+async fn builtin_inspect_reports_each_requested_tab() {
+    let (core, web, _server) = core("builtin-inspect-mixed").await;
+    let answer = crate::agent_tools::browser_tools::call(
+        &core.shared,
+        CHAT,
+        wire::tools::BROWSER_ACT,
+        json!({"action":"inspect_tabs","tabs":[web,"closed-tab"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        answer["results"].as_array().map(Vec::len),
+        Some(2),
+        "{answer}"
+    );
+    assert_eq!(answer["results"][0]["status"], "completed");
+    assert_eq!(answer["results"][1]["tab"], "closed-tab");
+    assert_eq!(answer["results"][1]["status"], "unavailable");
+    assert!(
+        answer["results"][1]["reason"]
+            .as_str()
+            .is_some_and(|r| !r.is_empty())
+    );
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn builtin_inspect_never_names_another_chats_tab_as_available() {
+    let (core, web, _server) = core("builtin-inspect-other-chat").await;
+    let service = core.shared.preview.as_ref().unwrap().service.clone();
+    let other = service.create_web_tab("another-chat").unwrap();
+    let answer = crate::agent_tools::browser_tools::call(
+        &core.shared,
+        CHAT,
+        wire::tools::BROWSER_ACT,
+        json!({"action":"inspect_tabs","tabs":[web,other,"missing"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(answer["results"][0]["status"], "completed");
+    assert_eq!(answer["results"][1]["status"], "unavailable");
+    assert_eq!(answer["results"][2]["status"], "unavailable");
+    assert_eq!(
+        answer["results"][1]["reason"],
+        answer["results"][2]["reason"]
+    );
+    assert_eq!(
+        answer["untrustedPageContent"]["tabs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    core.shutdown().await;
+}

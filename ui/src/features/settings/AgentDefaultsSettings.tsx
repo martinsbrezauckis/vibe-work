@@ -1,5 +1,5 @@
 /**
- * Settings, "Models and agent" additions (//, Vibe 2.26.1): what new
+ * Settings, "Models and agent" additions: what new
  * sessions start with (access mode), what the agent may use (background
  * processes, subagents), when a silent answer counts as stalled, and each model's compaction point
  * (`CompactionRows`). The model's sampling and output cap are not
@@ -16,7 +16,7 @@
 import type { ReactElement } from "react";
 
 import { type ConfigOp, writeConfig, writeSubagentsForNewChats } from "../../state/vibeSettings";
-import { ACCESS_MODES } from "../composer/model/access";
+import { ACCESS_MODES, runningModeId } from "../composer/model/access";
 import { TEXT } from "../../vocabulary";
 import { CompactionRows } from "./CompactionRows";
 import { lockLine, SelectRow, SwitchRow, useVibeSettings } from "./vibeSettingRows";
@@ -47,14 +47,12 @@ export function AgentDefaultsSettings(): ReactElement | null {
               id="default-access-mode"
               label={TEXT.accessMode}
               detail={TEXT.accessDefaultDescription}
-              value={view.defaultApprovalPolicy.value ?? "accept-edits"}
-              options={[
-                ...ACCESS_MODES.filter((m) => m.id !== "smart-approve").map((m) => ({
-                  value: m.id,
-                  label: m.label,
-                  tooltip: m.tooltip,
-                })),
-              ]}
+              value={runningModeId(view.defaultApprovalPolicy.value ?? "accept-edits")}
+              options={ACCESS_MODES.map((m) => ({
+                value: m.id,
+                label: m.label,
+                tooltip: m.tooltip,
+              }))}
               disabled={busy}
               setBy={view.defaultApprovalPolicy.setBy}
               onChange={(id) => {

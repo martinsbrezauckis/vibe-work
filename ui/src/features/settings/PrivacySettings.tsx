@@ -3,7 +3,7 @@
  * change what Mistral may do with your conversations (that is an account setting, not this one).
  * Depends on: AppContext, hooks, state/privacy, state/modelChoice. Called by: settings/SettingsPage (the Settings dialog is gone).
  * Invariants: the consequence line is always visible: with telemetry off Mistral's experiments do not
- * run, so features still being rolled out (smart approve, extra models) do not appear. Both switches
+ * run, so features still being rolled out (such as extra models) do not appear. Both switches
  * stay off and locked because the guarded runtime disables data sharing.
  */
 import { Switch } from "../../components/Controls";
@@ -123,7 +123,7 @@ export function PrivacySettings() {
           {row("telemetry", "Send usage data to Mistral", "Disabled while Vibe runs in Vibe Work.")}
           {row("experiments", "Take part in Mistral's experiments", "Needs usage data on.")}
           <p className="key-field-hint ui-help" data-testid="privacy-consequence">
-            Off: features still rolling out (smart approve, some models) are not offered.
+            Off: features still rolling out, such as some models, are not offered.
           </p>
         </>
       )}

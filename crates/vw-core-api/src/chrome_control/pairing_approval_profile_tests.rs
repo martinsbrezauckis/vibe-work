@@ -2,6 +2,7 @@
 //! native dialog names the asking profile when its folder is known.
 //! Uses the real ask service and a controlled native presenter; no desktop or real browser.
 use serde_json::json;
+use std::sync::Arc;
 use tokio::sync::mpsc;
 use vw_gate::Confirmation;
 
@@ -231,4 +232,84 @@ async fn after_not_now_the_persons_connect_lets_the_profile_ask_again_without_a_
         "no dialog without a new request"
     );
     core.shutdown().await;
+}
+
+/// A declined profile may still be remembered when the OS credential disappears.
+/// The person's Connect must restore the missing credential before it returns an ask-again hint.
+#[tokio::test]
+async fn connect_after_not_now_restores_a_deleted_owner_credential() {
+    let name = "pairing-not-now-owner-deleted";
+    let root = std::env::var_os("VW_TEST_ROOT")
+        .map_or_else(std::env::temp_dir, std::path::PathBuf::from)
+        .join(format!("{name}-{}", std::process::id()));
+    let keys = super::owner_credential_tests::memory_keys(&root).await;
+    keys.create_chrome_owner().await.unwrap();
+    let (send, mut receive) = mpsc::unbounded_channel();
+    let core = crate::offline_core::start_with_confirmer(
+        name,
+        |config, dir| {
+            let package = dir.join("package");
+            std::fs::create_dir_all(package.join("bin")).unwrap();
+            std::fs::write(
+                package.join("bin").join(super::setup::helper_name()),
+                b"helper",
+            )
+            .unwrap();
+            config.keys = Some(Arc::clone(&keys));
+            config.chrome_control.package = Some(package);
+            config.chrome_control.user_home = Some(dir.join("home"));
+            config.chrome_control.macos = Some(false);
+            config.chrome_control.launcher = Some(Arc::new(|_| Ok(())));
+        },
+        Presenter(send),
+    )
+    .await;
+    let chrome = &core.shared.chrome_control;
+    super::setup::install_for(
+        &chrome.config,
+        chrome.dir().unwrap(),
+        &core.shared.instructions.own_home,
+        "Google Chrome",
+    )
+    .unwrap();
+    chrome.set_enabled(true).unwrap();
+    let profile = format!("chrome:{PROFILE}");
+    super::test_support::observe_status(
+        &core.shared,
+        &json!({"profiles":[{"profileId":profile,"connected":true}]}),
+    );
+    let _calls = chrome.owner.answering(|tool, _| match tool {
+        "owner.profileUnpair" => json!({"unpaired":true}),
+        "owner.pairing.approve" => json!({"approved":false}),
+        _ => json!({"applied":true}),
+    });
+    notify(&core, ID, "chrome");
+    let (_, answer) = prompt(&mut receive).await;
+    answer.send(Confirmation::Declined).unwrap();
+    settle().await;
+    assert_eq!(
+        chrome
+            .owner
+            .approvals
+            .declined_for(super::agent_browser::Browser::Chrome),
+        vec![profile.clone()]
+    );
+    chrome.owner.approvals.removed_by_person(&profile);
+    keys.delete_chrome_owner().await.unwrap();
+    assert!(keys.chrome_owner().await.unwrap().is_none());
+    let _ = core
+        .chrome_control(crate::Origin::Ui, super::ChromeControlRequest::Connect {})
+        .await
+        .unwrap();
+    assert!(
+        keys.chrome_owner().await.unwrap().is_some(),
+        "a person-initiated Connect must restore the missing browser credential even after Not now"
+    );
+    let next = "33333333-3333-4333-8333-333333333333";
+    notify(&core, next, "chrome");
+    let (_, answer) = prompt(&mut receive).await;
+    answer.send(Confirmation::Declined).unwrap();
+    settle().await;
+    core.shutdown().await;
+    keys.shutdown().await;
 }

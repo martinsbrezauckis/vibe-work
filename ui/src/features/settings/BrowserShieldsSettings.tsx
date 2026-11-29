@@ -1,4 +1,5 @@
 /** Native browser ad-filter selector. Uses the typed core and confirmed values; rendered by BrowserSettings. */
+import { TEXT } from "../../vocabulary";
 import { useEffect, useState } from "react";
 import { Selector } from "../../components/Selector";
 import type { BrowserResult } from "../../protocol/core";
@@ -75,7 +76,7 @@ export function BrowserShieldsSettings({ onError }: { onError: (error: string | 
           Ad blocking
           {busy && (
             <span className="d" role="status">
-              Saving…
+              {TEXT.queueEditSaving}
             </span>
           )}
           {settings !== null && !settings.supported && <span className="d">Unavailable</span>}

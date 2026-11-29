@@ -98,7 +98,7 @@ pub(super) fn filter(row: &mut Value, profiles: &[Value], selected: Option<&str>
         }
         if action == "page.key" {
             row["description"] = json!(
-                "Send a key or key combination to this tab's focused element. Use Meta for macOS editing shortcuts, Control elsewhere. Enter in a POST form requires sending permission before input. Input needs the tab active in its window."
+                "Send a key or key combination to this tab's focused element. Use Meta for macOS editing shortcuts, Control elsewhere. Enter in a POST form uses the chat mode without a separate send confirmation. Input needs the tab active in its window."
             );
         }
     }

@@ -76,7 +76,6 @@ pub mod scroll_motion;
 mod scroll_shown;
 mod secret_capture;
 mod selector;
-mod sending;
 mod sessions;
 pub mod site_storage;
 mod subtree;
@@ -102,7 +101,6 @@ pub use output::filter_agent_output;
 pub use read::ReadOptions;
 pub use secret_capture::CapturedSecret;
 pub use selector::{Selector, SelectorKind};
-pub use sending::SEND_REQUIRED;
 pub use sessions::{
     ACTIVE_FOR_MS, Actor, BrowserState, LOG_CAP, LogEntry, Outcome, Sessions, now_ms,
 };

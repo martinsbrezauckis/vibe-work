@@ -167,7 +167,7 @@ export function browserApprovalSummary(entry: Obj): string | null {
   if (
     entry["vwToolAsk"] === true &&
     discovered !== null &&
-    ["page.commit", "page.type", "auth.fill", "raw.execute"].includes(discovered)
+    ["page.type", "auth.fill", "raw.execute"].includes(discovered)
   )
     action = discovered;
   if (["tabs.close_owned", "tabs.close_user"].includes(action)) {

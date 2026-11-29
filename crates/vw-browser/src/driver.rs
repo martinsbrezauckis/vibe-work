@@ -140,8 +140,6 @@ pub struct Browser {
     pub(crate) test_consent_origin: Arc<RwLock<Option<String>>>,
     /// Per session: the engine's refusal counts already reported on a receipt (`act_notes`).
     pub(crate) act_reported: Arc<std::sync::Mutex<std::collections::HashMap<String, [u64; 2]>>>,
-    /// Sites where raw scripts and raw data reads stay off (`protected_origins`).
-    pub(crate) protected_origins: crate::protected_origins::ProtectedOrigins,
 }
 
 impl Browser {
@@ -163,7 +161,6 @@ impl Browser {
             #[cfg(feature = "e2e-script")]
             test_consent_origin: Arc::new(RwLock::new(None)),
             act_reported: Arc::default(),
-            protected_origins: crate::protected_origins::ProtectedOrigins::default(),
         }
     }
 
@@ -282,22 +279,11 @@ impl Browser {
                     .page_act(session_id, action, consent, by, native_sent.clone())
                     .await?;
                 self.scroll_shown(session_id, action, &answer, by).await?;
+                add_page_answer_fields(&mut result, &answer);
                 reference = reference.or(answer.reference.clone());
                 page_target = json!(answer.target);
                 if let Some(value) = answer.value {
                     page_target["valueNow"] = json!(value);
-                }
-                if let Some(checked) = answer.checked {
-                    result["checked"] = json!(checked);
-                }
-                if let Some(effect) = answer.effect {
-                    result["effect"] = json!(effect);
-                }
-                if let Some(scroll) = answer.scroll {
-                    result["scroll"] = scroll;
-                }
-                if let Some(y) = answer.scroll_y {
-                    result["scrollY"] = json!(y);
                 }
                 if native_sent.load(std::sync::atomic::Ordering::Acquire) {
                     native_result(&mut result, action);
@@ -473,6 +459,24 @@ fn wait_error(text: String) -> ActError {
         refused(text)
     } else {
         failed(text)
+    }
+}
+
+fn add_page_answer_fields(result: &mut Value, answer: &crate::act::PageAnswer) {
+    if let Some(checked) = answer.checked {
+        result["checked"] = json!(checked);
+    }
+    if let Some(effect) = &answer.effect {
+        result["effect"] = json!(effect);
+    }
+    if answer.same_tab_form {
+        result["note"] = json!(vw_vocabulary::texts::BROWSER_SAME_TAB_FORM_NOTICE);
+    }
+    if let Some(scroll) = &answer.scroll {
+        result["scroll"] = scroll.clone();
+    }
+    if let Some(y) = answer.scroll_y {
+        result["scrollY"] = json!(y);
     }
 }
 

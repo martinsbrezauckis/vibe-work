@@ -110,13 +110,36 @@ where
     content.extend(images);
     let mut result = json!({"isError":false,"structuredContent":body,"content":content});
     // Modern observations must reach the scoped finisher intact so its outer buffer owns any omission.
-    if !super::output_cache::observation(&result) {
+    if !super::output_cache::observation(&result) && !super::output_cache::inspection(&result) {
         super::output::guard(&mut result);
     }
     json!({"vwMcpResult":result})
 }
 
 /// Settle consent before running any step. Prepared actions still recheck the live mode.
+fn active_non_full(mode: Option<&str>) -> bool {
+    mode.and_then(vw_ask::chrome::Tier::from_mode)
+        .is_some_and(|tier| tier < vw_ask::chrome::Tier::FullAccess)
+}
+
+fn batch_consent(
+    shared: &std::sync::Arc<crate::core::Shared>,
+    chat: &str,
+    args: &Value,
+) -> Result<super::read_consent::Consent, String> {
+    let tier = steps(args)?
+        .iter()
+        .filter_map(|step| super::mapping::required("chrome_execute", step))
+        .max()
+        .unwrap_or(vw_ask::chrome::Tier::AcceptEdits);
+    let consent = super::read_consent::Consent(tier);
+    for mut step in steps(args)? {
+        step["sessionId"] = args["sessionId"].clone();
+        super::check::authorize_read(shared, chat, "chrome_execute", &step, Some(&consent))?;
+    }
+    Ok(consent)
+}
+
 pub(crate) async fn prepare(
     shared: &std::sync::Arc<crate::core::Shared>,
     chat: &str,
@@ -128,21 +151,12 @@ pub(crate) async fn prepare(
     super::gateway::validate_public_args(&args, browser)?;
     super::gateway::validate_session(shared, chat, "chrome_execute", &args)?;
     let mode = super::check::mode(shared, chat);
-    let current = mode.as_deref().and_then(vw_ask::chrome::Tier::from_mode);
-    let (consent, grant_id) = if current.is_some_and(|tier| tier < vw_ask::chrome::Tier::FullAccess)
-    {
-        let tier = steps(&args)?
-            .iter()
-            .filter_map(|step| super::mapping::ask_required("chrome_execute", step))
-            .max()
-            .unwrap_or(vw_ask::chrome::Tier::Ask);
-        let consent = super::read_consent::Consent(tier, false);
-        for mut step in steps(&args)? {
-            step["sessionId"] = args["sessionId"].clone();
-            super::check::authorize_read(shared, chat, "chrome_execute", &step, Some(&consent))?;
-        }
-        let grant_id = if Some(tier) > current {
-            crate::ask::tool_calls::approve_grant(shared,chat,source,call,json!({"kind":"approval","vwBrowserTier":tier as u8,
+    let (consent, grant_id) = if active_non_full(mode.as_deref()) {
+        let consent = batch_consent(shared, chat, &args)?;
+        let grant_id = if steps(&args)?.iter().any(|step| {
+            super::mapping::approval_tier(mode.as_deref(), "chrome_execute", step).is_some()
+        }) {
+            crate::ask::tool_calls::approve_grant(shared,chat,source,call,json!({"kind":"approval","vwBrowserTier":consent.0 as u8,
                 "effect":{"kind":"tool","toolName":"mcp_vw.chrome_execute","input":args},"requiredPermissions":[]})).await?
         } else {
             None
@@ -211,7 +225,9 @@ pub(crate) async fn prepare(
         )
         .await;
         drop(prepared);
-        if super::output_cache::observation(&answer["vwMcpResult"]) {
+        if super::output_cache::observation(&answer["vwMcpResult"])
+            || super::output_cache::inspection(&answer["vwMcpResult"])
+        {
             super::output_cache::bound(&shared, &chat, &args, &mut answer["vwMcpResult"])?;
         }
         Ok(answer)
@@ -483,13 +499,13 @@ mod tests {
         shared.access.observe_request(
             "session/agent/update",
             "s",
-            &json!({"agentName":"accept-edits"}),
+            &json!({"agentName":"auto-approve"}),
         );
         let mut calls = 0;
         let result = run(
             vec![
                 json!({"action":"page.read","args":{}}),
-                json!({"action":"page.type","args":{"text":"x"}}),
+                json!({"action":"cookies.read","args":{}}),
             ],
             |step| {
                 calls += 1;
@@ -497,7 +513,7 @@ mod tests {
                 shared.access.observe_request(
                     "session/agent/update",
                     "s",
-                    &json!({"agentName":"ask"}),
+                    &json!({"agentName":"accept-edits"}),
                 );
                 std::future::ready(
                     allowed.map(
@@ -514,7 +530,7 @@ mod tests {
             result["vwMcpResult"]["structuredContent"]["steps"][1]["result"]["error"]["message"]
                 .as_str()
                 .unwrap()
-                .contains(&vw_ask::chrome::Tier::AcceptEdits.required_label())
+                .contains(&vw_ask::chrome::Tier::FullAccess.required_label())
         );
         assert_eq!(shared.asks.list(), [] as [vw_ask::Ask; 0]);
         core.shutdown().await;

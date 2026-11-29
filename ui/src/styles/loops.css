@@ -86,3 +86,94 @@
   flex: none;
   color: var(--orange-2);
 }
+
+/* Inline actions and editor wrap with the width available to this chat. */
+.loops {
+  container-type: inline-size;
+}
+.loops-item {
+  grid-template-areas: "prompt actions" "when actions" "reason reason";
+}
+.loops-actions {
+  grid-area: actions;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.loops-cron-reason {
+  grid-area: reason;
+  margin: 2px 0 0;
+  color: var(--text-3);
+  font-size: var(--text-sm);
+}
+.loops-item-edit {
+  display: block;
+}
+.loop-edit {
+  display: grid;
+  gap: 8px;
+}
+.loop-edit-fields {
+  display: grid;
+  align-items: start;
+  grid-template-columns: minmax(0, 1fr) minmax(10ch, 14ch);
+  gap: 10px;
+}
+.loop-edit textarea {
+  width: 100%;
+  min-height: 2.8em;
+  max-height: 7em;
+  resize: vertical;
+}
+.loop-edit-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 4px;
+}
+@container (max-width: 520px) {
+  .loops-item {
+    grid-template-areas: "prompt" "when" "actions" "reason";
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .loops-actions {
+    justify-content: flex-start;
+  }
+}
+@container (max-width: 390px) {
+  .loop-edit-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+/* Keep the conversation readable when the expanded list is tall on a narrow window. */
+.loops-body {
+  box-sizing: border-box;
+  max-height: min(35vh, 28rem);
+  overflow-y: auto;
+}
+.loop-edit .key-field {
+  min-width: 0;
+}
+.loop-edit textarea {
+  box-sizing: border-box;
+  flex: 1;
+  min-width: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-md);
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--text-md);
+}
+.loop-edit .key-field {
+  grid-template-columns: minmax(0, 1fr);
+}
+.loop-edit .key-field-row {
+  min-width: 0;
+}
+/* The compact composer hides generic keyboard hints; loop result notes remain visible. */
+@media (max-width: 600px) {
+  .loops ~ .composer-note {
+    display: block;
+  }
+}

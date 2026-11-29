@@ -1,4 +1,4 @@
-// Adapted from chrome-control/extension/src/adapter/webm-muxer.ts at int0115 for Vibe Work's trusted main webview.
+// Adapted from chrome-control/extension/src/adapter/webm-muxer.ts for Vibe Work's trusted main webview.
 // Minimal WebM (Matroska) writer for one VP8 video track; used by video-encoder.ts.
 // The whole file is built in memory after encoding finishes, so every element has its exact size, the Segment
 // carries its Duration and a Cues index (seekable in browsers and players). Timecodes are milliseconds.

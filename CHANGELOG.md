@@ -2,6 +2,96 @@
 
 All notable changes to Vibe Work. Versions follow [Semantic Versioning](https://semver.org/); dates are UTC.
 
+## 0.1.20 (2026-11-29)
+
+Built for Vibe 3.1.5 on Python 3.14.8.
+
+- **Access modes**: choose Accept edits or Full access. Ask is retired; chats saved in Ask reopen in Accept edits.
+- **Your tool rules** apply in both access modes, including Full access. A tool set to ask shows a card for that call; a tool set to never is refused.
+- **Rule cards** show one card per call on Windows, macOS and Linux. File changes are shown before you answer. Stop and Quit close pending cards; a late answer cannot allow the stopped work.
+- **Linked rule files** stay protected from the agent's ordinary file tools. Other protected folders keep their specific explanations, and ordinary new project files remain allowed.
+- **Full access** descriptions and confirmations name the exceptions: your Ask and Never tool rules still apply, and protected actions still need your permission.
+- **Protected folders**: on Windows, commands with quoted paths to Vibe Work's protected home are refused with the specific explanation for that folder.
+- **Configuration errors** name the setting, the file to open and how to repair an invalid tool rule, including when a chat resumes across a Vibe restart.
+- **Thinking level**: if the configuration fixes it for a chat, Vibe Work says: "This configuration fixes the thinking level for this chat."
+- **Large 4 notices**: after upgrading Vibe Work, the old unavailable-model notice clears when the chat's current model is confirmed. Warnings about genuinely missing models stay visible.
+- **Model notices** suggest restarting once the connection is back if the provider could not be reached when Vibe Work started.
+- **Your skills**: create, edit, switch off and delete personal and project skills in Settings. Review changes before saving. The agent needs your approval to change a skill.
+- **Queued messages** stay in place while you edit them. Saving an edit through the Debug API keeps the message queued. Leaving the edit cancels your changes.
+- **Loops** have Run now and, for interval loops, Edit actions. Run now starts when the chat is free, and the next scheduled run counts from that start.
+- **Loops and scheduled runs** check the chat's saved model choice before sending. Vibe Work refuses the turn if that choice cannot be used.
+- **Unread chats**: mark a chat as unread from the chat list. A confirmed unread mark stays put if a reply is lost.
+- **Retry** reruns a failed or interrupted response with the chat's model and thinking level. You can also type `/retry` or use the Debug API.
+- **Chat deletion** works after a chat has finished, including temporary chats and a chat just stopped.
+- **Saved instructions** reach the model on the next message, even when the chat is busy or still being named.
+- **Stuck chats**: Try again reopens the chat; Continue in a new chat keeps the same folder and access mode. Recovery keeps Vibe Work running, including on Windows.
+- **Stop trying** ends a recovery attempt that is still waiting to start.
+- **Chat responsiveness**: if Vibe stops during a request, chats leave the wait and explain that you can try again when Vibe reconnects. After the automatic Vibe restarts run out, your next Send or Retry starts a fresh Vibe without restarting the app.
+- **Send** gives a plain explanation when a reply is still running: answer the pending approval or press Stop, then try again.
+- **Chat names**: the agent can rename its own chat as the work takes shape.
+- **Pull requests**: see their status, checks and review state in the chat header and Changes panel.
+- **Browser tabs**: when the agent reads several tabs at once, each gets its own result, including a reason for an unavailable tab.
+- **Browser forms** submit without a separate send confirmation in Accept edits and Full access.
+- **Built-in browser forms** aimed at a new tab send in the current tab so their data arrives.
+- **Pause** cancels a built-in browser click or typing that waits for the app window to come forward; without Pause it runs once when the window is in front.
+- **Firefox popups** opened by a click appear in the agent's tab list and can be closed.
+- **Firefox sharing add-on 0.1.9** says: "Use Ask Vibe Work to share a page, link, image or selected text." Its README explains which tab details and shared content it sends.
+- **Protected fields**: page reads, scripts and screenshots keep card, PIN and password values hidden. A clean page on the same site stays usable in the built-in browser, Firefox and Safari; installed checks are still pending. Chrome and Edge Store extension 0.1.15 keeps the site block until a later extension update.
+- **Browser connections**: choosing Connect in Settings can restore a missing connection credential and let you pair again.
+- **Built-in browser** on Windows and Linux: the first read after navigation works while the window is minimized.
+- **Page captures** stop fetching pictures and other media if their page closes, navigates or is replaced.
+- **Vault unlock** defers an agent restart while a chat is busy or has saved loops, and tells you when the restart is deferred.
+- **Vault lock** ends a waiting retry before it can send an old key to the model provider. Replacing the key also ends a retry using the previous key.
+- **File searches** respect ignored files and say when protected matches were skipped. Agent file tools also protect the Vibe installation you selected.
+- **Connection errors** distinguish Vibe Work's own failures from replies sent by a provider or a tool. An unreachable proxy or failed system proxy lookup ends the request with a reason. Refused requests say what to do next. If Vibe Work cannot confirm such an error, it shows a plain sentence instead of raw error data.
+- **Proxy failures** end the agent's turn with a clear explanation. Closing open connections after a network change still needs testing in installed apps.
+- **Vibe setup** gives a specific reason when Vibe Work cannot verify that Vibe can start.
+- **Windows**: a restart notice uses a desktop notification, leaving the setup review available. Clicking the notification uses the same action as Open in the tray menu.
+- **Linux AppImage**: includes the updated zstd 1.6.0 library.
+- **Network changes**: on Windows and macOS, an answer interrupted by changed network or proxy settings ends with a clear explanation. Vibe Work does not automatically send that request again. This still needs testing in installed apps.
+- **Proxy discovery on Windows**: a routine refresh of automatic proxy discovery no longer cuts off a running answer when nothing changed.
+- **Uninstall on Windows** also removes Vibe Work's Firefox connection entry.
+- **Windows file access**: a temporary chat's own folder is no longer mistaken for a protected folder when its Windows path has a prefix or mixed slashes. Your tool-rule files remain protected from ordinary agent file tools.
+- **Screen readers on Linux**: if the desktop's accessibility service does not answer at startup, a notice explains that screen readers may not reach Vibe Work and suggests restarting the service or signing out and back in.
+- **Offline model notices**: when Mistral's model list cannot be fetched at startup, a saved built-in Mistral Medium 3.5 choice stays visible without a false notice that another model is running.
+- **Skill reviews on Windows** show shorter drive-letter folder paths when the shorter spelling names the same folder, including in saved reviews.
+- **Background tasks on Windows** start more reliably. If Vibe Work cannot track a new task, it stops the task and gives the agent a plain explanation.
+- **Side panel tabs on Windows** scroll without a scrollbar band. Selecting a tab brings it fully into view; you can also scroll the tabs with the mouse wheel.
+- **Developer permissions**: the switch in Settings lists the features it enables: Git pushes, changes to other branches and command MCP servers.
+- **Git pushes** made by Vibe Work send only the requested branch, even if Git is set to follow tags. The agent can request a push when Developer permissions is on.
+- **Command MCP servers** can receive saved keys from the vault when they start. The keys stay out of the settings file.
+- **Local network**: allow a site from Settings even if it never showed a request. A page refused by its own server keeps that explanation.
+- **Edge clipboard on Linux**: when the system clipboard on a Wayland desktop cannot confirm an agent's clipboard write, the agent is told so and asked for a real click instead of reporting success.
+- **Browser guidance** follows the connected browser and its extension version, with examples for common actions and a next step when a call is refused.
+- **Vault access**: withdrawing a site's access also stops a sign-in already under way.
+- **Safari window size**: resizing and resetting the window use the options Safari supports.
+- **Safari input**: triple-clicks and drags use verified page positions. If the positions cannot be verified, no input is sent.
+- **Browser recordings** show the agent's frame and controls in GIF and WebM. Full-page PNG screenshots hide them.
+- **Firefox pairing** works from the add-on's page in Firefox Add-ons as well as its toolbar panel.
+- **Firefox local pages** try both localhost addresses together, avoiding a wait when the site listens on only one.
+- **Firefox shutdown** also closes an agent window that is still starting when Vibe Work exits.
+- **Moved browser tabs**: a tab dragged out of a chat's Chrome or Edge window is no longer available to that chat. Using it in the receiving chat still needs a later Store extension update.
+- **Local browser addresses**: the built-in browser refuses connections to Vibe Work's own private service ports.
+- **Proxy settings**: unreadable saved settings or an unusable manual proxy stop affected requests with a repair sentence.
+- **Chat updates** keep their event order when chats are copied or reconnected, avoiding false skipped-event warnings.
+- **Dictation**: an unreachable proxy notice says what to check, tells you the text is kept and suggests trying the microphone again.
+- **Reply speed**: model connections are reused when no proxy is set. The speed change is not yet measured in installed apps.
+- **New chats** stay available during idle cleanup before their first save.
+- **Worktrees**: remove a chat's copy after its chat closes. A copy used by another chat stays protected, including a chat started during the confirmation.
+- **Agent help** describes the current access modes, tool rules, skills and browser actions. Refusal text gives clearer next steps.
+- **Libraries**: a Delete confirmation started on one library no longer carries over when you select another library; that library's Delete asks again.
+- **Settings errors**: Voice settings say why the microphone list could not be read. CLI sharing settings show a load error with Retry.
+- **Unsaved text**: Vibe Work asks before discarding unsaved text in the feedback form, the file editor and the instructions and skills editors. Reloading one of your own skills keeps your text without asking.
+- **Action errors**: copying a file path, opening a pull request or check link, and choosing a folder for the knowledge base or a command MCP server show a message when they fail.
+- **Project pages**: Back and Forward are available only when there is a page to go back or forward to.
+- **Network test**: certificate and connection messages name Vibe without an old version number.
+- **Vault errors**: if saved sign-ins or a vault entry's key permissions cannot be read, Vibe Work reports the error instead of showing an empty or incomplete list.
+- **Git settings**: if the saved Git settings file cannot be read, saving one repository's settings reports an error and leaves the file unchanged, so other repositories keep their settings.
+- **Interpreter commands**: code passed on the command line to Node, Deno, Ruby, Perl or PowerShell, such as `node -e`, is no longer checked as a file name. Protected folders named in the code and file names after it are still checked.
+- **Skill files**: a skill cannot contain two file names that differ only in letter case or in how an accented letter is encoded.
+- **Browser profiles**: an offline Chrome or Edge profile in Settings has a Reconnect button.
+- **Model replies**: Vibe Work waits up to two minutes for a Mistral chat response to start. A timeout gives a plain explanation. Stop asks Vibe to interrupt the turn. If the interrupt deadline expires, Vibe Work restarts Vibe and tells you when to try again.
+
 ## 0.1.19 (2026-11-26)
 
 Built for Vibe 3.1.5 on Python 3.14.8.

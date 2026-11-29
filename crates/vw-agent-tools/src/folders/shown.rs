@@ -7,3 +7,11 @@ use std::path::Path;
 pub(super) fn shown(path: &Path) -> std::path::Display<'_> {
     dunce::simplified(path).display()
 }
+
+pub(super) fn own_home_refusal(path: &Path, own: &str) -> String {
+    format!(
+        "Not run: Vibe Work's own configuration and chat data, the Vibe home ({}); this tool cannot read or \
+         change it. {own} Read skills with the skill tool or read_file. To change files there, propose the change with propose_protected_change; the user reviews it.",
+        shown(path)
+    )
+}

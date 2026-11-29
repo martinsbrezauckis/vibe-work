@@ -1,6 +1,9 @@
 //! Synthetic vault locations for the shared read policy and both byte loaders. No real profile is inspected.
 use super::*;
 
+#[path = "read_exclusions_runtime_tests.rs"]
+mod runtime;
+
 #[cfg(unix)]
 #[path = "read_exclusions_realistic_tests.rs"]
 mod realistic;
@@ -270,6 +273,35 @@ fn native_grep_directory_refuses_protected_alias_but_allows_safe_alias() {
     std::fs::hard_link(&safe, project.join("safe-alias.txt")).unwrap();
     assert_eq!(policy.check_native_search(&project), Ok(()));
     std::fs::hard_link(&paths[0], project.join("protected-alias.txt")).unwrap();
+    assert_eq!(policy.check_native_search(&project), Err(PROTECTED.into()));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn native_grep_default_ignore_skips_ignored_protected_aliases() {
+    let (root, policy, paths) = fixture("native-grep-ignore");
+    let project = root.join("project");
+    std::fs::create_dir_all(project.join("ignored")).unwrap();
+    std::fs::create_dir_all(project.join("ignored-by-ignore")).unwrap();
+    std::fs::create_dir_all(project.join("node_modules")).unwrap();
+    std::fs::create_dir_all(project.join(".git")).unwrap();
+    std::fs::write(project.join(".gitignore"), "ignored/\nnode_modules/\n").unwrap();
+    std::fs::write(project.join(".ignore"), "ignored-by-ignore/\n").unwrap();
+    std::fs::hard_link(&paths[0], project.join("ignored/protected.txt")).unwrap();
+    std::fs::hard_link(&paths[0], project.join("ignored-by-ignore/protected.txt")).unwrap();
+    std::fs::hard_link(&paths[0], project.join("node_modules/protected.txt")).unwrap();
+    assert_eq!(policy.check_native_search(&project), Ok(()));
+    // An explicitly chosen ignored directory is still a grep search root.
+    assert_eq!(
+        policy.check_native_search(&project.join("ignored")),
+        Err(PROTECTED.into())
+    );
+    assert_eq!(
+        policy.check_native_search_with_ignore(&project, false),
+        Err(PROTECTED.into())
+    );
+    std::fs::hard_link(&paths[0], project.join("visible-protected.txt")).unwrap();
     assert_eq!(policy.check_native_search(&project), Err(PROTECTED.into()));
     std::fs::remove_dir_all(root).unwrap();
 }

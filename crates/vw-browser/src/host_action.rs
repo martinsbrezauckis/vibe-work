@@ -29,16 +29,12 @@ impl Browser {
             }
             _ => false,
         };
-        if crate::protected_origins::raw_on_site(action) {
-            self.refuse_remembered_site(session)?;
-        }
         if raw_read {
             let count = self
                 .protected_field_count(session)
                 .await
                 .map_err(crate::driver::refused)?;
             if count > 0 {
-                self.remember_page_site(session, crate::protected_origins::Why::Seen);
                 let mut error =
                     crate::driver::refused(crate::protected_capture::protected_read_refused());
                 error.protected_values_withheld = Some(count);

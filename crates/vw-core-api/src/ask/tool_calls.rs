@@ -12,7 +12,12 @@ const PREFIX: &str = "vw-tool-";
 pub(crate) const REVOKED_BROWSER_GRANT: &str = "Not run: this chat's browser permission was revoked while the batch was running. Ask the user to allow this browser action again before retrying.";
 mod announced;
 mod browser_requests;
+mod explicit_rules;
+mod mcp_names;
+mod person_policy;
+pub(crate) use person_policy::{person_rule_in_hook, project_never};
 mod profile_choice;
+#[cfg(test)]
 mod read_rules;
 pub(crate) mod receipts;
 pub(crate) mod vault_save;
@@ -30,6 +35,8 @@ struct Call {
 #[derive(Default)]
 pub(crate) struct Calls {
     records: Mutex<VecDeque<Call>>,
+    /// Parsed person tool rules for each chat context. A config write/reload clears this cache.
+    rules: Mutex<explicit_rules::Cache>,
     /// The profile the person picked on a browser profile card, by card id, until the held call takes it.
     picked: Mutex<std::collections::BTreeMap<String, String>>,
     /// The turn in which the person said No on a chat's browser profile card, by chat: that turn shows no other
@@ -57,6 +64,7 @@ fn asks_inside(tool: &str, args: &Value) -> bool {
         names::SECRET_RUN
             | names::PUSH
             | names::SESSION_STATUS
+            | names::RENAME_CHAT
             | names::CONNECTORS_LIST
             | names::CONNECTOR_SUGGEST
             | names::ADDON_SUGGEST
@@ -94,8 +102,17 @@ fn accepts_edits(tool: &str, args: &Value) -> bool {
 }
 
 /// Whether the person set a stricter rule for `tool` in Vibe (`read_rules`); only the default card goes.
+#[cfg(test)]
 async fn stricter_rule(shared: &Arc<Shared>, owner: &str, tool: &str) -> bool {
-    let Some(policy) = shared.access.remembered(owner) else {
+    let mode = if matches!(
+        tool,
+        names::BROWSER_ACT | names::BROWSER_READ | names::BROWSER_CAPTURE
+    ) {
+        crate::chrome_control::chat_mode(shared, owner)
+    } else {
+        shared.access.remembered(owner)
+    };
+    let Some(policy) = mode else {
         return true;
     };
     let home = shared.instructions.own_home.clone();
@@ -131,6 +148,13 @@ async fn stricter_rule(shared: &Arc<Shared>, owner: &str, tool: &str) -> bool {
     .unwrap_or(true)
 }
 
+/// A successful config write or reload changes the meaning of a cached person rule for every open chat.
+pub(crate) fn invalidate_person_rules(shared: &Shared) {
+    if let Some(calls) = calls(shared) {
+        calls.rules.lock_or_recover().clear();
+    }
+}
+
 pub(crate) async fn permission(
     shared: &Arc<Shared>,
     owner: &str,
@@ -149,35 +173,34 @@ pub(crate) async fn permission(
     ) {
         crate::browser_handover::check(shared, owner)?;
     }
-    let mode = shared.access.remembered(owner);
+    let mode = if matches!(
+        tool,
+        names::BROWSER_ACT | names::BROWSER_READ | names::BROWSER_CAPTURE
+    ) {
+        crate::chrome_control::chat_mode(shared, owner)
+    } else {
+        shared.access.remembered(owner)
+    };
     if tool == names::BROWSER_ACT {
         vw_agent_tools::browser_input::validate(tool, args)?;
         crate::chrome_control::builtin_check_full(mode.as_deref(), args)?;
-        // The authenticated hook settles the ordinary policy separately for every step.
-        if args.get("steps").is_some() {
-            return Ok(());
-        }
     }
-    let ask = mode.as_deref() == Some("ask");
+    let explicit_approved =
+        person_policy::permission(shared, owner, source, call, tool, args).await?;
+    // The authenticated hook settles the ordinary policy separately for every browser batch step.
+    if tool == names::BROWSER_ACT && args.get("steps").is_some() {
+        return Ok(());
+    }
     let browser_tier = (tool == names::BROWSER_ACT)
         .then(|| crate::chrome_control::builtin_approval_tier(mode.as_deref(), args))
         .flatten();
     let browser_write = browser_tier.is_some();
-    let headless = ask && tool == names::USE_HEADLESS_BROWSER;
+    let headless = mode.as_deref() != Some("auto-approve") && tool == names::USE_HEADLESS_BROWSER;
     if headless
         && shared
             .agent_tools
             .as_ref()
             .is_some_and(|tools| tools.on_demand.consented(owner))
-    {
-        return Ok(());
-    }
-    if ask
-        && (matches!(tool, names::BROWSER_READ | names::BROWSER_CAPTURE)
-            || tool == names::BROWSER_ACT
-                && crate::chrome_control::builtin_ask_required(args)
-                    == Some(vw_ask::chrome::Tier::Ask))
-        && !stricter_rule(shared, owner, tool).await
     {
         return Ok(());
     }
@@ -193,10 +216,16 @@ pub(crate) async fn permission(
     }
     if (accepts_edits(tool, args)
         || (tool == names::BROWSER_ACT && crate::chrome_control::builtin_accepts_edits(args)))
-        && (mode.as_deref() == Some("accept-edits")
-            || tool == names::BROWSER_ACT && mode.as_deref() == Some("smart-approve"))
-        && !stricter_rule(shared, owner, tool).await
+        && mode.as_deref() == Some("accept-edits")
+        && !browser_write
+        && !headless
     {
+        return Ok(());
+    }
+    if explicit_approved {
+        if headless && let Some(tools) = &shared.agent_tools {
+            tools.on_demand.allow(owner);
+        }
         return Ok(());
     }
     let mut detail = json!({"kind":"approval", "effect":{"kind":"tool", "toolName":format!("mcp_vw.{tool}"), "input":args}, "requiredPermissions":[]});
@@ -233,7 +262,7 @@ pub(crate) async fn approve(
     call: &str,
     detail: Value,
 ) -> Result<(), String> {
-    approve_inner(shared, session, source, call, detail, false)
+    approve_inner(shared, session, source, call, detail, false, false)
         .await
         .map(|_| ())
 }
@@ -246,7 +275,7 @@ pub(crate) async fn approve_grant(
     call: &str,
     detail: Value,
 ) -> Result<Option<String>, String> {
-    approve_inner(shared, session, source, call, detail, true).await
+    approve_inner(shared, session, source, call, detail, true, false).await
 }
 
 async fn approve_inner(
@@ -256,6 +285,7 @@ async fn approve_inner(
     call: &str,
     detail: Value,
     require_grant: bool,
+    person_rule: bool,
 ) -> Result<Option<String>, String> {
     let id = format!(
         "{PREFIX}{}",
@@ -270,8 +300,12 @@ async fn approve_inner(
     if source != session {
         entry["vwSourceSession"] = json!(source);
     }
+    crate::edit_preview::project(shared, &mut entry);
     crate::chrome_control::project_approvals(shared, &mut entry);
-    if let Some(grant) = shared.ask_grants.matching(session, &entry) {
+    if let Some(grant) = (!person_rule)
+        .then(|| shared.ask_grants.matching(session, &entry))
+        .flatten()
+    {
         shared
             .ask_grants
             .record_use(&grant.id, shared.asks.now_ms());
@@ -373,12 +407,20 @@ pub(crate) fn dispatch_transport(shared: &Arc<Shared>, entry: &Value, owner: &st
     let shared = shared.clone();
     let session = entry["sessionId"].as_str().unwrap_or_default().to_owned();
     let id = entry["id"].as_str().unwrap_or_default().to_owned();
-    tokio::spawn(async move {
-        if let Err(problem) = shared.gate.answer_callback(&session, &id, output).await {
-            tracing::warn!(reason = %problem, "MCP transport approval not confirmed");
-        }
-    });
+    tokio::spawn(answer_transport(shared, session, id, output));
     true
+}
+
+pub(crate) async fn answer_transport(
+    shared: Arc<Shared>,
+    session: String,
+    id: String,
+    output: Value,
+) {
+    let _admission = shared.supervisor.admission().await;
+    if let Err(problem) = shared.gate.answer_callback(&session, &id, output).await {
+        tracing::warn!(reason = %problem, "MCP transport approval not confirmed");
+    }
 }
 
 /// The existing card answer route, scoped to the app-owned card and its actual session.
@@ -584,3 +626,12 @@ mod read_tests;
 #[cfg(test)]
 #[path = "tool_calls_suggestion_tests.rs"]
 mod suggestion_tests;
+
+#[cfg(test)]
+#[test]
+fn own_chat_rename_does_not_open_a_generic_approval_card() {
+    assert!(asks_inside(
+        "rename_chat",
+        &json!({"title":"Dashboard planning"})
+    ));
+}

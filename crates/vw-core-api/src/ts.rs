@@ -197,6 +197,8 @@ fn index_module(header: &str, core: &[String], siblings: &[(&[String], &str)]) -
 pub fn typescript_modules(header: &str) -> Vec<(String, String)> {
     let cfg = Config::default();
     let core = core_decls(&cfg);
+    // Shared by skills and marketplace; keep the command index within its size limit.
+    let tools_install = vec![crate::ToolsInstallOffer::decl(&cfg)];
     let sessions = sessions_decls(&cfg);
     let status = status_decls(&cfg);
     let changes = changes_decls(&cfg);
@@ -304,6 +306,7 @@ pub fn typescript_modules(header: &str) -> Vec<(String, String)> {
         (&secrets, "secrets"),
         (&git_request, "git_request"),
         (&errors, "errors"),
+        (&tools_install, "tools_install"),
     ];
     siblings.extend(
         plain
@@ -313,6 +316,10 @@ pub fn typescript_modules(header: &str) -> Vec<(String, String)> {
     // Modules that also import from a sibling module are built by hand; every other sibling is a plain submodule
     // that imports only from `index`, keeping this function within clippy's line limit as modules are added.
     let mut modules = vec![
+        (
+            "tools_install.ts".to_owned(),
+            submodule(header, &tools_install, &core),
+        ),
         (
             "changes.ts".to_owned(),
             submodule_with(header, &changes, &core, &git, "git"),
@@ -392,7 +399,12 @@ pub fn typescript_modules(header: &str) -> Vec<(String, String)> {
         if modules.iter().all(|(built, _)| *built != name) {
             modules.push((
                 name,
-                submodule_with(header, decls, &core, &browser, "browser"),
+                add_import(
+                    &submodule_with(header, decls, &core, &browser, "browser"),
+                    decls,
+                    &tools_install,
+                    "tools_install",
+                ),
             ));
         }
     }

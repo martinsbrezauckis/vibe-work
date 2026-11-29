@@ -1,7 +1,7 @@
 //! OS and filesystem faults around the pinned real Vibe process; never implements a protocol reply.
 //! Test launchers supply a JSON fault plan and control file. Every protocol byte is forwarded unchanged.
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -29,6 +29,36 @@ fn read(path: &Path) -> Value {
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or(Value::Null)
+}
+
+/// Consume a bounded fault once across all server launches of this fixture. The launcher can
+/// restart between matching requests, so an in-memory decrement would repeat the fault.
+fn take_fault(plan: &Path, index: usize, times: Option<u64>) -> bool {
+    let Some(times) = times else { return true };
+    let path = plan.with_extension(format!("rule-{index}.count"));
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    file.lock().unwrap();
+    let mut text = String::new();
+    file.read_to_string(&mut text).unwrap();
+    let used = if text.is_empty() {
+        0
+    } else {
+        text.parse::<u64>().expect("valid fault count")
+    };
+    if used >= times {
+        return false;
+    }
+    file.rewind().unwrap();
+    file.set_len(0).unwrap();
+    write!(file, "{}", used + 1).unwrap();
+    file.sync_data().unwrap();
+    true
 }
 #[allow(dead_code)] // `tree` and `suspend` are used on Windows only.
 #[path = "../../tests/common/launchers.rs"]
@@ -191,21 +221,29 @@ impl Drop for ChangedPath {
         }
     }
 }
-fn block_read(sid: &str, rule: &Value, plan: &Path) -> std::process::Child {
+fn manifest_for(sid: &str) -> PathBuf {
     let home = PathBuf::from(std::env::var_os("VIBE_HOME").unwrap());
     let root = std::env::var_os("VIBE_SESSION_LOGGING__SAVE_DIR")
         .map_or_else(|| home.join("logs").join("session"), PathBuf::from);
     let store = root.join("unified").join(sid);
     let current = read(&store.join("CURRENT"));
-    let manifest = store
+    store
         .join("generations")
         .join(current["generation"].as_str().unwrap())
-        .join("manifest.json");
+        .join("manifest.json")
+}
+
+fn fault_python(plan: &Path) -> (PathBuf, std::ffi::OsString) {
     let script = plan.with_extension("read-fault.py");
     std::fs::write(&script, include_str!("storage_read_fault.py")).unwrap();
-    let python = std::env::var_os("VW_FAULT_PYTHON")
-        .map(PathBuf::from)
-        .expect("fault plan supplies the pinned Python");
+    let python =
+        std::env::var_os("VW_FAULT_PYTHON").expect("fault plan supplies the pinned Python");
+    (script, python)
+}
+
+fn block_read(sid: &str, rule: &Value, plan: &Path) -> std::process::Child {
+    let manifest = manifest_for(sid);
+    let (script, python) = fault_python(plan);
     let mut command = Command::new(python);
     // A test-controlled release still has a cleanup deadline if its caller fails before releasing.
     command
@@ -227,6 +265,44 @@ fn block_read(sid: &str, rule: &Value, plan: &Path) -> std::process::Child {
         .unwrap();
     assert_eq!(ready.trim(), "READY", "storage fault did not become ready");
     child
+}
+
+/// A killed fault helper can leave its artificial FIFO after the last planned fault. Restore
+/// the real manifest before a nonfaulted resume is forwarded to Vibe.
+fn restore_stale_read(sid: &str, plan: &Path) {
+    let manifest = manifest_for(sid);
+    if !manifest
+        .with_file_name("manifest.json.read-fault-original")
+        .exists()
+    {
+        return;
+    }
+    let (script, python) = fault_python(plan);
+    let mut child = Command::new(python)
+        .arg(script)
+        .arg("--restore-only")
+        .arg(manifest)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match child.try_wait().unwrap() {
+            Some(status) => assert!(status.success(), "stale read fault was not restored"),
+            None if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("stale read fault did not release within 10s");
+            }
+        }
+        break;
+    }
 }
 
 fn main() {
@@ -353,6 +429,19 @@ fn main() {
     // Persistent faults model a file still held after the RPC error, through fallback and shutdown cleanup.
     let pending: Arc<Mutex<Option<(Value, ChangedPath, bool)>>> = Arc::default();
     let output_pending = pending.clone();
+    // Opt-in fixture seam: hold one real, successful resume reply while the test overlaps
+    // two instruction Applies. Ordinary fault plans still forward every line.
+    let hold_resume = plan.get("holdResumeReply").map(|spec| {
+        let path = |key| PathBuf::from(spec[key].as_str().expect("holdResumeReply path"));
+        (path("arm"), path("marker"), path("release"))
+    });
+    let resume_request: Arc<Mutex<Option<(Value, Value)>>> = Arc::default();
+    let output_resume_request = resume_request.clone();
+    let output_hold_resume = hold_resume.clone();
+    let output_stdout = hold_resume
+        .as_ref()
+        .map(|_| Arc::new(Mutex::new(std::io::stdout())));
+    let delayed_stdout = output_stdout.clone();
     let block_record = plan["blockRecordDirectory"].as_str().map(PathBuf::from);
     let mut output = BufReader::new(child.stdout.take().unwrap());
     // On Windows "server" names the started launcher until the first reply: by then its interpreter runs, and the
@@ -361,7 +450,10 @@ fn main() {
         cfg!(windows).then(|| (plan_path.with_extension("info"), info.clone()));
     let out = std::thread::spawn(move || {
         let mut line = Vec::new();
-        let mut stdout = std::io::stdout().lock();
+        let mut delayed = Vec::new();
+        // Ordinary plans keep the original lifetime stdout lock and flush path.
+        let stdout = std::io::stdout();
+        let mut ordinary_stdout = output_hold_resume.is_none().then(|| stdout.lock());
         loop {
             line.clear();
             if output.read_until(b'\n', &mut line).unwrap_or(0) == 0 {
@@ -371,8 +463,9 @@ fn main() {
                 info["server"] = json!(launchers::interpreter(pid));
                 write(&file, &info);
             }
-            if let Ok(frame) = serde_json::from_slice::<Value>(&line) {
-                let message = frame.get("message").unwrap_or(&frame);
+            let frame = serde_json::from_slice::<Value>(&line).ok();
+            if let Some(frame) = &frame {
+                let message = frame.get("message").unwrap_or(frame);
                 if let (Some(dir), Some(_)) = (
                     &block_record,
                     message
@@ -389,13 +482,63 @@ fn main() {
                     drop(guard.take());
                 }
             }
-            if stdout
-                .write_all(&line)
-                .and_then(|()| stdout.flush())
-                .is_err()
-            {
-                break;
+            let held = frame.as_ref().and_then(|frame| {
+                let (_, marker, release) = output_hold_resume.as_ref()?;
+                let message = frame.get("message").unwrap_or(frame);
+                if message.get("method").is_some()
+                    || message.get("error").is_some()
+                    || message.get("result").is_none_or(Value::is_null)
+                    || marker.exists()
+                {
+                    return None;
+                }
+                let mut expected = output_resume_request.lock().unwrap();
+                let (channel, id) = expected.as_ref()?;
+                if frame.get("channelId") == Some(channel)
+                    && message.get("id") == Some(id)
+                    && matches!(id, Value::String(_) | Value::Number(_))
+                {
+                    expected.take();
+                    Some((marker.clone(), release.clone()))
+                } else {
+                    None
+                }
+            });
+            if let Some((marker, release)) = held {
+                std::fs::write(marker, b"").unwrap();
+                let stdout = delayed_stdout.as_ref().unwrap().clone();
+                let reply = line.clone();
+                delayed.push(std::thread::spawn(move || {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(90);
+                    while !release.exists() && std::time::Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    let mut stdout = stdout.lock().unwrap();
+                    let _ = stdout.write_all(&reply).and_then(|()| stdout.flush());
+                }));
+                continue;
             }
+            if let Some(stdout) = ordinary_stdout.as_mut() {
+                if stdout
+                    .write_all(&line)
+                    .and_then(|()| stdout.flush())
+                    .is_err()
+                {
+                    break;
+                }
+            } else {
+                let mut stdout = output_stdout.as_ref().unwrap().lock().unwrap();
+                if stdout
+                    .write_all(&line)
+                    .and_then(|()| stdout.flush())
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+        for thread in delayed {
+            let _ = thread.join();
         }
     });
     if plan["silentInitialize"].as_bool() == Some(true) {
@@ -416,6 +559,22 @@ fn main() {
         }
         if let Ok(frame) = serde_json::from_slice::<Value>(&line) {
             let message = frame.get("message").unwrap_or(&frame);
+            if let Some((arm, marker, _)) = &hold_resume
+                && arm.exists()
+                && !marker.exists()
+                && matches!(
+                    message.get("method").and_then(Value::as_str),
+                    Some("session/resume" | "vibeWork/modelRestore/resume")
+                )
+                && matches!(message.get("id"), Some(Value::String(_) | Value::Number(_)))
+                && matches!(
+                    frame.get("channelId"),
+                    Some(Value::String(_) | Value::Number(_))
+                )
+            {
+                *resume_request.lock().unwrap() =
+                    Some((frame["channelId"].clone(), message["id"].clone()));
+            }
             if frame.get("message") == Some(&Value::Null) {
                 for (_, child) in reads
                     .iter_mut()
@@ -426,17 +585,23 @@ fn main() {
                 }
             }
             if let Some(rules) = plan["onRequest"].as_array_mut() {
-                for rule in rules {
+                for (index, rule) in rules.iter_mut().enumerate() {
+                    // A one-time fault may restart the server; bound it across launcher starts too.
                     if starts < rule["fromStart"].as_u64().unwrap_or(0)
+                        || starts > rule["untilStart"].as_u64().unwrap_or(u64::MAX)
                         || (rule["sessionId"].is_string()
                             && rule["sessionId"] != message["params"]["sessionId"])
                         || message["method"] != rule["method"]
-                        || rule["times"].as_u64() == Some(0)
                     {
                         continue;
                     }
-                    if let Some(times) = rule["times"].as_u64() {
-                        rule["times"] = json!(times - 1);
+                    if !take_fault(&plan_path, index, rule["times"].as_u64()) {
+                        if (rule["readDelayMs"].is_number() || rule["readUntil"].is_string())
+                            && let Some(sid) = message["params"]["sessionId"].as_str()
+                        {
+                            restore_stale_read(sid, &plan_path);
+                        }
+                        continue;
                     }
                     if let Some(code) = rule["exit"].as_i64() {
                         // Trigger the same real-process kill as the control file, before forwarding this request.

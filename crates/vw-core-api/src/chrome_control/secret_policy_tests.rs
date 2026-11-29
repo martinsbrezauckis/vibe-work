@@ -117,25 +117,26 @@ async fn builtin_card(
 }
 
 #[tokio::test]
-async fn higher_modes_keep_the_same_write_approval_options_in_every_browser() {
-    let core = core("browser-write-mode-table").await;
-    let mut differences = Vec::new();
+async fn site_data_writes_are_full_only_without_a_mode_card_in_every_browser() {
+    let core = core("browser-site-data-mode-table").await;
     for browser in browsers() {
         if let Some(browser) = browser {
             select(&core.shared, browser);
         }
-        for mode in ["ask", "accept-edits", "smart-approve", "auto-approve"] {
+        for mode in ["accept-edits", "auto-approve"] {
             core.shared.access.observe_request(
                 "session/agent/update",
                 "s",
                 &json!({"agentName":mode}),
             );
-            for action in ["auth.basic", "cookies.change", "storage.change"] {
-                let args =
-                    json!({"sessionId":"t","action":action,"args":{"login":"approved-login"}});
-                let needs_card = mode != "auto-approve";
-                if let Some(browser) = browser {
-                    let consent = read_consent::Consent(Tier::FullAccess, false);
+            for action in ["cookies.change", "storage.change"] {
+                let args = json!({"sessionId":"t","action":action,"args":{"operation":"set","name":"item","value":"value"}});
+                assert!(
+                    !read_consent::needed(&core.shared, "s", &args),
+                    "{browser:?} {mode} {action}"
+                );
+                if browser.is_some() {
+                    let consent = read_consent::Consent(Tier::FullAccess);
                     let outcome = check::authorize_read(
                         &core.shared,
                         "s",
@@ -143,25 +144,36 @@ async fn higher_modes_keep_the_same_write_approval_options_in_every_browser() {
                         &args,
                         Some(&consent),
                     );
-                    if outcome.is_err()
-                        || read_consent::needed(&core.shared, "s", &args) != needs_card
-                    {
-                        differences.push(format!("{browser:?} {mode} {action}: expected card={needs_card}, approved={outcome:?}"));
-                    }
+                    assert_eq!(
+                        outcome.is_ok(),
+                        mode == "auto-approve",
+                        "{browser:?} {mode} {action}: {outcome:?}"
+                    );
                 } else {
-                    let native = json!({"action":action,"login":"approved-login"});
+                    let native =
+                        json!({"action":action,"operation":"set","name":"item","value":"value"});
                     let outcome = builtin_card(&core.shared, &native).await;
-                    if outcome != Ok(needs_card) {
-                        differences.push(format!(
-                            "built-in {mode} {action}: expected card={needs_card}, got {outcome:?}"
-                        ));
+                    if mode == "accept-edits" {
+                        assert!(
+                            outcome.is_err(),
+                            "{action} must refuse without a card: {outcome:?}"
+                        );
+                    } else {
+                        assert_eq!(outcome, Ok(false), "{action}");
                     }
                 }
+            }
+            for action in ["cookies.metadata", "storage.metadata"] {
+                let args = json!({"sessionId":"t","action":action,"args":{}});
+                assert_eq!(
+                    mapping::required("chrome_execute", &args),
+                    Some(Tier::AcceptEdits)
+                );
+                assert!(check::authorize(&core.shared, "s", "chrome_execute", &args).is_ok());
             }
         }
     }
     core.shutdown().await;
-    assert!(differences.is_empty(), "{}", differences.join("\n"));
 }
 
 #[tokio::test]
@@ -190,7 +202,7 @@ async fn secret_reads_never_dispatch_or_offer_a_card_even_in_a_write_batch() {
                 &core.shared,
                 "s",
                 args.clone(),
-                read_consent::Consent(Tier::FullAccess, false),
+                read_consent::Consent(Tier::FullAccess),
             )
             .await
             .unwrap_err();
@@ -209,6 +221,80 @@ async fn secret_reads_never_dispatch_or_offer_a_card_even_in_a_write_batch() {
             assert!(
                 builtin_card(&core.shared, &native).await.is_err(),
                 "{mode} {action}"
+            );
+            assert_eq!(core.shared.asks.list(), [] as [vw_ask::Ask; 0]);
+            assert!(seen.lock().unwrap().is_empty());
+        }
+    }
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn full_only_removal_is_refused_by_direct_gateway_before_dispatch() {
+    let core = core("browser-remove-data-direct").await;
+    let seen =
+        super::test_support::answering(&core.shared, |_, _| panic!("removal reached helper"));
+    core.shared.access.observe_request(
+        "session/agent/update",
+        "s",
+        &json!({"agentName":"accept-edits"}),
+    );
+    for (action, input) in [
+        ("bookmarks.remove", json!({"id":"42"})),
+        ("history.delete", json!({"url":"https://example.test/item"})),
+    ] {
+        let outcome = super::gateway::call(
+            &core.shared,
+            "s",
+            "chrome_execute",
+            json!({"sessionId":"t","action":action,"args":input}),
+        )
+        .await;
+        let Err(reason) = outcome else {
+            panic!("{action} direct call passed without Full access")
+        };
+        assert!(
+            reason.contains(Tier::FullAccess.label()),
+            "{action}: {reason}"
+        );
+        assert_eq!(core.shared.asks.list(), [] as [vw_ask::Ask; 0]);
+        assert!(seen.lock().unwrap().is_empty());
+    }
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn full_only_removal_is_refused_before_any_batch_step_or_card() {
+    let core = core("browser-remove-data-batch").await;
+    let seen =
+        super::test_support::answering(&core.shared, |_, _| panic!("removal reached helper"));
+    core.shared.access.observe_request(
+        "session/agent/update",
+        "s",
+        &json!({"agentName":"accept-edits"}),
+    );
+    for (action, input) in [
+        ("bookmarks.remove", json!({"id":"42"})),
+        ("history.delete", json!({"url":"https://example.test/item"})),
+    ] {
+        for steps in [
+            json!([{"action":action,"args":input}]),
+            json!([{"action":"page.commit","args":{}},{"action":action,"args":input}]),
+        ] {
+            let outcome = super::batch::prepare(
+                &core.shared,
+                "s",
+                "s",
+                "batch",
+                json!({"sessionId":"t","steps":steps}),
+            )
+            .await;
+            let Err(reason) = outcome else {
+                panic!("{action} batch passed without Full access")
+            };
+            assert!(
+                reason.contains(Tier::FullAccess.label()),
+                "{action}: {reason}"
             );
             assert_eq!(core.shared.asks.list(), [] as [vw_ask::Ask; 0]);
             assert!(seen.lock().unwrap().is_empty());
@@ -315,8 +401,7 @@ async fn site_secret_reads_require_full_access_in_every_browser_and_mode() {
                 let args = json!({"sessionId":"t","action":action,"args":input});
                 for approved in [false, true] {
                     let outcome = if browser.is_some() {
-                        let consent =
-                            approved.then_some(read_consent::Consent(Tier::FullAccess, false));
+                        let consent = approved.then_some(read_consent::Consent(Tier::FullAccess));
                         check::authorize_read(
                             &core.shared,
                             "s",
@@ -377,38 +462,10 @@ fn browser_read_tiers_are_cumulative_and_builtin_uses_the_shared_table() {
         let external = json!({"action":action,"args":input});
         let mut native = input;
         native["action"] = json!(action);
-        for (mode, built, shared) in [
-            (
-                "ask",
-                builtin::ask_required(&native),
-                mapping::ask_required("chrome_execute", &external),
-            ),
-            (
-                "accept-edits",
-                builtin::required(&native),
-                mapping::required("chrome_execute", &external),
-            ),
-        ] {
-            if built != shared {
-                differences.push(format!(
-                    "{mode} {action}: built-in {built:?}, shared {shared:?}"
-                ));
-            }
-        }
-    }
-    // All catalog reads allowed without a card in Ask must also run in each wider mode.
-    for action in mapping::action_names() {
-        for input in [json!({"key":"Tab"}), json!({"unredacted":true})] {
-            let args = json!({"action":action,"args":input});
-            if mapping::ask_required("chrome_execute", &args) == Some(Tier::Ask)
-                && mapping::required("chrome_execute", &args).unwrap() > Tier::AcceptEdits
-            {
-                differences.push(format!(
-                    "{action} {input}: runs in {} but refuses {}",
-                    Tier::Ask.label(),
-                    Tier::AcceptEdits.label()
-                ));
-            }
+        let built = builtin::required(&native);
+        let shared = mapping::required("chrome_execute", &external);
+        if built != shared {
+            differences.push(format!("{action}: built-in {built:?}, shared {shared:?}"));
         }
     }
     assert!(differences.is_empty(), "{}", differences.join("\n"));
@@ -428,11 +485,6 @@ fn native_form_choices_use_the_same_classification_as_connected_browsers() {
             mapping::required("chrome_execute", &request),
             "{native}"
         );
-        assert_eq!(
-            builtin::ask_required(&args),
-            mapping::ask_required("chrome_execute", &request),
-            "{native}"
-        );
     }
 }
 
@@ -441,11 +493,6 @@ fn native_form_batch_uses_the_shared_text_entry_tier() {
     let args =
         json!({"action":"form","fields":[{"action":"type","ref":"e00000001","text":"Name"}]});
     assert_eq!(builtin::required(&args), Some(Tier::AcceptEdits));
-    assert_eq!(builtin::ask_required(&args), Some(Tier::AcceptEdits));
-    assert_eq!(
-        builtin::approval_tier(Some("ask"), &args),
-        Some(Tier::AcceptEdits)
-    );
     assert_eq!(builtin::approval_tier(Some("accept-edits"), &args), None);
     assert_eq!(builtin::approval_tier(Some("auto-approve"), &args), None);
     assert!(vw_agent_tools::browser_input::validate("browser_act", &args).is_ok());
@@ -454,9 +501,5 @@ fn native_form_batch_uses_the_shared_text_entry_tier() {
         builtin::required(&choices),
         builtin::required(&choices["fields"][0])
     );
-    assert_eq!(
-        builtin::ask_required(&choices),
-        builtin::ask_required(&choices["fields"][0])
-    );
-    assert_eq!(builtin::approval_tier(Some("ask"), &choices), None);
+    assert_eq!(builtin::approval_tier(Some("accept-edits"), &choices), None);
 }

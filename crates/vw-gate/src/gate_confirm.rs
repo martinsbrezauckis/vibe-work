@@ -4,8 +4,11 @@
 use serde_json::{Value, json};
 
 use crate::confirm::{Confirmation, ConfirmationRequest, ConfirmationToken, Confirmer, Requester};
-use crate::confirm_text::confirmation_summary;
+use crate::confirm_text::{
+    LocalSkillDeleteDisclosure, confirmation_summary, local_skill_delete_summary,
+};
 use crate::error::{DenyReason, GateError};
+use crate::shape::invalid;
 use crate::transport::Transport;
 
 use super::{Gate, OFFERED_INSTALL_METHODS, TRUSTED_SURFACE_METHODS, denied, log_refusal};
@@ -60,10 +63,33 @@ impl<T: Transport, C: Confirmer> Gate<T, C> {
         requester: Requester,
     ) -> Result<ConfirmationToken, GateError> {
         let result = self
-            .request_confirmation_unlogged(method, params, requester)
+            .request_confirmation_unlogged(method, params, requester, None)
             .await;
         if let Err(error) = &result {
             log_refusal("request_confirmation", method, error);
+        }
+        result
+    }
+
+    /// Asks for one local skill's deletion with the core's checked folder and file count, or a
+    /// checked personal link and target, shown in the native dialog. The resulting token is bound
+    /// only to `params`; the core must recheck the file or link identity before forwarding.
+    ///
+    /// # Errors
+    /// The same plan/confirmation refusals as [`Self::request_confirmation_as`], or an invalid
+    /// disclosure that does not name the requested skill or a complete folder path.
+    pub async fn request_local_skill_delete_confirmation(
+        &self,
+        params: &Value,
+        requester: Requester,
+        disclosure: &LocalSkillDeleteDisclosure,
+    ) -> Result<ConfirmationToken, GateError> {
+        let method = "skills/local/delete";
+        let result = self
+            .request_confirmation_unlogged(method, params, requester, Some(disclosure))
+            .await;
+        if let Err(error) = &result {
+            log_refusal("request_local_skill_delete_confirmation", method, error);
         }
         result
     }
@@ -73,16 +99,48 @@ impl<T: Transport, C: Confirmer> Gate<T, C> {
         method: &str,
         params: &Value,
         requester: Requester,
+        disclosure: Option<&LocalSkillDeleteDisclosure>,
     ) -> Result<ConfirmationToken, GateError> {
+        // Local skills are window actions; no agent requester can mint a delete token.
+        if method.starts_with("skills/local/") && requester == Requester::Agent {
+            return Err(denied(
+                method,
+                DenyReason::Policy("local skills are a window action".to_owned()),
+            ));
+        }
         let plan = self.plan(method, params)?;
         let Some(summary) = plan.confirm else {
             return Err(GateError::ConfirmationNotApplicable {
                 method: method.to_owned(),
             });
         };
+        let summary = if let Some(disclosure) = disclosure {
+            if params.get("name").and_then(Value::as_str) != Some(disclosure.name.as_str())
+                || disclosure.folder.is_empty()
+                || disclosure.folder.len() > 4096
+                || !std::path::Path::new(&disclosure.folder).is_absolute()
+                || (disclosure.linked_target.is_some()
+                    && params
+                        .get("projectRoot")
+                        .is_some_and(|root| !root.is_null()))
+                || disclosure.linked_target.as_ref().is_some_and(|target| {
+                    target.is_empty()
+                        || target.len() > 4096
+                        || !std::path::Path::new(target).is_absolute()
+                })
+            {
+                return Err(invalid(
+                    method,
+                    "delete disclosure does not match the skill folder",
+                ));
+            }
+            local_skill_delete_summary(disclosure)
+        } else {
+            confirmation_summary(method, params, &summary)
+        };
         let request = ConfirmationRequest {
             method: method.to_owned(),
-            summary: confirmation_summary(method, params, &summary),
+            summary,
             params: params.clone(),
             requester,
             always: None,

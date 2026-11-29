@@ -2,11 +2,84 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
-use vw_rpc::{ConnectionBuilder, ConnectionConfig, DeathCause};
+use vw_rpc::{ConnectionBuilder, ConnectionConfig, DeathCause, MultiplexerBuilder, RpcError};
 use vw_supervisor::{NoSecret, Supervisor, SupervisorConfig};
 
 use super::Channels;
+
+/// Closing a channel is not itself proof that the native chat lease was released. If no Vibe
+/// lease service can confirm the handoff, Stop must return an error instead of `stopped: true`.
+#[tokio::test]
+async fn stop_does_not_claim_success_without_a_native_lease_receipt() {
+    let core = crate::offline_core::start("stop-release-receipt").await;
+    let _ = core.shared.store.load(
+        serde_json::json!({"session":{"id":"s","harness":"unified","cwd":"/w","status":{"type":"idle"}},"turns":[],"history":[]}),
+        vw_session::LoadKind::New,
+    );
+    let (stdout, peer) = tokio::io::duplex(1024);
+    let (stdin, _input) = tokio::io::duplex(1024);
+    let conn = ConnectionBuilder::new(ConnectionConfig::default()).start(stdout, stdin);
+    core.shared.channels.bind("s", conn, (1, 7));
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        drop(peer);
+    });
+    let result = crate::stop_tree::stop(&core, "s").await;
+    let error =
+        result.expect_err("a channel ACK without a native lease receipt cannot finish Stop");
+    assert_eq!(error.code, crate::ErrorCode::ServerUnavailable);
+    assert_eq!(
+        error.message,
+        "Vibe Work could not confirm that this chat's work has ended. Check the chat when it reconnects."
+    );
+}
+
+#[tokio::test]
+async fn a_late_turn_conflict_keeps_the_owned_channel_after_delete_is_refused() {
+    let core = crate::offline_core::start("late-delete-conflict").await;
+    let _ = core
+        .shared
+        .store
+        .load(
+            json!({"session":{"id":"chat","status":{"type":"idle"}},
+                "turns":[{"id":"finished","status":"completed"}],"history":[]}),
+            vw_session::LoadKind::New,
+        )
+        .unwrap();
+    assert!(core.shared.history_loading.completed_idle("chat"));
+    let (client, server) = tokio::io::duplex(4096);
+    let (read, write) = tokio::io::split(client);
+    let conn = ConnectionBuilder::new(ConnectionConfig::default()).start(read, write);
+    core.shared.channels.bind_test_peer("chat", conn, (0, 77));
+    let (release, held) = tokio::sync::oneshot::channel();
+    let peer = tokio::spawn(async move {
+        let (read, mut write) = tokio::io::split(server);
+        let mut lines = BufReader::new(read).lines();
+        let request: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(request["method"], "session/delete");
+        let reply = json!({"jsonrpc":"2.0","id":request["id"],
+            "error":{"code":"conflict","message":"A late turn started"}});
+        write
+            .write_all(format!("{reply}\n").as_bytes())
+            .await
+            .unwrap();
+        let _ = held.await;
+    });
+    let refused = core
+        .shared
+        .channels
+        .request_routed("session/delete", json!({"sessionId":"chat"}))
+        .await;
+    assert!(matches!(refused, Err(vw_rpc::RpcError::Remote { .. })));
+    assert_eq!(core.shared.channels.key_of("chat"), Some((0, 77)));
+    release.send(()).unwrap();
+    peer.await.unwrap();
+    core.shutdown().await;
+}
 
 #[tokio::test]
 async fn late_failure_cannot_close_replacement_channel() {
@@ -135,4 +208,83 @@ async fn client_closed_channel_releases_only_its_still_bound_session() {
         claimant.claim("other").is_err(),
         "the other chat keeps its lease"
     );
+}
+
+#[tokio::test]
+async fn shared_process_close_fails_a_pending_chat_without_losing_its_restart_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = std::env::current_exe().unwrap();
+    let supervisor = Arc::new(Supervisor::start_pending(
+        SupervisorConfig::new(path.clone(), path.clone(), path),
+        Arc::new(NoSecret),
+        "unit test".to_owned(),
+    ));
+    let (feeds, _received) = mpsc::unbounded_channel();
+    let leases = Arc::new(
+        crate::session_lease::Leases::new(dir.path(), Some(&dir.path().join("first"))).unwrap(),
+    );
+    let claimant =
+        crate::session_lease::Leases::new(dir.path(), Some(&dir.path().join("claimant"))).unwrap();
+    let channels = Channels::new(
+        supervisor,
+        Duration::from_millis(10),
+        feeds,
+        None,
+        Arc::clone(&leases),
+        Arc::new(crate::plugin_approvals::PluginApprovals::new(dir.path()).unwrap()),
+        Arc::new(crate::history_loading::HistoryLoading::new(
+            vw_session::SessionStore::new(),
+        )),
+    );
+    let (output, _peer_output) = tokio::io::duplex(4096);
+    let (input, peer_input) = tokio::io::duplex(4096);
+    let mux = MultiplexerBuilder::new(ConnectionConfig {
+        interrupt_before_close: true,
+        close_timeout: Duration::from_millis(100),
+        ..ConnectionConfig::default()
+    })
+    .start(output, input);
+    let first = mux.open_channel().unwrap();
+    let second = mux.open_channel().unwrap();
+    channels.bind("first", first.clone(), (1, 1));
+    channels.bind("second", second.clone(), (1, 2));
+    leases.retain("second", (1, 2), leases.claim("second").unwrap());
+    assert!(claimant.claim("second").is_err());
+
+    let (peer_input, _) = tokio::io::split(peer_input);
+    let mut lines = BufReader::new(peer_input).lines();
+    let pending = tokio::spawn({
+        let second = second.clone();
+        async move {
+            second
+                .request("loops/list", json!({"sessionId":"second"}))
+                .await
+        }
+    });
+    let sent = tokio::time::timeout(Duration::from_secs(1), lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&sent).unwrap()["channelId"],
+        "2"
+    );
+
+    // The first chat cannot verify close; the mux fails every pending call before stdout EOF.
+    first.close_input().await;
+    let report = tokio::time::timeout(Duration::from_secs(1), second.closed())
+        .await
+        .unwrap();
+    assert!(matches!(report.cause, DeathCause::Wedged { .. }));
+    let failed = tokio::time::timeout(Duration::from_secs(1), pending)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(failed, RpcError::ServerDead(_)));
+    assert!(second.process_died());
+    assert_eq!(channels.lost((1, 2)), None);
+    assert_eq!(channels.session_of((1, 2)).as_deref(), Some("second"));
+    assert!(claimant.claim("second").is_err());
 }

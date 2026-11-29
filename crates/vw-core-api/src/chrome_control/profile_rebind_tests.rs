@@ -91,12 +91,12 @@ async fn completed_old_session_allows_a_new_browser_without_changing_another_cha
         }
     });
     open(&core, "edge:work").await.unwrap();
-    let send = write_card(vw_vocabulary::texts::EDGE_NAME, "edge-task", "page.commit");
+    let upload = write_card(vw_vocabulary::texts::EDGE_NAME, "edge-task", "files.upload");
     assert!(
-        core.shared.ask_grants.matching("s", &send).is_some(),
-        "same chat's write package should cover the next browser's Send action"
+        core.shared.ask_grants.matching("s", &upload).is_some(),
+        "same chat's write package should cover the next browser's upload action"
     );
-    assert!(core.shared.ask_grants.matching("other", &send).is_none());
+    assert!(core.shared.ask_grants.matching("other", &upload).is_none());
     assert_eq!(
         super::profile_bindings::selected(&core.shared.chrome_control, "s").as_deref(),
         Some("edge:work")
@@ -130,13 +130,13 @@ async fn completed_old_session_allows_a_new_browser_without_changing_another_cha
         }
     });
     open(&core, "firefox:agent").await.unwrap();
-    let send = write_card(
+    let upload = write_card(
         vw_vocabulary::texts::FIREFOX_NAME,
         "firefox-task",
-        "page.commit",
+        "files.upload",
     );
-    assert!(core.shared.ask_grants.matching("s", &send).is_some());
-    assert!(core.shared.ask_grants.matching("other", &send).is_none());
+    assert!(core.shared.ask_grants.matching("s", &upload).is_some());
+    assert!(core.shared.ask_grants.matching("other", &upload).is_none());
     assert_eq!(
         super::profile_bindings::selected(&core.shared.chrome_control, "s").as_deref(),
         Some("firefox:agent")

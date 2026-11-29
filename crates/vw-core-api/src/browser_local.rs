@@ -74,6 +74,21 @@ pub(crate) async fn load(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn selected_external_vibe_environment_page_can_be_read_in_a_local_browser() {
+        let f = crate::feature_test_core::Fixture::with_selected_vibe().await;
+        let page = f.root.join("external/vibe-env/private.html");
+        std::fs::write(&page, "<h1>private fixture</h1>").unwrap();
+        f.load("broad", &f.root, &[], false);
+        let url = Url::from_file_path(&page).unwrap();
+        // Opening a page reads it; only writes inside the selected Vibe installation are refused.
+        checked(&f.core.shared, "broad", url.as_str())
+            .await
+            .unwrap();
+        f.finish().await;
+    }
+
     #[tokio::test]
     async fn local_navigation_checks_chat_scope_links_size_and_protected_state() {
         let f = crate::feature_test_core::Fixture::new().await;

@@ -83,7 +83,6 @@ pub(crate) fn interpret(answer: PageAnswer, action: &Action) -> Result<PageAnswe
         "verificationChanged" => Err(failed(
             "Not done: the original control changed before its final state could be verified. The action may already have taken effect. Read the page again; do not repeat the action.",
         )),
-        "sendRequired" => Err(refused(crate::sending::SEND_REQUIRED.to_owned())),
         "unmet" => Err(failed(match action {
                 Action::Check { .. } => {
                     let role = answer.target.as_ref().map(|target| target.role.as_str());

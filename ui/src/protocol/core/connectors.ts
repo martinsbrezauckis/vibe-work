@@ -94,7 +94,19 @@ cwd?: string,
 /**
  * Environment variables.
  */
-env: Array<CommandEnvInput>, } | { "op": "signInServer",
+env: Array<CommandEnvInput>, } | { "op": "bindCommandVaultKey",
+/**
+ * The existing command server's name.
+ */
+name: string,
+/**
+ * The saved project secret's id (never its value).
+ */
+secretId: string,
+/**
+ * The environment variable the real server receives.
+ */
+variable: string, } | { "op": "signInServer",
 /**
  * The server's name.
  */

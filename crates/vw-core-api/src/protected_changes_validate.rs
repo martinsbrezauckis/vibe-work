@@ -1,7 +1,7 @@
 //! Agent proposal validation before capture: bounded text inside the explicitly allowed Vibe folders.
 //! Uses filesystem metadata without following links; called only by the authenticated tool handler.
 use serde::Deserialize;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use vw_proposals::{Change, Proposal, Request};
 
 use crate::command_servers_config::{StdioChange, stdio_change};
@@ -10,8 +10,26 @@ const MAX_BYTES: u64 = 1024 * 1024;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
+    #[serde(default)]
+    location: Location,
     reason: String,
     changes: Vec<FileInput>,
+}
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum Location {
+    #[default]
+    VibeHome,
+    AgentsHome,
+    Project,
+}
+
+pub(super) fn location(args: &serde_json::Value) -> Result<Location, String> {
+    args.get("location")
+        .map_or(Ok(Location::VibeHome), |value| {
+            serde_json::from_value(value.clone())
+                .map_err(|e| format!("invalid proposal location: {e}"))
+        })
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,30 +58,75 @@ fn check_config_proposal(root: &Path, after: &[u8]) -> Result<(), String> {
     }
 }
 
-pub(super) fn capture(
+fn existing_capture_root(root: &Path) -> Result<PathBuf, String> {
+    if !root.is_absolute() {
+        return Err("the configured global skills folder is not absolute".into());
+    }
+    for ancestor in root.ancestors() {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(_) => return Ok(ancestor.to_path_buf()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("cannot inspect {}: {error}", ancestor.display())),
+        }
+    }
+    Err("the configured global skills folder has no existing ancestor".into())
+}
+
+pub(super) fn capture_with_root(
     root: &Path,
     session_id: &str,
     args: serde_json::Value,
-) -> Result<Proposal, String> {
+) -> Result<(Proposal, PathBuf), String> {
     let input: Input =
         serde_json::from_value(args).map_err(|e| format!("invalid proposal: {e}"))?;
     if input.changes.is_empty() || input.changes.len() > MAX_FILES {
         return Err("a proposal must contain 1 to 20 files".into());
     }
+    let capture_root = if input.location == Location::AgentsHome {
+        existing_capture_root(root)?
+    } else {
+        root.to_path_buf()
+    };
+    let prefix = root
+        .strip_prefix(&capture_root)
+        .map_err(|_| "the configured skills folder changed".to_owned())?;
+    let project_skill_roots = (input.location == Location::Project)
+        .then(|| vw_agent_tools::folders::effective_skill_roots(root, None, Some(root)));
     let mut changes = Vec::new();
     for file in input.changes {
         let path = Path::new(&file.path);
         let parts: Vec<_> = path.components().collect();
-        let allowed = file.path == "config.toml"
-            || (parts.len() > 1
-                && matches!(parts.first(),Some(Component::Normal(n)) if *n == "skills" || *n == "agents" || *n == "prompts"));
+        let allowed = match input.location {
+            Location::VibeHome => {
+                file.path == "config.toml"
+                    || (parts.len() > 1
+                        && matches!(parts.first(),Some(Component::Normal(n)) if *n == "skills" || *n == "agents" || *n == "prompts"))
+            }
+            Location::AgentsHome => parts.len() >= 2,
+            Location::Project => project_skill_roots.as_ref().is_some_and(|roots| {
+                roots.iter().any(|skill_root| {
+                    root.join(path)
+                        .strip_prefix(skill_root)
+                        .is_ok_and(|relative| relative.components().count() >= 2)
+                })
+            }),
+        };
         if !allowed
             || file.path.contains('\\')
             || file.path.split('/').any(|p| p == "..")
             || parts.iter().any(|p| !matches!(p, Component::Normal(_)))
         {
+            let example = match input.location {
+                Location::VibeHome => {
+                    "skills/<name>/SKILL.md. Allowed: skills/**, agents/**, prompts/**, config.toml"
+                }
+                Location::AgentsHome => "<name>/SKILL.md. Allowed: skill folders only",
+                Location::Project => {
+                    ".agents/skills/<name>/SKILL.md or .vibe/skills/<name>/SKILL.md"
+                }
+            };
             return Err(format!(
-                "{} is outside the allowed area. Use a path relative to Vibe Work's Vibe home ({}), such as skills/<name>/SKILL.md. Allowed: skills/**, agents/**, prompts/**, config.toml.",
+                "{} is outside the allowed area. Use a path relative to {} such as {example}.",
                 file.path,
                 root.display()
             ));
@@ -108,7 +171,7 @@ pub(super) fn capture(
                     check_config_proposal(root, &bytes)?;
                 }
                 Change::Add {
-                    path: path.into(),
+                    path: prefix.join(path),
                     content: bytes,
                 }
             }
@@ -118,11 +181,13 @@ pub(super) fn capture(
                     check_config_proposal(root, &bytes)?;
                 }
                 Change::Edit {
-                    path: path.into(),
+                    path: prefix.join(path),
                     content: bytes,
                 }
             }
-            "remove" if file.content.is_none() => Change::Remove { path: path.into() },
+            "remove" if file.content.is_none() => Change::Remove {
+                path: prefix.join(path),
+            },
             _ => {
                 return Err(
                     "kind must be add/edit (with content), or remove (without content)".into(),
@@ -131,7 +196,7 @@ pub(super) fn capture(
         });
     }
     let proposal = Proposal::with_new_directories(
-        root,
+        &capture_root,
         Request {
             session_id: session_id.into(),
             reason: input.reason,
@@ -151,12 +216,98 @@ pub(super) fn capture(
     }) {
         return Err("binary content is not allowed for add/edit".into());
     }
-    Ok(proposal)
+    Ok((proposal, capture_root))
+}
+
+#[cfg(test)]
+fn capture(root: &Path, session_id: &str, args: serde_json::Value) -> Result<Proposal, String> {
+    capture_with_root(root, session_id, args).map(|(proposal, _)| proposal)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_skill_proposal_captures_a_new_skill_for_person_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let proposal = capture(
+            &project,
+            "session",
+            serde_json::json!({
+                "location":"project",
+                "reason":"Add a project skill",
+                "changes":[{"path":".agents/skills/draft-helper/SKILL.md","kind":"add","content":"---\nname: draft-helper\ndescription: Drafts\n---\nDraft.\n"}]
+            }),
+        )
+        .expect("project skill proposal should be captured without writing");
+        assert_eq!(proposal.review().len(), 1);
+        assert!(
+            !project
+                .join(".agents/skills/draft-helper/SKILL.md")
+                .exists()
+        );
+        let vibe_skill = capture(
+            &project,
+            "session",
+            serde_json::json!({
+                "location":"project",
+                "reason":"Add a Vibe project skill",
+                "changes":[{"path":".vibe/skills/other-helper/SKILL.md","kind":"add","content":"---\nname: other-helper\n---\n"}]
+            }),
+        )
+        .expect("the second pinned project skill root should be reviewable");
+        assert_eq!(vibe_skill.review().len(), 1);
+        assert!(!project.join(".vibe/skills/other-helper/SKILL.md").exists());
+    }
+
+    #[test]
+    fn global_agents_skill_proposal_captures_when_the_skills_root_is_new() {
+        let dir = tempfile::tempdir().unwrap();
+        let skills = dir.path().join(".agents/skills");
+        let proposal = capture(
+            &skills,
+            "session",
+            serde_json::json!({
+                "location":"agentsHome",
+                "reason":"Add a global skill",
+                "changes":[{"path":"draft-helper/SKILL.md","kind":"add","content":"---\nname: draft-helper\ndescription: Drafts\n---\nDraft.\n"}]
+            }),
+        )
+        .expect("global agents skill proposal should be captured without writing");
+        assert_eq!(proposal.review().len(), 1);
+        assert!(!skills.join("draft-helper/SKILL.md").exists());
+    }
+
+    #[test]
+    fn project_and_global_locations_refuse_paths_outside_their_skill_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        for (root, location, path) in [
+            (project.as_path(), "project", "other/SKILL.md"),
+            (project.as_path(), "project", "../SKILL.md"),
+            (dir.path(), "agentsHome", "config.toml"),
+            (dir.path(), "agentsHome", "../outside/SKILL.md"),
+        ] {
+            let error = capture(
+                root,
+                "session",
+                serde_json::json!({
+                    "location":location,
+                    "reason":"outside",
+                    "changes":[{"path":path,"kind":"add","content":"unsafe"}]
+                }),
+            )
+            .expect_err("outside path must fail before a review");
+            assert!(
+                error.contains("outside the allowed area"),
+                "{location} {path}: {error}"
+            );
+        }
+    }
 
     #[test]
     fn agent_cannot_propose_adding_a_command_server() {

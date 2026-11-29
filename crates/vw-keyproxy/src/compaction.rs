@@ -17,6 +17,10 @@ pub(crate) const MAX_CHAT_BODY: usize = 128 * 1024 * 1024;
 
 /// Shape and attachment payload metrics; no image data or prompt text is retained here.
 #[derive(Default)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent request-shape flags from Vibe's JSON"
+)]
 pub(crate) struct ChatShape {
     pub(crate) session: Option<String>,
     pub(crate) input: Option<String>,
@@ -24,6 +28,8 @@ pub(crate) struct ChatShape {
     /// A side request ([`side`]): its answer's rate limits can be another model's than the chat's, so they do not
     /// replace the readout.
     pub(crate) side: bool,
+    /// A streamed chat expects one SSE media type on a successful upstream response.
+    pub(crate) streamed_chat: bool,
     /// Only the new user input, never history or a follow-up after tool/assistant output.
     pub(crate) new_attachment: bool,
     pub(crate) images: usize,
@@ -113,6 +119,7 @@ pub(crate) fn prepare(bytes: &[u8]) -> (Option<Vec<u8>>, ChatShape) {
             .and_then(Value::as_str)
             == Some("secondary_call")
             && compaction_prompt,
+        streamed_chat: request.get("stream") == Some(&Value::Bool(true)),
         ..ChatShape::default()
     };
     shape.side = side(&request, shape.compaction);

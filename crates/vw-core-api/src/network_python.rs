@@ -25,13 +25,7 @@ pub(crate) async fn verify(
         Some("certificate") => {
             view.reached = false;
             view.kind = NetworkTestKind::CertificateNotTrusted;
-            view.summary = checked
-                .as_ref()
-                .and_then(|v| v["reason"].as_str())
-                .map_or_else(
-                    || "Vibe 3.0 will refuse this certificate under Python 3.14's certificate checks.".to_owned(),
-                    |reason| format!("Vibe 3.0 will refuse this certificate because {reason}."),
-                );
+            view.summary = certificate_summary(checked.as_ref().and_then(|v| v["reason"].as_str()));
             view.next_step = Some(
                 "Ask your IT department for a certificate chain that meets these checks.".into(),
             );
@@ -39,12 +33,22 @@ pub(crate) async fn verify(
         _ => {
             view.reached = false;
             view.kind = NetworkTestKind::Failed;
-            view.summary =
-                "Vibe Work connected, but Vibe 3.0's connection could not be verified.".into();
+            view.summary = unverified_summary().into();
             view.next_step =
                 Some("Check that Vibe is installed, then try the connection test again.".into());
         }
     }
+}
+
+fn certificate_summary(reason: Option<&str>) -> String {
+    reason.map_or_else(
+        || "Vibe will refuse this certificate under Python's certificate checks.".to_owned(),
+        |reason| format!("Vibe will refuse this certificate because {reason}."),
+    )
+}
+
+fn unverified_summary() -> &'static str {
+    "Vibe Work connected, but Vibe's connection could not be verified."
 }
 
 async fn check(
@@ -100,4 +104,23 @@ fn system_trust_store(config: &std::path::Path) -> bool {
         .and_then(|text| text.parse::<toml::Table>().ok())
         .and_then(|table| table.get("enable_system_trust_store")?.as_bool())
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn network_failures_name_the_current_vibe_without_an_old_version() {
+        assert_eq!(
+            super::certificate_summary(None),
+            "Vibe will refuse this certificate under Python's certificate checks."
+        );
+        assert_eq!(
+            super::certificate_summary(Some("the issuer is not trusted")),
+            "Vibe will refuse this certificate because the issuer is not trusted."
+        );
+        assert_eq!(
+            super::unverified_summary(),
+            "Vibe Work connected, but Vibe's connection could not be verified."
+        );
+    }
 }

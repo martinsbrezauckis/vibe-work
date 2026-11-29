@@ -26,6 +26,10 @@ use crate::paths::PagePath;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "a wire view: loading, visibility and native history are independent facts"
+)]
 pub struct ViewerView {
     /// The session.
     pub session_id: String,
@@ -35,6 +39,12 @@ pub struct ViewerView {
     pub title: Option<String>,
     /// A load is running.
     pub loading: bool,
+    /// The mounted page has an earlier native history entry.
+    #[serde(default)]
+    pub can_go_back: bool,
+    /// The mounted page has a later native history entry.
+    #[serde(default)]
+    pub can_go_forward: bool,
     /// The last link the page tried to open outside the page server (offered, never opened by itself).
     pub external: Option<String>,
     /// The viewer webview shows this session now.
@@ -137,6 +147,8 @@ impl State {
             path: viewer.path.as_ref().map(ToString::to_string),
             title: viewer.title.clone(),
             loading: viewer.loading,
+            can_go_back: false,
+            can_go_forward: false,
             external: viewer.external.clone(),
             shown,
             origin: Some(format!("http://127.0.0.1:{}", viewer.port)),
@@ -275,7 +287,11 @@ impl PreviewHooks for ViewerHooks {
         let mut keep = true;
         let mut finished = false;
         match event {
-            PageEvent::Started(url) | PageEvent::Finished(url) | PageEvent::Probe(url)
+            PageEvent::Started(url)
+            | PageEvent::Finished(url)
+            | PageEvent::Probe(url)
+            | PageEvent::NativeCommitted { url, .. }
+            | PageEvent::NativeFinished { url, .. }
                 if !allowed(&url, mount.port) =>
             {
                 viewer.loading = false;
@@ -287,7 +303,7 @@ impl PreviewHooks for ViewerHooks {
             _ if viewer.loading && (viewer.path != mount.path || viewer.anchor != mount.anchor) => {
                 return true;
             }
-            PageEvent::Started(url) => {
+            PageEvent::Started(url) | PageEvent::NativeCommitted { url, .. } => {
                 viewer.loading = true;
                 if url.as_str() != "about:blank" {
                     viewer.path = path_of(&url, self.0.pdf);
@@ -297,7 +313,7 @@ impl PreviewHooks for ViewerHooks {
                     }
                 }
             }
-            PageEvent::Finished(url) => {
+            PageEvent::Finished(url) | PageEvent::NativeFinished { url, .. } => {
                 viewer.loading = false;
                 if url.as_str() != "about:blank" {
                     viewer.path = path_of(&url, self.0.pdf);
@@ -336,4 +352,18 @@ impl PreviewHooks for ViewerHooks {
     }
 
     fn download_finished(&self, _label: &str, _url: &Url, _path: Option<&Path>, _ok: bool) {}
+}
+
+#[cfg(test)]
+mod history_controls_tests {
+    use super::{State, Viewer};
+
+    #[test]
+    fn a_fresh_page_view_disables_both_history_buttons_on_the_wire() {
+        let mut state = State::default();
+        state.viewers.insert("chat".into(), Viewer::default());
+        let wire = serde_json::to_value(state.view("chat").unwrap()).unwrap();
+        assert_eq!(wire["canGoBack"], false);
+        assert_eq!(wire["canGoForward"], false);
+    }
 }

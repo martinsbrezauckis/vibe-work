@@ -81,7 +81,7 @@ function Row({
             void procs.stop(item.id);
           }}
         >
-          {stopping ? "Stopping…" : "Stop"}
+          {stopping ? TEXT.chatStopping : "Stop"}
         </Button>
       </div>
       {output !== undefined && (

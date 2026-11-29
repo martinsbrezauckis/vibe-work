@@ -1,4 +1,4 @@
-//! Real pinned 3.1.4 reopen regression over a disposable project and Vibe home.
+//! Real pinned-runtime reopen regression over a disposable project and Vibe home.
 //! No model call or credential is needed: selection and reopen exercise the app server's config RPCs.
 #![allow(clippy::unwrap_used)]
 
@@ -9,7 +9,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use vw_gate::{Confirmation, ConfirmationRequest, Confirmer};
 
-#[cfg(unix)]
 #[path = "unlock_runtime_tests.rs"]
 mod unlock_runtime_tests;
 
@@ -29,11 +28,19 @@ fn server() -> PathBuf {
                     "vibe-{}",
                     include_str!("../../../../tools/public/codegen/vibe.pin").trim()
                 ))
-                .join("venv/bin/python")
+                .join(if cfg!(windows) {
+                    "venv/Scripts/python.exe"
+                } else {
+                    "venv/bin/python"
+                })
         },
         PathBuf::from,
     );
-    python.with_file_name("vibe-app-server")
+    python.with_file_name(if cfg!(windows) {
+        "vibe-app-server.exe"
+    } else {
+        "vibe-app-server"
+    })
 }
 
 fn core_config(root: &Path, work: &Path) -> vw_supervisor::SupervisorConfig {
@@ -41,9 +48,21 @@ fn core_config(root: &Path, work: &Path) -> vw_supervisor::SupervisorConfig {
         vw_supervisor::SupervisorConfig::new(server(), root.join("vibe-home"), work.to_path_buf());
     config.home = Some(root.join("home"));
     config.parent_env = Some(vec![
-        (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
+        (
+            OsString::from("PATH"),
+            if cfg!(windows) {
+                std::env::var_os("PATH").unwrap_or_default()
+            } else {
+                OsString::from("/usr/bin:/bin")
+            },
+        ),
         (OsString::from("LANG"), OsString::from("C.UTF-8")),
     ]);
+    #[cfg(windows)]
+    config.parent_env.as_mut().unwrap().push((
+        OsString::from("SystemRoot"),
+        std::env::var_os("SystemRoot").expect("Windows runtime fixtures require SystemRoot"),
+    ));
     config.extra_env.push((
         "PYTHON_KEYRING_BACKEND".into(),
         "keyring.backends.null.Keyring".into(),
@@ -88,7 +107,7 @@ async fn call(core: &crate::Core, method: &str, params: Value) -> Value {
 
 #[tokio::test]
 async fn pinned_314_project_provider_change_notices_on_reopen() {
-    for policy in ["ask", "accept-edits", "auto-approve"] {
+    for policy in ["accept-edits", "auto-approve"] {
         provider_change_case(policy).await;
     }
 }
@@ -105,7 +124,7 @@ async fn provider_change_case(policy: &str) {
     std::fs::create_dir_all(root.path().join("home")).unwrap();
     let home_config = "enable_telemetry = false\nenable_otel = false\n\
         enable_connectors = false\nexperimental_enable_model_catalog = false\n\
-        active_model = 'default'\ndefault_approval_policy = 'ask'\n\
+        active_model = 'default'\ndefault_approval_policy = 'accept-edits'\n\
         [[models]]\nalias = 'default'\nname = 'default-name'\nprovider = 'llamacpp'\n\
         [[providers]]\nname = 'llamacpp'\napi_base = 'http://127.0.0.1:19462/v1'\n\
         backend = 'generic'\n\
@@ -114,7 +133,7 @@ async fn provider_change_case(policy: &str) {
     std::fs::write(
         root.path().join("vibe-home/config.toml"),
         home_config.replace(
-            "default_approval_policy = 'ask'",
+            "default_approval_policy = 'accept-edits'",
             &format!("default_approval_policy = '{policy}'"),
         ),
     )

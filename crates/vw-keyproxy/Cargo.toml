@@ -14,7 +14,7 @@ workspace = true
 [dependencies]
 vw-vocabulary = { workspace = true }
 # Binds its loopback listeners as Vibe Work's own ports (refused for every browser page).
-vw-netguard = { workspace = true }
+vw-netguard = { workspace = true, features = ["proxy-transports"] }
 # stored secret values register here so the Debug API never returns them.
 vw-secrets = { workspace = true }
 vw-mistral = { workspace = true }
@@ -23,8 +23,11 @@ vw-agent-tools = { workspace = true }
 vw-supervisor = { workspace = true }
 # Loopback HTTP/1.1 server (same version and features as vw-debug-api).
 axum = { workspace = true, features = ["http1", "tokio"] }
+brotli = "9.0.0"
 futures-util = { workspace = true, features = ["std"] }
+flate2 = { workspace = true }
 getrandom = { workspace = true }
+mime = "0.3.17"
 reqwest = { workspace = true, features = ["stream"] }
 serde_json = { workspace = true }
 subtle = { workspace = true }
@@ -32,3 +35,9 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
 tracing = { workspace = true }
 zeroize = { workspace = true }
+
+# The local TLS measurement in the stream tests is Linux only (rustls; the other systems use the OS TLS stack).
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rcgen = { workspace = true, features = ["ring", "pem"] }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }

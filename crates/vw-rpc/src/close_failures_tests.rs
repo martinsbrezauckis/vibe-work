@@ -1,12 +1,48 @@
 //! Adverse close receipts: a failed interrupt or uncertain channel ends the process before null.
 //! Uses the same in-memory multiplex peer as `close_tests`, with no real Vibe process.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
 
-use super::close_tests::{Peer, attached, pair};
-use crate::{Multiplexer, RequestOptions, TimeoutPolicy};
+use super::close_tests::{Peer, attached, pair, pair_with_direct_timeout};
+use crate::connection::{Connection, Tasks};
+use crate::error::DeathCause;
+use crate::shared::Shared;
+use crate::{ConnectionConfig, Multiplexer, RequestOptions, TimeoutPolicy};
+
+#[test]
+fn process_death_stays_on_a_channel_after_its_parent_drops() {
+    let config = ConnectionConfig {
+        interrupt_before_close: true,
+        ..ConnectionConfig::default()
+    };
+    let (outbound, _received) = mpsc::channel(1);
+    let process = Arc::new(Shared::new(config.clone(), outbound.clone()));
+    let parent = Arc::downgrade(&process);
+    let channel = Arc::new(Shared::new_channel(
+        config,
+        outbound,
+        process.stderr.clone(),
+        1,
+        parent.clone(),
+    ));
+    let report = process.mark_dead(
+        DeathCause::Wedged {
+            method: "interrupt-before-close".to_owned(),
+            id: 0,
+            after: Duration::from_millis(100),
+        },
+        None,
+    );
+    channel.mark_process_dead(&report);
+    let conn = Connection::from_parts(channel, Arc::new(Tasks::new(Vec::new(), None)));
+    drop(process);
+    assert!(parent.upgrade().is_none());
+    assert!(conn.process_died());
+}
 
 async fn death_without_close(mux: &Multiplexer, peer: &mut Peer) {
     let death = tokio::time::timeout(Duration::from_secs(2), mux.closed())
@@ -18,6 +54,39 @@ async fn death_without_close(mux: &Multiplexer, peer: &mut Peer) {
             .await
             .is_err(),
         "a failed close must not send a channel-close or stdin EOF frame"
+    );
+}
+
+/// A Stop recovery that cannot confirm release must fence every chat on the old multiplexed
+/// process before it returns its restart sentence. The other chat must not send a late frame.
+#[tokio::test]
+async fn abort_close_fences_other_channels_before_returning() {
+    let (mux, mut peer) = pair();
+    let stopped = attached(&mux, &mut peer, "stopped").await;
+    let other = attached(&mux, &mut peer, "other").await;
+    assert!(mux.death().is_none());
+
+    stopped.abort_close();
+
+    let death = mux
+        .death()
+        .expect("process is dead when abort_close returns");
+    assert!(
+        matches!(&death.cause, DeathCause::Wedged { .. }),
+        "an unconfirmed Stop is a process wedge: {death:?}"
+    );
+    let result = other
+        .request("session/read", json!({"sessionId":"other"}))
+        .await;
+    assert!(
+        matches!(result, Err(crate::RpcError::ServerDead(_))),
+        "another chat's cached channel is fenced: {result:?}"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), peer.next())
+            .await
+            .is_err(),
+        "the fenced other chat must send no frame to the old process"
     );
 }
 
@@ -174,10 +243,10 @@ async fn direct_stop_timeout_kills_the_process_even_before_channel_close() {
             let request =
                 tokio::spawn(async move { conn.request_with(method, params, options).await });
             assert_eq!(peer.next().await["message"]["method"], method);
-            tokio::time::timeout(Duration::from_secs(1), mux.closed())
+            tokio::time::timeout(Duration::from_secs(3), mux.closed())
                 .await
                 .expect(
-                    "a direct app Stop must kill an unresponsive server within its close budget",
+                    "a direct app Stop must kill an unresponsive server within its finite interrupt budget",
                 );
             assert!(request.await.unwrap().is_err());
             assert!(
@@ -192,6 +261,76 @@ async fn direct_stop_timeout_kills_the_process_even_before_channel_close() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn direct_stop_accepts_native_reply_after_the_close_budget() {
+    for method in ["turn/interrupt", "session/subagents/interrupt"] {
+        let (mux, mut peer) = pair();
+        let conn = attached(&mux, &mut peer, "chat-a").await;
+        let params = if method == "turn/interrupt" {
+            json!({"sessionId":"chat-a","expectedTurnId":"turn-1"})
+        } else {
+            json!({"sessionId":"chat-a","reason":"Stopped by the user"})
+        };
+        let request = tokio::spawn(async move { conn.request(method, params).await });
+        let frame = peer.next().await;
+        assert_eq!(frame["message"]["method"], method);
+        // The fixture's ordinary channel-close budget is 500ms. Vibe may spend its full native
+        // interrupt grace before replying; a direct Stop must still accept a bounded late reply.
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        peer.reply(&frame, json!({"accepted":true})).await;
+        assert!(request.await.unwrap().is_ok(), "late {method} answer");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), mux.closed())
+                .await
+                .is_err(),
+            "a replied {method} leaves the process available"
+        );
+    }
+}
+
+#[tokio::test]
+async fn default_direct_interrupt_budget_outlasts_native_five_second_grace() {
+    let direct_budget = ConnectionConfig::default().direct_interrupt_timeout;
+    assert_eq!(direct_budget, Duration::from_secs(7));
+    let (mux, mut peer) = pair_with_direct_timeout(direct_budget);
+    let conn = attached(&mux, &mut peer, "chat-a").await;
+    let request = tokio::spawn(async move {
+        conn.request(
+            "turn/interrupt",
+            json!({"sessionId":"chat-a","expectedTurnId":"turn-1"}),
+        )
+        .await
+    });
+    let frame = peer.next().await;
+    assert_eq!(frame["message"]["method"], "turn/interrupt");
+    tokio::time::sleep(Duration::from_millis(5_500)).await;
+    peer.reply(&frame, json!({"accepted":true})).await;
+    assert!(
+        request.await.unwrap().is_ok(),
+        "native grace plus 0.5s reply"
+    );
+    assert!(
+        mux.death().is_none(),
+        "a timely direct reply leaves Vibe alive"
+    );
+
+    let (mux, mut peer) = pair_with_direct_timeout(direct_budget);
+    let conn = attached(&mux, &mut peer, "chat-b").await;
+    let request = tokio::spawn(async move {
+        conn.request(
+            "turn/interrupt",
+            json!({"sessionId":"chat-b","expectedTurnId":"turn-2"}),
+        )
+        .await
+    });
+    assert_eq!(peer.next().await["message"]["method"], "turn/interrupt");
+    let death = tokio::time::timeout(Duration::from_secs(9), mux.closed())
+        .await
+        .expect("a never-answering native interrupt must die within the finite default budget");
+    assert_eq!(death.cause.kind(), "wedged");
+    assert!(request.await.unwrap().is_err());
 }
 
 #[tokio::test]

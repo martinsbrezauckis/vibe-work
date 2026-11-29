@@ -17,8 +17,10 @@
 //! - The personal file may start with Vibe Work's own note (`working_note`): a read never shows it and a
 //!   write keeps it in front of the user's text, so the user only sees and edits their own instructions.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde_json::json;
 
@@ -303,34 +305,52 @@ impl Core {
         origin: Origin,
         folder: Option<String>,
     ) -> Result<InstructionsResult, CoreError> {
-        let (mut reopened, mut waiting) = (0_u32, 0_u32);
-        for open in self.shared.channels.open_channels() {
-            let id = open.session_id;
+        let open: BTreeSet<_> = self
+            .shared
+            .channels
+            .open_channels()
+            .into_iter()
+            .map(|channel| channel.session_id)
+            .collect();
+        let loaded = self
+            .shared
+            .store
+            .views()
+            .into_iter()
+            .map(|view| view.session_id);
+        let affected: BTreeSet<_> = open.iter().cloned().chain(loaded).collect();
+        let mut ids = Vec::new();
+        for id in affected {
             if let Some(folder) = &folder
                 && self.shared.names.cwd_of(&self.shared.store, &id).as_deref() != Some(folder)
             {
                 continue;
             }
-            if never_used(&self.shared, &id) {
-                // A session that never ran a turn has built nothing yet: a config reload makes its
-                // first turn use the current files (observed live). Closing it would
-                // not help: the idle rules never close a session without a turn, and a reopened one
-                // would start from the state it was created with.
-                let params = json!({"sessionId": id, "reloadRuntime": true});
-                if self
-                    .forward(origin, "config/reload", params, None)
-                    .await
-                    .is_ok()
-                {
-                    reopened += 1;
-                }
-            } else if crate::recovery::quiet(&self.shared, &id) {
-                if self.shared.channels.close(&id).await {
-                    reopened += 1;
-                }
-            } else {
+            // A detached chat may be between another Apply's close and reattach. Mark it and
+            // join its lock too; a genuinely detached chat stays closed until authorized work.
+            self.shared.plugin_refresh.request_instructions(&id);
+            // Mark every affected chat before any fallible reload. Used open chats also join the
+            // background quiet-close selection; one failure must not admit stale work in the others.
+            if open.contains(&id) && !never_used(&self.shared, &id) {
                 self.shared.channels.close_when_quiet(&id);
-                waiting += 1;
+            }
+            ids.push(id);
+        }
+        let (mut reopened, mut waiting) = (0_u32, 0_u32);
+        let mut first_error = None;
+        for id in ids {
+            match self.apply_instruction_session(origin, &id, None).await {
+                Ok(true) => reopened += 1,
+                Ok(false) if open.contains(&id) || self.shared.channels.has_channel(&id) => {
+                    waiting += 1;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    waiting += 1;
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
             }
         }
         let scope = if folder.is_some() {
@@ -338,8 +358,140 @@ impl Core {
         } else {
             "Personal"
         };
+        if let Some(error) = first_error {
+            tracing::warn!(%scope, reopened, waiting, "core: instructions refresh incomplete");
+            return Err(error);
+        }
         tracing::info!(%scope, reopened, waiting, "core: instructions applied");
         Ok(InstructionsResult::Applied { reopened, waiting })
+    }
+
+    /// Refresh one chat under the caller's admission. The helper owns its send lock, including an attach.
+    /// Forwarded config reload takes that lock itself, so drop it there and recheck after reacquiring it.
+    async fn apply_instruction_session(
+        &self,
+        origin: Origin,
+        id: &str,
+        work_method: Option<&str>,
+    ) -> Result<bool, CoreError> {
+        let mut reloaded = None;
+        loop {
+            let held = self.shared.plugin_refresh.lock(id).await;
+            if let Some(token) = reloaded.take() {
+                self.shared
+                    .plugin_refresh
+                    .instructions_applied(&self.shared.channels.canonical(id), &token);
+            }
+            let Some(token) = self.shared.plugin_refresh.instruction_token(id) else {
+                return Ok(true);
+            };
+            if !self.shared.channels.has_channel(id) {
+                let Some(method) = work_method else {
+                    return Ok(false);
+                };
+                // This helper runs before ordinary forward admission. Preserve its child ownership
+                // refusal before an implicit attach can create a separately owned child runtime.
+                if crate::stop_tree::owned(&self.shared, id).await? {
+                    return Err(CoreError::new(
+                        ErrorCode::Denied,
+                        "Subagent chats are controlled by their parent chat.",
+                    )
+                    .with_method(method));
+                }
+                Box::pin(self.attach_session(origin, id)).await?;
+            }
+            if never_used(&self.shared, id) {
+                drop(held);
+                Box::pin(self.forward(
+                    origin,
+                    "config/reload",
+                    json!({"sessionId":id,"reloadRuntime":true}),
+                    None,
+                ))
+                .await?;
+                reloaded = Some(token);
+                continue;
+            }
+            self.shared.channels.close_when_quiet(id);
+            return self.finish_instruction_refresh(id, &token).await;
+        }
+    }
+
+    /// Before admitting new work, complete the saved-instruction refresh or refuse the send.
+    /// The caller holds admission, but releases its send lock before entering this helper.
+    pub(crate) async fn refresh_instructions_before_work(
+        &self,
+        id: &str,
+        method: &str,
+    ) -> Result<(), CoreError> {
+        if self
+            .apply_instruction_session(Origin::Ui, id, Some(method))
+            .await?
+        {
+            return Ok(());
+        }
+        let mut error = CoreError::new(
+            ErrorCode::ServerUnavailable,
+            "The saved instructions have not been applied to this chat yet. Try again when its current work finishes.",
+        )
+        .with_method(method);
+        error.server_code = Some("instructionsNotApplied".to_owned());
+        Err(error)
+    }
+
+    /// The caller holds admission and the chat's send lock; the store/gate must report no active work.
+    /// Disconnect alone parks a runtime with unfinished title work, so resume would reuse its old prompt.
+    async fn finish_instruction_refresh(
+        &self,
+        id: &str,
+        token: &Arc<()>,
+    ) -> Result<bool, CoreError> {
+        let id = self.shared.channels.canonical(id);
+        if !self.shared.plugin_refresh.instructions_pending(&id)
+            || !self.shared.channels.has_channel(&id)
+            || self.shared.store.view(&id).is_none()
+            || !crate::recovery::quiet(&self.shared, &id)
+        {
+            return Ok(false);
+        }
+
+        let method = "loops/list";
+        let reply = self
+            .shared
+            .gate
+            .call(method, json!({"sessionId":id}), None)
+            .await
+            .map_err(|error| CoreError::from_gate(method, &error))?;
+        let scheduled = !reply.result["loops"]
+            .as_array()
+            .ok_or_else(|| {
+                CoreError::new(
+                    ErrorCode::Internal,
+                    "The chat's saved schedules could not be read.",
+                )
+                .with_method(method)
+            })?
+            .is_empty();
+        if !crate::recovery::quiet(&self.shared, &id) {
+            return Ok(false);
+        }
+
+        let method = "session/stop";
+        self.shared
+            .gate
+            .call(method, json!({"sessionId":id}), None)
+            .await
+            .map_err(|error| CoreError::from_gate(method, &error))?;
+        self.shared.channels.close(&id).await;
+        if scheduled {
+            // A saved loop authorizes its future turns. Restore it now, with the current files and mode,
+            // rather than leaving it suspended until a person happens to send another message.
+            Box::pin(self.attach_session(Origin::Ui, &id)).await?;
+        }
+        self.shared
+            .plugin_refresh
+            .instructions_applied(&self.shared.channels.canonical(&id), token);
+        Ok(true)
     }
 
     /// The personal file in Vibe Work's own home.
@@ -350,6 +502,27 @@ impl Core {
         }
         Ok((home.join(FILE_NAME), None))
     }
+}
+
+/// Deferred instruction refresh is an RPC operation: enter admission before the chat lock.
+/// Foreground callers already hold admission and must not acquire a second read behind a queued writer.
+pub(crate) fn close_when_quiet(shared: &Arc<crate::core::Shared>, id: String) {
+    let shared = shared.clone();
+    tokio::spawn(async move {
+        let Ok(_admission) = crate::command_admission::read(&shared).await else {
+            return;
+        };
+        let core = Core {
+            shared: shared.clone(),
+        };
+        if let Err(error) = core.apply_instruction_session(Origin::Ui, &id, None).await {
+            tracing::warn!(
+                session_id = id,
+                code = ?error.code,
+                "core: instructions could not be applied to a quiet chat"
+            );
+        }
+    });
 }
 
 /// True when the loaded session is idle and has never run a turn (nothing built yet).

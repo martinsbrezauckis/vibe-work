@@ -1,6 +1,6 @@
 //! Rig for the update-flow tests (the fixture): a scripted backend and hooks, a throwaway minisign key per test
 //! (`Key`, signing the way the Tauri CLI does), and a temp data folder that is removed
-//! when the last run using it ends (`Rig::restart` keeps it). Used by `vw_update_flow.rs` and `vw_update_restart.rs`.
+//! when the last run using it ends (`Rig::restart` keeps it). Used by update-flow tests.
 
 use std::io::Cursor;
 use std::path::PathBuf;

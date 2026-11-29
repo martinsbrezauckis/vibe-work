@@ -249,6 +249,7 @@ async fn failed_automatic_answer_never_reopens_a_claimed_card_or_counts_a_grant_
         "session".into(),
         "automatic".into(),
         Carried::Grant(grant.id),
+        crate::stops::generation(&shared, "session"),
     )
     .await;
     let mut reopened = false;

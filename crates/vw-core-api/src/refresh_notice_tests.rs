@@ -441,7 +441,7 @@ async fn empty_and_paused_command_configs_refresh_while_off_across_access_modes(
     assert_no_tools_alerts(&mut empty_sub, "empty config must emit no alert").await;
     empty_core.shutdown().await;
 
-    // 2. Paused stdio while OFF with open chats in Ask, Accept edits, and Full access modes:
+    // 2. Paused stdio while OFF with open chats in stored legacy Ask, Accept edits, and Full access modes:
     //    refreshes in every mode without a withheld alert.
     let paused_core = start_with_keys(
         "refresh-note-access-modes",

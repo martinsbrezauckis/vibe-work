@@ -361,6 +361,23 @@ export function createConnectors(deps: {
           return false;
         }
       },
+      /** Gives an existing command server one saved vault key after the person's native grant. */
+      async bindCommandVaultKey(
+        name: string,
+        secretId: string,
+        variable: string,
+      ): Promise<boolean> {
+        if (!canUseVault()) return false;
+        try {
+          show(await request(origin, { op: "bindCommandVaultKey", name, secretId, variable }));
+          patch({ note: null });
+          await reload(origin);
+          return true;
+        } catch (thrown) {
+          fail(thrown);
+          return false;
+        }
+      },
       /**
        * adds a server that needs an API key. The core shows the native dialog (allow until Vibe Work
        * closes / always / don't); the key stays in the vault. Returns the saved name, or null.

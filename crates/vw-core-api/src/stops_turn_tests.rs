@@ -29,6 +29,99 @@ fn upsert(shared: &crate::core::Shared, turn: &str, status: &str) {
     );
 }
 
+#[tokio::test]
+async fn accepted_retry_records_its_new_turn_for_a_following_stop() {
+    let core = crate::offline_core::start("stops-retry-started").await;
+    let shared = &core.shared;
+    load(shared, "s", &[("failed", "failed")], &[]);
+    let generation = super::generation(shared, "s");
+    super::sent(
+        shared,
+        Some(generation),
+        generation,
+        "turn/retry",
+        &json!({"sessionId":"s", "expectedTurnId":"failed", "idempotencyKey":"click"}),
+        &json!({"turn":{"id":"retry-turn", "status":"in_progress"}}),
+    );
+    let chats = shared.stops.chats();
+    let chat = chats.get("s").expect("retry chat must be tracked");
+    assert_eq!(
+        chat.turn.as_ref().map(|entry| entry.0.as_str()),
+        Some("retry-turn")
+    );
+    assert_eq!(
+        chat.started.as_ref().map(|entry| entry.0.as_str()),
+        Some("retry-turn")
+    );
+}
+
+#[tokio::test]
+async fn cached_retry_receipt_does_not_reopen_a_completed_turn_or_misname_the_next_stop() {
+    let core = crate::offline_core::start("stops-cached-retry").await;
+    let shared = &core.shared;
+    load(shared, "s", &[("failed", "failed")], &[]);
+    let generation = super::generation(shared, "s");
+    let params = json!({"sessionId":"s", "expectedTurnId":"failed", "idempotencyKey":"click"});
+    let receipt = json!({"turn":{"id":"retry-turn", "status":"in_progress"}});
+    super::sent(
+        shared,
+        Some(generation),
+        generation,
+        "turn/retry",
+        &params,
+        &receipt,
+    );
+    upsert(shared, "retry-turn", "in_progress");
+    upsert(shared, "retry-turn", "completed");
+    {
+        let chats = shared.stops.chats();
+        let chat = chats.get("s").expect("retry chat must be tracked");
+        assert!(
+            chat.turn
+                .as_ref()
+                .is_some_and(|(id, _, done)| id == "retry-turn" && *done)
+        );
+        assert!(chat.started.is_none());
+    }
+
+    // Vibe returns the original response for a repeated idempotency key without starting a turn.
+    super::sent(
+        shared,
+        Some(generation),
+        generation,
+        "turn/retry",
+        &params,
+        &receipt,
+    );
+    {
+        let chats = shared.stops.chats();
+        let chat = chats.get("s").expect("retry chat must be tracked");
+        assert!(
+            chat.turn
+                .as_ref()
+                .is_some_and(|(id, _, done)| id == "retry-turn" && *done),
+            "a cached receipt cannot make a completed turn running again"
+        );
+        assert!(
+            chat.started.is_none(),
+            "a cached receipt did not start a turn"
+        );
+    }
+
+    // A later Vibe-initiated turn must become the turn named by the person's Stop.
+    upsert(shared, "next-turn", "in_progress");
+    let stopping = interrupt(shared, "s", "next-turn");
+    let chats = shared.stops.chats();
+    let chat = chats.get("s").expect("next turn must be tracked");
+    assert_eq!(
+        chat.turn.as_ref().map(|(id, _, _)| id.as_str()),
+        Some("next-turn")
+    );
+    assert!(chat.stopped_turns.iter().any(|id| id == "next-turn"));
+    drop(chats);
+    super::finished(shared, &stopping, true);
+}
+
 /// The window's Stop of `turn` in chat `session`, counted as `Core::execute` counts it.
 fn interrupt(shared: &crate::core::Shared, session: &str, turn: &str) -> Vec<String> {
     super::requested(
@@ -38,6 +131,127 @@ fn interrupt(shared: &crate::core::Shared, session: &str, turn: &str) -> Vec<Str
             expected_turn_id: turn.into(),
         },
     )
+}
+
+/// A stale turn id is a conflict, not a Stop of the running turn or its open approval.
+#[tokio::test]
+async fn a_stale_interrupt_keeps_the_running_turn_and_approval_open() {
+    for (name, command) in [
+        (
+            "stale-raw-interrupt",
+            Command::Call {
+                method: "turn/interrupt".into(),
+                params: json!({"sessionId":"s","expectedTurnId":"older-turn"}),
+                confirmation_token: None,
+            },
+        ),
+        (
+            "stale-typed-interrupt",
+            Command::InterruptTurn {
+                session_id: "s".into(),
+                expected_turn_id: "older-turn".into(),
+            },
+        ),
+    ] {
+        let core = crate::offline_core::start(name).await;
+        let shared = &core.shared;
+        load(
+            shared,
+            "s",
+            &[("older-turn", "completed"), ("current-turn", "in_progress")],
+            &[],
+        );
+        let ask = shared.asks.open_own(
+            "approval",
+            Some("s".into()),
+            vw_ask::Requester::Agent,
+            vec![vw_ask::Choice::Once, vw_ask::Choice::No],
+            None,
+        );
+        let stopping = super::requested(shared, &command);
+        assert!(stopping.is_empty(), "a stale interrupt stopped {name}");
+        assert_eq!(super::generation(shared, "s"), 0);
+        assert!(shared.asks.get(&ask.ask.id).is_some());
+        assert!(!super::personally_stopped(shared, "s"));
+    }
+
+    // Vibe runs an owned child on the parent's channel. Its live native card can precede
+    // any stored child view, but still carries the child's current turn id.
+    let core = crate::offline_core::start("stale-child-interrupt").await;
+    let shared = &core.shared;
+    let ask = shared.asks.open_own(
+        "approval",
+        Some("child".into()),
+        vw_ask::Requester::Agent,
+        vec![vw_ask::Choice::Once, vw_ask::Choice::No],
+        None,
+    );
+    super::card(shared, "child", Some("current-turn"));
+    let stopping = interrupt(shared, "child", "older-turn");
+    assert_eq!(stopping, Vec::<String>::new());
+    assert_eq!(super::generation(shared, "child"), 0);
+    assert!(shared.asks.get(&ask.ask.id).is_some());
+
+    let app = crate::offline_core::start("stale-child-app-card").await;
+    let shared = &app.shared;
+    let ask = shared.asks.open_own(
+        "approval",
+        Some("child".into()),
+        vw_ask::Requester::Agent,
+        vec![vw_ask::Choice::Once, vw_ask::Choice::No],
+        None,
+    );
+    super::observe(
+        shared,
+        &vw_session::Change::TurnUpserted {
+            session_id: "child".into(),
+            turn: json!({"id":"current-turn","status":"in_progress"}),
+        },
+    );
+    let stopping = interrupt(shared, "child", "older-turn");
+    assert_eq!(stopping, Vec::<String>::new());
+    assert_eq!(super::generation(shared, "child"), 0);
+    assert!(shared.asks.get(&ask.ask.id).is_some());
+}
+
+/// A checked app send that started the newer turn still needs the person's Stop fence.
+#[tokio::test]
+async fn a_stop_retargeted_to_a_checked_start_still_closes_its_approval() {
+    let core = crate::offline_core::start("stops-retarget-check").await;
+    let shared = &core.shared;
+    load(
+        shared,
+        "s",
+        &[("old-turn", "completed"), ("new-turn", "in_progress")],
+        &[],
+    );
+    super::sent(
+        shared,
+        Some(super::generation(shared, "s")),
+        0,
+        "turn/start",
+        &json!({"sessionId":"s"}),
+        &json!({"turn":{"id":"new-turn"}}),
+    );
+    let ask = shared.asks.open_own(
+        "approval",
+        Some("s".into()),
+        vw_ask::Requester::Agent,
+        vec![vw_ask::Choice::Once, vw_ask::Choice::No],
+        None,
+    );
+    let stopping = interrupt(shared, "s", "old-turn");
+    assert_eq!(stopping, vec!["s"]);
+    assert_eq!(super::generation(shared, "s"), 1);
+    assert!(shared.asks.get(&ask.ask.id).is_none());
+    assert_eq!(
+        super::retarget(
+            shared,
+            "turn/interrupt",
+            json!({"sessionId":"s","expectedTurnId":"old-turn"}),
+        )["expectedTurnId"],
+        "new-turn"
+    );
 }
 
 /// True when the card closes as a late card.
@@ -108,6 +322,52 @@ async fn late_cards_of_the_stopped_turn_still_close() {
         assert!(closes(shared, Some("t1")));
     }
     assert!(super::personally_stopped(shared, "s"));
+}
+
+/// A restarted runtime may report a different turn id before the person's next message. That
+/// event can open the new turn's cards, but it must not admit a pre-tool hook from the stopped work.
+#[tokio::test]
+async fn a_runtime_turn_event_does_not_reopen_stopped_hooks() {
+    let core = stopped_chat("stops-hook-restart", true).await;
+    let shared = &core.shared;
+    upsert(shared, "t1", "interrupted");
+    upsert(shared, "replayed-after-restart", "in_progress");
+    assert!(
+        super::hook_fenced(shared, "s"),
+        "a runtime event alone cannot admit a stopped turn's tool hook"
+    );
+    let at_send = super::generation(shared, "s");
+    super::sent(
+        shared,
+        None,
+        at_send,
+        "turn/start",
+        &json!({"sessionId":"s","message":[{"type":"text","text":"next"}]}),
+        &json!({"turn":{"id":"person-next"}}),
+    );
+    assert!(!super::hook_fenced(shared, "s"));
+}
+
+#[tokio::test]
+async fn a_hook_waiting_before_stop_cannot_be_revived_by_the_next_message() {
+    let core = crate::offline_core::start("stops-hook-ticket").await;
+    let shared = &core.shared;
+    load(shared, "s", &[("old", "in_progress")], &[]);
+    let ticket = super::hook_ticket(shared, "s", "s").unwrap();
+    let stopping = interrupt(shared, "s", "old");
+    super::finished(shared, &stopping, true);
+    upsert(shared, "old", "interrupted");
+    let at_send = super::generation(shared, "s");
+    super::sent(
+        shared,
+        None,
+        at_send,
+        "turn/start",
+        &json!({"sessionId":"s","message":[{"type":"text","text":"next"}]}),
+        &json!({"turn":{"id":"next"}}),
+    );
+    assert!(super::hook_ticket(shared, "s", "s").is_ok());
+    assert!(super::hook_ticket_still(shared, "s", "s", ticket).is_err());
 }
 
 /// While the Stop still runs (Vibe has not taken it), no card shows, whatever turn it names. Once Vibe took the

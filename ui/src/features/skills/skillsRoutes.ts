@@ -12,10 +12,12 @@
  *   offer; `confirm {name}` = the offer's Install vN / Update to vN (sends that offer's id; a stale offer shows the
  *   fresh one with its notice and is never sent again by itself); `cancel {name}` = Cancel or Escape;
  * - `enable {name, enabled}` = the row's switch.
- * Remove keeps its confirmation dialog in the window (`ui/click`); vault actions are not here.
+ * Own skills share the Settings editor through ownList/New/Open/Type/Review/Save/Discard/Enable/Delete.
+ * Own delete uses its native P2 confirmation; registry Remove keeps its window dialog (`ui/click`).
  * Depends on: AppContext, uiControl, the skills controller and offer model. Called by: useShellWiring.
  * Invariants: bodies are validated (`invalidParams`); `state` only reads.
  */
+import { handleOwnSkills, ownSkillsState } from "./ownSkillsRoutes";
 import { toCallError } from "../../protocol/client/types";
 import { offersReport } from "../../state/installOffers";
 import { isStateRead } from "../../state/routeInput";
@@ -55,6 +57,7 @@ function state(app: App): unknown {
       modifiedAt: r.modifiedAt,
     })),
     offers: offersReport(skills.offers.get()),
+    own: ownSkillsState(app),
   };
 }
 
@@ -73,6 +76,10 @@ async function handleSkills(app: App, body: unknown): Promise<unknown> {
   const a = skills.debugApi;
   try {
     const action = typeof input["action"] === "string" ? input["action"] : "state";
+    if (action.startsWith("own")) {
+      await handleOwnSkills(app, input);
+      return state(app);
+    }
     switch (action) {
       case "state":
         break;

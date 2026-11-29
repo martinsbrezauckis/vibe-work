@@ -1,6 +1,6 @@
 //! What counts as a secret in a command-started MCP server's arguments and environment values.
 //! v1 saves these values in Vibe's config in plain text, so a value that looks like a key is refused before anything is
-//! shown or saved (the design for vault-backed values is a later change; the stored form of plain values stays).
+//! shown or saved. Vault-backed values use a separate route; the stored form of plain values stays.
 //!
 //! Depends on: `vw_secrets` (values the app already knows as secrets), `vw_git::checklog` (token prefixes, private-key
 //! lines), `zxcvbn` (random-looking strings). Called by: `command_servers` (refusal), `connectors_config` (hidden values).

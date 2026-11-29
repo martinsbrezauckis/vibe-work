@@ -66,3 +66,41 @@ async fn a_stop_during_a_compaction_does_not_wait_and_otherwise_takes_the_lock()
     drop(held);
     assert!(stop.await.is_some());
 }
+
+#[tokio::test]
+async fn a_closed_compaction_request_does_not_claim_a_runtime_restart_or_summary_outcome() {
+    for cause in [
+        vw_rpc::DeathCause::ClosedByClient,
+        vw_rpc::DeathCause::Wedged {
+            method: "turn/interrupt".into(),
+            id: 7,
+            after: Duration::from_secs(7),
+        },
+    ] {
+        let core = crate::offline_core::start("compaction-stop-message").await;
+        let (client, peer) = tokio::io::duplex(1024);
+        let (read, write) = tokio::io::split(client);
+        let conn =
+            vw_rpc::ConnectionBuilder::new(vw_rpc::ConnectionConfig::default()).start(read, write);
+        core.shared.channels.bind_test_peer("chat-a", conn, (0, 1));
+        let params = serde_json::json!({"sessionId":"chat-a"});
+        let (channel, _flight) = super::channel(&core.shared, "session/compact", &params);
+        crate::stops::stopped(&core.shared, "chat-a");
+        drop(peer);
+        let source = vw_gate::GateError::Transport(vw_rpc::RpcError::ServerDead(Box::new(
+            vw_rpc::DeathReport {
+                cause,
+                exit: None,
+                stderr_tail: Vec::new(),
+            },
+        )));
+        let error = super::failed(&core.shared, "session/compact", &params, channel, &source).await;
+        assert_eq!(error.code, crate::ErrorCode::Cancelled, "{error:?}");
+        assert_eq!(error.server_code.as_deref(), Some("compactionStopped"));
+        assert_eq!(
+            error.message,
+            "The compaction request's connection closed. Check the chat's context when it reconnects."
+        );
+        core.shutdown().await;
+    }
+}

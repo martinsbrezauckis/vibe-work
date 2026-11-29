@@ -23,6 +23,8 @@ video = []
 linux-video = ["video"]
 
 [dependencies]
+# Shared path spelling on every OS; on Windows also supplies the kill-on-close job.
+vw-platform = { workspace = true }
 vw-video-types = { workspace = true }
 vw-gh-broker = { path = "../vw-gh-broker" }
 # Access-mode names in tool descriptions come from the shared vocabulary.
@@ -41,10 +43,6 @@ dunce = { workspace = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 # Non-dumpable MCP helper, as vw-platform's harden_process does for the core; already in the lockfile.
 rustix = { workspace = true, default-features = true, features = ["process"] }
-
-[target.'cfg(windows)'.dependencies]
-# The `bash.exe` mode's kill-on-close job (`vw_platform::kill_job`): the one crate allowed the Win32 calls it needs.
-vw-platform = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 pub(crate) async fn config(shared: &Shared, state: &Value) -> Result<Value, CoreError> {
     // A lobby read for the saved folder, so no channel opens for the stored chat. It still loads the plugins
     // root, and it answers the chat's own config/read (which `loads_plugins` sweeps for): sweep first, so the
-    // server never sees an unapproved plugin folder (vw_plugin_boundaries).
+    // server never sees an unapproved plugin folder.
     shared.channels.sweep_plugins().await?;
     let params = state["session"]["cwd"]
         .as_str()
@@ -15,7 +15,7 @@ pub(crate) async fn config(shared: &Shared, state: &Value) -> Result<Value, Core
         .gate
         .call("config/read", params, None)
         .await
-        .map_err(|e| CoreError::from_gate("config/read", &e))?
+        .map_err(|e| crate::config_validation::from_gate(shared, "config/read", &e))?
         .result["config"]
         .clone();
     // A pick after the last turn is newer than Vibe's durable model/thinking pins.
@@ -85,9 +85,9 @@ pub(crate) async fn read(shared: &Shared, id: &str, state: &Value) -> Result<Val
 fn detached_snapshot(config: &Value, session: &Value, policy: &str) -> Value {
     let agent = actual_agent(config, session);
     let active_policy = policy_summary(policy);
-    // A detached chat has no current capability list. These three policies are always available;
-    // Smart is included only when a live runtime advertises it, never by this projection.
-    let policies = ["ask", "accept-edits", "auto-approve"].map(policy_summary);
+    // A detached chat has no current capability list. Only the two current access policies are
+    // projected; retired values may still appear in history but cannot be selected.
+    let policies = ["accept-edits", "auto-approve"].map(policy_summary);
     let context_window = config["activeModel"]["maxContextLength"]
         .as_i64()
         .unwrap_or(0);
@@ -210,7 +210,7 @@ mod tests {
         let config = config_view();
         let saved_custom = json!({"agent":{"name":"my-agent","displayName":"My agent",
             "description":"Private agent","safety":"safe"}});
-        for policy in ["ask", "accept-edits", "auto-approve"] {
+        for policy in ["accept-edits", "auto-approve"] {
             let runtime = detached_snapshot(&config, &saved_custom, policy);
             assert_eq!(runtime["activeAgent"]["name"], "my-agent", "{runtime}");
             assert_eq!(runtime["activeAgent"]["agentType"], "agent", "{runtime}");
@@ -222,17 +222,17 @@ mod tests {
                     .iter()
                     .map(|row| row["name"].as_str().unwrap())
                     .collect::<Vec<_>>(),
-                ["ask", "accept-edits", "auto-approve"]
+                ["accept-edits", "auto-approve"]
             );
             assert!(serde_json::from_value::<vw_protocol::RuntimeSnapshot>(runtime).is_ok());
         }
-        let missing = detached_snapshot(&config, &json!({}), "ask");
+        let missing = detached_snapshot(&config, &json!({}), "accept-edits");
         assert_eq!(missing["activeAgent"]["name"], "default");
-        assert_eq!(missing["activeApprovalPolicy"]["name"], "ask");
+        assert_eq!(missing["activeApprovalPolicy"]["name"], "accept-edits");
         let legacy = detached_snapshot(
             &config,
             &json!({"agent":{"name":"ask","safety":"neutral"}}),
-            "ask",
+            "accept-edits",
         );
         assert_eq!(legacy["activeAgent"]["name"], "default");
     }

@@ -56,7 +56,7 @@ pub fn edit_script() -> Script {
     .unwrap()
 }
 
-/// One harmless real write per turn, followed by text. Ask mode is chosen explicitly by its caller.
+/// One harmless real write per turn, followed by text.
 pub fn approval_script() -> Script {
     serde_json::from_value(serde_json::json!({"rules":[
         {"side":true,"reply":{"text":"Scripted title"}},
@@ -64,6 +64,21 @@ pub fn approval_script() -> Script {
         {"step":0,"reply":{"tools":[{"name":"write_file","args":{"path":"approval.txt","content":"scripted tool\n"}}]}},
         {"reply":{"text":"Scripted reply"}}
     ]})).unwrap()
+}
+
+/// A native shell write needs a real Vibe approval in Accept edits.
+pub fn approval_callback_script() -> Script {
+    let command = if cfg!(windows) {
+        "echo approved > approval.txt"
+    } else {
+        "printf 'approved\\n' > approval.txt"
+    };
+    serde_json::from_value(serde_json::json!({"rules":[
+        {"side":true,"reply":{"text":"Scripted title"}},
+        {"step":0,"reply":{"tools":[{"name":"bash","args":{"command":command}}]}},
+        {"reply":{"text":"Scripted reply"}}
+    ]}))
+    .unwrap()
 }
 
 /// The same model aliases as a normal test home, with telemetry/connectors disabled and no remote provider.

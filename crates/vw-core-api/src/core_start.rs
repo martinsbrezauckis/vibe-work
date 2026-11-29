@@ -24,6 +24,25 @@ use crate::pump;
 use crate::transport::SupervisedTransport;
 use crate::view::DebugApiFlag;
 
+fn normalize_default_access(home: &std::path::Path) {
+    match crate::default_access_config::normalize(home) {
+        Ok(true) => {
+            tracing::info!("normalized Vibe Work's default access mode to Accept edits");
+        }
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(kind = ?error.kind(), "could not normalize Vibe Work's default access mode");
+        }
+    }
+}
+
+fn migrate_startup_access(home: &std::path::Path) {
+    normalize_default_access(home);
+    if let Err(error) = crate::plan_profile::retire_legacy_agent(home) {
+        tracing::warn!(%error, "could not remove the retired app-owned plan agent file");
+    }
+}
+
 /// Identify only our explicit loopback Mistral proxy override, whose port changes on restart.
 fn mistral_proxy_route(env: &[(String, std::ffi::OsString)]) -> Option<String> {
     let raw = env
@@ -52,6 +71,74 @@ fn mistral_proxy_route(env: &[(String, std::ffi::OsString)]) -> Option<String> {
     Some(route.into())
 }
 
+/// Match the supervisor's child environment for the local skills root. `AGENTS_HOME` is not an
+/// inherited variable in vw-supervisor; only an explicit extra can override HOME/.agents.
+fn agents_skills_root(config: &SupervisorConfig) -> Option<std::path::PathBuf> {
+    let extra = |name: &str| {
+        config
+            .extra_env
+            .iter()
+            .rev()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| std::path::PathBuf::from(value))
+    };
+    if let Some(explicit) = extra("AGENTS_HOME") {
+        return Some(explicit.canonicalize().unwrap_or(explicit).join("skills"));
+    }
+    let inherited = || {
+        config
+            .parent_env
+            .as_ref()
+            .and_then(|vars| {
+                vars.iter()
+                    .rev()
+                    .find(|(key, _)| {
+                        key.to_string_lossy()
+                            .eq_ignore_ascii_case(if cfg!(windows) {
+                                "USERPROFILE"
+                            } else {
+                                "HOME"
+                            })
+                    })
+                    .map(|(_, value)| std::path::PathBuf::from(value))
+            })
+            .or_else(|| {
+                std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                    .map(std::path::PathBuf::from)
+            })
+    };
+    config
+        .home
+        .clone()
+        .or_else(|| extra(if cfg!(windows) { "USERPROFILE" } else { "HOME" }))
+        .or_else(inherited)
+        .map(|home| home.canonicalize().unwrap_or(home).join(".agents/skills"))
+}
+
+#[cfg(test)]
+#[test]
+fn agents_skills_root_uses_child_environment_over_parent() {
+    let path = std::path::PathBuf::from("/tmp/own-skills-env-test");
+    let mut config = SupervisorConfig::new(path.join("server"), path.join("vibe"), path.clone());
+    config.home = Some(path.join("child-home"));
+    config.parent_env = Some(vec![(
+        "AGENTS_HOME".into(),
+        path.join("parent-agents").into_os_string(),
+    )]);
+    assert_eq!(
+        agents_skills_root(&config),
+        Some(path.join("child-home/.agents/skills"))
+    );
+    config.extra_env.push((
+        "AGENTS_HOME".to_owned(),
+        path.join("explicit-agents").into_os_string(),
+    ));
+    assert_eq!(
+        agents_skills_root(&config),
+        Some(path.join("explicit-agents/skills"))
+    );
+}
+
 /// The supervisor: started with its server, or waiting with no server (nothing spawned) when Vibe is
 /// not installed yet; the install's `on_ready` hook launches it later ([`connect_vibe_install`]).
 async fn start_supervisor(
@@ -59,6 +146,7 @@ async fn start_supervisor(
     secrets: Arc<dyn SecretProvider>,
     config: &CoreConfig,
 ) -> Result<Arc<Supervisor>, SupervisorError> {
+    configure_scheduled_model_guard(&mut supervisor, config);
     crate::model_choices::retire_kept_medium(&supervisor.vibe_home, config.sessions_dir.as_deref());
     crate::mcp_keys::prepare_config(&supervisor.vibe_home, config.keys.as_ref()); // Use this run's port.
     // Command servers (also older or brought ones) are paused before Vibe can start them, unless Developer permissions is on.
@@ -231,6 +319,7 @@ fn own_callbacks(supervisor: &mut SupervisorConfig) -> Arc<OnceLock<Weak<Shared>
 /// Services prepared in startup order, then moved into the shared state without spawning its tasks.
 struct Startup {
     default_cwd: std::path::PathBuf,
+    agents_skills_root: Option<std::path::PathBuf>,
     model_requests: Option<Arc<dyn vw_supervisor::ModelRequests>>,
     mistral_proxy_route: Option<String>,
     vibe_processes: crate::vibe_processes::VibeProcesses,
@@ -331,15 +420,18 @@ fn build_shared(state: Startup) -> Shared {
         keep_awake: crate::keep_awake::from_config(config),
         developer_permissions: DeveloperPermissions::new(config.secret_scan_data.as_deref()),
         default_cwd: state.default_cwd,
+        agents_skills_root: state.agents_skills_root,
         new_chat: crate::new_chat::Draft::new(config.sessions_dir.as_deref()),
         skills_lock: tokio::sync::Mutex::new(()),
         queue_returns: crate::queue_return::Returns::default(),
+        queue_edits: crate::queue_edit_locks::Edits::default(),
         vibe_rules_lock: tokio::sync::Mutex::new(()),
         network_notice: std::sync::atomic::AtomicBool::new(config.network_settings_rejected),
         secret_scan: crate::secret_scan::ScanState::new(config.secret_scan_data.as_deref()),
         agent_access_locked: std::sync::atomic::AtomicBool::new(false),
         window_drive: std::sync::OnceLock::new(),
         supervisor: state.supervisor,
+        default_recovery_lock: Arc::new(tokio::sync::Mutex::new(())),
         #[cfg(test)]
         mock_mcp_refresh_guard: std::sync::atomic::AtomicBool::new(false),
         store: state.store,
@@ -414,6 +506,19 @@ fn build_shared(state: Startup) -> Shared {
     }
 }
 
+fn configure_scheduled_model_guard(supervisor: &mut SupervisorConfig, config: &CoreConfig) {
+    // Only the scheduled-turn launcher guard reads this private store; no wire method changes.
+    supervisor
+        .extra_env
+        .retain(|(name, _)| name != "VW_SCHEDULE_MODEL_CHOICES");
+    if let Some(dir) = &config.sessions_dir {
+        supervisor.extra_env.push((
+            "VW_SCHEDULE_MODEL_CHOICES".into(),
+            dir.join("model-choices.json").into_os_string(),
+        ));
+    }
+}
+
 impl Core {
     /// Starts the server under supervision, builds the store and the gate, and starts the pump.
     ///
@@ -436,9 +541,7 @@ impl Core {
         config: CoreConfig,
     ) -> Result<Self, CoreStartError> {
         let mut config = crate::secrets::configure_clipboard(config)?;
-        if let Err(error) = crate::plan_profile::retire_legacy_agent(&supervisor.vibe_home) {
-            tracing::warn!(%error, "could not remove the retired app-owned plan agent file");
-        }
+        migrate_startup_access(&supervisor.vibe_home);
         crate::agent_tools::secret_env::inherit_path(&supervisor, &mut config)?;
         let github_reads = crate::github_reads::Reader::new(&config, &supervisor.vibe_home);
         crate::github_reads::prepare(&github_reads, &mut supervisor, &mut config);
@@ -466,6 +569,7 @@ impl Core {
         let model_requests = secrets.model_requests();
         let mistral_proxy_route = mistral_proxy_route(&supervisor.extra_env);
         let default_cwd = supervisor.cwd.clone();
+        let agents_skills_root = agents_skills_root(&supervisor);
         let supervisor = start_supervisor(supervisor, secrets, &config).await?;
         let first = supervisor.current().map(|conn| conn.subscribe());
         let (feeds, feeds_rx) = mpsc::unbounded_channel();
@@ -499,6 +603,7 @@ impl Core {
         let plan_profile = crate::plan_profile::PlanProfile::new();
         let shared = Arc::new(build_shared(Startup {
             default_cwd,
+            agents_skills_root,
             model_requests,
             mistral_proxy_route,
             vibe_processes,

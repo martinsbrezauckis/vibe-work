@@ -44,12 +44,11 @@ async fn label_click(wrapping: bool, mutate: &str) {
     }
     let result = rig
         .browser
-        .act_with_sending(
+        .act(
             SESSION,
             vw_browser::parse(&json!({"action":"click","ref":target,"x":40,"y":40})).unwrap(),
             Actor::Agent,
             &NoNavigation,
-            true,
         )
         .await;
     let effects = rig.engine.eval("window.effects").await;

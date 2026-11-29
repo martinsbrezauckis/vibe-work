@@ -15,6 +15,7 @@ use serde_json::Value;
 use crate::class::P1;
 use crate::config_rules::{config_write, model_write};
 use crate::error::{DenyReason, GateError};
+use crate::local_skills;
 use crate::picked::{PickedFolders, repo_root};
 use crate::profile::{AGENTS, POLICIES, escalates};
 use crate::shape::{Field, Kind, check, opt, req};
@@ -25,6 +26,8 @@ pub(crate) struct Ctx<'a> {
     pub(crate) aliases: &'a HashSet<String>,
     /// Folders the user picked natively.
     pub(crate) picked: &'a PickedFolders,
+    /// App-known project roots, refreshed from saved projects and loaded chats by core.
+    pub(crate) local_skill_roots: &'a HashSet<std::path::PathBuf>,
 }
 
 const ID: Kind = Kind::Text(128);
@@ -106,7 +109,7 @@ pub(crate) fn check_p1(
                 .is_some_and(escalates);
             Ok(escalating.then(|| {
                 format!(
-                    "Switch this chat to {}: the agent will run every tool without asking",
+                    "Switch this chat to {}: tools run without asking, including outside the folder, except tools you set to Ask or Never.",
                     vw_vocabulary::label("accessModes", "auto-approve")
                 )
             }))
@@ -115,6 +118,7 @@ pub(crate) fn check_p1(
         P1::ConnectorToggle => shape_only(method, params, CONNECTOR_TOGGLE),
         P1::McpNamed => shape_only(method, params, MCP_NAMED),
         P1::SkillSetEnabled => shape_only(method, params, SKILL_SET_ENABLED),
+        P1::SkillsLocal => local_skills::check_local(method, params, ctx).map(|()| None),
         P1::SkillSetAlias => shape_only(method, params, SKILL_SET_ALIAS),
         P1::SkillRemove => shape_only(method, params, SKILL_REMOVE),
         P1::SetupChoices => shape_only(method, params, SETUP_CHOICES),

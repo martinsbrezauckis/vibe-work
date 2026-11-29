@@ -47,18 +47,6 @@ impl Redactions {
         Self(Arc::new(all))
     }
 
-    /// Number of secret values held.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    /// True when no value is configured.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
     /// `text` with every configured value replaced by [`REDACTED`].
     #[must_use]
     pub fn apply(&self, mut text: String) -> String {

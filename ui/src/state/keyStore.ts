@@ -399,6 +399,7 @@ export function createKeys(
         if (status?.keyState === "ready") await testKey();
         else set({ resultPending: false, test: { phase: "idle" } });
       }
+      if (result.type === "recoveryNotice") notify(result.message);
       return true;
     },
     addMistralKey: (name, key) =>

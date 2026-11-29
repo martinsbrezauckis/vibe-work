@@ -5,6 +5,7 @@
  * Depends on: AppContext, useKeys, fields, VibeKeyOffer, ConsoleLink. Called by: SetupScreen,
  * ResultStep (to replace a key that failed), KeySettings.
  */
+import { TEXT } from "../../vocabulary";
 import { literalInputProps } from "../../components/inputProps";
 import { Button } from "../../components/Controls";
 import { useRef, useState } from "react";
@@ -137,7 +138,7 @@ export function KeyStep({
             data-testid="setup.save"
             disabled={busy || (additional && name.trim() === "")}
           >
-            {busy ? "Saving…" : "Save and test the key"}
+            {busy ? TEXT.queueEditSaving : "Save and test the key"}
           </Button>
         </div>
       </form>

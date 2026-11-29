@@ -3,17 +3,18 @@
  * newest first, with number, title, state and the status line with its cause. Each row opens to show its
  * checks, review and mergeability; its link opens the forge page.
  * Depends on: state/git (`list`), model.ts. Called by: BranchBar.
- * Invariants: GitHub is asked only while the list is open: once when it opens, on Refresh, and every
- * `CARD_POLL_MS` while it stays open and the window is visible (the core keeps its own floor). Closed, it asks
- * nothing. Forge texts are rendered as text; only `https:` links open, through the core's `openLink`.
+ * Invariants: the list asks on open and polls only while automatic reads are off. The selected chat's separate
+ * automatic reader supplies the list while enabled. Forge texts are rendered as text; only `https:` links open,
+ * through the core's `openLink`.
  */
-import { type ReactElement, useEffect, useState } from "react";
+import { type ReactElement, useEffect, useRef } from "react";
 
 import { Button } from "../../components/Controls";
 import type { PrCard } from "../../protocol/core";
 import { useStore } from "../../state/createStore";
 import { CARD_POLL_MS, type Git } from "../../state/git";
 import { useApp } from "../shell/AppContext";
+import { toCallError } from "../../protocol/client/types";
 import {
   checksText,
   fetchedText,
@@ -27,23 +28,35 @@ import {
 
 /** The list for `sessionId`, closed until the person opens it. */
 export function PrList({ git, sessionId }: { git: Git; sessionId: string }): ReactElement {
-  const { core } = useApp();
-  const [open, setOpen] = useState(false);
-  const [shown, setShown] = useState<number | null>(null);
+  const { core, toasts } = useApp();
+  const open = useStore(git.store, (s) => s.listOpen[sessionId] === true);
+  const shown = useStore(git.store, (s) => s.listShown[sessionId] ?? null);
+  const expanded = useRef<HTMLButtonElement>(null);
   const list = useStore(git.store, (s) => s.lists[sessionId]);
   useEffect(() => {
     if (!open) return;
-    void git.list(sessionId, true);
+    if (!git.store.get().autoRead) void git.list(sessionId, true);
     const timer = setInterval(() => {
-      if (document.visibilityState === "visible") void git.list(sessionId, true);
+      if (!git.store.get().autoRead && document.visibilityState === "visible")
+        void git.list(sessionId, true);
     }, CARD_POLL_MS);
     return () => {
       clearInterval(timer);
     };
   }, [git, sessionId, open]);
+  useEffect(() => {
+    if (open && shown !== null) expanded.current?.focus({ preventScroll: true });
+  }, [open, shown]);
   const visit = (card: PrCard) => {
     const link = httpsLink(card.url);
-    if (link !== null) core?.client.openLink(link.url).catch(() => undefined);
+    if (link !== null)
+      void core?.client.openLink(link.url).catch((thrown: unknown) => {
+        toasts.push({
+          kind: "error",
+          bellKind: "failure",
+          text: `Link not opened: ${toCallError(thrown).error.message}`,
+        });
+      });
   };
   return (
     <div className="pr-list" data-git="pr-list">
@@ -53,7 +66,7 @@ export function PrList({ git, sessionId }: { git: Git; sessionId: string }): Rea
         appearance="compact"
         aria-expanded={open}
         onClick={() => {
-          setOpen((o) => !o);
+          git.setPrListOpen(sessionId, !open);
         }}
       >
         Pull requests
@@ -67,12 +80,13 @@ export function PrList({ git, sessionId }: { git: Git; sessionId: string }): Rea
             {list?.cards.map((card) => (
               <li key={card.number} data-pr-number={card.number} data-item-id={String(card.number)}>
                 <Button
+                  ref={shown === card.number ? expanded : undefined}
                   data-testid="git.pr-list-row"
                   type="button"
                   appearance="link"
                   aria-expanded={shown === card.number}
                   onClick={() => {
-                    setShown((n) => (n === card.number ? null : card.number));
+                    git.setPrListShown(sessionId, shown === card.number ? null : card.number);
                   }}
                 >
                   #{card.number} {card.title}

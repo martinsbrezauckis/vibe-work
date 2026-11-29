@@ -8,8 +8,7 @@
  * Invariants:
  * - Nothing leaves the machine from here: Push and Create PR call the core, which asks the native dialog (the
  *   Debug API acts as the user). A declined dialog shows no toast.
- * - The PR card asks the forge only on a press, and every 60 s while the session is shown and a card exists
- *   (the core keeps its own floor between asks).
+ * - The selected chat can request an opted-in automatic PR list; manual card and list reads remain available.
  * - A commit names the files and the HEAD the dialog showed; `stale` re-reads the dialog and says so.
  */
 import type {
@@ -24,14 +23,16 @@ import type {
   PrStatusView,
   PreparedKind,
 } from "../protocol/core";
-import { branchOf, httpsLink } from "../features/git/model";
+import { branchOf } from "../features/git/model";
 import { toCallError } from "../protocol/client/types";
 import type { CoreController } from "./coreStore";
 import { createStore } from "./createStore";
 import { sessionWorking } from "./sessionWorking";
 import type { ComposerStore } from "./composerStore";
 import { pruneSessions } from "./prune";
-
+import { refreshPreparedPr } from "./gitPreparedPr";
+import { put } from "./gitMaps";
+import { openPrPage } from "./gitOpenPrPage";
 /** The Commit dialog. */
 export interface CommitDialog {
   kind: "commit";
@@ -77,8 +78,12 @@ export interface GitUi {
   status: Readonly<Record<string, GitStatusView>>;
   selected: Readonly<Record<string, string>>;
   cards: Readonly<Record<string, PrStatusView>>;
-  /** The Git panel's pull request list per session (read only while the list is open). */
+  /** The pull request list per session, from automatic or manual reads. */
   lists: Readonly<Record<string, PrListView>>;
+  listOpen: Readonly<Record<string, boolean>>;
+  listShown: Readonly<Record<string, number | null>>;
+  focusCard: Readonly<Record<string, boolean>>;
+  autoRead: boolean;
   dialog: GitDialog | null;
   /** A request is running (per session). */
   busy: Readonly<Record<string, boolean>>;
@@ -96,6 +101,10 @@ const initial: GitUi = {
   selected: {},
   cards: {},
   lists: {},
+  listOpen: {},
+  listShown: {},
+  focusCard: {},
+  autoRead: false,
   dialog: null,
   busy: {},
   notice: {},
@@ -103,10 +112,6 @@ const initial: GitUi = {
   output: {},
   committed: {},
 };
-
-function put<T>(map: Readonly<Record<string, T>>, key: string, value: T): Record<string, T> {
-  return { ...map, [key]: value };
-}
 
 /** How often a shown session's PR card is refreshed (ms). */
 export const CARD_POLL_MS = 60_000;
@@ -171,7 +176,20 @@ export function createGit(deps: {
     store.set((s) => {
       const pruned = pruneSessions(
         s,
-        ["status", "selected", "cards", "busy", "notice", "loadError", "output", "committed"],
+        [
+          "status",
+          "selected",
+          "cards",
+          "lists",
+          "listOpen",
+          "listShown",
+          "focusCard",
+          "busy",
+          "notice",
+          "loadError",
+          "output",
+          "committed",
+        ],
         ids,
       );
       return pruned.dialog !== null && ids.includes(pruned.dialog.sessionId)
@@ -181,9 +199,11 @@ export function createGit(deps: {
   });
   const pending: Record<string, ReturnType<typeof setTimeout>> = {};
   const loadVersion: Record<string, number> = {};
+  const listVersion: Record<string, number> = {};
   const appliedVersion: Record<string, number> = {};
   const pendingSelection: Record<string, string | undefined> = {};
   const selectionPromise: Record<string, Promise<void> | undefined> = {};
+  let autoReadVersion = 0;
   const stopListening = core.listen((event) => {
     // The bar follows the folder: after any change event, read again (debounced).
     if (event.type === "changesUpdated" && store.get().status[event.sessionId] !== undefined) {
@@ -196,6 +216,46 @@ export function createGit(deps: {
   const controller = {
     store,
     run,
+    /** Keeps the selected chat's automatic GitHub reads aligned with the existing reader setting. */
+    setAutoRead(enabled: boolean): void {
+      if (store.get().autoRead !== enabled) autoReadVersion++;
+      store.set((s) => (s.autoRead === enabled ? s : { ...s, autoRead: enabled }));
+    },
+
+    /** Requests focus after the Changes tab's PR card has mounted. */
+    focusPrCard(sessionId: string): void {
+      store.set((s) => ({ ...s, focusCard: put(s.focusCard, sessionId, true) }));
+    },
+    clearPrCardFocus(sessionId: string): void {
+      store.set((s) => ({ ...s, focusCard: put(s.focusCard, sessionId, false) }));
+    },
+    /** Opens or closes the pull request list; the expanded number is shared with the header. */
+    openPrList(sessionId: string, number: number | null): void {
+      store.set((s) => ({
+        ...s,
+        listOpen: put(s.listOpen, sessionId, true),
+        listShown: put(s.listShown, sessionId, number),
+      }));
+    },
+    setPrListOpen(sessionId: string, open: boolean): void {
+      store.set((s) => ({ ...s, listOpen: put(s.listOpen, sessionId, open) }));
+    },
+    setPrListShown(sessionId: string, number: number | null): void {
+      store.set((s) => ({ ...s, listShown: put(s.listShown, sessionId, number) }));
+    },
+    /** Automatic reads never use the public fallback or a non-GitHub repository. */
+    async autoList(sessionId: string): Promise<void> {
+      const s = store.get();
+      const status = s.status[sessionId];
+      if (
+        !s.autoRead ||
+        status?.available !== true ||
+        !status.state?.remotes.some((remote) => remote.forge?.kind === "gitHub")
+      )
+        return;
+      await controller.list(sessionId, true, true);
+    },
+
     /** The repository stays selected until the user changes it or the session goes away. */
     async selectRepo(sessionId: string, repo: string): Promise<void> {
       if (pendingSelection[sessionId] === repo) return selectionPromise[sessionId];
@@ -224,11 +284,13 @@ export function createGit(deps: {
             throw new Error("Repository status unavailable.");
           if (loadVersion[sessionId] !== version) return;
           appliedVersion[sessionId] = version;
+          listVersion[sessionId] = (listVersion[sessionId] ?? 0) + 1;
           store.set((s) => ({
             ...s,
             selected: put(s.selected, sessionId, repo),
             status: put(s.status, sessionId, result.status),
             cards: Object.fromEntries(Object.entries(s.cards).filter(([id]) => id !== sessionId)),
+            lists: Object.fromEntries(Object.entries(s.lists).filter(([id]) => id !== sessionId)),
             loadError: put(s.loadError, sessionId, null),
           }));
         } catch (thrown) {
@@ -254,7 +316,19 @@ export function createGit(deps: {
       loadVersion[sessionId] = version;
       try {
         const result = await run({ op: "status", sessionId }, repo, origin);
-        if (result.kind === "status")
+        if (result.kind === "status") {
+          const previous = store.get().status[sessionId];
+          const changed =
+            previous !== undefined &&
+            (previous.repo !== result.status.repo ||
+              branchOf(previous) !== branchOf(result.status) ||
+              !result.status.state?.remotes.some((remote) => remote.forge?.kind === "gitHub"));
+          if (
+            changed &&
+            version >= (appliedVersion[sessionId] ?? 0) &&
+            (repo === undefined || store.get().selected[sessionId] === repo)
+          )
+            listVersion[sessionId] = (listVersion[sessionId] ?? 0) + 1;
           store.set((s) =>
             version >= (appliedVersion[sessionId] ?? 0) &&
             (repo === undefined || s.selected[sessionId] === repo)
@@ -269,6 +343,9 @@ export function createGit(deps: {
                           Object.entries(s.cards).filter(([id]) => id !== sessionId),
                         )
                       : s.cards,
+                  lists: changed
+                    ? Object.fromEntries(Object.entries(s.lists).filter(([id]) => id !== sessionId))
+                    : s.lists,
                   loadError: put(s.loadError, sessionId, null),
                   notice: s.loadError[sessionId] ? put(s.notice, sessionId, null) : s.notice,
                   selected:
@@ -278,6 +355,7 @@ export function createGit(deps: {
                 }
               : s,
           );
+        }
         if (result.kind === "status" && (repo === undefined || currentRepo(sessionId) === repo))
           appliedVersion[sessionId] = Math.max(appliedVersion[sessionId] ?? 0, version);
       } catch (thrown) {
@@ -519,15 +597,15 @@ export function createGit(deps: {
         address = created.url;
         store.set((s) => ({ ...s, dialog: null }));
         note(d.sessionId, "ok", created.message);
-        // The forge page is our own address (vw-git `forge`), https only; checked again before it opens.
-        const page = created.via === "browser" ? httpsLink(created.url) : null;
-        if (page !== null) await core.client.openLink(page.url).catch(() => undefined);
+        const openProblem =
+          created.via === "browser" ? await openPrPage(core.client, created.url) : null;
         await controller.card(d.sessionId, created.via === "gh");
         await controller.load(d.sessionId);
+        if (openProblem !== null)
+          note(d.sessionId, "error", `Pull request page not opened: ${openProblem}`);
       });
       return address;
     },
-
     /** Reads the PR card (`refresh`: ask the forge now). */
     async card(sessionId: string, refresh: boolean): Promise<void> {
       const repo = currentRepo(sessionId);
@@ -536,28 +614,78 @@ export function createGit(deps: {
       if (repo === undefined || branch === null) return;
       try {
         const result = await run({ op: "prStatus", sessionId, refresh }, repo);
-        if (result.kind === "prStatus")
+        if (result.kind === "prStatus") {
+          const current = store.get().status[sessionId];
+          if (
+            isCurrent(sessionId, repo) &&
+            current !== undefined &&
+            branchOf(current) === branch &&
+            result.status.source !== "none" &&
+            (result.status.card === null || result.status.card.head === branch)
+          )
+            listVersion[sessionId] = (listVersion[sessionId] ?? 0) + 1;
           store.set((s) =>
             isCurrent(sessionId, repo) &&
             (s.status[sessionId] === undefined ? null : branchOf(s.status[sessionId])) === branch &&
             (result.status.card === null || result.status.card.head === branch)
-              ? { ...s, cards: put(s.cards, sessionId, result.status) }
+              ? {
+                  ...s,
+                  cards: put(s.cards, sessionId, result.status),
+                  lists:
+                    s.lists[sessionId] !== undefined && result.status.card !== null
+                      ? put(s.lists, sessionId, {
+                          ...s.lists[sessionId],
+                          cards: [
+                            result.status.card,
+                            ...s.lists[sessionId].cards.filter(
+                              (item) => item.number !== result.status.card?.number,
+                            ),
+                          ].sort((left, right) => right.number - left.number),
+                          source: result.status.source,
+                          fetchedAtMs: result.status.fetchedAtMs,
+                          note: result.status.note,
+                        })
+                      : s.lists,
+                }
               : s,
           );
+        }
       } catch (thrown) {
         if (refresh && isCurrent(sessionId, repo))
           note(sessionId, "error", toCallError(thrown).error.message);
       }
     },
 
-    /** Reads the chat's pull request list (`refresh`: ask the forge now). Called only while the list is open. */
-    async list(sessionId: string, refresh: boolean): Promise<void> {
+    /** Reads the chat's pull request list, discarding replies for old repositories or branches. */
+    async list(sessionId: string, refresh: boolean, ghOnly = false): Promise<void> {
+      const repo = currentRepo(sessionId);
+      const status = store.get().status[sessionId];
+      const branch = status === undefined ? null : branchOf(status);
+      if (repo === undefined || status === undefined) return;
+      const version = (listVersion[sessionId] ?? 0) + 1;
+      const readerVersion = autoReadVersion;
+      listVersion[sessionId] = version;
       try {
-        const result = await run({ op: "prList", sessionId, refresh });
+        const result = await run(
+          { op: "prList", sessionId, refresh, ...(ghOnly ? { ghOnly: true } : {}) },
+          repo,
+        );
         if (result.kind === "prList")
-          store.set((s) => ({ ...s, lists: put(s.lists, sessionId, result.list) }));
+          store.set((s) =>
+            listVersion[sessionId] === version &&
+            pendingSelection[sessionId] === undefined &&
+            isCurrent(sessionId, repo) &&
+            s.status[sessionId] !== undefined &&
+            branchOf(s.status[sessionId]) === branch &&
+            (branch === null || result.list.branches.includes(branch)) &&
+            (!ghOnly ||
+              (s.autoRead && autoReadVersion === readerVersion && result.list.source !== "none"))
+              ? { ...s, lists: put(s.lists, sessionId, result.list) }
+              : s,
+          );
       } catch (thrown) {
-        if (refresh) note(sessionId, "error", toCallError(thrown).error.message);
+        if (refresh && listVersion[sessionId] === version && isCurrent(sessionId, repo))
+          note(sessionId, "error", toCallError(thrown).error.message);
       }
     },
 
@@ -566,13 +694,27 @@ export function createGit(deps: {
       sessionId: string,
       what: PreparedKind,
       origin: "ui" | "debug-api" = "ui",
+      expectedNumber: number | null = null,
     ): Promise<string | null> {
       let text: string | null = null;
       const repo = currentRepo(sessionId);
       if (repo === undefined) return null;
+      const branch = () => {
+        const view = store.get().status[sessionId];
+        return view === undefined ? null : branchOf(view);
+      };
+      const before = branch();
+      const current = () => isCurrent(sessionId, repo) && branch() === before;
       await act(sessionId, async () => {
+        if (what !== "updateFromBase") {
+          await refreshPreparedPr(
+            () => run({ op: "prStatus", sessionId, refresh: true }, repo),
+            expectedNumber,
+          );
+        }
+        if (!current()) return;
         const result = await run({ op: "prepareMessage", sessionId, what }, repo);
-        if (result.kind !== "prepared" || !isCurrent(sessionId, repo)) return;
+        if (result.kind !== "prepared" || !current()) return;
         text = result.text;
         const label =
           what === "checks"

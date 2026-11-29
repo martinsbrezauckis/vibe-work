@@ -12,6 +12,7 @@ import { type ReactElement, useId } from "react";
 
 import { Button } from "../../../components/Controls";
 import { EmptyState } from "../../../components/EmptyState";
+import { term } from "../../../vocabulary";
 import { AllowedGroup } from "./AllowedGroup";
 import { RevokeAllDialog } from "./RevokeAllDialog";
 import { ACT_CLEAR_SEARCH } from "../actionLabels";
@@ -51,7 +52,9 @@ export function AllowedPage(): ReactElement {
   return (
     <div className="allow-page">
       <p className="key-line">
-        Everything Vibe may do without asking you, beyond your levels in Safety.
+        Saved permissions beyond your access level. A tool rule you set to Ask or Never applies in
+        both {term("accessModes", "accept-edits").name} and{" "}
+        {term("accessModes", "auto-approve").name}. With no tool rule, the access level decides.
       </p>
       {view.state === "reading" ? (
         <p className="key-line" role="status">

@@ -63,7 +63,9 @@ export function registerChangesTab(app: App): () => void {
       if (open !== null && git !== null) void git.load(open);
     } else if ((started || finished) && selected !== null && git !== null) {
       // Turn boundaries can change the commit guard without changing any files.
-      void git.load(selected);
+      void git.load(selected).then(() => {
+        if (finished && app.shell.store.get().selected === selected) void git.autoList(selected);
+      });
     }
     const view = selected === null ? undefined : changes.store.get().views[selected];
     const bar = selected === null || git === null ? undefined : git.store.get().status[selected];

@@ -12,8 +12,8 @@
 //!   (a second start on a channel would replace its session).
 //! - `session/resume`: the session's channel if it has one (re-attach), else a new channel bound on
 //!   success. Resuming on a channel that holds another session would replace it, so never done.
-//! - `session/delete`: the session's channel is closed first (it holds the session lease), then the
-//!   delete goes to the lobby.
+//! - `session/delete`: a completed idle session with a live owned channel asks that backend to
+//!   delete and release its lease, then closes that channel. Other deletes keep the close-then-lobby route.
 //! - any other request naming a session (`sessionId`, or `sourceSessionId` for a fork): that
 //!   session's channel when it has one, else the lobby. The lobby can read and change the metadata
 //!   of stored sessions; a session open on a channel is answered by the lobby from disk only
@@ -310,10 +310,15 @@ impl Channels {
     /// died and the restart has not been handled yet) counts as no channel: a command then opens a
     /// new one on the new server instead of failing on the dead one.
     pub(crate) fn bound(&self, id: &str) -> Option<Connection> {
+        self.bound_with_key(id).map(|(conn, _)| conn)
+    }
+
+    /// The live channel and its generation captured together, so a late replacement cannot be closed by a delete.
+    fn bound_with_key(&self, id: &str) -> Option<(Connection, ChannelKey)> {
         let mut inner = locked(&self.inner);
         let slot = inner.slots.get_mut(id).filter(|slot| slot.alive())?;
         slot.last_used = Instant::now();
-        Some(slot.conn.clone())
+        Some((slot.conn.clone(), slot.key))
     }
 
     /// True when the session has a live channel and is not being restored (see `recovery.rs`: a
@@ -387,14 +392,15 @@ impl Channels {
     pub(crate) fn lost(&self, key: ChannelKey) -> Option<String> {
         let mut inner = locked(&self.inner);
         let (id, slot) = inner.slots.iter().find(|(_, slot)| slot.key == key)?;
-        let alone = slot.conn.death().is_some_and(|report| {
-            matches!(
-                report.cause,
-                DeathCause::ChannelClosed { .. }
-                    | DeathCause::Wedged { .. }
-                    | DeathCause::ClosedByClient
-            )
-        });
+        let alone = !slot.conn.process_died()
+            && slot.conn.death().is_some_and(|report| {
+                matches!(
+                    report.cause,
+                    DeathCause::ChannelClosed { .. }
+                        | DeathCause::Wedged { .. }
+                        | DeathCause::ClosedByClient
+                )
+            });
         if !alone {
             return None;
         }

@@ -2,7 +2,108 @@
 //! Uses isolated files and the actual writers; run by the core crate unit tests.
 
 use super::write_atomic;
+use crate::{Command, CommandResult, ErrorCode, Origin};
+use serde_json::json;
 use std::fs;
+
+async fn apply_offline(core: &crate::Core) {
+    let result = core
+        .execute(
+            Origin::Ui,
+            Command::Instructions {
+                request: crate::instructions_view::InstructionsRequest::Apply {
+                    scope: crate::instructions_view::InstructionsScope::Personal,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let CommandResult::Instructions {
+        result: crate::instructions_view::InstructionsResult::Applied { reopened, waiting },
+    } = result
+    else {
+        panic!("Apply must report its refresh result")
+    };
+    assert_eq!(
+        (reopened, waiting),
+        (0, 0),
+        "detached idle chats are neither reopened nor reported as busy"
+    );
+}
+
+fn used_state(id: &str) -> serde_json::Value {
+    json!({
+        "session":{"id":id,"harness":"unified","createdAt":1,"bumpedAt":1,
+            "status":{"type":"idle"}},
+        "eventId":0,
+        "turns":[{"id":"old","status":"completed"}],
+        "history":[],
+        "childSessions":[]
+    })
+}
+
+#[tokio::test]
+async fn applying_instructions_does_not_resume_an_owned_detached_child_for_a_continuation() {
+    let core = crate::offline_core::start("instructions-owned-child").await;
+    let mut parent = used_state("parent");
+    parent["childSessions"] = json!([{"id":"child","status":{"type":"idle"}}]);
+    let _ = core
+        .shared
+        .store
+        .load(parent, vw_session::LoadKind::New)
+        .unwrap();
+    let _ = core
+        .shared
+        .store
+        .load(used_state("child"), vw_session::LoadKind::New)
+        .unwrap();
+    apply_offline(&core).await;
+
+    // A UI start first reads Vibe's interrupted turn. This offline control exercises the actual
+    // app continuation path, whose current Stop generation may proceed to refresh and ownership.
+    let generation = crate::stops::generation(&core.shared, "child");
+    let error = core
+        .forward_unless_stopped(
+            "turn/start",
+            json!({"sessionId":"child","message":[{"type":"text","text":"start"}],"injected":true}),
+            generation,
+        )
+        .await
+        .expect_err("an owned child is read-only while its parent owns the runtime");
+    assert_eq!(error.code, ErrorCode::Denied);
+    assert!(
+        error
+            .message
+            .contains("Subagent chats are controlled by their parent chat")
+    );
+    assert!(!core.shared.channels.has_channel("child"));
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn applying_instructions_does_not_revive_a_stopped_continuation() {
+    let core = crate::offline_core::start("instructions-stopped-continuation").await;
+    let _ = core
+        .shared
+        .store
+        .load(used_state("s"), vw_session::LoadKind::New)
+        .unwrap();
+    let before_stop = crate::stops::generation(&core.shared, "s");
+    crate::stops::stopped(&core.shared, "s");
+    apply_offline(&core).await;
+
+    let error = core
+        .forward_unless_stopped(
+            "turn/start",
+            json!({"sessionId":"s","message":[{"type":"text","text":"old continuation"}],"injected":true}),
+            before_stop,
+        )
+        .await
+        .expect_err("work scheduled before Stop cannot be resumed by instruction refresh");
+    assert!(crate::stops::refused_as_stopped(&error), "{error:?}");
+    assert!(!core.shared.channels.has_channel("s"));
+    core.shutdown().await;
+}
 
 #[test]
 fn editor_replacement_ignores_stale_process_temp_names() {

@@ -30,6 +30,7 @@ export const SETTING_SYNONYMS: Readonly<Record<string, readonly string[]>> = {
   "send-to": ["context menu", "shell integration", "send to", "services menu", "ask vibe work"],
   connectors: ["integrations", "apps", "plugins", "connected apps"],
   "mcp-servers": ["mcp", "model context protocol", "tool servers"],
+  "own-skills": ["custom skills", "slash commands", "skill.md", "prompt library"],
   // Appearance
   theme: ["dark mode", "light mode", "color theme", "colour theme", "night mode"],
   "open-files-in": ["editor tabs", "preview mode", "single tab"],
@@ -161,7 +162,13 @@ export const SETTING_SYNONYMS: Readonly<Record<string, readonly string[]>> = {
   // Updates, Developer, About
   "update-status": ["check now", "software update", "upgrade", "update now"],
   "auto-update": ["auto update", "automatic updates", "auto-update"],
-  "developer-permissions": ["agent push", "git push", "developer access"],
+  "developer-permissions": [
+    "agent push",
+    "git push",
+    "developer access",
+    "command mcp server",
+    "rewrite branch",
+  ],
   "debug-api": ["remote debugging", "automation api", "developer mode"],
   "debug-token": ["api token", "automation token"],
   "data-retention": ["storage", "where data is stored", "local data", "chat history"],

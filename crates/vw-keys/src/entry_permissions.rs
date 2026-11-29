@@ -48,7 +48,9 @@ impl KeyService {
     /// Malformed reserved records and vault read failures are refused.
     pub async fn all_entry_permissions(&self) -> Result<Vec<EntryPolicy>, KeyError> {
         let vault = self.vault();
-        let items = blocking(move || vault.list_items()).await??;
+        let items = blocking(move || vault.list_items_strict())
+            .await?
+            .map_err(KeyError::permissions_unreadable)?;
         items
             .iter()
             .filter(|item| item.id.starts_with(entry_permission::ID_PREFIX))

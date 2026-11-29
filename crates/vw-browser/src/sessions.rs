@@ -130,7 +130,7 @@ impl Sessions {
                     .is_some_and(|at| at.elapsed() < Duration::from_millis(ACTIVE_FOR_MS)),
             in_flight,
             pending_native_click: s
-                .filter(|s| s.activity == Activity::Active && s.pending_native_click)
+                .filter(|s| s.pending_native_click)
                 .map(|_| crate::native_focus::FOCUS_REQUEST.to_owned()),
             stopped: s.is_some_and(|s| s.stopped),
             last_agent_at_ms: last,

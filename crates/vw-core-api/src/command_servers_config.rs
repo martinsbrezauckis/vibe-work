@@ -13,13 +13,18 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
 use toml_edit::{Array, DocumentMut, InlineTable, Table, Value, value};
 
 use crate::mcp_keys_config::{ConfigEditError, edit_file};
 use crate::mcp_rows::{RowMut, edit_rows, read_rows};
 
+#[cfg(test)]
+#[path = "command_servers_config_tests.rs"]
+mod literal_command_tests;
+
 /// What Vibe needs to start a command server.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CommandEntry {
     pub command: String,
     pub args: Vec<String>,
@@ -29,7 +34,11 @@ pub(crate) struct CommandEntry {
 
 fn fill(mut row: RowMut<'_>, entry: &CommandEntry) {
     row.set("transport", Value::from("stdio"));
-    row.set("command", Value::from(entry.command.as_str()));
+    // Vibe shell-splits string commands, including the space in the macOS app's own path.
+    // A singleton argv array preserves a resolved executable literally on every platform.
+    let mut command = Array::new();
+    command.push(entry.command.as_str());
+    row.set("command", Value::Array(command));
     let mut args = Array::new();
     for arg in &entry.args {
         args.push(arg.as_str());
@@ -118,18 +127,25 @@ fn parse_entry(table: &toml::Table) -> CommandEntry {
             .and_then(toml::Value::as_str)
             .map(str::to_owned)
     };
+    let command = table.get("command").and_then(toml::Value::as_array);
     CommandEntry {
-        command: text("command").unwrap_or_default(),
-        args: table
-            .get("args")
-            .and_then(toml::Value::as_array)
-            .map(|list| {
-                list.iter()
-                    .filter_map(toml::Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
+        command: text("command")
+            .or_else(|| command?.first()?.as_str().map(str::to_owned))
             .unwrap_or_default(),
+        args: command
+            .into_iter()
+            .flatten()
+            .skip(1)
+            .chain(
+                table
+                    .get("args")
+                    .and_then(toml::Value::as_array)
+                    .into_iter()
+                    .flatten(),
+            )
+            .filter_map(toml::Value::as_str)
+            .map(str::to_owned)
+            .collect(),
         cwd: text("cwd").filter(|c| !c.is_empty()),
         env: table
             .get("env")

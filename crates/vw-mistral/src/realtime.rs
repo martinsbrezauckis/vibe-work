@@ -141,6 +141,11 @@ pub async fn connect(
     api_base: &str,
     key: &str,
 ) -> Result<(RealtimeSender, RealtimeReceiver), SpeechError> {
+    if crate::network::key_traffic_rejected() {
+        return Err(SpeechError::Network(
+            crate::network::REJECTED_SETTINGS_REASON.to_owned(),
+        ));
+    }
     let auth = crate::auth::bearer(key).ok_or(SpeechError::MalformedKey)?;
     let url = realtime_url(api_base);
     #[cfg(feature = "proxy-transports")]
@@ -223,6 +228,11 @@ pub async fn connect_via(
     key: &str,
     guard: &vw_netguard::NetGuard,
 ) -> Result<(RealtimeSender, RealtimeReceiver), SpeechError> {
+    if crate::network::key_traffic_rejected() {
+        return Err(SpeechError::Network(
+            crate::network::REJECTED_SETTINGS_REASON.to_owned(),
+        ));
+    }
     let auth = crate::auth::bearer(key).ok_or(SpeechError::MalformedKey)?;
     let socket =
         crate::ws::connect_via(&realtime_url(api_base), auth, CONNECT_TIMEOUT, guard).await?;
@@ -231,6 +241,12 @@ pub async fn connect_via(
 
 impl RealtimeSender {
     async fn send(&mut self, text: String) -> Result<(), SpeechError> {
+        if crate::network::key_traffic_rejected() {
+            let _ = self.sink.close().await;
+            return Err(SpeechError::Network(
+                crate::network::REJECTED_SETTINGS_REASON.to_owned(),
+            ));
+        }
         self.sink
             .send(Message::Text(text.into()))
             .await
@@ -282,5 +298,46 @@ impl RealtimeReceiver {
                 Some(Ok(_)) => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod rejection_tests {
+    use super::*;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    #[tokio::test]
+    async fn rejected_route_closes_an_open_realtime_sender_before_audio() {
+        let (client, server) = tokio::io::duplex(4096);
+        let client = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            Box::new(client) as Box<dyn crate::ws::Io>,
+            Role::Client,
+            None,
+        )
+        .await;
+        let mut server = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            Box::new(server) as Box<dyn crate::ws::Io>,
+            Role::Server,
+            None,
+        )
+        .await;
+        let (sink, _) = client.split();
+        let mut sender = RealtimeSender { sink };
+        // Scoped to this test's task (the process-wide settings are shared by every library test running in parallel).
+        let rejected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let sent = crate::network::TEST_KEY_TRAFFIC_REJECTED
+            .scope(rejected, sender.send("synthetic audio".to_owned()))
+            .await;
+        let next = tokio::time::timeout(Duration::from_millis(200), server.next()).await;
+        let wrote_text = matches!(next, Ok(Some(Ok(Message::Text(_)))));
+        assert!(
+            matches!(sent, Err(SpeechError::Network(ref reason))
+                if reason == crate::network::REJECTED_SETTINGS_REASON),
+            "open realtime sender did not refuse after rejection; text_sent={wrote_text}"
+        );
+        assert!(
+            matches!(next, Ok(Some(Ok(Message::Close(_))))),
+            "the rejected stream did not close without sending audio"
+        );
     }
 }

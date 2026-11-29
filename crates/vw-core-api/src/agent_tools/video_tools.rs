@@ -86,15 +86,15 @@ async fn save(
     reply: Value,
 ) -> Result<(), String> {
     let tools = shared.agent_tools.clone().ok_or("Tools unavailable.")?;
-    let cwd = shared
-        .names
-        .cwd_of(&shared.store, owner)
+    let cwd = super::session::folders(shared, owner)?
+        .into_iter()
+        .next()
         .ok_or("The chat folder is unavailable.")?;
     let (source, call_id) = (source.to_owned(), call_id.to_owned());
     tokio::task::spawn_blocking(move || {
         tools
             .video_history
-            .save(Path::new(&cwd), &source, &source, &call_id, reply)
+            .save(&cwd, &source, &source, &call_id, reply)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -205,12 +205,20 @@ fn snapshot(shared: &Shared, owner: &str, path: &str) -> Result<vw_video::input:
     let real = candidate
         .canonicalize()
         .map_err(|error| input_error(given, &error))?;
-    let layout = Layout::new(&shared.instructions.own_home, &roots[0])
-        .map_err(|error| Error::at(Code::FolderCheck, "folder policy", error))?;
+    let selected = shared.supervisor.selected_vibe_environment();
+    let layout = Layout::new_with_runtime(
+        &shared.instructions.own_home,
+        &roots[0],
+        selected.as_deref(),
+    )
+    .map_err(|error| Error::at(Code::FolderCheck, "folder policy", error))?;
     let exclusions = crate::read_exclusions::ReadExclusions::for_chat(shared, &roots[0])
         .map_err(|e| Error::new(Code::FolderCheck, e))?;
     if exclusions.excludes(&real) {
-        return Err(Error::new(Code::ReadDenied, "protected source location"));
+        return Err(Error::new(
+            Code::ReadDenied,
+            vw_agent_tools::folders::PROTECTED_IDENTITY_REASON,
+        ));
     }
     let rules = crate::search_read_rules::ReadRules::load(
         &shared.instructions.own_home,
@@ -243,31 +251,7 @@ fn snapshot(shared: &Shared, owner: &str, path: &str) -> Result<vw_video::input:
         .and_then(|s| s.to_str())
         .ok_or(Error::new(Code::InvalidPath, "input filename"))?;
     #[cfg(unix)]
-    let file = {
-        // No read occurs until the final handle path matches the already authorized canonical path.
-        // NONBLOCK also prevents a regular-file-to-FIFO race from holding the preparation thread.
-        for part in candidate.ancestors() {
-            if part
-                .symlink_metadata()
-                .map_err(|error| Error::at(Code::ChangedInput, "input path", error))?
-                .file_type()
-                .is_symlink()
-            {
-                return Err(Error::new(Code::InputLinks, "source path includes links"));
-            }
-        }
-        let fd = rustix::fs::open(
-            &candidate,
-            rustix::fs::OFlags::RDONLY
-                | rustix::fs::OFlags::NOFOLLOW
-                | rustix::fs::OFlags::NONBLOCK
-                | rustix::fs::OFlags::NOCTTY
-                | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::empty(),
-        )
-        .map_err(|error| input_error(given, &error.into()))?;
-        std::fs::File::from(fd)
-    };
+    let file = open_without_links(&candidate, given)?;
     #[cfg(not(unix))]
     let file = crate::search_walk::open(parent, name)
         .map_err(|error| input_error(given, &error))?
@@ -288,6 +272,34 @@ fn snapshot(shared: &Shared, owner: &str, path: &str) -> Result<vw_video::input:
     vw_video::input::Input::copy(file, &real)
 }
 
+/// Opens the authorised source without following a link at any level.
+/// No read occurs until the final handle path matches the already authorized canonical path.
+/// NONBLOCK also prevents a regular-file-to-FIFO race from holding the preparation thread.
+#[cfg(unix)]
+fn open_without_links(candidate: &Path, given: &str) -> Result<std::fs::File, Error> {
+    for part in candidate.ancestors() {
+        if part
+            .symlink_metadata()
+            .map_err(|error| Error::at(Code::ChangedInput, "input path", error))?
+            .file_type()
+            .is_symlink()
+        {
+            return Err(Error::new(Code::InputLinks, "source path includes links"));
+        }
+    }
+    let fd = rustix::fs::open(
+        candidate,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::NOCTTY
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|error| input_error(given, &error.into()))?;
+    Ok(std::fs::File::from(fd))
+}
+
 fn input_error(path: &str, error: &std::io::Error) -> Error {
     let path = path.to_owned();
     let code = if error.kind() == std::io::ErrorKind::NotFound {
@@ -303,6 +315,28 @@ mod tests {
     use super::*;
     use base64::Engine as _;
     use serde_json::json;
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn selected_external_vibe_environment_cannot_be_a_video_source_or_output_folder() {
+        let f = crate::feature_test_core::Fixture::with_selected_vibe().await;
+        let runtime = f.root.join("external/vibe-env");
+        let clip = runtime.join("clip.mp4");
+        std::fs::write(&clip, b"ordinary video input").unwrap();
+        f.load("inside", &runtime, &[], false);
+        let reason = snapshot(&f.core.shared, "inside", "clip.mp4")
+            .err()
+            .expect("video accepted the selected Vibe environment");
+        assert!(format!("{reason:?}").contains("selected Vibe installation"));
+        f.load("broad", &f.root, &[], false);
+        // A video source is read; only writes inside the selected Vibe installation are refused.
+        if let Err(reason) = snapshot(&f.core.shared, "broad", &clip.display().to_string()) {
+            assert!(
+                !format!("{reason:?}").contains("selected Vibe installation"),
+                "{reason:?}"
+            );
+        }
+        f.finish().await;
+    }
     #[cfg(any(windows, target_os = "macos", feature = "linux-video"))]
     #[tokio::test]
     async fn invalid_request_has_one_outcome_at_every_agent_boundary() {
@@ -406,7 +440,7 @@ mod tests {
         )
         .await;
         assert_eq!(direct, Err(reason));
-        // A stale cached tool must not open an approval control in Ask mode.
+        // A stale cached tool must not open an approval control for a missing chat.
         let permission = crate::ask::tool_calls::permission(
             &f.core.shared,
             "missing-chat",

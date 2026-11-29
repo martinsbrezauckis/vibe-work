@@ -208,7 +208,6 @@ impl Browser {
         }
         request["nativeUser"] = json!(by == Actor::User);
         request["nativeSelectPopup"] = json!(cfg!(any(target_os = "macos", target_os = "linux")));
-        request["allowSend"] = json!(consent.is_none_or(|token| token["allowSend"] != false));
         request["nativeClick"] = json!(
             matches!(action, Action::Pointer { .. } | Action::Hover { .. })
                 || by != Actor::User

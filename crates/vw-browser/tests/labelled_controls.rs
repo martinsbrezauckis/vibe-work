@@ -469,18 +469,9 @@ const EXTRA_FIELDS: [(&str, &str, &str, &str); 32] = [
     ),
 ];
 
-// PREDICT (before the rule change): the password and card-number fields labelled in Latvian, Lithuanian, Estonian,
-// German, French, Spanish and Russian carry their value (the label words are English only), and the one-time-code
-// fields ("Verification code", "OTP", autocomplete=one-time-code, name=otp) are redacted as "otp". A password-type
-// field labelled "Code" is already redacted as "password"; "Vārds", "E-pasts" and "Kods" are already readable.
-// PREDICT (declared codes, before password/PIN/security-code labels won over the declaration): "Security code",
-// "PIN", "Password", "Card PIN" and the name=password field declared one-time-code are readable; the undeclared
-// "Kartes PIN", the CJK-glued labels, "One-time PIN", the declared "CVC2" and the plain declared codes already behave
-// as expected (the English patterns use ASCII word boundaries).
-// PREDICT (review cases, against the previous commit): "Security code" and "PIN" declared one-time-code are redacted
-// (card, password); "Fecha de vencimiento" is redacted as card; "Kreditkarten<soft hyphen>nummer" and "Valid thru" are
-// readable. "Vienreizējā parole", "Одноразовый пароль" and the declared code field labelled "Password" are redacted as
-// password, and so is "One-time password"; "Password or one-time password" already is.
+// Language-specific card and password labels are protected while ordinary text and one-time codes stay readable.
+// A security label wins over a field's one-time-code declaration; the cases also cover joined words, soft hyphens,
+// and translated labels that should not expose a secret.
 #[tokio::test]
 async fn labels_in_other_languages_protect_passwords_and_cards_while_codes_stay_readable() {
     // (field HTML, accessible name, expected redaction kind or "" for readable, value)

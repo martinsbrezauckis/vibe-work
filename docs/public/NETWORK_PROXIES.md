@@ -2,15 +2,17 @@
 
 The optional proxy support lets the built-in browser use HTTP, HTTPS and SOCKS proxies, including those selected by the computer's automatic proxy settings. It is included in release builds.
 
-For public destinations, the browser uses saved Settings > Network proxy values first. Without a matching saved proxy, it asks the computer's proxy settings. A company certificate saved in Settings is also used to verify an HTTPS proxy. Restart the app after changing saved settings.
+For public destinations, the browser uses saved Settings > Network proxy values first. Without a matching saved proxy, it asks the computer's proxy settings. A company certificate saved in Settings is also used to verify an HTTPS proxy. Saving changed settings also closes existing agent connections that use those settings, so their next connection uses the saved route.
 
 On Windows and macOS, automatic settings also apply to Vibe Work's model requests, key checks, OCR and HTTP speech requests, and to Vibe's HTTP clients through its proxy environment. A configured proxy keeps its existing behavior; an unconfigured request type uses the system's selection. Public capture media and live dictation follow the selected proxy route. Permitted local capture media stays direct. The core and Vibe keep their existing environment precedence. Their connection to the local model proxy stays direct.
 
-When the computer's proxy settings change while Vibe Work runs, Vibe Work's own requests use the new settings from their next request; connections the built-in browser or the agent's tools already have open switch when they next connect, and restarting Vibe Work applies the change everywhere.
+When the computer's proxy settings change while Vibe Work runs, Vibe Work's own requests use the new settings from their next request. An observed change also closes open connections that use the system proxy, so they reconnect on the new route; connections using a manual proxy stay on that proxy. On Windows and macOS, a change in Settings > Network or a detected system proxy change can interrupt an answer already in progress. Vibe Work shows its network or proxy message and does not automatically send that request again. A PAC change affecting only one destination may not be observed by this check; restart Vibe Work if that route does not update.
+
+If a saved Network record fails verification, requests carrying a key stop instead of switching to a direct or alternate proxy route. Open Settings > Network and save confirmed settings again to restore the route. With no saved record, the usual environment and system routes still apply.
 
 Update checks use the verified Network choice. If a saved record still needs a vault unlock or the automatic route is not ready, Check for updates reports that the network route is not ready and sends no update request. A verified manual HTTPS proxy can be used as soon as its settings are loaded.
 
-The connection test says whether it connected directly or through a proxy. Test connection names an unreachable proxy. A failed explicit PAC lookup is a failed connection, never permission to try directly. Windows uses the configured PAC URL, or WPAD when automatic detection is enabled in the system settings. If WPAD is unavailable, Windows keeps its existing manual or default proxy fallback.
+The connection test says whether it connected directly or through a proxy. Test connection names an unreachable proxy. If the selected proxy cannot be reached during an agent request, Vibe Work ends the turn with an explanation and tells you to check the proxy settings. A failed explicit PAC lookup is a failed connection, never permission to try directly. Windows uses the configured PAC URL, or WPAD when automatic detection is enabled in the system settings. If WPAD is unavailable, Windows keeps its existing manual or default proxy fallback.
 
 HTTPS proxy addresses begin with `https://`: the connection to the proxy is encrypted and its certificate and name are verified. A proxy listed under a system setting named “HTTPS” may instead be an ordinary HTTP proxy used for HTTPS destinations; on macOS, that label means HTTP CONNECT.
 

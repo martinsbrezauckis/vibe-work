@@ -101,8 +101,8 @@ fn assert_noop_window_mark_sync(core: &crate::Core, chat: &str, profile: &str) {
 }
 
 #[tokio::test]
-async fn fix3_app_restart_warns_once_and_clears_persisted_mark_on_live_close() {
-    let fixture_name = "fix3-restart-warns-once";
+async fn app_restart_warns_once_and_clears_persisted_mark_on_live_close() {
+    let fixture_name = "restart-warns-once";
     let profile = "chrome:AAAA1111-1111-4111-8111-111111111111";
     let profiles = json!([{"profileId": profile, "name": "Work", "connected": true}]);
     let core = edge_agent_tests::fixture(fixture_name, profiles.clone()).await;
@@ -203,8 +203,8 @@ async fn fix3_app_restart_warns_once_and_clears_persisted_mark_on_live_close() {
 }
 
 #[tokio::test]
-async fn fix3_closed_windows_before_restart_give_no_warning_after_restart() {
-    let fixture_name = "fix3-closed-before-restart";
+async fn closed_windows_before_restart_give_no_warning_after_restart() {
+    let fixture_name = "closed-before-restart";
     let profile = "chrome:work";
     let profiles = json!([{"profileId": profile, "name": "Work", "connected": true}]);
     let core = edge_agent_tests::fixture(fixture_name, profiles.clone()).await;
@@ -260,10 +260,10 @@ async fn fix3_closed_windows_before_restart_give_no_warning_after_restart() {
 }
 
 #[tokio::test]
-async fn fix3_deleted_chat_removes_persisted_mark_while_archive_keeps_it() {
+async fn deleted_chat_removes_persisted_mark_while_archive_keeps_it() {
     let profile = "chrome:work";
     let core = edge_agent_tests::fixture(
-        "fix3-delete-removes-mark",
+        "delete-removes-mark",
         json!([{"profileId": profile, "name": "Work", "connected": true}]),
     )
     .await;
@@ -292,8 +292,8 @@ async fn fix3_deleted_chat_removes_persisted_mark_while_archive_keeps_it() {
 }
 
 #[tokio::test]
-async fn fix3_no_live_session_after_restart_warns_and_keeps_mark_until_live_close() {
-    let fixture_name = "fix3-restart-no-live-session";
+async fn no_live_session_after_restart_warns_and_keeps_mark_until_live_close() {
+    let fixture_name = "restart-no-live-session";
     let profile = "edge:work";
     let profiles = json!([{"profileId": profile, "name": "Work", "connected": true}]);
     let core = edge_agent_tests::fixture(fixture_name, profiles.clone()).await;
@@ -348,9 +348,9 @@ async fn fix3_no_live_session_after_restart_warns_and_keeps_mark_until_live_clos
 }
 
 #[tokio::test]
-async fn fix3_old_and_new_files_load_and_noop_mark_changes_do_not_write() {
+async fn old_and_new_files_load_and_noop_mark_changes_do_not_write() {
     // Old chat-profiles.json without `unclosed_windows` still loads cleanly.
-    let old_dir = std::env::temp_dir().join(format!("fix3-old-file-{}", std::process::id()));
+    let old_dir = std::env::temp_dir().join(format!("old-mark-file-{}", std::process::id()));
     std::fs::create_dir_all(&old_dir).unwrap();
     std::fs::write(
         old_dir.join("chat-profiles.json"),
@@ -365,7 +365,7 @@ async fn fix3_old_and_new_files_load_and_noop_mark_changes_do_not_write() {
     assert_eq!(loaded.unclosed_windows().count(), 0);
     let _ = std::fs::remove_dir_all(&old_dir);
 
-    let fixture_name = "fix3-noop-writes";
+    let fixture_name = "noop-mark-writes";
     let profile = "chrome:work";
     let profiles = json!([{"profileId": profile, "name": "Work", "connected": true}]);
     let core = edge_agent_tests::fixture(fixture_name, profiles.clone()).await;
@@ -450,8 +450,8 @@ async fn fix3_old_and_new_files_load_and_noop_mark_changes_do_not_write() {
 }
 
 #[tokio::test]
-async fn fix3_second_chat_isolation_failed_window_close_and_clear_noop() {
-    let fixture_name = "fix3-isolation-and-failure";
+async fn second_chat_isolation_failed_window_close_and_clear_noop() {
+    let fixture_name = "chat-isolation-and-failure";
     let chrome = "chrome:work";
     let edge = "edge:work";
     let profiles = json!([

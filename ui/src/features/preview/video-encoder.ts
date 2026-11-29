@@ -1,9 +1,9 @@
-// Adapted from chrome-control/extension/src/adapter/video-encoder.ts at int0115 for Vibe Work's trusted main webview.
+// Adapted from chrome-control/extension/src/adapter/video-encoder.ts for Vibe Work's trusted main webview.
 // Guarded native PNG screenshots in, a WebM file out (webm-muxer.ts). The first
 // frame fixes the video size; later frames of another size are scaled into it. Bounded by bytes and frames; when
 // a bound is reached the recorder keeps what it has and reports the limit. No audio, no other source than the
 // frames the Rust browser sends after its capture checks. Times are seconds since start; finish repeats the
-// last frame near the end so normal players show the full recorded duration (as in helper int0115).
+// last frame near the end so normal players show the full recorded duration.
 import { muxWebm, type EncodedChunk } from "./webm-muxer";
 
 /** Bounds and encoder settings for one in-memory browser video recording. */

@@ -92,7 +92,6 @@ impl Browser {
                 .filter(|token| token.is_object())
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            consent["allowSend"] = request["allowSend"].clone();
             consent["keyboard"] = request["keyboard"].clone();
             let answer = self
                 .click_point(
@@ -306,7 +305,6 @@ impl Browser {
         let select_refusal = select_refusal_at_hit(by, keyboard, options);
         let expected = expected_events(keyboard, options);
         let request = json!({"keyboard":keyboard,"receipt":receipt,"page":page,"checks":checks,"singleFrame":true,"ref":reference,"nativeSelectPopup":select_refusal,
-            "allowSend":consent.is_none_or(|token|token["allowSend"]!=false),
             "consent":consent.filter(|token|token.get("snapshot").is_some()),"nativeUser":by == Actor::User,"click":options,"expected":expected});
         let validation = json!({"framePointValidation":true,"page":page,"script":crate::scripts::point_validation(&request),
             "dispatch":crate::scripts::point_dispatch(&page, &receipt),"ids":ids,"documents":documents,"receipt":receipt,"keyboard":keyboard,"click":options,"cssPoint":point}).to_string();
@@ -332,7 +330,7 @@ impl Browser {
                     &self.service,
                     &seen.mount,
                     (&page, &receipt),
-                    native_error(&error, &sent, keyboard.is_some(), options),
+                    native_error(&error, &sent, by, options),
                 )
                 .await);
             }
@@ -405,13 +403,11 @@ fn top_point(
     Ok((x.round() as u32, y.round() as u32))
 }
 
-/// The answer for native input that failed. Nothing sent and the window not in front: keyboard input and hover get
-/// [`NOT_IN_FRONT`], one text on every OS; a press gets `native_focus::FOCUS_REQUEST`, which an authorized click
-/// turns into its one wait for focus.
+/// An agent's native input with nothing sent gets one focus wait. Hover and non-agent input need a fresh call.
 fn native_error(
     error: &vw_preview::PreviewError,
     sent: &AtomicBool,
-    keyboard: bool,
+    by: Actor,
     options: vw_preview::ClickOptions,
 ) -> ActError {
     if sent.load(std::sync::atomic::Ordering::Acquire) {
@@ -422,18 +418,20 @@ fn native_error(
         error,
         vw_preview::PreviewError::Engine(vw_preview::EngineError::FocusRequired)
     ) {
-        refused(if keyboard || options == vw_preview::ClickOptions::HOVER {
-            NOT_IN_FRONT
-        } else {
-            crate::native_focus::FOCUS_REQUEST
-        })
+        refused(
+            if by != Actor::Agent || options == vw_preview::ClickOptions::HOVER {
+                NOT_IN_FRONT
+            } else {
+                crate::native_focus::FOCUS_REQUEST
+            },
+        )
     } else {
         refused(error.to_string())
     }
 }
 
-/// Native keyboard input or hover refused because the window is not in front (nothing was sent).
-const NOT_IN_FRONT: &str = "No input was sent because the browser window is not in front. Ask the user to bring the pane forward, then read the page before trying again.";
+/// Input without a queued retry: the window is not in front and nothing was sent.
+pub(crate) const NOT_IN_FRONT: &str = "No input was sent because the browser window is not in front. Ask the user to bring the pane forward, then read the page before trying again.";
 
 fn frame_checks(
     item: &crate::model::RefItem,

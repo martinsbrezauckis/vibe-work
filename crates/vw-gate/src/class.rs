@@ -41,6 +41,8 @@ pub enum P1 {
     WorkspaceTrust,
     /// `skills/setEnabled`.
     SkillSetEnabled,
+    /// Four `skills/local/*` P1 methods: list, read, write and switch only named skill folders.
+    SkillsLocal,
     /// `skills/setAlias`.
     SkillSetAlias,
     /// `skills/remove`.

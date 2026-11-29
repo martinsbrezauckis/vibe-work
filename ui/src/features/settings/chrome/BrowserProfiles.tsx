@@ -2,8 +2,9 @@
  * A browser's paired profiles in Browser settings. Names are the browser's own (its profile picker's name, the
  * signed-in account under it); nothing here edits a name. One profile needs no row: the browser card already says
  * whether it is connected. With several, a dropdown picks the default for new chats ("Ask in each chat" clears it),
- * and one compact row per profile keeps its state, its own labelled Use switch and Remove. A single profile that is Off or needs attention keeps its row so it
- * can be turned back on. Remove asks first (`ProfileRemoveDialog`). Every action carries the immutable profile ID.
+ * and one compact row per profile keeps its state, its own labelled Use switch, Reconnect when offline, and Remove.
+ * A single profile that is Off or needs attention keeps its row. Remove asks first (`ProfileRemoveDialog`). Every
+ * action carries the immutable profile ID.
  * Uses the Browser settings command hook.
  */
 import { useState } from "react";
@@ -62,6 +63,18 @@ function ProfileRow({
         </span>
       </span>
       <span className="browser-profile-actions">
+        {profile.enabled && profile.state === "offline" && (
+          <Button
+            data-testid="settings.browser-profile-reconnect"
+            data-item-id={id}
+            aria-label={`Reconnect ${browser} profile ${profile.name}`}
+            appearance="compact"
+            disabled={busy}
+            onClick={() => void chrome.run({ op: "connectProfile", profileId: id }, id)}
+          >
+            Reconnect
+          </Button>
+        )}
         <Button
           data-testid="settings.browser-profile-remove"
           data-item-id={id}
@@ -123,7 +136,11 @@ export function BrowserProfiles({
       }}
     />
   );
-  if (rows.length === 0 || (only?.enabled === true && only.reason === undefined)) return dialog;
+  if (
+    rows.length === 0 ||
+    (only?.enabled === true && only.state === "connected" && only.reason === undefined)
+  )
+    return dialog;
   if (only !== undefined)
     return (
       <>

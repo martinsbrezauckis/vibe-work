@@ -64,6 +64,7 @@ mod cookie_verification;
 mod dialogs;
 mod download_url;
 mod mount;
+mod native_document;
 mod native_input;
 mod overlay;
 mod setup;
@@ -465,6 +466,11 @@ impl PreviewEngine for TauriEngine {
             };
             result.map_err(|e| EngineError::Platform(e.to_string()))
         })
+    }
+
+    fn history_availability(&self, id: &MountId) -> EngineFuture<'_, (bool, bool)> {
+        let webview = self.webview(id);
+        Box::pin(async move { crate::platform::history_availability(&webview?).await })
     }
 
     fn place(&self, id: &MountId, placement: Option<Placement>) -> EngineFuture<'_, ()> {

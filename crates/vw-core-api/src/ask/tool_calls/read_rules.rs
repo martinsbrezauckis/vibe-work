@@ -176,19 +176,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn active_ask_policy_rule_keeps_the_browser_read_card() {
+    async fn active_accept_edits_policy_rule_keeps_the_browser_read_card() {
         let f = Fixture::new().await;
         let project = f.root.join("project");
         f.load("chat", &project, &[], false);
         let agents = project.join(".vibe/agents");
         std::fs::create_dir_all(&agents).unwrap();
         std::fs::write(
-            agents.join("ask.toml"),
+            agents.join("accept-edits.toml"),
             "[tools.vw_browser_read]\npermission = 'ask'",
         )
         .unwrap();
         let runtime = json!({"activeAgent":{"name":"default"},
-            "activeApprovalPolicy":{"name":"ask"}});
+            "activeApprovalPolicy":{"name":"accept-edits"}});
         let _ = f.core.shared.store.apply(vw_session::Notification::new(
             "runtime/updated",
             json!({"sessionId":"chat","runtime":runtime}),

@@ -58,6 +58,10 @@ pub const CHROME_UNAVAILABLE: &str = vw_vocabulary::texts::CHROME_UNAVAILABLE;
 pub mod tools {
     /// Bind a Vibe source/call to one transport receipt (hook credential only).
     pub const TOOL_RECEIPT: &str = "tool_receipt";
+    /// Check a person's explicit rule before a native or provided tool runs (hook credential only).
+    pub const TOOL_POLICY: &str = "tool_policy";
+    /// Hook-only view of the same workspace roots used by the person-rule reader.
+    pub const RULE_ROOTS: &str = "rule_roots";
     /// Hook-injected, single-use transport field; overwritten before each MCP call.
     pub const RECEIPT_FIELD: &str = "_vwReceipt";
     /// Reports one final hook refusal to the core bell. Hook credential only.
@@ -165,6 +169,8 @@ pub mod tools {
     pub const SEARCH: &str = "search";
     /// This session's current access mode, read from the core.
     pub const SESSION_STATUS: &str = "session_status";
+    /// Rename only the chat whose session credential called this tool.
+    pub const RENAME_CHAT: &str = "rename_chat";
     /// Mistral's available connector catalog, without connecting anything.
     pub const CONNECTORS_LIST: &str = "connectors_list";
     /// Show one catalog connector for the person to review; never installs or authenticates.
@@ -192,10 +198,11 @@ pub mod tools {
     }
 
     /// Every tool a session credential may call.
-    pub const SESSION_TOOLS: [&str; 36 + cfg!(feature = "video") as usize + 3] = [
+    pub const SESSION_TOOLS: [&str; 37 + cfg!(feature = "video") as usize + 3] = [
         #[cfg(feature = "video")]
         "video_frames",
         SESSION_STATUS,
+        RENAME_CHAT,
         CONNECTORS_LIST,
         CONNECTOR_SUGGEST,
         ADDON_SUGGEST,

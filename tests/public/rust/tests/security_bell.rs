@@ -9,9 +9,18 @@ use vw_agent_tools::hook::Guard;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hook_refusals_publish_one_event_with_the_step_and_redacted_text() {
+    for mode in ["accept-edits", "auto-approve"] {
+        hook_refusals_publish_one_event_with_the_step_and_redacted_text_in_mode(mode).await;
+        println!(
+            "VERIFIED hook_refusals_publish_one_event_with_the_step_and_redacted_text in {mode}"
+        );
+    }
+}
+
+async fn hook_refusals_publish_one_event_with_the_step_and_redacted_text_in_mode(mode: &str) {
     let dirs = Dirs::new("security-bell");
     let rig = rig(&dirs, "security-bell").await;
-    let session = rig.start_session(&dirs.root, "ask").await;
+    let session = rig.start_session(&dirs.root, mode).await;
     let mut events = rig.core.subscribe(Some(session.clone()));
     while events.try_next().is_some() {}
     let endpoint = rig.endpoint_file();
@@ -41,16 +50,24 @@ async fn hook_refusals_publish_one_event_with_the_step_and_redacted_text() {
             .unwrap()
             .starts_with(found[0]["what"].as_str().unwrap().trim_end_matches('…'))
     );
+    rig.core.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn local_and_core_assisted_hooks_report_each_final_refusal_once() {
+    for mode in ["accept-edits", "auto-approve"] {
+        local_and_core_assisted_hooks_report_each_final_refusal_once_in_mode(mode).await;
+        println!("VERIFIED local_and_core_assisted_hooks_report_each_final_refusal_once in {mode}");
+    }
+}
+
+async fn local_and_core_assisted_hooks_report_each_final_refusal_once_in_mode(mode: &str) {
     use std::io::Write;
     use std::process::{Command, Stdio};
     use vw_gate::Confirmation;
     let dirs = Dirs::new("security-classes");
     let rig = rig(&dirs, "security-classes").await;
-    let session = rig.start_session(&dirs.root, "ask").await;
+    let session = rig.start_session(&dirs.root, mode).await;
     let home = dirs.app_data.join("vibe-home");
     std::fs::create_dir_all(&home).unwrap();
     let mut events = rig.core.subscribe(Some(session.clone()));
@@ -108,9 +125,16 @@ async fn local_and_core_assisted_hooks_report_each_final_refusal_once() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn core_process_tools_refuse_foreign_stops_and_restarts_once() {
+    for mode in ["accept-edits", "auto-approve"] {
+        core_process_tools_refuse_foreign_stops_and_restarts_once_in_mode(mode).await;
+        println!("VERIFIED core_process_tools_refuse_foreign_stops_and_restarts_once in {mode}");
+    }
+}
+
+async fn core_process_tools_refuse_foreign_stops_and_restarts_once_in_mode(mode: &str) {
     let dirs = Dirs::new("security-process-tools");
     let rig = rig(&dirs, "security-process-tools").await;
-    let session = rig.start_session(&dirs.root, "ask").await;
+    let session = rig.start_session(&dirs.root, mode).await;
     let who = agent_tools::credential_of(&rig.injected(0));
     let mut events = rig.core.subscribe(Some(session.clone()));
     while events.try_next().is_some() {}

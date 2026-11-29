@@ -350,6 +350,8 @@ export interface DesktopClient {
   /** Waiting chats not yet opened; native hosts paint the Dock/taskbar and tray together. */
   attention?(count: number): Promise<void>;
   settings(enabled?: boolean): Promise<{ enabled: boolean; available: boolean }>;
+  /** Linux's pre-window accessibility check; `null` when it found no problem. */
+  startupAccessibilityNotice?: () => Promise<"off" | "unavailable" | null>;
   quit(): Promise<void>;
   /** Moves the OS keyboard focus to the app's own window content (out of a native page view beside a prompt). */
   focusApp?: () => Promise<void>;

@@ -14,6 +14,7 @@ import { announce } from "../../state/announcer";
 
 import { useApp } from "../shell/AppContext";
 import { clock, useDictation } from "./hooks";
+import { proxyNote } from "./proxyNote";
 
 /** The strip for `sessionId`, or nothing. */
 export function DictationStrip({ sessionId }: { sessionId: string }): ReactElement | null {
@@ -28,9 +29,11 @@ export function DictationStrip({ sessionId }: { sessionId: string }): ReactEleme
   const error = useDictation((s) => s.error);
   const permissionWait = useDictation((s) => s.permissionWait);
   const idle = phase !== "starting" && phase !== "recording" && phase !== "transcribing";
+  const shownNote = proxyNote(note, "dictation", phase === "recording");
+  const shownError = proxyNote(error, "dictation", false);
   // Said once, after the microphone closed: the note or the error. Never the clock or the live words (re-read every
   // second), and nothing while recording (the screen reader's voice would be heard by the microphone).
-  const said = idle ? (error ?? note ?? "") : "";
+  const said = idle ? (shownError ?? shownNote ?? "") : "";
   useEffect(() => {
     if (said !== "") announce(said, { assertive: error !== null });
   }, [said, error]);
@@ -60,10 +63,10 @@ export function DictationStrip({ sessionId }: { sessionId: string }): ReactEleme
                   ? "Listening. The text comes when you stop."
                   : "Listening…"
                 : partial
-              : (error ?? note)}
+              : (shownError ?? shownNote)}
       </span>
       {live && note === "Vibe Work could not reach the proxy." ? (
-        <span className="dictation-note">{note}</span>
+        <span className="dictation-note">{shownNote}</span>
       ) : null}
       {phase === "recording" || phase === "starting" ? (
         <Button

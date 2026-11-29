@@ -160,7 +160,7 @@ async fn lobby(shared: &Shared) -> Result<Value, CoreError> {
         .call("config/read", json!({}), None)
         .await
         .map(|reply| reply.result)
-        .map_err(|error| CoreError::from_gate("config/read", &error))
+        .map_err(|error| crate::config_validation::from_gate(shared, "config/read", &error))
 }
 
 fn has_account_models(config: &Value) -> bool {
@@ -284,6 +284,6 @@ pub(crate) async fn check(shared: &Arc<Shared>) -> Result<Value, CoreError> {
     Ok(json!({"gone": gone}))
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[path = "model_check_tests.rs"]
 mod tests;

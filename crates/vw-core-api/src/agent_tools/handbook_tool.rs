@@ -10,7 +10,7 @@
 //! Invariants: the project is the session's own folder (the tool takes no path); the answer stays under the wire's
 //! line limit (at most [`MAX_FINDINGS`] findings, the text capped); page text in messages is capped data.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use vw_agent_tools::wire::tools as names;
 
 use crate::core::Shared;
+use crate::read_exclusions::ReadExclusions;
 
 /// Findings sent at most (the counts always cover all of them).
 const MAX_FINDINGS: usize = 120;
@@ -44,15 +45,15 @@ pub(crate) async fn call(
     tool: &str,
     args: &Value,
 ) -> Result<Value, String> {
-    let project = shared
-        .names
-        .cwd_of(&shared.store, session_id)
-        .map(PathBuf::from)
-        .ok_or_else(|| "this chat has no folder Vibe Work knows".to_owned())?;
+    let project = super::session::folders(shared, session_id)?
+        .into_iter()
+        .next()
+        .ok_or("this chat has no folder Vibe Work knows")?;
     let page = args.get("page").and_then(Value::as_str).map(str::to_owned);
     match tool {
         names::HANDBOOK_ANSWERS => {
             let service = service_of(shared)?;
+            checked_folder(shared, &project, &service.folder(&project).relative)?;
             return tokio::task::spawn_blocking(move || {
                 crate::pages_answers::agent_answers(&service, &project, page.as_deref())
             })
@@ -61,6 +62,7 @@ pub(crate) async fn call(
         }
         names::HANDBOOK_VISUAL_CHECK => {
             let service = service_of(shared)?;
+            checked_folder(shared, &project, &service.folder(&project).relative)?;
             let page = page.ok_or("page is required: a path inside the handbook folder")?;
             let path = vw_pages::PagePath::parse(&page).map_err(|e| e.to_string())?;
             let report = service
@@ -78,6 +80,7 @@ pub(crate) async fn call(
         || vw_pages::handbook::resolve_folder(None),
         |hub| hub.service.folder(&project),
     );
+    checked_folder(shared, &project, &folder.relative)?;
     let service = shared.pages.as_ref().map(|hub| hub.service.clone());
     let event_shared = shared.clone();
     tokio::task::spawn_blocking(move || {
@@ -122,6 +125,17 @@ pub(crate) async fn call(
     })
     .await
     .map_err(|e| format!("the tool failed: {e}"))?
+}
+
+fn checked_folder(shared: &Shared, project: &Path, relative: &str) -> Result<(), String> {
+    let policy = ReadExclusions::for_chat(shared, project)?;
+    let named = project.join(relative);
+    let resolved = vw_agent_tools::folders::resolve(&named).map_err(|e| e.to_string())?;
+    if policy.excludes(&named) || policy.excludes(&resolved) {
+        return Err(vw_agent_tools::folders::PROTECTED_IDENTITY_REASON.into());
+    }
+    // The handbook tools may write this folder (repair).
+    super::session::selected_runtime_write_check(shared, &named)
 }
 
 fn service_of(shared: &Shared) -> Result<vw_pages::PagesService, String> {
@@ -194,4 +208,30 @@ fn check(project: &Path, folder: &vw_pages::handbook::Folder) -> Value {
         );
     }
     answer
+}
+
+#[cfg(all(test, unix))]
+mod selected_runtime_tests {
+    #[tokio::test]
+    async fn selected_external_vibe_environment_cannot_receive_handbook_repair() {
+        let f = crate::feature_test_core::Fixture::with_selected_vibe().await;
+        let runtime = f.root.join("external/vibe-env");
+        f.load("inside", &runtime, &[], false);
+        let error = super::call(
+            &f.core.shared,
+            "inside",
+            vw_agent_tools::wire::tools::HANDBOOK_CHECK,
+            &serde_json::json!({"repair":"stylesheet"}),
+        )
+        .await
+        .expect_err("handbook repair wrote into the selected Vibe installation");
+        assert!(error.contains("selected Vibe installation"), "{error}");
+        assert!(!runtime.join("docs/handbook/handbook.css").exists());
+        f.load("broad", &f.root, &[], false);
+        let error =
+            super::checked_folder(&f.core.shared, &f.root, "external/vibe-env/docs/handbook")
+                .unwrap_err();
+        assert!(error.contains("selected Vibe installation"), "{error}");
+        f.finish().await;
+    }
 }

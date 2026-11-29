@@ -9,6 +9,20 @@ use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, Val
 
 use crate::mcp_keys_config::ConfigEditError;
 
+// Vibe accepts a shell-split string or literal argv. An array must have a nonempty executable
+// and only string arguments; malformed arrays remain unclassifiable for every safety decision.
+fn command_program<'a>(
+    text: Option<&'a str>,
+    parts: Option<impl Iterator<Item = Option<&'a str>>>,
+) -> Option<&'a str> {
+    if text.is_some() {
+        return text;
+    }
+    let mut parts = parts?;
+    let first = parts.next()??;
+    parts.all(|part| part.is_some()).then_some(first)
+}
+
 fn validate(
     name: Option<&str>,
     transport: Option<&str>,
@@ -38,7 +52,14 @@ pub(crate) fn read_rows(doc: &toml::Table) -> Result<Vec<&toml::Table>, ConfigEd
             validate(
                 row.get("name").and_then(toml::Value::as_str),
                 row.get("transport").and_then(toml::Value::as_str),
-                row.get("command").and_then(toml::Value::as_str),
+                row.get("command").and_then(|value| {
+                    command_program(
+                        value.as_str(),
+                        value
+                            .as_array()
+                            .map(|parts| parts.iter().map(toml::Value::as_str)),
+                    )
+                }),
                 row.contains_key("disabled"),
                 row.get("disabled").and_then(toml::Value::as_bool),
             )?;
@@ -54,6 +75,19 @@ pub(crate) enum RowMut<'a> {
 }
 
 impl RowMut<'_> {
+    fn command_program(&self) -> Option<&str> {
+        let value = match self {
+            Self::Table(row) => row.get("command").and_then(Item::as_value),
+            Self::Inline(row) => row.get("command"),
+        }?;
+        command_program(
+            value.as_str(),
+            value
+                .as_array()
+                .map(|parts| parts.iter().map(Value::as_str)),
+        )
+    }
+
     pub(crate) fn get_str(&self, key: &str) -> Option<&str> {
         match self {
             Self::Table(row) => row.get(key).and_then(Item::as_str),
@@ -79,7 +113,7 @@ impl RowMut<'_> {
         validate(
             self.get_str("name"),
             self.get_str("transport"),
-            self.get_str("command"),
+            self.command_program(),
             self.contains("disabled"),
             self.get_bool("disabled"),
         )

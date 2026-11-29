@@ -2,12 +2,8 @@
 //! to allow it (`ChromeSetupView::profile_names_refused`), a button opens System Settings at Files & Folders, and a
 //! recheck after the person comes back reads the folder again, so the names appear without a restart.
 //!
-//! PREDICT (written before the change, against stubbed request ops and a view field that is never set): every test
-//! that expects the fact or a recheck fails. The view never reports a refusal (`profile_names_refused` stays `None`)
-//! because nothing maps the gate's per-run refusal memory to a browser; a recheck reads nothing (the refusal is
-//! remembered until the app restarts), so the names stay "Chrome profile 1" after the person allowed the read; the
-//! settings button opens nothing. The tests that expect no fact (allowed folder, other OS) or no read (recheck with
-//! nothing refused) pass on the stub as well and guard the "never elsewhere" and "no extra reads" rules.
+//! These tests cover a refused folder read, a recheck after permission changes, and the absence of false refusals
+//! or extra reads when access is already available.
 //!
 //! Uses temporary browser folders laid out like Chrome's and a switchable recording permission boundary.
 #![allow(

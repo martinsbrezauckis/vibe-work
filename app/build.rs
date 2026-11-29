@@ -3,7 +3,7 @@
 //!
 //! The command list below is the whole attack surface the webview gets: the capability
 //! `capabilities/main.json` grants exactly these permissions to the main window, and the private
-//! test `app_security_config.rs` fails when the two lists differ or anything else is granted.
+//! capability test fails when the two lists differ or anything else is granted.
 //! Called by cargo before compiling the crate.
 
 mod release_pin;
@@ -12,6 +12,7 @@ mod release_pin;
 const BRIDGE_COMMANDS: &[&str] = &[
     "core_execute",
     "desktop_settings",
+    "desktop_startup_accessibility_notice",
     "desktop_attention",
     "desktop_subscribe",
     "desktop_focus_subscribe",

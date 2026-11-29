@@ -5,8 +5,7 @@
  * scripts/public/check.sh fails when this file and the Rust types disagree.
  */
 
-import type { ToolsInstallOffer } from "./index";
-
+import type { ToolsInstallOffer } from "./tools_install";
 export type SkillsAction = { "op": "read", } | { "op": "setEnabled",
 /**
  * Vibe's skill name.
@@ -221,3 +220,173 @@ file: string,
  * Vibe's reason.
  */
 message: string, };
+
+export type SkillsLocalRequest = { "op": "list",
+/**
+ * A known project folder, or no folder for personal skills.
+ */
+projectRoot?: string | null, } | { "op": "read",
+/**
+ * The folder name of the skill.
+ */
+name: string,
+/**
+ * A known project folder, or no folder for personal skills.
+ */
+projectRoot?: string | null, } | { "op": "write",
+/**
+ * The folder name of the skill.
+ */
+name: string,
+/**
+ * The skill description shown in lists.
+ */
+description: string,
+/**
+ * The instruction body without front matter.
+ */
+body: string,
+/**
+ * Every readable support file, retained byte for byte on edit.
+ */
+assets: { [key in string]: string },
+/**
+ * The version read before an edit; absent for a new skill.
+ */
+expectedVersion?: string | null,
+/**
+ * A known project folder, or no folder for personal skills.
+ */
+projectRoot?: string | null, } | { "op": "setEnabled",
+/**
+ * The folder name of the skill.
+ */
+name: string,
+/**
+ * Whether the skill should be offered.
+ */
+enabled: boolean,
+/**
+ * A known project folder, or no folder for personal skills.
+ */
+projectRoot?: string | null, } | { "op": "delete",
+/**
+ * The folder name of the skill.
+ */
+name: string,
+/**
+ * A known project folder, or no folder for personal skills.
+ */
+projectRoot?: string | null, };
+
+export type SkillsLocalResult = { "kind": "list",
+/**
+ * Own skill rows validated against the requested scope.
+ */
+skills: Array<LocalSkillSummary>,
+/**
+ * Names already offered by the merged catalog.
+ */
+reservedNames: Array<string>, } | { "kind": "skill",
+/**
+ * The skill as Vibe read it after the operation.
+ */
+skill: LocalSkillView,
+/**
+ * Effects on open chats after a successful mutation.
+ */
+applied?: SkillsLocalApplied,
+/**
+ * Whether the saved folder is Vibe's active copy of its declared name.
+ */
+loaded?: boolean,
+/**
+ * Why load status could not be checked after the save.
+ */
+loadNote?: string, } | { "kind": "deleted",
+/**
+ * The deleted folder name.
+ */
+name: string,
+/**
+ * Effects on open chats after deletion.
+ */
+applied: SkillsLocalApplied, };
+
+export type SkillsLocalApplied = {
+/**
+ * Open chats reloaded or closed to pick up the change.
+ */
+reopened: number,
+/**
+ * Busy chats scheduled to close when quiet.
+ */
+waiting: number, };
+
+export type LocalSkillSummary = {
+/**
+ * The skill's folder name.
+ */
+name: string,
+/**
+ * The name declared in its front matter.
+ */
+skillName: string,
+/**
+ * The skill's list description.
+ */
+description: string,
+/**
+ * The folder path returned by Vibe.
+ */
+path: string,
+/**
+ * Whether Vibe currently offers the skill.
+ */
+enabled: boolean,
+/**
+ * Whether Vibe's settings lock its enabled state.
+ */
+locked: boolean, };
+
+export type LocalSkillView = {
+/**
+ * The skill's folder name.
+ */
+name: string,
+/**
+ * The name declared in its front matter.
+ */
+skillName: string,
+/**
+ * The description declared in its front matter.
+ */
+description: string,
+/**
+ * The instruction body without front matter.
+ */
+body: string,
+/**
+ * Readable support files keyed by relative path.
+ */
+assets: { [key in string]: string },
+/**
+ * Support paths Vibe could not show in the editor.
+ */
+skippedPaths: Array<string>,
+/**
+ * The folder path returned by Vibe.
+ */
+path: string,
+/**
+ * Vibe's version for optimistic edits.
+ */
+version: string,
+/**
+ * Whether Vibe currently offers the skill.
+ */
+enabled: boolean,
+/**
+ * Whether Vibe's settings lock its enabled state.
+ */
+locked: boolean, };

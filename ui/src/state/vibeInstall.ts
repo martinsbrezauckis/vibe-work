@@ -44,7 +44,10 @@ export function vibeCovers(s: VibeUi): boolean {
 
 /** Vibe is installed but its start failed: the step offers only to start it again. */
 function startFailed(view: InstallView | null): boolean {
-  return view?.phase.state === "failed" && (view.phase.kind === "start" || unsupported(view));
+  return (
+    view?.phase.state === "failed" &&
+    (view.phase.kind === "start" || view.phase.kind === "unproven" || unsupported(view))
+  );
 }
 
 /** The installed Vibe is a version Vibe Work does not support yet (a hand-updated Vibe): its start was refused. */
@@ -58,6 +61,8 @@ function unsupported(view: InstallView | null): boolean {
  */
 export function installTitle(view: InstallView | null): string {
   if (unsupported(view)) return "Vibe version not supported yet";
+  if (view?.phase.state === "failed" && view.phase.kind === "unproven")
+    return "Vibe installation needs attention";
   if (startFailed(view)) return "Start Vibe";
   return view?.replacing === undefined ? "Install Vibe" : "Update Vibe";
 }
@@ -69,15 +74,20 @@ export function installTitle(view: InstallView | null): string {
  */
 export function installStatus(view: InstallView | null): string | null {
   if (unsupported(view)) return "Vibe version not supported yet";
+  if (view?.phase.state === "failed" && view.phase.kind === "unproven")
+    return "Vibe installation needs attention";
   if (startFailed(view)) return "Vibe did not start";
   if (
     view?.phase.state === "notInstalled" &&
     view.existing.length > 0 &&
     view.existing.every((install) => !install.supported)
-  )
+  ) {
+    if (view.existing.some((install) => install.warningKind === "unproven"))
+      return "Vibe installation needs attention";
     return view.existing.some((install) => install.version !== null)
       ? "Vibe version not supported yet"
       : "Vibe did not answer";
+  }
   if (view?.phase.state !== "installing") return null;
   return view.replacing === undefined
     ? "Installing Vibe…"

@@ -118,3 +118,8 @@ export function useApp(): App {
   if (app === null) throw new Error("useApp outside AppProvider");
   return app;
 }
+
+/** The app when mounted under the shell; isolated row tests have no app. */
+export function useOptionalApp(): App | null {
+  return useContext(Context);
+}

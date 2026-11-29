@@ -258,20 +258,70 @@ const BY_STATUS: Readonly<Record<string, string>> = {
   expired: "Not done: the request ran out in Chrome.",
 };
 
+/** Per-tab failures are app receipts; never promote helper or page text into the transcript. */
+function inspectFailures(answer: Obj | null): string | null {
+  const rows = answer?.["results"];
+  if (!Array.isArray(rows)) return null;
+  const failures: string[] = [];
+  for (const raw of rows) {
+    const row = obj(raw);
+    const result = obj(row?.["result"]);
+    const status = str(result?.["status"]) ?? str(row?.["status"]);
+    if (status === null || status === "completed") continue;
+    const rawId = row?.["tabId"] ?? row?.["tab"];
+    const id =
+      typeof rawId === "number" && Number.isSafeInteger(rawId) && rawId >= 0
+        ? String(rawId)
+        : typeof rawId === "string" && rawId.length <= 64 && rawId.trim() !== ""
+          ? rawId
+          : null;
+    if (id === null) continue;
+    const fixedReasons: Readonly<Record<string, string>> = {
+      TARGET_CLOSED: "The tab was closed.",
+      UNAVAILABLE: "The tab is unavailable or outside this chat.",
+      DISCONNECTED: "The browser connection is unavailable.",
+      PAUSED: "Browser control is paused.",
+      UNKNOWN: "The inspection outcome is unknown.",
+      STOPPED: "The inspection stopped before this tab was inspected.",
+    };
+    const reasonCode = str(result?.["reason"]) ?? str(row?.["reason"]);
+    const fixed =
+      (reasonCode === null ? null : fixedReasons[reasonCode]) ??
+      (status === "not_run" ? fixedReasons["STOPPED"] : null) ??
+      failureLine(result, status);
+    const reason =
+      fixed?.replace(/^Not done: /u, "") ?? "The tab was unavailable or could not be inspected.";
+    failures.push(`Tab ${id}: ${reason}`);
+  }
+  return failures.length === 0 ? null : failures.join(" ");
+}
+
 /** The outcome line of a finished Chrome Control step, or `null`. */
 export function chromeOutcome(entry: Obj): string | null {
   const tool = str(detailOf(entry)["toolName"]) ?? "";
   const turnOn = TURN_ON[tool];
   if (turnOn !== undefined) return turnOnLine(entry, turnOn);
-  if (!CHROME_TOOL.test(tool)) return null;
-  const view = effectView(entry);
-  if (view.live || view.status === "skipped") return null;
-  // The core's own plain-text refusal after the person's Stop: the person's line, never the agent's instruction.
-  const stopped = stoppedByPerson(entry);
-  if (stopped !== null) return stopped;
   const batch = answerOf(entry);
   const steps = batch?.["steps"];
   const last = Array.isArray(steps) ? obj(obj(steps.at(-1))?.["result"]) : null;
+  const builtinInspect =
+    tool === "mcp_vw.browser_act" &&
+    (inputOf(entry)?.["action"] === "inspect_tabs" || last?.["action"] === "inspect_tabs");
+  if (!CHROME_TOOL.test(tool) && !builtinInspect) return null;
+  const view = effectView(entry);
+  if (view.live || view.status === "skipped") return null;
+  if (
+    builtinInspect ||
+    inputOf(entry)?.["action"] === "tabs.inspect_other" ||
+    last?.["action"] === "tabs.inspect_other"
+  ) {
+    const line = inspectFailures(last ?? batch);
+    if (line !== null) return line;
+  }
+  if (builtinInspect) return null;
+  // The core's own plain-text refusal after the person's Stop: the person's line, never the agent's instruction.
+  const stopped = stoppedByPerson(entry);
+  if (stopped !== null) return stopped;
   // The batch stopped because this step failed; keep that step's reason and uncertainty.
   const answer =
     field(batch, "status") === "stopped" && last !== null && field(last, "status") !== "completed"

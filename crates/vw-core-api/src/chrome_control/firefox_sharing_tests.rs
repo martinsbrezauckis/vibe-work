@@ -31,6 +31,11 @@ async fn core_on(
     registration: &registry_native_tests::TestRoot,
     macos: Option<bool>,
 ) -> (crate::Core, Opened) {
+    if let Some(keys) = &keys {
+        // The setup and sharing scenarios script a live existing owner; a missing key would
+        // make person Setup replace that owner before these scenarios can observe it.
+        keys.create_chrome_owner().await.unwrap();
+    }
     let opened = Opened::default();
     let record = opened.clone();
     let core = crate::offline_core::start_with(name, |config, dir| {

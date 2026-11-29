@@ -155,6 +155,11 @@ async fn connect_inner(
     } else {
         Box::new(tcp)
     };
+    // The selected route can be rejected while the proxy or TLS connection is opening.
+    // Check again at the last point before writing the key-bearing handshake.
+    if crate::network::key_traffic_rejected() {
+        return Err(net(crate::network::REJECTED_SETTINGS_REASON));
+    }
     match tokio_tungstenite::client_async(request, stream).await {
         Ok((socket, _response)) => Ok(socket),
         Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
@@ -166,6 +171,48 @@ async fn connect_inner(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rejected_after_awaited_stream_prevents_authorized_handshake() {
+        use tokio::io::AsyncReadExt as _;
+
+        let (client, mut server) = tokio::io::duplex(4096);
+        let (release, waiting) = tokio::sync::oneshot::channel();
+        let (ready, entered_wait) = tokio::sync::oneshot::channel();
+        // The rejected state is scoped to this test's handshake task: the process-wide settings are shared by every
+        // library test running in parallel.
+        let rejected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handshake = tokio::spawn(crate::network::TEST_KEY_TRAFFIC_REJECTED.scope(
+            rejected.clone(),
+            async move {
+                let _ = ready.send(());
+                let tcp = waiting.await.unwrap();
+                super::connect_inner(
+                    "ws://example.test/",
+                    HeaderValue::from_static("Bearer synthetic-key"),
+                    tcp,
+                )
+                .await
+            },
+        ));
+        entered_wait.await.unwrap();
+        rejected.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(release.send(Box::new(client) as Box<dyn super::Io>).is_ok());
+        let mut bytes = [0u8; 1024];
+        let (answer, read) = tokio::join!(
+            tokio::time::timeout(Duration::from_millis(200), handshake),
+            tokio::time::timeout(Duration::from_millis(200), server.read(&mut bytes))
+        );
+        let read = read.unwrap().unwrap();
+        assert!(
+            matches!(answer, Ok(Ok(Err(SpeechError::Network(ref reason))))
+                if reason == crate::network::REJECTED_SETTINGS_REASON),
+            "authorized handshake was not refused after the await; bytes sent={read}"
+        );
+        assert_eq!(read, 0, "the key-bearing handshake reached the socket");
+    }
+
     #[cfg(feature = "proxy-transports")]
     #[allow(clippy::unwrap_used)]
     mod proxy {

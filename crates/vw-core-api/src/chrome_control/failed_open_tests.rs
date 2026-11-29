@@ -16,7 +16,7 @@ use std::sync::{
     reason = "checked-in captured session fixture must be valid JSON"
 )]
 fn captured(profile: &str) -> Value {
-    // Exact C3-025 details.session, with only the fixture's chat/profile identities substituted.
+    // Captured details.session with only the fixture's chat and profile identities substituted.
     let mut row: Value = serde_json::from_str(include_str!("failed_open_session.json")).unwrap();
     row["clientSessionId"] = json!("s");
     row["profileId"] = json!(profile);
@@ -54,7 +54,7 @@ async fn failed_open_after_unconfirmed_stop_does_not_rebind_or_persist() {
         let core = connected(&format!("failed-open-terminal-{profile}")).await;
         let chrome = &core.shared.chrome_control;
         *chrome.owner.firefox_pairing.lock().unwrap() = (control::PairingState::WindowOpen, None);
-        // Existing R54 unlock, then the failed reopen from B3.
+        // Keep the existing binding, then report a failed reopen.
         bindings::remember(chrome, "s", profile, Some("previous")).unwrap();
         let mut ended = captured(profile);
         ended["sessionId"] = json!("previous");

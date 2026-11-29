@@ -7,7 +7,7 @@
 //!
 //! Which profile, in order: the one this core last saw for the session (`access.rs`), else Vibe's own
 //! record of it (`PublicSession.approvalPolicy`, from the store or a `session/read` before the resume; it may
-//! be empty), else `ask`. There is no "nothing to restore" path.
+//! be empty), else Accept edits. Retired values are mapped before the gate check.
 //!
 //! Depends on: `core` (`Core`, `Shared`), `access`, `sessions`, `channels`.
 //! Called by: `recovery::open_session` and `dispatch::forward` (a client's resume).
@@ -21,13 +21,13 @@
 //!   Its transport closes in an owned task retaining the restore lock and OS ownership lease.
 //! - Full access (`auto-approve`) in this app's own record of the session (`access.rs`: the user confirmed it
 //!   for this session, in this run or an earlier one; never Vibe's session file, which the agent can write)
-//!   is put back: an ordinary resume names `ask` (a caller's resume may not carry Full
+//!   is put back: an ordinary resume names Accept edits (a caller's resume may not carry Full
 //!   access without a dialog) and the switch then selects `auto-approve` with a trusted token for that exact
 //!   call (`Gate::request_trusted_confirmation`), so no new dialog appears (the mode the
 //!   user chose is kept like any app's setting). An interrupted send instead uses the gate's fixed,
 //!   remembered-Full resume token, keeping the visible mode through recovery and the immediate interrupt.
 //!   A custom profile name is never selected by the core: it
-//!   selects `ask` and says so (`accessModeLowered`).
+//!   selects Accept edits and says so (`accessModeLowered`).
 
 use std::sync::Arc;
 
@@ -111,7 +111,7 @@ impl Restoring {
         ))
     }
 
-    /// The selected profile, or Ask when the gate requires a new confirmation for it.
+    /// The selected profile, or Accept edits when the gate requires a new confirmation for it.
     pub(crate) fn profile(&self) -> &str {
         let params = json!({"sessionId": self.session_id, "approvalPolicy": self.wanted});
         if self
@@ -139,6 +139,7 @@ pub(crate) fn display_mode(shared: &Shared, id: &str, session: &Value) -> Option
             .and_then(Value::as_str)
             .map(str::to_owned)
     })?;
+    let wanted = vw_gate::saved_policy(&wanted).unwrap_or(&wanted).to_owned();
     let allowed = (ours && wanted == "auto-approve")
         || shared
             .gate
@@ -210,7 +211,9 @@ impl Core {
                 false,
             ),
         };
-        restore.wanted = wanted;
+        vw_gate::saved_policy(&wanted)
+            .unwrap_or(&wanted)
+            .clone_into(&mut restore.wanted);
         restore.model = model;
         restore.ours = ours;
         restore
@@ -219,6 +222,14 @@ impl Core {
     /// Read stored pins before resume skips unavailable model overrides.
     /// This read grants no access; the profile still requires the verified switch below.
     async fn recorded_session(&self, session_id: &str) -> Option<Value> {
+        // An explicitly stuck chat has no working channel to refresh its saved record. Its
+        // stored profile/model came from Vibe before the failed reopen; authority still waits
+        // for the holder inventory and verified profile switch after this read.
+        if self.shared.stuck.is_stuck(session_id)
+            && let Some(view) = self.shared.store.view(session_id)
+        {
+            return view.state.get("session").cloned();
+        }
         let page = json!({"limit": 1});
         let params = json!({"sessionId": session_id, "history": page, "turns": page});
         match self.shared.gate.call("session/read", params, None).await {
@@ -233,7 +244,7 @@ impl Core {
         }
     }
 
-    /// Switches a resumed session to the profile `restore` resolved (or `ask` when the core may not
+    /// Switches a resumed session to the profile `restore` resolved (or Accept edits when the core may not
     /// select that one itself) and checks that Vibe reports it active. Sent straight through the gate
     /// (not `forward`: the session is "being restored" and `forward` would open it again). On any
     /// failure the session's channel is closed and the command refused (fail closed).
@@ -327,15 +338,15 @@ impl Core {
                 origin = origin.as_str(),
                 session_id = id,
                 from = wanted,
-                "a resumed session was put in ask instead of its profile"
+                "a resumed session was put in Accept edits instead of its profile"
             );
             self.shared.emit(CoreEvent::Alert {
                 session_id: Some(id.clone()),
                 kind: AlertKind::AccessModeLowered,
                 message: format!(
-                    "“{}” was reopened in Ask. Choose the access again in the chat if you want to change it.{}",
+                    "“{}” was reopened in {}. Choose the access again in the chat if you want to change it.",
                     self.shared.names.title_of(&self.shared.store, &id).unwrap_or_else(|| vw_vocabulary::text("untitledSession").unwrap_or_default().to_owned()),
-                    if matches!(wanted.as_str(), "plan" | "vw-plan") { "\nThe Plan access mode has been retired. You can still ask the agent to write a plan.".to_owned() } else { String::new() }
+                    vw_vocabulary::label("accessModes", "accept-edits"),
                 ),
             });
         }
@@ -395,13 +406,13 @@ mod tests {
     fn policy_verification_is_independent_of_the_selected_agent() {
         assert!(super::reports_agent(
             &json!({"runtime": {"activeAgent": {"name": "default"},
-                "activeApprovalPolicy": {"name": "ask"}}}),
-            "ask"
+                "activeApprovalPolicy": {"name": "accept-edits"}}}),
+            "accept-edits"
         ));
         assert!(!super::reports_agent(
             &json!({"runtime": {"activeAgent": {"name": "ask"},
                 "activeApprovalPolicy": {"name": "auto-approve"}}}),
-            "ask"
+            "accept-edits"
         ));
     }
 
@@ -412,11 +423,11 @@ mod tests {
             json!({}),
             json!({"runtime":{"activeApprovalPolicy":{"name":42}}}),
         ] {
-            assert!(!super::reports_agent(&value, "ask"), "{value}");
+            assert!(!super::reports_agent(&value, "accept-edits"), "{value}");
         }
         assert!(super::reports_agent(
-            &json!({"runtime":{"activeApprovalPolicy":{"name":"ask"}}}),
-            "ask"
+            &json!({"runtime":{"activeApprovalPolicy":{"name":"accept-edits"}}}),
+            "accept-edits"
         ));
     }
     struct Decline;
@@ -448,7 +459,13 @@ mod tests {
         ))
         .await
         .unwrap();
-        for (recorded, wanted) in [("plan", "ask"), ("auto-approve", "ask"), ("custom", "ask")] {
+        for (recorded, wanted) in [
+            ("plan", "accept-edits"),
+            ("ask", "accept-edits"),
+            ("smart-approve", "accept-edits"),
+            ("auto-approve", "accept-edits"),
+            ("custom", "accept-edits"),
+        ] {
             assert_eq!(
                 super::display_mode(
                     &core.shared,

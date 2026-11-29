@@ -217,8 +217,3 @@ export async function handleVoice(app: App, body: unknown): Promise<unknown> {
     throw new UiControlError(error.code, error.message);
   }
 }
-
-/** Registers the route; returns the function that removes it. */
-export function registerVoiceRoutes(app: App): () => void {
-  return app.uiControl.register("voice", (body) => handleVoice(app, body));
-}

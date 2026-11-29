@@ -311,6 +311,7 @@ def install():
     install_windows_credential_guard()  # noqa: F821 - launch.rs prepends vibe_keychain_guard.py
     install_remote_cache_guard()  # noqa: F821 - launch.rs prepends vibe_remote_cache_guard.py
     install_bundled_plugin_guard()  # noqa: F821 - launch.rs prepends vibe_plugin_enablement.py
+    install_scheduled_model_guard()  # noqa: F821 - launch.rs prepends vibe_scheduled_model_guard.py
     install_process_start_guard()
     install_process_tracking()  # noqa: F821 - launch.rs prepends vibe_process_tracking.py
     install_process_output()  # noqa: F821 - launch.rs prepends vibe_process_output.py

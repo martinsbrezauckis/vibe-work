@@ -1,6 +1,7 @@
 //! System Configuration through `CFNetwork`, including native PAC execution. Used only by the optional guard.
 //! CF objects follow Create/Copy/Get ownership; PAC callbacks run on this worker's private run loop, bounded to 12s.
 use super::macos_policy::{self, Kind};
+use super::state::{Discovery, Signals, has_non_global_settings};
 use core_foundation_sys::{
     array::{CFArrayGetCount, CFArrayGetTypeID, CFArrayGetValueAtIndex, CFArrayRef},
     base::{CFEqual, CFGetTypeID, CFIndex, CFRelease, CFRetain, CFTypeRef},
@@ -52,6 +53,16 @@ unsafe extern "C" {
     static kCFProxyPasswordKey: CFStringRef;
     static kCFProxyAutoConfigurationURLKey: CFStringRef;
     static kCFProxyAutoConfigurationJavaScriptKey: CFStringRef;
+    static kCFNetworkProxiesFTPEnable: CFStringRef;
+    static kCFNetworkProxiesGopherEnable: CFStringRef;
+    static kCFNetworkProxiesHTTPEnable: CFStringRef;
+    static kCFNetworkProxiesHTTPSEnable: CFStringRef;
+    static kCFNetworkProxiesRTSPEnable: CFStringRef;
+    static kCFNetworkProxiesSOCKSEnable: CFStringRef;
+    static kCFNetworkProxiesProxyAutoConfigEnable: CFStringRef;
+    static kCFNetworkProxiesProxyAutoConfigURLString: CFStringRef;
+    static kCFNetworkProxiesProxyAutoConfigJavaScript: CFStringRef;
+    static kCFNetworkProxiesProxyAutoDiscoveryEnable: CFStringRef;
 }
 #[repr(C)]
 struct Context {
@@ -81,6 +92,60 @@ impl Drop for Owned {
 }
 
 pub(super) fn fingerprint() -> Result<super::ProxyFingerprint, &'static str> {
+    Ok(snapshot()?.0)
+}
+
+pub(super) fn observe() -> Result<super::ProxyObservation, &'static str> {
+    let (fingerprint, global_direct) = snapshot()?;
+    Ok(super::ProxyObservation {
+        fingerprint,
+        global_direct,
+        route_revision: 0,
+    })
+}
+
+fn flag(settings: CFDictionaryRef, key: CFStringRef) -> Option<bool> {
+    // SAFETY: settings is a retained dictionary and the CFNetwork key constants are stable.
+    unsafe {
+        let raw = value(settings, key);
+        if raw.is_null() {
+            return Some(false);
+        }
+        if CFGetTypeID(raw) != CFNumberGetTypeID() {
+            return None;
+        }
+        let mut number = 0_i32;
+        CFNumberGetValue(raw.cast(), kCFNumberSInt32Type, (&raw mut number).cast())
+            .then_some(number != 0)
+    }
+}
+
+fn scoped(settings: CFDictionaryRef) -> bool {
+    // Scoped, service-specific and supplemental settings are not a global no-proxy proof.
+    // SAFETY: the created key is owned and released; settings is a retained dictionary.
+    unsafe {
+        has_non_global_settings(|key| {
+            let Ok(length) = CFIndex::try_from(key.len()) else {
+                return true;
+            };
+            let Ok(name) = Owned::new(
+                CFStringCreateWithBytes(
+                    ptr::null(),
+                    key.as_ptr(),
+                    length,
+                    kCFStringEncodingUTF8,
+                    0,
+                )
+                .cast(),
+            ) else {
+                return true;
+            };
+            !value(settings, name.0.cast()).is_null()
+        })
+    }
+}
+
+fn snapshot() -> Result<(super::ProxyFingerprint, bool), &'static str> {
     // SAFETY: Copy/Create values are released by Owned. The copied dictionary is the same
     // configuration source as resolve(); binary property-list bytes retain every nested value.
     unsafe {
@@ -88,6 +153,42 @@ pub(super) fn fingerprint() -> Result<super::ProxyFingerprint, &'static str> {
         if CFGetTypeID(settings.0) != CFDictionaryGetTypeID() {
             return Err(FAILED);
         }
+        let dictionary = settings.0.cast();
+        let mut manual = false;
+        let mut unknown = scoped(dictionary);
+        for key in [
+            kCFNetworkProxiesFTPEnable,
+            kCFNetworkProxiesGopherEnable,
+            kCFNetworkProxiesHTTPEnable,
+            kCFNetworkProxiesHTTPSEnable,
+            kCFNetworkProxiesRTSPEnable,
+            kCFNetworkProxiesSOCKSEnable,
+        ] {
+            match flag(dictionary, key) {
+                Some(enabled) => manual |= enabled,
+                None => unknown = true,
+            }
+        }
+        let pac = !value(dictionary, kCFNetworkProxiesProxyAutoConfigURLString).is_null()
+            || !value(dictionary, kCFNetworkProxiesProxyAutoConfigJavaScript).is_null();
+        let pac = if let Some(enabled) = flag(dictionary, kCFNetworkProxiesProxyAutoConfigEnable) {
+            pac || enabled
+        } else {
+            unknown = true;
+            true
+        };
+        let discovery = match flag(dictionary, kCFNetworkProxiesProxyAutoDiscoveryEnable) {
+            Some(false) => Discovery::Off,
+            Some(true) => Discovery::Configured,
+            None => Discovery::Unknown,
+        };
+        let global_direct = Signals {
+            manual,
+            pac,
+            unknown,
+            discovery,
+        }
+        .global_direct();
         let data = Owned::new(
             CFPropertyListCreateData(
                 ptr::null(),
@@ -111,7 +212,7 @@ pub(super) fn fingerprint() -> Result<super::ProxyFingerprint, &'static str> {
             }
             std::slice::from_raw_parts(start, usize::try_from(length).map_err(|_| FAILED)?).to_vec()
         };
-        Ok(super::ProxyFingerprint(vec![Some(bytes)]))
+        Ok((super::ProxyFingerprint(vec![Some(bytes)]), global_direct))
     }
 }
 

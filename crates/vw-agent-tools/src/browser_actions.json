@@ -35,6 +35,7 @@
     "fill": "auth.fill",
     "upload": "files.upload",
     "list_tabs": "tabs.list",
+    "inspect_tabs": "tabs.list",
     "close_tab": "tabs.close_user",
     "window.open": "window.open",
     "window.list": "windows.list",

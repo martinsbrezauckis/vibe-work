@@ -11,7 +11,7 @@
 //! `defaultsKnown` is false.
 //!
 //! Removing: through Vibe's config API (`config/write` in a short-lived helper chat, like `subagents_setting.rs`),
-//! with the gate's typed `remove_tool_rule` (the client table refuses every `/tools` write). Only the window and
+//! with the gate's typed `remove_tool_rules` (the client table refuses every `/tools` write). Only the window and
 //! the Debug API (acting as the user) reach this command; several rules go in one write (`removeMany`); the agent has no route. A rule Vibe already remembers in
 //! a running session's memory stays until that session ends; new sessions ask again.
 //!
@@ -212,6 +212,7 @@ impl Core {
                 }));
             }
             self.write_removals(origin, &removals).await?;
+            crate::ask::tool_calls::invalidate_person_rules(&self.shared);
             tracing::info!(?removals, "lasting Vibe tool rules removed");
             removed = count;
         }

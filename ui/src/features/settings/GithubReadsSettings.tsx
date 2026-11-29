@@ -1,12 +1,13 @@
 /** GitHub reader row under the Git identity. Depends on core-owned state and shared controls. */
+import { TEXT } from "../../vocabulary";
 import { SettingsRow, Switch } from "../../components/Controls";
 import type { GithubReadsView } from "../../protocol/core";
 import { useGithubReads } from "../../state/useGithubReads";
 import { useApp } from "../shell/AppContext";
 
 /** Exact account and lifecycle status for Settings and its live region. */
-function githubReadsStatus(view: GithubReadsView | null, pending: boolean): string {
-  if (pending || view === null || view.status === "starting") return "Starting…";
+export function githubReadsStatus(view: GithubReadsView | null, pending: boolean): string {
+  if (pending || view === null || view.status === "starting") return TEXT.loopStarting;
   switch (view.status) {
     case "missing":
       return "gh is not installed.";

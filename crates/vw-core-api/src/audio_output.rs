@@ -2,7 +2,7 @@
 //! output" instead of playing into nothing.
 //!
 //! Why the host decides: in the Linux `AppImage` the bundled `GStreamer` has exactly one audio sink, `PulseAudio`'s
-//! (`gst_plugins.py`). Without a sound server `GStreamer`'s `autoaudiosink` falls back to a silent fake sink, so the
+//! in the release bundle. Without a sound server `GStreamer`'s `autoaudiosink` falls back to a silent fake sink, so the
 //! page plays normally and cannot tell. The check looks for the server the way libpulse does: `PULSE_SERVER`, a
 //! `default-server` in `client.conf`, the user's runtime socket, the system socket, and tries to connect.
 //! Everywhere else (the deb with the system's `GStreamer`, which may play through ALSA or `PipeWire` directly; macOS;

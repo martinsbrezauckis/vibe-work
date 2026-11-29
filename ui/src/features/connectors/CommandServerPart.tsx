@@ -15,6 +15,7 @@ import type { ServerView } from "../../protocol/core";
 import { TEXT } from "../../vocabulary";
 import { useApp } from "../shell/AppContext";
 import { CommandSection } from "./CommandSection";
+import { BindCommandKeyDialog } from "./BindCommandKeyDialog";
 import { useConnectorActions, useConnectors } from "./hooks";
 import { commandInput, commandProblem, draftOf } from "./model/commandDraft";
 
@@ -95,7 +96,9 @@ export function CommandServerPart({ server }: { server: ServerView }): ReactElem
   const { shell } = useApp();
   const developer = useConnectors((s) => s.view?.developerPermissions === true);
   const [editing, setEditing] = useState(false);
+  const [binding, setBinding] = useState(false);
   const config = server.commandConfig;
+  const hasVaultKey = server.key !== null;
   const paused = server.errorKind === "developerPermissionsOff";
   return (
     <>
@@ -124,14 +127,34 @@ export function CommandServerPart({ server }: { server: ServerView }): ReactElem
           data-testid="connectors.connector-detail-edit-command"
           type="button"
           shape="outlined"
-          disabled={!developer}
-          title={developer ? undefined : TEXT.commandServerNeedsDeveloper}
+          disabled={!developer || hasVaultKey}
+          title={
+            hasVaultKey
+              ? "Remove and add this server again to change its command."
+              : developer
+                ? undefined
+                : TEXT.commandServerNeedsDeveloper
+          }
           onClick={() => {
             setEditing(true);
           }}
         >
           Edit command
         </Button>
+        {hasVaultKey ? null : (
+          <Button
+            data-testid="connectors.connector-detail-bind-key"
+            type="button"
+            shape="outlined"
+            disabled={!developer}
+            title={developer ? undefined : TEXT.commandServerNeedsDeveloper}
+            onClick={() => {
+              setBinding(true);
+            }}
+          >
+            Use saved key
+          </Button>
+        )}
         {developer ? null : (
           <Button
             data-testid="connectors.connector-detail-developer-settings"
@@ -150,6 +173,14 @@ export function CommandServerPart({ server }: { server: ServerView }): ReactElem
           server={server}
           onClose={() => {
             setEditing(false);
+          }}
+        />
+      ) : null}
+      {binding ? (
+        <BindCommandKeyDialog
+          name={server.name}
+          onClose={() => {
+            setBinding(false);
           }}
         />
       ) : null}

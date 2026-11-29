@@ -6,7 +6,8 @@
  * by folder as before, the filter, the selection), `open`, `close`, `refresh`, `select {projectId|null}`,
  * `filter {status}`, `query {text}`, `openHandbook {projectId, path?}`, `start {projectId}`,
  * `newSession {projectId, folder?}` (for a project without a main folder `folder` names where to run, a path, or it is
- * `invalidParams`: the native folder picker cannot be answered remotely), `reveal {projectId}`, `chooseFolder {projectId, folder}` (`folder` is required: a path, or
+ * `invalidParams`: the native folder picker cannot be answered remotely), `openFiles {projectId}` and
+ * `openTerminal {projectId}` open New chat with that tab selected, `reveal {projectId}`, `chooseFolder {projectId, folder}` (`folder` is required: a path, or
  * `null` to clear), `newProject {name}`. A project is named by `projectId`; `project`
  * (a main folder, the key) is still accepted and means the first project with that main folder.
  * Depends on: state/projects, model.ts, state/uiControl, AppContext types. Called by: main.tsx, UI tests.
@@ -190,7 +191,7 @@ export function registerProjects(app: App): () => void {
         default:
           throw new UiControlError(
             "invalidParams",
-            "action must be state, open, close, refresh, select, filter, query, openHandbook, start, newSession, reveal, chooseFolder or newProject",
+            "action must be state, open, close, refresh, select, filter, query, openHandbook, start, newSession, openFiles, openTerminal, reveal, chooseFolder or newProject",
           );
       }
     }),

@@ -11,7 +11,7 @@
  */
 import { fileBytes, imageFromBytes, isImage } from "../features/composer/model/images";
 import { createRewindActions } from "./composerRewind";
-import { createSendActions } from "./composerSend";
+import { createSendActions, type RetryAttempts } from "./composerSend";
 import { createSessionControls } from "./composerSession";
 import type { ComposerStore } from "./composerStore";
 import type { CoreController } from "./coreStore";
@@ -40,6 +40,7 @@ export function createComposerActions(deps: {
   /** Explicit origins survive lazy loading and per-session send ordering. */
   origin: "ui" | "debug-api" | "window";
   chains: Map<string, Promise<unknown>>;
+  retries: RetryAttempts;
   initialization: ComposerInitialization;
   /** Rechecked after lazy loading and queued sends; reads key metadata only. */
   keyGuard?: (() => string | null) | undefined;
@@ -73,6 +74,7 @@ export function createComposerActions(deps: {
     composer,
     runCommand: (id, name, args) => controls.runCommand(id, name, args),
     chains,
+    retries: deps.retries,
     keyGuard: deps.keyGuard,
     isTemporary: deps.isTemporary,
     beforeTurn: (id) => controls.prepareSession(id),

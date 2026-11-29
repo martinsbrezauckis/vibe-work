@@ -33,6 +33,18 @@ pub(super) struct Inventory {
     stopped: AtomicBool,
 }
 
+enum ConnectFailure {
+    Restarted,
+    Other(CoreError),
+}
+
+fn restarted() -> CoreError {
+    CoreError::new(
+        ErrorCode::ServerUnavailable,
+        "Vibe restarted while reading chat holders",
+    )
+}
+
 fn generation(shared: &Shared) -> Option<u64> {
     match *shared.supervisor.state().borrow() {
         SupervisorState::Ready { generation, .. } => Some(generation),
@@ -116,10 +128,13 @@ pub(super) async fn ensure(shared: &Arc<Shared>) -> Result<(), CoreError> {
         }
     }
     let result = if let Some(current) = current {
-        tokio::time::timeout(super::READ_WAIT, connect(shared, current))
-            .await
-            .map_err(|_| CoreError::new(ErrorCode::Timeout, "the chat's holder could not be read"))
-            .and_then(|result| result)
+        tokio::time::timeout(
+            super::READ_WAIT,
+            Box::pin(connect_after_restart(shared, current)),
+        )
+        .await
+        .map_err(|_| CoreError::new(ErrorCode::Timeout, "the chat's holder could not be read"))
+        .and_then(|result| result)
     } else {
         Err(CoreError::new(
             ErrorCode::ServerUnavailable,
@@ -134,41 +149,88 @@ pub(super) async fn ensure(shared: &Arc<Shared>) -> Result<(), CoreError> {
     result
 }
 
-async fn connect(shared: &Arc<Shared>, current: u64) -> Result<(), CoreError> {
+/// Re-read only after a different Ready generation appears. The caller's single timeout covers
+/// all attempts; a stale channel never subscribes or publishes holder state.
+async fn connect_after_restart(shared: &Arc<Shared>, current: u64) -> Result<(), CoreError> {
+    let mut expected = current;
+    let mut states = shared.supervisor.state();
+    loop {
+        match connect(shared, expected).await {
+            Ok(()) => return Ok(()),
+            Err(ConnectFailure::Other(error)) => return Err(error),
+            Err(ConnectFailure::Restarted) => loop {
+                if shared.holders.inventory.stopped.load(Ordering::Relaxed) {
+                    return Err(CoreError::new(
+                        ErrorCode::Cancelled,
+                        "chat holder tracking stopped",
+                    ));
+                }
+                match states.borrow_and_update().clone() {
+                    SupervisorState::Ready { generation, .. } if generation != expected => {
+                        expected = generation;
+                        break;
+                    }
+                    SupervisorState::Stopped { .. }
+                    | SupervisorState::Failed { .. }
+                    | SupervisorState::NotInstalled { .. } => return Err(restarted()),
+                    _ => {}
+                }
+                if states.changed().await.is_err() {
+                    return Err(restarted());
+                }
+            },
+        }
+    }
+}
+
+async fn connect(shared: &Arc<Shared>, current: u64) -> Result<(), ConnectFailure> {
     let states = shared.supervisor.state();
     let channel = shared
         .supervisor
         .open_channel(super::READ_WAIT)
         .await
-        .map_err(|error| CoreError::new(ErrorCode::ServerUnavailable, error.to_string()))?;
+        .map_err(|error| {
+            ConnectFailure::Other(CoreError::new(
+                ErrorCode::ServerUnavailable,
+                error.to_string(),
+            ))
+        })?;
+    // A reader may enter while the old server is still Ready, then receive a channel from the
+    // replacement. Do not subscribe on that replacement using the old generation's snapshot.
+    if channel.generation != current || generation(shared) != Some(current) {
+        return Err(ConnectFailure::Restarted);
+    }
     let events = channel.conn.subscribe();
     let snapshot = channel
         .conn
         .request("session/lease/subscribe", json!({}))
         .await
-        .map_err(|error| CoreError::from_rpc("session/lease/subscribe", &error))?;
+        .map_err(|error| {
+            ConnectFailure::Other(crate::config_validation::from_gate(
+                shared,
+                "session/lease/subscribe",
+                &vw_gate::GateError::Transport(error),
+            ))
+        })?;
     let rows = snapshot["held"]
         .as_array()
         .filter(|rows| rows.iter().all(|row| row["sessionId"].is_string()))
         .ok_or_else(|| {
-            CoreError::new(
+            ConnectFailure::Other(CoreError::new(
                 ErrorCode::ServerError,
                 "Vibe returned an invalid chat holder inventory",
-            )
+            ))
         })?;
     if channel.generation != current || generation(shared) != Some(current) {
-        return Err(CoreError::new(
-            ErrorCode::ServerUnavailable,
-            "Vibe restarted while reading chat holders",
-        ));
+        return Err(ConnectFailure::Restarted);
     }
     let weak = Arc::downgrade(shared);
     let mut state = shared.holders.inventory.state.lock_or_recover();
     if shared.holders.inventory.stopped.load(Ordering::Relaxed) {
-        return Err(CoreError::new(
+        return Err(ConnectFailure::Other(CoreError::new(
             ErrorCode::Cancelled,
             "chat holder tracking stopped",
-        ));
+        )));
     }
     if let Some(task) = state.task.take() {
         task.abort();

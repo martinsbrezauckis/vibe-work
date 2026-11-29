@@ -52,7 +52,7 @@ pub(super) fn check_full(
     tool: &str,
     args: &Value,
 ) -> Result<(), String> {
-    let mode = shared.access.remembered(owner);
+    let mode = crate::chrome_control::chat_mode(shared, owner);
     if tool == "browser_act" {
         crate::chrome_control::builtin_check_full(mode.as_deref(), args)
     } else {
@@ -315,6 +315,14 @@ mod tests {
     #[tokio::test]
     async fn cached_site_secrets_use_the_current_shared_full_access_gate() {
         let core = crate::offline_core::start("browser-cache-mode").await;
+        let _ = core
+            .shared
+            .store
+            .load(
+                json!({"session":{"id":"s"},"history":[],"turns":[]}),
+                vw_session::LoadKind::New,
+            )
+            .unwrap();
         for mode in ["auto-approve", "accept-edits", "ask"] {
             core.shared.access.observe_request(
                 "session/agent/update",

@@ -9,7 +9,7 @@
 //! a local file.
 //!
 //! Applies to `turn/start`, `turn/steer` (`message: ContentBlock[]`, `userDisplayContent`) and every
-//! entry of `session/turn/enqueue` / `session/turn/queue/replace` (`entries[].content:
+//! entry of `session/turn/enqueue`, `session/turn/queue/replace`, and `session/turn/queue/edit/save` (`entries[].content:
 //! SessionContentBlock[]`, `entries[].annotations`). Allowed blocks:
 //! - `text` (turn and session): a string;
 //! - `image`: turn: `attachment.source.kind` must be `inline`; session: `uri` must be a
@@ -46,7 +46,7 @@ pub(crate) fn check(method: &str, params: &Value) -> Result<(), GateError> {
             blocks(method, params.get("message"), false, &mut budget)?;
             budget.json(method, params.get("userDisplayContent"))
         }
-        "session/turn/enqueue" | "session/turn/queue/replace" => {
+        "session/turn/enqueue" | "session/turn/queue/replace" | "session/turn/queue/edit/save" => {
             for entry in params
                 .get("entries")
                 .and_then(Value::as_array)
@@ -274,3 +274,16 @@ fn decode(text: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 #[path = "content_decode_tests.rs"]
 mod decode_tests;
+
+#[cfg(test)]
+mod queue_edit_tests {
+    use serde_json::json;
+
+    #[test]
+    fn edit_save_rejects_local_image_paths() {
+        let params = json!({"entries": [{"role": "user", "content": [
+            {"type": "image", "uri": "file:///etc/hostname", "mediaType": "image/png"}
+        ]}]});
+        assert!(super::check("session/turn/queue/edit/save", &params).is_err());
+    }
+}

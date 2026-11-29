@@ -101,8 +101,9 @@ pub(crate) async fn run(state: &ApiState, command: Command) -> Result<CommandRes
 
 async fn health(State(state): State<ApiState>) -> Response {
     let status = state.core.status();
-    ok(&json!({
-        "ok": true,
+    let healthy = !matches!(status.server.status, vw_core_api::ServerStatus::Dead { .. });
+    let mut response = ok(&json!({
+        "ok": healthy,
         "apiVersion": crate::API_VERSION,
         "appVersion": status.app_version,
         "vibeVersion": status.vibe_version,
@@ -111,7 +112,11 @@ async fn health(State(state): State<ApiState>) -> Response {
         "debugApi": status.debug_api,
         "keepAwake": state.core.keep_awake_view(),
         "rateLimits": status.rate_limits,
-    }))
+    }));
+    if !healthy {
+        *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+    }
+    response
 }
 
 #[derive(Deserialize)]

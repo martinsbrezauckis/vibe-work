@@ -73,3 +73,23 @@ fn a_name_that_matches_nothing_gets_the_same_next_step() {
     assert!(!text.contains("Do not search"), "{text}");
     assert!(!text.contains("ask first"), "{text}");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn selected_external_vibe_environment_can_be_an_image_edit_source() {
+    let f = crate::feature_test_core::Fixture::with_selected_vibe().await;
+    let source = f.root.join("external/vibe-env/source.png");
+    std::fs::write(&source, b"\x89PNG\r\n\x1a\n").unwrap();
+    f.load("broad", &f.root, &[], false);
+    let error = super::call(
+        &f.core.shared,
+        "broad",
+        vw_agent_tools::wire::tools::IMAGE_GENERATE,
+        &serde_json::json!({"prompt":"fixture", "edit":source}),
+    )
+    .await
+    .expect_err("the fixture has no image service");
+    // A source image is read; only writes inside the selected Vibe installation are refused.
+    assert!(!error.contains("selected Vibe installation"), "{error}");
+    f.finish().await;
+}

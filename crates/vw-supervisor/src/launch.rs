@@ -54,7 +54,7 @@ pub(crate) async fn launch(
         .parent_env
         .clone()
         .unwrap_or_else(|| std::env::vars_os().collect());
-    let env = build_env_with_proxy_relays(
+    let mut env = build_env_with_proxy_relays(
         &EnvPlan {
             parent,
             extra: &config.extra_env,
@@ -67,6 +67,9 @@ pub(crate) async fn launch(
     )?;
     crate::shell_env::prepare(&config.vibe_home)?;
     let (mut argv, mcp_refresh_guard) = server_argv(config, program)?;
+    if mcp_refresh_guard {
+        env.push(selected_runtime_entry(config, &argv)?);
+    }
     let program = argv.remove(0);
     let launch = Launch {
         program: program.clone(),
@@ -184,6 +187,8 @@ pub const CHILD_STOP_ADAPTER: &str = concat!(
     "\n",
     include_str!("vibe_remote_cache_guard.py"),
     "\n",
+    include_str!("vibe_scheduled_model_guard.py"),
+    "\n",
     include_str!("vibe_child_stop.py")
 );
 
@@ -277,6 +282,24 @@ pub fn adapter_python(program: &std::path::Path) -> Option<std::path::PathBuf> {
     crate::python::server_python(program)
 }
 
+/// The environment entry that names the selected runtime's folder for the folder guard: two levels above the
+/// interpreter that follows the launcher words in `argv`.
+fn selected_runtime_entry(
+    config: &SupervisorConfig,
+    argv: &[OsString],
+) -> Result<(OsString, OsString), SupervisorError> {
+    let selected = argv
+        .get(config.launcher.len())
+        .map(std::path::Path::new)
+        .and_then(std::path::Path::parent)
+        .and_then(std::path::Path::parent)
+        .ok_or(SupervisorError::UnprovenInterpreter)?;
+    Ok((
+        vw_agent_tools::folders::SELECTED_RUNTIME_ENV.into(),
+        selected.as_os_str().to_owned(),
+    ))
+}
+
 fn is_vibe_server(program: &std::path::Path) -> bool {
     matches!(
         program.file_name().and_then(|n| n.to_str()),
@@ -294,7 +317,8 @@ fn server_argv(
     // the entire server process.
     let selected_vibe_alias = is_vibe_server(&config.program)
         && std::fs::canonicalize(&config.program).ok().as_deref() == Some(program);
-    let named_vibe_server = is_vibe_server(program) || selected_vibe_alias;
+    let named_vibe_server =
+        config.require_guarded_vibe || is_vibe_server(program) || selected_vibe_alias;
     let python = named_vibe_server
         .then(|| crate::python::server_python(program))
         .flatten();

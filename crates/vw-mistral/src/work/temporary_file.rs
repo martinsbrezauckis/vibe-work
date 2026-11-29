@@ -116,6 +116,11 @@ async fn cleanup(
             }))
             .await;
         }
+        if crate::network::key_traffic_rejected() {
+            return Err(WorkError::Network(
+                crate::network::REJECTED_SETTINGS_REASON.to_owned(),
+            ));
+        }
         let auth = crate::auth::bearer(key).ok_or(WorkError::MalformedKey)?;
         let response = client
             .delete(format!("{}/v1/files/{id}", base.trim_end_matches('/')))

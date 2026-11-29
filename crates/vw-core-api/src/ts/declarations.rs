@@ -373,8 +373,6 @@ pub(super) fn core_decls(cfg: &Config) -> Vec<String> {
             .collect::<Vec<_>>()
             .join("\n"),
         Origin::decl(cfg),
-        // Shared by skills.ts and market.ts (one-click install offers).
-        crate::ToolsInstallOffer::decl(cfg),
     ]
 }
 

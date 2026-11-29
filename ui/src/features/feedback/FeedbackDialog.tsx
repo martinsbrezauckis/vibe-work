@@ -1,5 +1,5 @@
 /** Single feedback form; renders core-owned facts and a secret-safe screenshot, sends only on the person's click. */
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button } from "../../components/Controls";
 import { Tab, Tabs } from "../../components/Tabs";
 import { useModalFocus } from "../../hooks/useModalFocus";
@@ -15,17 +15,34 @@ export function FeedbackPanel({ feedback }: { feedback: Feedback }) {
   const previewBack = useRef<HTMLButtonElement>(null);
   const thumbnail = useRef<HTMLButtonElement>(null);
   const wasPreviewing = useRef(false);
+  const [confirmFor, setConfirmFor] = useState<typeof state.view>(null);
   useEffect(() => {
     if (state.previewing) previewBack.current?.focus();
     else if (wasPreviewing.current) thumbnail.current?.focus();
     wasPreviewing.current = state.previewing;
   }, [state.previewing]);
   const open = state.view?.draft != null || state.sent;
-  const discard = () => {
+  const confirmDiscard = confirmFor !== null && confirmFor === state.view;
+  const closeNow = () => {
     if (!state.busy) {
+      setConfirmFor(null);
       feedback.dismissSent();
       void feedback.close();
     }
+  };
+  const dirty =
+    !state.sent &&
+    state.view?.draft != null &&
+    (state.draft.kind !== state.openedDraft.kind ||
+      state.draft.title !== state.openedDraft.title ||
+      state.draft.description !== state.openedDraft.description ||
+      state.draft.remarks !== state.openedDraft.remarks ||
+      state.view.screenshot !== null ||
+      state.view.shareSystem);
+  const discard = () => {
+    if (state.busy) return;
+    if (dirty) setConfirmFor(state.view);
+    else closeNow();
   };
   const close = () => {
     if (state.busy) return;
@@ -232,10 +249,27 @@ export function FeedbackPanel({ feedback }: { feedback: Feedback }) {
           </section>
         )}
         <footer className="modal-actions">
-          <Button data-testid="feedback.cancel" disabled={state.busy} onClick={discard}>
-            {state.sent ? "Close" : "Cancel"}
-          </Button>
-          {!state.sent && (
+          {confirmDiscard && dirty ? (
+            <>
+              <span role="status">Discard your feedback and its unsaved edits?</span>
+              <Button
+                data-testid="feedback.keep-editing"
+                onClick={() => {
+                  setConfirmFor(null);
+                }}
+              >
+                Keep editing
+              </Button>
+              <Button data-testid="feedback.discard-confirmed" variant="danger" onClick={closeNow}>
+                Discard feedback
+              </Button>
+            </>
+          ) : (
+            <Button data-testid="feedback.cancel" disabled={state.busy} onClick={discard}>
+              {state.sent ? "Close" : "Cancel"}
+            </Button>
+          )}
+          {!state.sent && !confirmDiscard && (
             <Button
               data-testid="feedback.submit"
               variant="primary"

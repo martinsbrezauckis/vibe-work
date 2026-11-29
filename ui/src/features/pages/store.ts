@@ -151,6 +151,18 @@ export function createPages(core: CoreController) {
   const queuedPlans = new Set<string>();
   const loadingHubs = new Map<string, Promise<void>>();
   const queuedHubs = new Set<string>();
+  const loadingViewers = new Set<string>();
+  const viewerGeneration = new Map<string, number>();
+  const advanceViewer = (sessionId: string): number => {
+    const next = (viewerGeneration.get(sessionId) ?? 0) + 1;
+    viewerGeneration.set(sessionId, next);
+    return next;
+  };
+  const applyViewer = (sessionId: string, result: PagesResult | null): void => {
+    if (result?.type !== "viewer") return;
+    const hub = store.get().hubs[sessionId];
+    if (hub !== undefined) set("hubs", sessionId, { ...hub, viewer: result.viewer });
+  };
   const flushLayout = async (): Promise<void> => {
     if (sending) return;
     sending = true;
@@ -320,8 +332,36 @@ export function createPages(core: CoreController) {
       await controller.load(sessionId);
       return true;
     },
-    back: (sessionId: string) => act(sessionId, { op: "back", sessionId }),
-    forward: (sessionId: string) => act(sessionId, { op: "forward", sessionId }),
+    async back(sessionId: string): Promise<PagesResult | null> {
+      const generation = advanceViewer(sessionId);
+      const result = await act(sessionId, { op: "back", sessionId });
+      if (viewerGeneration.get(sessionId) === generation) applyViewer(sessionId, result);
+      return result;
+    },
+    async forward(sessionId: string): Promise<PagesResult | null> {
+      const generation = advanceViewer(sessionId);
+      const result = await act(sessionId, { op: "forward", sessionId });
+      if (viewerGeneration.get(sessionId) === generation) applyViewer(sessionId, result);
+      return result;
+    },
+    /** Refreshes only the mounted viewer so same-document history changes update the toolbar. */
+    async refreshViewer(sessionId: string): Promise<void> {
+      const hub = store.get().hubs[sessionId];
+      if (hub === undefined || loadingViewers.has(sessionId)) return;
+      loadingViewers.add(sessionId);
+      const generation = viewerGeneration.get(sessionId) ?? 0;
+      const stillCurrent = () =>
+        store.get().hubs[sessionId] === hub &&
+        (viewerGeneration.get(sessionId) ?? 0) === generation;
+      try {
+        const result = await run({ op: "viewer", sessionId });
+        if (stillCurrent()) applyViewer(sessionId, result);
+      } catch (thrown) {
+        if (stillCurrent()) fail(sessionId, thrown);
+      } finally {
+        loadingViewers.delete(sessionId);
+      }
+    },
     /** Refreshes handbook health too; the hub has no native page to reload. */
     async reload(sessionId: string): Promise<PagesResult | null> {
       set("busy", sessionId, true);
@@ -424,6 +464,7 @@ export function createPages(core: CoreController) {
 
   // a deleted session's entries go with it.
   core.onSessionsGone((ids) => {
+    for (const id of ids) viewerGeneration.delete(id);
     store.set((s) =>
       pruneSessions(
         s,

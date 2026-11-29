@@ -2,7 +2,7 @@
 //! ("channels"); each channel is a full [`Connection`] with its own request ids, answers, server
 //! requests, subscribers and death.
 //!
-//! Wire format (Vibe 2.26.0 `app_server/multiplex.py`, read): every line both ways is
+//! Wire format used by this transport: every line both ways is
 //! `{"channelId": "<n>", "message": <JSON-RPC object> | null}` with `channelId` matching
 //! `^[1-9][0-9]{0,15}$`. A frame for an unknown id opens that channel on the server, but only when the id
 //! is above every id opened before in this process (lower ids are ignored silently). `message: null`
@@ -144,7 +144,7 @@ impl MultiplexerBuilder {
             last_id: AtomicU64::new(0),
             unknown_channel_frames: AtomicU64::new(0),
         });
-        let mut tasks = Vec::with_capacity(3);
+        let mut tasks = Vec::with_capacity(4);
         let mut stderr_done = None;
         if let Some(stderr) = self.stderr {
             let (done_tx, done_rx) = watch::channel(false);
@@ -165,6 +165,18 @@ impl MultiplexerBuilder {
             stderr_done,
         };
         tasks.push(tokio::spawn(run_reader(stdout, mux.clone(), end)));
+        // A channel's failed interrupt can declare the process dead before its stdio closes.
+        // Fail the other channels at that declaration; their pending calls must not wait for
+        // the supervisor to kill the child and deliver EOF.
+        let death_mux = mux.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut death = death_mux.process.death_watch();
+            if death.wait_for(Option::is_some).await.is_ok()
+                && let Some(report) = death.borrow().clone()
+            {
+                death_mux.fail_all(&report);
+            }
+        }));
         Multiplexer {
             mux,
             tasks: Arc::new(Tasks::new(tasks, None)),
@@ -565,7 +577,7 @@ impl MuxShared {
     fn fail_all(&self, report: &DeathReport) {
         let channels: Vec<Arc<Shared>> = locked(&self.channels).drain().map(|(_, c)| c).collect();
         for channel in channels {
-            channel.mark_dead(report.cause.clone(), report.exit);
+            channel.mark_process_dead(report);
         }
     }
 }

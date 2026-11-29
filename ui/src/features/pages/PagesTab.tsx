@@ -52,6 +52,8 @@ function SessionPages({ pages, sessionId }: { pages: Pages; sessionId: string })
         busy={tab.busy}
         picking={tab.picking}
         prototype={tab.prototype}
+        canGoBack={tab.viewer?.canGoBack ?? false}
+        canGoForward={tab.viewer?.canGoForward ?? false}
         actions={{ ...tab.toolbar, share: tab.share }}
       />
       <KeyNotice message="Handbook requests use your Mistral key so the agent can write pages and plans." />

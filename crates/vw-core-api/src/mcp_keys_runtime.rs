@@ -34,6 +34,14 @@ impl McpResolver for Resolver {
             let (binding, key) = gate
                 .open(move |shown| async move { super::first_use::ask(shared_ref, &shown).await })
                 .await?;
+            // Command bindings use the same vault grant record but may only launch through the private stdio
+            // bridge. The HTTP forwarder must never resolve their key or interpret command metadata as a URL.
+            if binding
+                .upstream
+                .starts_with(crate::command_vault_env::PREFIX)
+            {
+                return Err(McpRefusal::NotAllowed);
+            }
             let value = if binding.bearer {
                 Zeroizing::new(format!("Bearer {}", key.expose()))
             } else {

@@ -194,7 +194,7 @@ fn decorate(
                 |id| names.confirmation_title(store, id),
             );
         request.summary = format!(
-            "Let the agent in {} run every tool without asking ({})?",
+            "Let the agent in {} run tools without asking, including outside the folder, except tools you set to Ask or Never ({})?",
             vw_gate::dialog_chat_quote(&title),
             vw_vocabulary::label("accessModes", "auto-approve")
         );
@@ -309,7 +309,7 @@ mod tests {
 
     #[test]
     fn delete_and_full_access_questions_keep_windows_titles_readable() {
-        let title = r"C:\Users\Rebeka\Documents\Tests VibeWork";
+        let title = r"C:\Users\Example\Documents\Tests VibeWork";
         let full_access = vw_vocabulary::label("accessModes", "auto-approve");
         let names = Names::default();
         names.note_listing(&[json!({"id": "s1", "title": title})]);
@@ -325,7 +325,7 @@ mod tests {
                 "session/approvalPolicy/update",
                 json!({"sessionId": "s1", "approvalPolicy": "auto-approve"}),
                 format!(
-                    "Let the agent in \"{title}\" run every tool without asking ({full_access})?"
+                    "Let the agent in \"{title}\" run tools without asking, including outside the folder, except tools you set to Ask or Never ({full_access})?"
                 ),
             ),
         ] {

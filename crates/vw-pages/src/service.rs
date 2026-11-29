@@ -134,6 +134,39 @@ impl PagesService {
         self.shared.lock().view(session)
     }
 
+    /// A session's viewer with the mounted engine's actual back and forward availability. An unavailable native
+    /// query leaves both directions disabled; the next pages-changed read checks again after navigation finishes.
+    pub async fn view_with_history(&self, session: &str) -> Option<ViewerView> {
+        let view = self.view(session)?;
+        let initial_path = view.path.clone();
+        let initial_loading = view.loading;
+        let Ok(id) = self.mount_of(session) else {
+            return Some(view);
+        };
+        let availability = bounded(
+            self.config.engine_timeout,
+            "page history availability",
+            self.engine.history_availability(&id),
+        )
+        .await;
+        // A link or chat switch can finish during the native read. Return the newest view, and use native flags
+        // only if the queried mount still owns this session's visible page.
+        let mut view = self.view(session)?;
+        match availability {
+            Ok((back, forward))
+                if self.mount_of(session).ok().as_ref() == Some(&id)
+                    && view.path == initial_path
+                    && view.loading == initial_loading =>
+            {
+                view.can_go_back = back;
+                view.can_go_forward = forward;
+            }
+            Ok(_) => {}
+            Err(error) => tracing::debug!(%error, "page history availability could not be read"),
+        }
+        Some(view)
+    }
+
     /// Where the window shows the viewer: a session and the tab's page area, or nothing (hidden).
     ///
     /// # Errors
@@ -572,3 +605,7 @@ fn loading(state: &mut crate::viewer::State, session: &str) {
         viewer.loaded_mtime = None;
     }
 }
+
+#[cfg(test)]
+#[path = "history_availability_tests.rs"]
+mod history_availability_tests;

@@ -18,11 +18,13 @@
 //! - A retry's completion clears only its own cancellation switch; a replacement keeps its owner.
 
 use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::Poll;
 use vw_platform::sync::LockRecover;
 
 use serde_json::{Value, json};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tracing::{info, warn};
 
 use crate::access::FALLBACK_PROFILE;
@@ -31,6 +33,10 @@ use crate::core::Core;
 use crate::error::{CoreError, ErrorCode};
 use crate::event::CoreEvent;
 use crate::view::StuckView;
+
+#[cfg(test)]
+#[path = "stuck_tail_test_seam.rs"]
+pub(crate) mod tail_test_seam;
 
 /// The text users see for a stuck session.
 pub(crate) const STUCK_TEXT: &str = "Vibe can't reopen this chat right now";
@@ -52,9 +58,74 @@ pub(crate) struct StuckSessions {
 struct Retry {
     owner: Arc<()>,
     cancel: oneshot::Sender<()>,
+    completed: bool,
+    outcome: watch::Receiver<Option<RetryOutcome>>,
+}
+
+pub(crate) type RetryOutcome = Result<CommandResult, CoreError>;
+
+enum BeginRetry {
+    Running(
+        Arc<()>,
+        oneshot::Receiver<()>,
+        watch::Sender<Option<RetryOutcome>>,
+    ),
+    Completed(watch::Receiver<Option<RetryOutcome>>),
+}
+
+pub(crate) enum RetryRegistration<'a> {
+    Running(RetryGuard<'a>, RetryCancel),
+    Completed(watch::Receiver<Option<RetryOutcome>>),
+}
+
+/// Removes only this command's cancellation switch, including when its task is aborted.
+pub(crate) struct RetryGuard<'a> {
+    stuck: &'a StuckSessions,
+    id: String,
+    owner: Arc<()>,
+    outcome: watch::Sender<Option<RetryOutcome>>,
+}
+
+/// The cancellation switch and identity of the retry it belongs to.
+pub(crate) struct RetryCancel {
+    pub(crate) receiver: oneshot::Receiver<()>,
+    owner: Arc<()>,
+}
+
+impl Drop for RetryGuard<'_> {
+    fn drop(&mut self) {
+        self.stuck.end_retry(&self.id, &self.owner);
+    }
+}
+
+impl RetryGuard<'_> {
+    pub(crate) fn publish(&self, result: &RetryOutcome) {
+        self.outcome.send_replace(Some(result.clone()));
+    }
 }
 
 impl StuckSessions {
+    /// Registers one cancellation switch across the server waits and reopen attempt.
+    pub(crate) fn register_retry(&self, id: &str) -> RetryRegistration<'_> {
+        match self.begin_retry(id) {
+            BeginRetry::Running(owner, receiver, outcome) => RetryRegistration::Running(
+                RetryGuard {
+                    stuck: self,
+                    id: id.to_owned(),
+                    owner: owner.clone(),
+                    outcome,
+                },
+                RetryCancel { receiver, owner },
+            ),
+            BeginRetry::Completed(outcome) => RetryRegistration::Completed(outcome),
+        }
+    }
+
+    /// A completed resume marks only its own switch settled before success cleanup.
+    pub(crate) fn settle_retry(&self, id: &str, owner: &Arc<()>) {
+        self.complete_retry(id, owner);
+    }
+
     /// Marks `id` stuck. Returns false when it already was.
     pub(crate) fn mark(&self, id: &str) -> bool {
         let mut stuck = locked(&self.stuck);
@@ -97,17 +168,34 @@ impl StuckSessions {
     }
 
     /// Registers a retry of `id`; a retry already running is cancelled (only one at a time).
-    fn begin_retry(&self, id: &str) -> (Arc<()>, oneshot::Receiver<()>) {
+    fn begin_retry(&self, id: &str) -> BeginRetry {
+        let mut retries = locked(&self.retries);
+        if let Some(retry) = retries.get(id)
+            && retry.completed
+        {
+            return BeginRetry::Completed(retry.outcome.clone());
+        }
         let (tx, rx) = oneshot::channel();
+        let (outcome_tx, outcome_rx) = watch::channel(None);
         let owner = Arc::new(());
         let retry = Retry {
             owner: owner.clone(),
             cancel: tx,
+            completed: false,
+            outcome: outcome_rx,
         };
-        if let Some(old) = locked(&self.retries).insert(id.to_owned(), retry) {
+        if let Some(old) = retries.insert(id.to_owned(), retry) {
             let _ = old.cancel.send(());
         }
-        (owner, rx)
+        BeginRetry::Running(owner, rx, outcome_tx)
+    }
+
+    #[cfg(test)]
+    fn begin_retry_test(&self, id: &str) -> (Arc<()>, oneshot::Receiver<()>) {
+        let BeginRetry::Running(owner, cancel, _) = self.begin_retry(id) else {
+            panic!("test retry must start")
+        };
+        (owner, cancel)
     }
 
     fn end_retry(&self, id: &str, owner: &Arc<()>) {
@@ -120,9 +208,23 @@ impl StuckSessions {
         }
     }
 
+    /// A completed effect stays visible until its command returns, so a concurrent retry coalesces.
+    fn complete_retry(&self, id: &str, owner: &Arc<()>) {
+        let mut retries = locked(&self.retries);
+        if let Some(retry) = retries.get_mut(id)
+            && Arc::ptr_eq(&retry.owner, owner)
+        {
+            retry.completed = true;
+        }
+    }
+
     /// Cancels the running retry of `id`. Returns false when none runs.
     fn cancel(&self, id: &str) -> bool {
-        locked(&self.retries)
+        let mut retries = locked(&self.retries);
+        if retries.get(id).is_some_and(|retry| retry.completed) {
+            return false;
+        }
+        retries
             .remove(id)
             .is_some_and(|retry| retry.cancel.send(()).is_ok())
     }
@@ -135,6 +237,57 @@ pub(crate) fn refusal(_id: &str, method: &str) -> CoreError {
         format!("{STUCK_TEXT}. Try again or continue in a new chat."),
     )
     .with_method(method)
+}
+
+pub(crate) fn cancelled_retry() -> CoreError {
+    CoreError::new(
+        ErrorCode::Cancelled,
+        "stopped waiting for Vibe to reopen the chat",
+    )
+    .with_method("session/resume")
+}
+
+pub(crate) async fn coalesced_result(
+    mut outcome: watch::Receiver<Option<RetryOutcome>>,
+) -> RetryOutcome {
+    loop {
+        if let Some(result) = outcome.borrow_and_update().clone() {
+            return result;
+        }
+        if outcome.changed().await.is_err() {
+            return Err(CoreError::new(
+                ErrorCode::ServerUnavailable,
+                "Vibe resumed the chat, but recovery did not finish",
+            )
+            .with_method("session/resume"));
+        }
+    }
+}
+
+async fn attempt_or_cancel<T>(
+    attempt: impl Future<Output = T>,
+    cancel: &mut oneshot::Receiver<()>,
+) -> Option<T> {
+    let mut attempt = std::pin::pin!(attempt);
+    let mut entering = true;
+    std::future::poll_fn(|cx| {
+        // On entry, a Stop already acknowledged must win before open_session is first polled.
+        if entering {
+            entering = false;
+            if std::pin::Pin::new(&mut *cancel).poll(cx).is_ready() {
+                return Poll::Ready(None);
+            }
+        }
+        // Once begun, an already-completed reopen keeps its success reply and cleanup.
+        if let Poll::Ready(done) = attempt.as_mut().poll(cx) {
+            return Poll::Ready(Some(done));
+        }
+        if std::pin::Pin::new(&mut *cancel).poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
+    })
+    .await
 }
 
 impl Core {
@@ -195,14 +348,33 @@ impl Core {
         origin: Origin,
         id: &str,
     ) -> Result<CommandResult, CoreError> {
-        let (owner, mut cancel) = self.shared.stuck.begin_retry(id);
+        match self.shared.stuck.register_retry(id) {
+            RetryRegistration::Running(guard, mut cancel) => {
+                let result = self.retry_reopen_with_cancel(origin, id, &mut cancel).await;
+                guard.publish(&result);
+                result
+            }
+            RetryRegistration::Completed(outcome) => coalesced_result(outcome).await,
+        }
+    }
+
+    pub(crate) async fn retry_reopen_with_cancel(
+        &self,
+        origin: Origin,
+        id: &str,
+        cancel: &mut RetryCancel,
+    ) -> Result<CommandResult, CoreError> {
+        // A Stop that completed during pre-dispatch admission wins before the attempt is polled.
+        if cancel.receiver.try_recv().is_ok() {
+            return Err(cancelled_retry());
+        }
         let bound = self.shared.config.retry_reopen_timeout;
-        let attempt = tokio::time::timeout(bound, self.open_session(origin, id, bound));
-        let outcome = tokio::select! {
-            done = attempt => Some(done),
-            _ = &mut cancel => None,
-        };
-        self.shared.stuck.end_retry(id, &owner);
+        let owner = cancel.owner.clone();
+        let attempt = tokio::time::timeout(
+            bound,
+            self.open_session_for_retry(origin, id, bound, &owner),
+        );
+        let outcome = attempt_or_cancel(attempt, &mut cancel.receiver).await;
         if !matches!(outcome, Some(Ok(Ok(()))))
             && self.shared.interrupted_send.pending(id).is_some()
         {
@@ -214,7 +386,9 @@ impl Core {
                     info!(session_id = id, "a stuck session was reopened");
                     self.emit_stuck(id, false);
                 }
-                Ok(reply(json!({"reopened": true})))
+                #[cfg(test)]
+                tail_test_seam::pause_completed(std::ptr::from_ref(self) as usize, id).await;
+                Ok(reopened_reply())
             }
             Some(Ok(Err(error))) => Err(error),
             Some(Err(_)) => Err(CoreError::new(
@@ -222,11 +396,7 @@ impl Core {
                 format!("{STUCK_TEXT}: no answer within {}s", bound.as_secs()),
             )
             .with_method("session/resume")),
-            None => Err(CoreError::new(
-                ErrorCode::Cancelled,
-                "stopped waiting for Vibe to reopen the chat",
-            )
-            .with_method("session/resume")),
+            None => Err(cancelled_retry()),
         }
     }
 
@@ -313,16 +483,21 @@ fn reply(result: Value) -> CommandResult {
     }
 }
 
+pub(crate) fn reopened_reply() -> CommandResult {
+    reply(json!({"reopened": true}))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::StuckSessions;
+    use super::{StuckSessions, attempt_or_cancel};
+    use std::future::Future;
     use tokio::sync::oneshot::error::TryRecvError;
 
     #[test]
     fn overlapping_retry_cleanup_keeps_the_newest_cancellable() {
         let stuck = StuckSessions::default();
-        let (first_owner, mut first) = stuck.begin_retry("session");
-        let (second_owner, mut second) = stuck.begin_retry("session");
+        let (first_owner, mut first) = stuck.begin_retry_test("session");
+        let (second_owner, mut second) = stuck.begin_retry_test("session");
         assert_eq!(
             first.try_recv(),
             Ok(()),
@@ -345,11 +520,11 @@ mod tests {
     #[test]
     fn delayed_cleanup_after_cancel_keeps_a_later_retry_and_other_sessions() {
         let stuck = StuckSessions::default();
-        let (old_owner, mut old) = stuck.begin_retry("session");
+        let (old_owner, mut old) = stuck.begin_retry_test("session");
         assert!(stuck.cancel("session"));
         assert_eq!(old.try_recv(), Ok(()));
-        let (new_owner, mut new) = stuck.begin_retry("session");
-        let (other_owner, mut other) = stuck.begin_retry("other");
+        let (new_owner, mut new) = stuck.begin_retry_test("session");
+        let (other_owner, mut other) = stuck.begin_retry_test("other");
         stuck.end_retry("session", &old_owner);
         assert_eq!(new.try_recv(), Err(TryRecvError::Empty));
         assert_eq!(other.try_recv(), Err(TryRecvError::Empty));
@@ -361,5 +536,40 @@ mod tests {
         assert!(stuck.cancel("other"));
         assert_eq!(other.try_recv(), Ok(()));
         stuck.end_retry("other", &other_owner);
+    }
+
+    #[tokio::test]
+    async fn cancellation_between_precheck_and_first_poll_skips_resume_attempt() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (sender, mut cancel) = tokio::sync::oneshot::channel();
+        assert_eq!(cancel.try_recv(), Err(TryRecvError::Empty));
+        sender.send(()).expect("the retry still owns its receiver");
+        let sends = AtomicUsize::new(0);
+        let attempt = async {
+            sends.fetch_add(1, Ordering::SeqCst);
+        };
+        let outcome = attempt_or_cancel(attempt, &mut cancel).await;
+        assert!(
+            outcome.is_none(),
+            "Stop must win before the attempt's first poll"
+        );
+        assert_eq!(sends.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn completed_attempt_wins_when_cancel_is_ready_on_a_later_poll() {
+        let (done, ready) = tokio::sync::oneshot::channel::<usize>();
+        let (sender, mut cancel) = tokio::sync::oneshot::channel();
+        let race = attempt_or_cancel(async { ready.await.expect("attempt result") }, &mut cancel);
+        let mut race = std::pin::pin!(race);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(race.as_mut().poll(&mut cx).is_pending());
+        done.send(7).expect("attempt still listens");
+        sender.send(()).expect("cancel still listens");
+        assert!(matches!(
+            race.as_mut().poll(&mut cx),
+            std::task::Poll::Ready(Some(7))
+        ));
     }
 }

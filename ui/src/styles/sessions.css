@@ -351,7 +351,7 @@
   -webkit-user-drag: element;
 }
 /* The chip gives way before the title: it shrinks to an ellipsis while the title keeps a few readable words. */
-.srow-main:has(.tag, .loops-row, .vchat-row, .paused-row, .using-browser-row) .t {
+.srow-main:has(.tag, .loops-row, .pr-row, .vchat-row, .paused-row, .using-browser-row) .t {
   min-width: 5em;
 }
 .srow-main:has(.cli-tag) .t {
@@ -450,7 +450,20 @@
   padding-inline: 0;
 }
 
+.pr-row {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  color: var(--text-2);
+}
+.pr-row.bad {
+  color: var(--red);
+}
+.pr-row.muted {
+  color: var(--text-3);
+}
 .srow-main .loops-row,
+.srow-main .pr-row,
 .srow-main .paused-row,
 .srow-main .vchat-row {
   flex: 0 1 auto;

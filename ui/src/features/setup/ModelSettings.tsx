@@ -14,6 +14,7 @@ import { effectiveLevel } from "../../state/thinkingLevels";
 import { modelTerm, TEXT, thinkingTerm, wording } from "../../vocabulary";
 
 import { readModels, writeDefaultModel, type ModelList } from "../../state/modelChoice";
+import { useKeyReadiness } from "../shell/KeyNotice";
 import { useApp } from "../shell/AppContext";
 import { useCoreState } from "../shell/hooks";
 import { SelectRow } from "../settings/vibeSettingRows";
@@ -21,6 +22,7 @@ import { SelectRow } from "../settings/vibeSettingRows";
 /** The section (renders nothing without a running Vibe). */
 export function ModelSettings() {
   const { core, composer } = useApp();
+  const key = useKeyReadiness();
   const savedLevel = useStore(composer.store, (s) => s.defaultReasoning);
   const running = useCoreState((s) => s.server.phase === "running");
   const [list, setList] = useState<ModelList | null>(null);
@@ -113,6 +115,7 @@ export function ModelSettings() {
         <p className="key-field-hint" role="status">
           Vibe Work could not confirm your saved default model yet. Choose a model in each new chat,
           or restart Vibe Work.
+          {list?.unfetched === true && key === null ? ` ${TEXT.offlineStartRestart}` : ""}
           {savedLevel === null
             ? ""
             : ` Your ${thinkingTerm(savedLevel).name} thinking choice is kept.`}

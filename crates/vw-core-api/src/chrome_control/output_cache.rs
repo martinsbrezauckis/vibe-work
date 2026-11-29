@@ -59,6 +59,16 @@ pub(super) fn observation(value: &Value) -> bool {
     }
 }
 
+/// An app-produced inspect receipt, either directly or as a batch step.
+pub(super) fn inspection(value: &Value) -> bool {
+    let body = value.get("structuredContent").unwrap_or(value);
+    let is_inspection = |v: &Value| v["action"] == "tabs.inspect_other" && v["results"].is_array();
+    is_inspection(body)
+        || body["steps"]
+            .as_array()
+            .is_some_and(|steps| steps.iter().any(|step| is_inspection(&step["result"])))
+}
+
 pub(super) fn for_model(
     shared: &Shared,
     chat: &str,

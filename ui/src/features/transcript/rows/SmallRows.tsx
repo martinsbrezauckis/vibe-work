@@ -19,9 +19,18 @@ import { noticeText } from "../model/notices";
 import { formatElapsed } from "./Time";
 
 /** A notice pill; `level` (`info`, `warning`, `error`) sets its tone. */
-export const NoticeRow = memo(function NoticeRow({ entry }: { entry: Obj }): ReactElement {
+export const NoticeRow = memo(function NoticeRow({
+  entry,
+  sessionId,
+}: {
+  entry: Obj;
+  sessionId?: string;
+}): ReactElement {
   const level = str(entry["level"]) ?? "info";
-  const message = useErrorText(noticeText(entry));
+  const message = useErrorText(
+    noticeText(entry),
+    sessionId === undefined ? undefined : { sessionId, rowId: entryId(entry), persistent: true },
+  );
   return (
     <Badge
       presentation="notice"
@@ -81,12 +90,19 @@ export const DividerRow = memo(function DividerRow({
 export const TurnEndRow = memo(function TurnEndRow({
   turn,
   declined = false,
+  sessionId,
 }: {
   turn: Obj;
   declined?: boolean;
+  sessionId?: string;
 }): ReactElement {
   const status = str(turn["status"]) ?? "";
-  const error = useErrorText(str(obj(turn["error"])?.["message"]) ?? "The turn failed.");
+  const error = useErrorText(
+    str(obj(turn["error"])?.["message"]) ?? "The turn failed.",
+    sessionId === undefined
+      ? undefined
+      : { sessionId, rowId: str(turn["id"]) ?? "", persistent: true },
+  );
   const started = num(turn["startedAt"]);
   const completed = num(turn["completedAt"]);
   const took =

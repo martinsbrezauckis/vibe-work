@@ -225,7 +225,7 @@ const ACTIONS: &[(&str, &str, Need)] = &[
     (
         "cookies.metadata",
         "cookies.metadata",
-        Need::Group(Group::SiteData),
+        Need::Group(Group::Read),
     ),
     (
         "cookies.change",
@@ -235,7 +235,7 @@ const ACTIONS: &[(&str, &str, Need)] = &[
     (
         "storage.metadata",
         "storage.metadata",
-        Need::Group(Group::SiteData),
+        Need::Group(Group::Read),
     ),
     (
         "storage.read",
@@ -393,7 +393,7 @@ fn package_required(tool: &str, args: &Value) -> Option<Tier> {
         }
     }
     match need(tool, args) {
-        Need::Nothing | Need::Group(Group::Read | Group::Navigate) => Some(Tier::Ask),
+        Need::Nothing | Need::Group(Group::Read | Group::Navigate) => Some(Tier::AcceptEdits),
         Need::Group(Group::Forms | Group::Send | Group::Bookmarks | Group::History) => {
             Some(Tier::AcceptEdits)
         }
@@ -402,40 +402,33 @@ fn package_required(tool: &str, args: &Value) -> Option<Tier> {
     }
 }
 
-/// Wider modes include every ordinary read allowed in Ask; writes retain their package tier.
+/// Ordinary reads and writes use the two active access tiers.
 #[must_use]
 pub fn required(tool: &str, args: &Value) -> Option<Tier> {
     let tier = package_required(tool, args)?;
-    Some(if ask_required(tool, args) == Some(Tier::Ask) {
+    if need(tool, args).full_access_only() {
+        return Some(Tier::FullAccess);
+    }
+    // Sign-in uses its own vault and site grant. It does not inherit a browser mode card.
+    if need(tool, args) == Need::Group(Group::SignIn) {
+        return Some(Tier::AcceptEdits);
+    }
+    let plain_read = !super::asks(
+        &action(tool, args),
+        args["args"]["key"].as_str(),
+        args["args"].get("title").is_some(),
+    );
+    Some(if plain_read {
         tier.min(Tier::AcceptEdits)
     } else {
         tier
     })
 }
 
-/// Ask separates ordinary reads/navigation from write packages; secret reads retain Full access.
+/// File transfers retain their existing card in Accept edits.
 #[must_use]
-pub fn ask_required(tool: &str, args: &Value) -> Option<Tier> {
-    let tier = package_required(tool, args)?;
-    if need(tool, args).full_access_only() {
-        return Some(Tier::FullAccess);
-    }
-    if action(tool, args) == "tabs.emulate"
-        && args["args"]["userAgent"]
-            .as_str()
-            .is_some_and(|value| !value.is_empty())
-    {
-        return Some(Tier::AcceptEdits);
-    }
-    if super::asks(
-        &action(tool, args),
-        args["args"]["key"].as_str(),
-        args["args"].get("title").is_some(),
-    ) {
-        Some(tier.max(Tier::AcceptEdits))
-    } else {
-        Some(Tier::Ask)
-    }
+pub fn retained_card(tool: &str, args: &Value) -> bool {
+    tool == "chrome_execute" && matches!(action(tool, args).as_str(), "files.upload" | "files.drop")
 }
 
 /// A tool grant cannot substitute for the chat's mode for Full-only operations.
@@ -446,27 +439,28 @@ pub fn check_full(mode: Option<&str>, tool: &str, args: &Value) -> Result<(), St
     if action(tool, args) == "page.key" {
         super::keys::validate_args(&args["args"])?;
     }
-    if mode.and_then(Tier::from_mode) != Some(Tier::FullAccess)
-        && let Some(reason) = need(tool, args).full_access_refusal()
-    {
-        return Err(reason);
+    let needed = need(tool, args);
+    if mode.and_then(Tier::from_mode) != Some(Tier::FullAccess) && needed.full_access_only() {
+        return Err(needed.full_access_refusal().unwrap_or_else(|| {
+            let full = Tier::FullAccess.label();
+            format!(
+                "Not run: {} needs {full}; ask the user to switch this chat to {full} if the task needs it.",
+                action(tool, args)
+            )
+        }));
     }
     Ok(())
 }
 
-/// Approval options are cumulative too; Full-only reads never offer a card.
+/// Full-only reads never offer a card; file transfers keep theirs in Accept edits.
 #[must_use]
 pub fn approval_tier(mode: Option<&str>, tool: &str, args: &Value) -> Option<Tier> {
     let tier = mode.and_then(Tier::from_mode)?;
     if need(tool, args).full_access_only() {
         return None;
     }
-    let required = if tier == Tier::Ask {
-        ask_required(tool, args)?
-    } else {
-        required(tool, args)?
-    };
-    (required > tier).then_some(required)
+    let required = required(tool, args)?;
+    (required > tier || tier == Tier::AcceptEdits && retained_card(tool, args)).then_some(required)
 }
 
 /// Cumulative helper capabilities for one chat tier.
@@ -499,4 +493,33 @@ pub fn policy() -> Value {
     let policy: std::collections::BTreeMap<_, _> =
         ACTIONS.iter().map(|(_, cap, _)| (*cap, "ask")).collect();
     json!({"level":"browse", "policy":policy})
+}
+
+#[cfg(test)]
+mod send_free_tests {
+    use super::*;
+
+    #[test]
+    fn send_free_form_sends_have_no_extra_card_in_both_active_modes() {
+        for mode in ["accept-edits", "auto-approve"] {
+            for args in [
+                json!({"action":"page.commit","args":{}}),
+                json!({"action":"page.dialog.accept","args":{}}),
+            ] {
+                assert_eq!(
+                    approval_tier(Some(mode), "chrome_execute", &args),
+                    None,
+                    "{mode}: {args}"
+                );
+            }
+        }
+        assert_eq!(
+            approval_tier(
+                Some("accept-edits"),
+                "chrome_execute",
+                &json!({"action":"files.upload","args":{}})
+            ),
+            Some(Tier::AcceptEdits)
+        );
+    }
 }

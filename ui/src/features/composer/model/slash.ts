@@ -46,7 +46,7 @@ const ALL_COMMANDS: readonly SlashCommandRow[] = [
   {
     name: "retry",
     description: "Continue an interrupted reply (optional instructions)",
-    runs: "turn/start",
+    runs: "turn/retry",
   },
   { name: "model", description: TEXT.slashModel, runs: "config/model/write" },
   { name: "thinking", description: TEXT.slashThinking, runs: "config/model/write" },

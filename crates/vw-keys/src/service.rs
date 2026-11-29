@@ -655,6 +655,7 @@ impl KeyService {
     /// "Lock the vault when Vibe Work quits" on it locks (deleting the kept key), otherwise the
     /// kept key stays for the next start.
     pub async fn shutdown(&self) {
+        self.network_forwarder.set_enabled(false);
         self.system_proxy.clear();
         {
             let _transition = self.network_use.lock_or_recover();
@@ -684,8 +685,8 @@ impl KeyService {
 
 impl Drop for KeyService {
     fn drop(&mut self) {
-        self.system_proxy.clear();
         self.network_forwarder.set_enabled(false);
+        self.system_proxy.clear();
         self.vibe_forwarder.set_enabled(false);
         self.network_forwarder.shutdown();
         self.vibe_forwarder.shutdown();

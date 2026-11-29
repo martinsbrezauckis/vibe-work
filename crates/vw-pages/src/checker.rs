@@ -130,13 +130,15 @@ impl PreviewHooks for CheckHooks {
 
     fn page_event(&self, _label: &str, event: PageEvent) -> bool {
         match event {
-            PageEvent::Finished(url) if self.ok(&url) => {
+            PageEvent::Finished(url) | PageEvent::NativeFinished { url, .. } if self.ok(&url) => {
                 self.loads.send_modify(|n| *n += 1);
                 true
             }
-            PageEvent::Started(url) | PageEvent::Finished(url) | PageEvent::Probe(url) => {
-                self.ok(&url)
-            }
+            PageEvent::Started(url)
+            | PageEvent::Finished(url)
+            | PageEvent::Probe(url)
+            | PageEvent::NativeCommitted { url, .. }
+            | PageEvent::NativeFinished { url, .. } => self.ok(&url),
             PageEvent::Title(_) | PageEvent::TitleAt { .. } => true,
         }
     }

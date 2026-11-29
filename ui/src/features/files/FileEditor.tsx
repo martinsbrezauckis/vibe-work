@@ -3,8 +3,11 @@
  * that cannot be merged. Depends on the lazy CodeMirror engine, files drafts, DiskNotice and saveEditor; called by
  * FileTab. Disk reads never replace unsaved text without a merge the user can undo, nor its save fingerprint.
  */
+import { TEXT } from "../../vocabulary";
 import { Button } from "../../components/Controls";
-import { lazy, Suspense, type ReactElement, useRef } from "react";
+import { Modal } from "../../components/Modal";
+import { lazy, Suspense, type ReactElement, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import type { FileContent } from "../../protocol/core";
 import { createStore, useStore } from "../../state/createStore";
 import type { FileWorkspace } from "../../state/fileWorkspace";
@@ -25,15 +28,7 @@ const MergeCompare = lazy(() =>
 /** Stands in for the workspace when the app has no files controller (never changes). */
 const NO_WORKSPACE = createStore<Readonly<Record<string, FileWorkspace>>>({});
 
-/** Save/Cancel use the same draft actions as the Debug API. */
-export function FileEditor({
-  files,
-  sessionId,
-  content,
-  line,
-  onReady,
-  inWorkspace = false,
-}: {
+interface Props {
   files: FileReader;
   sessionId: string;
   content: FileContent;
@@ -42,7 +37,27 @@ export function FileEditor({
   onReady?: (handle: EditorHandle | null) => void;
   /** The workspace keeps comparisons within its two editor slots. */
   inWorkspace?: boolean;
-}): ReactElement {
+}
+
+/** Save/Cancel use the same draft actions as the Debug API. A new selection resets its confirmation. */
+export function FileEditor(props: Props): ReactElement {
+  const draftId = useStore(props.files.store, (s) => s.edits[props.sessionId]?.id ?? null);
+  return (
+    <FileEditorBody
+      key={`${props.sessionId}:${props.content.file}:${String(draftId)}`}
+      {...props}
+    />
+  );
+}
+
+function FileEditorBody({
+  files,
+  sessionId,
+  content,
+  line,
+  onReady,
+  inWorkspace = false,
+}: Props): ReactElement {
   const app = useApp();
   const separate = useShellState((s) => s.openFilesIn === "tabs");
   const draft = useStore(files.store, (s) => s.edits[sessionId]);
@@ -54,6 +69,12 @@ export function FileEditor({
   );
   const engine = useRef<EditorHandle | null>(null);
   const unregister = useRef<(() => void) | null>(null);
+  const [confirmCancel, setConfirmCancel] = useState<{
+    sessionId: string;
+    file: string;
+    draftId: number;
+    text: string;
+  } | null>(null);
   const reading = useStore(panelReading, (s) => s[sessionId] === true);
   // HTML and Markdown switch back to their preview, or show it beside the code.
   const previewed = content.kind === "markdown" || content.kind === "html";
@@ -62,8 +83,16 @@ export function FileEditor({
     (s) => s[sessionId]?.split?.right === `preview:${content.file}`,
   );
   if (draft === undefined) return <div className="empty">The editor is closed.</div>;
+  const cancelPending =
+    confirmCancel?.sessionId === sessionId &&
+    confirmCancel.file === content.file &&
+    confirmCancel.draftId === draft.id &&
+    confirmCancel.text === draft.text;
   const cancel = () => {
-    if (!draft.saving) files.edit.cancel(sessionId);
+    if (draft.saving) return;
+    if (draft.text !== draft.base.text)
+      setConfirmCancel({ sessionId, file: content.file, draftId: draft.id, text: draft.text });
+    else files.edit.cancel(sessionId);
   };
   const save = () => {
     void saveEditor(app, sessionId, "ui", files);
@@ -151,7 +180,7 @@ export function FileEditor({
           disabled={draft.saving}
           onClick={save}
         >
-          {draft.saving ? "Saving…" : "Save"}
+          {draft.saving ? TEXT.queueEditSaving : "Save"}
         </Button>
         <Button
           data-testid="files.file-editor-mini"
@@ -256,6 +285,42 @@ export function FileEditor({
           }}
         />
       </div>
+      {cancelPending &&
+        createPortal(
+          <Modal
+            onClose={() => {
+              setConfirmCancel(null);
+            }}
+            data-testid="files.cancel-edit-dialog"
+            aria-label={`Discard changes to ${content.name}?`}
+          >
+            <header>
+              <h2>Discard changes to {content.name}?</h2>
+            </header>
+            <p>Your unsaved edits will be lost.</p>
+            <footer className="modal-actions">
+              <Button
+                data-testid="files.cancel-edit-keep"
+                data-dialog-initial-focus="true"
+                onClick={() => {
+                  setConfirmCancel(null);
+                }}
+              >
+                Keep editing
+              </Button>
+              <Button
+                data-testid="files.cancel-edit-discard"
+                variant="danger"
+                onClick={() => {
+                  files.edit.cancel(sessionId);
+                }}
+              >
+                Discard changes
+              </Button>
+            </footer>
+          </Modal>,
+          document.body,
+        )}
     </div>
   );
 }

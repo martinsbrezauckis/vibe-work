@@ -179,6 +179,12 @@ pub(crate) struct RequestRefusal {
 }
 
 /// One session's preview.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreviousLoad {
+    Finished,
+    Unfinished,
+}
+
 pub(crate) struct Entry {
     pub(crate) local_document: Option<Url>,
     pub(crate) agent_navigation: usize,
@@ -198,6 +204,8 @@ pub(crate) struct Entry {
     pub(crate) pending_open: Option<Url>,
     /// The page replaced by the last open; its late events remain stale until a fresh navigation.
     pub(crate) pending_previous_url: Option<Url>,
+    /// The replaced open had not finished when a newer open was requested.
+    pub(crate) pending_previous_load: PreviousLoad,
     /// The requested URL passed the native navigation guard for this pending open.
     pub(crate) pending_requested_admitted: Option<Url>,
     /// Guarded redirect targets seen after that request, bounded so interleaved admissions cannot
@@ -205,6 +213,10 @@ pub(crate) struct Entry {
     pub(crate) pending_admitted_urls: Vec<Url>,
     /// A load of `pending_open` has started in this mount.
     pub(crate) pending_started: bool,
+    /// Last native main document on this mount; retained across opens to reject old callbacks.
+    pub(crate) native_document: Option<(String, String)>,
+    /// Recently replaced documents on this mount; late async callbacks cannot restore them.
+    pub(crate) retired_native_documents: Vec<(String, String)>,
     /// The host (lowercase, no brackets) and port of the last top-level navigation the hooks admitted, and when:
     /// Local Network Access lets that navigation through like Chrome (a page that navigates away is not asked).
     pub(crate) navigation_target: Option<(String, u16, std::time::Instant)>,
@@ -282,9 +294,12 @@ impl Entry {
             local_document: None,
             pending_open: None,
             pending_previous_url: None,
+            pending_previous_load: PreviousLoad::Finished,
             pending_requested_admitted: None,
             pending_admitted_urls: Vec::new(),
             pending_started: false,
+            native_document: None,
+            retired_native_documents: Vec::new(),
             navigation_target: None,
             browser_mount: BrowserMountState::Ready,
             width: DeviceWidth::Fit,

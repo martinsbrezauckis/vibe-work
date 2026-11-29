@@ -16,6 +16,75 @@
 
 use std::path::{Path, PathBuf};
 
+#[cfg(any(windows, test))]
+fn windows_separator_units(units: &[u16]) -> Vec<u16> {
+    units
+        .iter()
+        .map(|unit| {
+            if *unit == u16::from(b'/') {
+                u16::from(b'\\')
+            } else {
+                *unit
+            }
+        })
+        .collect()
+}
+
+/// Treat forward slashes as Windows separators before parsing a path. This keeps the original
+/// case, verbatim prefix, and non-UTF-8 code units intact. On other systems it is the identity.
+#[must_use]
+pub fn path_with_windows_separators(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+        let units: Vec<u16> = path.as_os_str().encode_wide().collect();
+        PathBuf::from(std::ffi::OsString::from_wide(&windows_separator_units(
+            &units,
+        )))
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
+#[cfg(test)]
+mod separator_tests {
+    use super::windows_separator_units;
+
+    #[test]
+    fn windows_separator_units_keep_verbatim_unc_case_and_utf16() {
+        for (input, expected) in [
+            (r"\\?\C:/Work/Mixed/Path", r"\\?\C:\Work\Mixed\Path"),
+            (
+                r"\\?\UNC/Server/Share/Folder",
+                r"\\?\UNC\Server\Share\Folder",
+            ),
+            (r"C:/Work\Mixed/Path", r"C:\Work\Mixed\Path"),
+        ] {
+            let actual = windows_separator_units(&input.encode_utf16().collect::<Vec<_>>());
+            assert_eq!(String::from_utf16(&actual).unwrap(), expected);
+        }
+        let units = [u16::from(b'C'), u16::from(b':'), u16::from(b'/'), 0xD800];
+        assert_eq!(
+            windows_separator_units(&units),
+            [u16::from(b'C'), u16::from(b':'), u16::from(b'\\'), 0xD800]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn path_with_windows_separators_keeps_verbatim_path_identity() {
+        use std::path::Path;
+
+        assert_eq!(
+            super::path_with_windows_separators(Path::new(r"\\?\C:/Work/Mixed/Path")),
+            Path::new(r"\\?\C:\Work\Mixed\Path")
+        );
+    }
+}
+
 /// `path` without the Windows verbatim prefix when that names the same file; otherwise `path` unchanged.
 /// No filesystem access.
 #[must_use]

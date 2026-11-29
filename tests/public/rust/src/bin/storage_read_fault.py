@@ -10,8 +10,9 @@ from pathlib import Path
 import sys
 import threading
 
-path = Path(sys.argv[1])
-delay = int(sys.argv[2]) / 1000
+restore_only = len(sys.argv) > 1 and sys.argv[1] == "--restore-only"
+path = Path(sys.argv[2] if restore_only else sys.argv[1])
+delay = 0 if restore_only else int(sys.argv[2]) / 1000
 release = threading.Event()
 
 
@@ -21,7 +22,7 @@ def on_eof():
 
 
 threading.Thread(target=on_eof, daemon=True).start()
-if len(sys.argv) > 3:
+if len(sys.argv) > 3 and not restore_only:
     marker = Path(sys.argv[3])
 
     def on_marker():
@@ -33,6 +34,9 @@ if len(sys.argv) > 3:
     threading.Thread(target=on_marker, daemon=True).start()
 
 if os.name == "nt":
+    if restore_only:
+        print("READY", flush=True)
+        sys.exit(0)
     from ctypes import wintypes as w
 
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -68,32 +72,46 @@ if os.name == "nt":
         kernel.CloseHandle(handle)
         kernel.CloseHandle(event)
 else:
+    import fcntl
     import time
 
-    original = path.read_bytes()
     saved = path.with_name(path.name + ".read-fault-original")
-    path.rename(saved)
-    try:
-        os.mkfifo(path, 0o600)
-        print("READY", flush=True)
-        release.wait(delay)
-        # A cancelled channel can still have a worker in read_bytes. Supply the real
-        # file bytes to that worker before restoring the ordinary file.
-        deadline = time.monotonic() + 1
-        while True:
-            try:
-                fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
-                break
-            except OSError as error:
-                if error.errno != 6 or time.monotonic() >= deadline:
-                    if error.errno == 6:
-                        fd = None
-                        break
-                    raise
-                time.sleep(0.001)
-        if fd is not None:
-            with os.fdopen(fd, "wb", buffering=0) as stream:
-                stream.write(original)
-    finally:
-        path.unlink(missing_ok=True)
-        saved.rename(path)
+    lock = path.with_name(path.name + ".read-fault.lock")
+    # Serialise repeated faults on this manifest. A killed helper can leave its FIFO
+    # behind; after the lock is released, restore the original before a new fault.
+    with lock.open("a+b") as owner:
+        fcntl.flock(owner.fileno(), fcntl.LOCK_EX)
+        if path.is_fifo():
+            if not saved.is_file():
+                raise RuntimeError("stale read fault has no original manifest")
+            path.unlink()
+            saved.rename(path)
+        if restore_only:
+            print("READY", flush=True)
+            sys.exit(0)
+        original = path.read_bytes()
+        path.rename(saved)
+        try:
+            os.mkfifo(path, 0o600)
+            print("READY", flush=True)
+            release.wait(delay)
+            # A cancelled channel can still have a worker in read_bytes. Supply the real
+            # file bytes to that worker before restoring the ordinary file.
+            deadline = time.monotonic() + 1
+            while True:
+                try:
+                    fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+                    break
+                except OSError as error:
+                    if error.errno != 6 or time.monotonic() >= deadline:
+                        if error.errno == 6:
+                            fd = None
+                            break
+                        raise
+                    time.sleep(0.001)
+            if fd is not None:
+                with os.fdopen(fd, "wb", buffering=0) as stream:
+                    stream.write(original)
+        finally:
+            path.unlink(missing_ok=True)
+            saved.rename(path)

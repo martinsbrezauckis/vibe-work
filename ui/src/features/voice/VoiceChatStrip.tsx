@@ -13,6 +13,7 @@ import { announce } from "../../state/announcer";
 import { useApp } from "../shell/AppContext";
 import { TEXT } from "../../vocabulary";
 import { useVoiceChat, useVoicePrompt, useVoiceQuestion, useVoiceSettings } from "./hooks";
+import { proxyNote } from "./proxyNote";
 
 /** The strip for `sessionId`, or nothing. */
 export function VoiceChatStrip({ sessionId }: { sessionId: string }): ReactElement | null {
@@ -67,7 +68,8 @@ export function VoiceChatStrip({ sessionId }: { sessionId: string }): ReactEleme
             : phase === "speaking"
               ? "Vibe is answering. Listening resumes after the answer."
               : (error ?? "Voice chat stopped for a moment.");
-  const extra = phase === "error" ? null : (error ?? note);
+  const extra =
+    phase === "error" ? null : (error ?? proxyNote(note, "voiceChat", phase === "listening"));
   return (
     <div
       className={`dictation vchat-strip vchat-strip-${phase}${phase === "error" ? " dictation-error" : ""}`}

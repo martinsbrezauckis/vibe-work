@@ -8,7 +8,8 @@ use vw_ask::chrome::Tier;
 use vw_platform::sync::LockRecover;
 
 pub(crate) fn mode(shared: &Shared, session: &str) -> Option<String> {
-    shared.access.remembered(session).or_else(|| {
+    shared.store.view(session)?;
+    let recorded = shared.access.remembered(session).or_else(|| {
         shared.store.runtime(session).and_then(|runtime| {
             runtime
                 .pointer("/activeApprovalPolicy/name")
@@ -21,7 +22,14 @@ pub(crate) fn mode(shared: &Shared, session: &str) -> Option<String> {
                 })
                 .map(str::to_owned)
         })
-    })
+    });
+    // A missing or retired chat policy has Accept edits browser authority. Full access is
+    // retained only when it was actually recorded for this chat.
+    Some(
+        vw_gate::saved_policy(recorded.as_deref().unwrap_or("accept-edits"))
+            .unwrap_or("accept-edits")
+            .to_owned(),
+    )
 }
 /// Cached browser replies recheck the same Full-only site-secret boundary at consumption time.
 pub(crate) fn check_full(
@@ -164,15 +172,13 @@ fn authorize_mode(
     let tier = Tier::from_mode(&mode).ok_or_else(|| {
         mode_refusal(
             super::agent_browser::selected(shared, session, tool, args).name(),
-            Tier::Ask,
+            Tier::AcceptEdits,
             &mode,
         )
     })?;
     super::mapping::check_full(Some(&mode), tool, args)?;
     let required = (if closing {
         Some(Tier::AcceptEdits)
-    } else if tier == Tier::Ask {
-        super::mapping::ask_required(tool, args)
     } else {
         super::mapping::required(tool, args)
     }).ok_or_else(|| {
@@ -184,6 +190,13 @@ fn authorize_mode(
         }
     })?;
     let authority = tier.max(consent.unwrap_or(tier));
+    if consent.is_none() && tier == Tier::AcceptEdits && super::mapping::retained_card(tool, args) {
+        return Err(format!(
+            "Not run: {} needs an approval card in {}.",
+            super::mapping::action(tool, args),
+            vw_vocabulary::label("accessModes", "accept-edits")
+        ));
+    }
     if required > authority {
         let action = super::mapping::action(tool, args);
         let action = if action == "page.commit" {
@@ -277,11 +290,7 @@ pub(super) fn annotate_modes(shared: &Shared, session: &str, tool: &str, result:
             json!({})
         };
         let request = json!({"action":action,"args":args});
-        let Some(needed) = (if tier == Some(Tier::Ask) {
-            super::mapping::ask_required("chrome_execute", &request)
-        } else {
-            super::mapping::required("chrome_execute", &request)
-        }) else {
+        let Some(needed) = super::mapping::required("chrome_execute", &request) else {
             continue;
         };
         let allowed = tier.is_some_and(|tier| needed <= tier);
@@ -297,15 +306,13 @@ pub(super) fn annotate_modes(shared: &Shared, session: &str, tool: &str, result:
         } else if !allowed {
             row["needs"] = json!(needed.required_label());
         }
-        if action == "page.key" && tier == Some(Tier::Ask) {
-            row["typingKeysApprovalRequired"] = json!(true);
-        } else if action == "page.key" && tier.is_none_or(|tier| tier < Tier::AcceptEdits) {
+        if action == "page.key" && tier.is_none_or(|tier| tier < Tier::AcceptEdits) {
             row["typingKeysNeed"] = json!(Tier::AcceptEdits.required_label());
         }
     }
 }
 /// A subagent never drives an external browser session, also not through a path that asks the person first
-/// (the Ask-mode `close_browser` card). One rule for `check` and every early Ask preparation.
+/// (the Accept-edits `close_browser` card). One rule for `check` and every early card preparation.
 pub(crate) fn refuse_child_source(
     shared: &Arc<Shared>,
     source: &str,
@@ -365,7 +372,7 @@ pub(crate) fn check(shared: &Arc<Shared>, args: &Value) -> Value {
 mod tests {
     use super::*;
     #[tokio::test]
-    async fn current_policy_runtime_is_used_without_a_remembered_mode() {
+    async fn sendfree_mode_retired_runtime_maps_to_accept_edits() {
         let core = crate::offline_core::start("chrome-current-policy-runtime").await;
         let shared = &core.shared;
         let _ = shared
@@ -380,8 +387,35 @@ mod tests {
             json!({"sessionId":"s","runtime":{"activeAgent":{"name":"default"},
                 "activeApprovalPolicy":{"name":"ask"}}}),
         ));
-        assert_eq!(mode(shared, "s").as_deref(), Some("ask"));
+        assert_eq!(mode(shared, "s").as_deref(), Some("accept-edits"));
         core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn sendfree_mode_missing_defaults_to_accept_edits_for_browser_actions() {
+        let fixture = crate::feature_test_core::Fixture::new().await;
+        fixture.load("s", &fixture.root.join("work"), &[], true);
+        fixture.load("other", &fixture.root.join("other"), &[], true);
+        assert_eq!(mode(&fixture.core.shared, "closed"), None);
+        assert_eq!(fixture.core.shared.access.remembered("s"), None);
+        assert_eq!(
+            mode(&fixture.core.shared, "s").as_deref(),
+            Some("accept-edits")
+        );
+        fixture.core.shared.access.observe_request(
+            "session/approvalPolicy/update",
+            "other",
+            &json!({"approvalPolicy":"auto-approve"}),
+        );
+        assert_eq!(
+            mode(&fixture.core.shared, "other").as_deref(),
+            Some("auto-approve")
+        );
+        assert_eq!(
+            mode(&fixture.core.shared, "s").as_deref(),
+            Some("accept-edits")
+        );
+        fixture.finish().await;
     }
 
     #[tokio::test]
@@ -407,11 +441,9 @@ mod tests {
             )
             .unwrap();
         for (mode, allowed) in [
-            ("ask", false),
             ("accept-edits", true),
-            ("smart-approve", true),
             ("auto-approve", true),
-            ("ask", false),
+            ("accept-edits", true),
         ] {
             shared.access.observe_request(
                 "session/approvalPolicy/update",
@@ -441,15 +473,16 @@ mod tests {
                 "s",
                 &json!({"approvalPolicy":mode}),
             );
-            assert!(!available(shared, "s"));
-            // The tool list does not follow the chat (`gateway` tests); the call is refused.
-            assert!(authorize(shared, "s", "chrome_status", &json!({})).is_err());
+            assert_eq!(super::mode(shared, "s").as_deref(), Some("accept-edits"));
+            assert!(available(shared, "s"));
+            assert!(authorize(shared, "s", "chrome_status", &json!({})).is_ok());
+            assert_eq!(shared.asks.list(), [] as [vw_ask::Ask; 0]);
         }
         core.shutdown().await;
     }
 
-    /// Seen in a survey run: in Ask, `chrome_status` showed typing as available; the refusal came only at the
-    /// call. PREDICT (before the change): the listed actions carry no fact about this chat's current mode.
+    /// The action list reports whether typing is allowed in this chat's current access mode, so callers can
+    /// distinguish a permitted key from one that would be refused at the call.
     #[tokio::test]
     async fn the_action_list_says_what_this_chats_current_mode_allows() {
         let core = crate::offline_core::start_with("chrome-status-modes", |config, dir| {
@@ -468,11 +501,8 @@ mod tests {
             json!({"isError":false,"content":[{"type":"text","text":"status"}],"structuredContent":{"capabilities":{
                 "actions":[{"action":"page.read"},{"action":"page.type"},{"action":"raw.execute"},{"action":"page.key"}]}}})
         });
-        for (mode, typing, script) in [
-            ("ask", false, false),
-            ("accept-edits", true, false),
-            ("auto-approve", true, true),
-        ] {
+        for (mode, typing, script) in [("accept-edits", true, false), ("auto-approve", true, true)]
+        {
             shared.access.observe_request(
                 "session/approvalPolicy/update",
                 "s",
@@ -491,7 +521,7 @@ mod tests {
             assert_eq!(row("page.read")["allowedInThisMode"], true, "{mode}");
             assert_eq!(row("page.type")["allowedInThisMode"], typing, "{mode}");
             assert_eq!(row("raw.execute")["allowedInThisMode"], script, "{mode}");
-            if !typing && mode != "ask" {
+            if !typing {
                 assert_eq!(
                     row("page.type")["needs"],
                     Tier::AcceptEdits.required_label()
@@ -505,12 +535,11 @@ mod tests {
                 );
             }
             assert!(row("page.read").get("needs").is_none());
-            // W3 T11: page.key was marked not allowed in Ask, yet Tab and Escape ran there; the mark follows the
-            // navigation keys, and the keys that type say what they need.
+            // Navigation keys such as Tab and Escape are available; keys that type state their required mode.
             assert_eq!(row("page.key")["allowedInThisMode"], true, "{mode}");
             assert_eq!(
                 row("page.key").get("typingKeysNeed").cloned(),
-                (!typing && mode != "ask").then(|| json!(Tier::AcceptEdits.required_label())),
+                (!typing).then(|| json!(Tier::AcceptEdits.required_label())),
                 "{mode}"
             );
             // The model reads the text part: the same facts are there.

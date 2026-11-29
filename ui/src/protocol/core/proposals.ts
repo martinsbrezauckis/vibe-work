@@ -23,6 +23,10 @@ turnId?: string,
  */
 reason: string,
 /**
+ * Existing root used to resolve review paths for project or global skill proposals.
+ */
+targetRoot?: string,
+/**
  * Capture time in Unix milliseconds.
  */
 createdAtMs: number,
@@ -59,7 +63,7 @@ export type ProtectedChangeStatus = "pending" | "applying" | "applied" | "declin
 
 export type ProtectedFileView = {
 /**
- * Relative to Vibe's home.
+ * Relative to Vibe's home, or to `target_root` for an alternate skill location.
  */
 path: string,
 /**

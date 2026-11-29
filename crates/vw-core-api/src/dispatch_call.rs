@@ -20,8 +20,16 @@ pub(crate) struct Sending<'a> {
 impl Core {
     pub(crate) async fn send_call(&self, sending: Sending<'_>) -> Result<Reply, CoreError> {
         let method = sending.method;
+        let params = sending.params;
+        let _edit_guard = self.shared.queue_edits.enter(method).await?;
+        let inserted = self.shared.queue_edits.before(method, params);
         // A Desktop chat the folder check missed still never shows Vibe's raw validation text.
-        (self.send_raw(sending).await).map_err(|e| crate::desktop_chats::friendly(method, e))
+        let result =
+            (self.send_raw(sending).await).map_err(|e| crate::desktop_chats::friendly(method, e));
+        self.shared
+            .queue_edits
+            .after(method, params, inserted, &result);
+        result
     }
 
     async fn send_raw(&self, sending: Sending<'_>) -> Result<Reply, CoreError> {

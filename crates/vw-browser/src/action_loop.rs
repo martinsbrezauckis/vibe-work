@@ -24,22 +24,6 @@ impl Browser {
         by: Actor,
         nav: &dyn Navigate,
     ) -> Result<Value, ActError> {
-        self.act_with_sending(session_id, action, by, nav, true)
-            .await
-    }
-
-    /// Runs an authorized tool package; when sending is absent, POST activation returns a no-effect signal.
-    ///
-    /// # Errors
-    /// The ordinary action failure, or [`crate::SEND_REQUIRED`] for the core's existing approval card.
-    pub async fn act_with_sending(
-        &self,
-        session_id: &str,
-        action: Action,
-        by: Actor,
-        nav: &dyn Navigate,
-        allow_send: bool,
-    ) -> Result<Value, ActError> {
         // The person's Stop is checked first: no later guard (point binding, an unresolved earlier input) may
         // answer a stopped agent with a different instruction.
         if by == Actor::Agent && self.sessions.stopped(session_id) {
@@ -71,17 +55,11 @@ impl Browser {
         let native_sent = Arc::new(AtomicBool::new(false));
         let result = {
             let work = Box::pin(async {
-                let mut consent = if by == Actor::User {
+                let consent = if by == Actor::User {
                     None
                 } else {
                     self.consent_before_action(session_id, &action, by).await?
                 };
-                if by == Actor::Agent && !allow_send {
-                    self.send_before_action(session_id, &action, consent.as_ref())
-                        .await?;
-                    consent.get_or_insert_with(|| serde_json::json!({}))["allowSend"] =
-                        serde_json::json!(false);
-                }
                 authorization_token.clone_from(&consent);
                 self.perform(
                     session_id,
@@ -101,28 +79,41 @@ impl Browser {
                         else { "Not run: this browser act was canceled because its turn ended or was replaced.".to_owned() } }),
             }
         };
+        // A key without an observed target must not later act on a different focused field.
+        let result = match result {
+            Err(error)
+                if error.text == crate::native_focus::FOCUS_REQUEST
+                    && matches!(
+                        action,
+                        Action::Press {
+                            reference: None,
+                            ..
+                        }
+                    ) =>
+            {
+                Err(refused(crate::point::NOT_IN_FRONT))
+            }
+            result => result,
+        };
         if by == Actor::Agent
             && !native_sent.load(Ordering::Acquire)
             && result
                 .as_ref()
                 .is_err_and(|error| error.text == crate::native_focus::FOCUS_REQUEST)
-            && let Some(token) = authorization_token
         {
             return self
-                .queue_focus_retry(session_id, action, token, target, cancel)
+                .queue_focus_retry(
+                    session_id,
+                    action,
+                    authorization_token,
+                    target,
+                    cancel,
+                    unknown_key,
+                )
                 .await;
         }
         if self.sessions.stopped(session_id) {
             self.service.dismiss_dialog(session_id).await;
-        }
-        if !allow_send
-            && !native_sent.load(Ordering::Acquire)
-            && result.as_ref().is_err_and(|error| {
-                error.outcome == Outcome::Refused && error.text != crate::SEND_REQUIRED
-            })
-        {
-            self.send_before_action(session_id, &action, authorization_token.as_ref())
-                .await?;
         }
         let result = self.finish_unknown_input(
             session_id,
@@ -130,12 +121,6 @@ impl Browser {
             result,
             native_sent.load(Ordering::Acquire),
         );
-        if result
-            .as_ref()
-            .is_err_and(|error| error.text == crate::SEND_REQUIRED)
-        {
-            return result;
-        }
         let result = self.record_action(session_id, &action, by, result).await;
         self.log(session_id, by, &action, &target, &result);
         result

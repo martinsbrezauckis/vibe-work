@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct ProtectedFileView {
-    /// Relative to Vibe's home.
+    /// Relative to Vibe's home, or to `target_root` for an alternate skill location.
     pub path: String,
     /// Add, edit or remove.
     pub kind: String,
@@ -69,6 +69,10 @@ pub struct ProtectedChangeView {
     pub turn_id: Option<String>,
     /// Literal agent explanation.
     pub reason: String,
+    /// Existing root used to resolve review paths for project or global skill proposals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub target_root: Option<String>,
     /// Capture time in Unix milliseconds.
     #[cfg_attr(feature = "ts", ts(type = "number"))]
     pub created_at_ms: u64,

@@ -14,7 +14,9 @@
 //! (Vibe's `config.toml`, `hooks.toml`, the connector cache the model proxy relies on, and session data);
 //! `read_file` may read there (including skills and their references). Outside V, app data is private except for
 //! the temporary chat's own scratch folder.
-//! The user's project folders remain available.
+//! The user's project folders remain available, except their Vibe-read skill roots (`.vibe` and
+//! `.agents`): named writes are refused before the copy allowance. The configured global
+//! Agents skill root is refused too. Reads through `read_file` remain available.
 //!
 //! Choke points: the `pre_tool` hook (`hook.rs`) on EVERY tool call: any path-naming input field ([`PATH_FIELDS`],
 //! absolute [`PATTERN_FIELDS`]) of any tool (Vibe's `read_file`, `write_file`, `edit`, legacy `grep`, `process.start`
@@ -39,6 +41,7 @@ use crate::killparse_shell::{Segment, Word, segments};
 
 pub mod diagnostics;
 mod resolution;
+pub mod rule_sources;
 #[cfg(test)]
 use resolution::normalized_prefix;
 pub use resolution::resolve;
@@ -49,12 +52,117 @@ use resolution::{join_for_resolution, normalize_prefix, normalize_separators};
 pub struct Layout {
     /// `$VIBE_HOME`, resolved.
     pub vibe_home: PathBuf,
+    /// `$VIBE_HOME` as supplied, for named paths whose final component cannot be resolved.
+    vibe_home_named: PathBuf,
     /// `$VIBE_HOME/worktrees`, resolved.
     pub worktrees: PathBuf,
     /// The session's own copy (`worktrees/<repo>-<hash>/<name>`), when its `cwd` is inside one.
     pub own: Option<PathBuf>,
     /// The session's folder as Vibe reports it (`cwd`), for the refusal text.
     pub cwd: PathBuf,
+    /// The chat's workspace roots from the same session view used by the person-rule reader.
+    pub rule_roots: Vec<PathBuf>,
+    /// The exact selected Vibe installation, resolved before any file tool is checked.
+    pub selected_runtime: Option<PathBuf>,
+    /// The path supplied by the app, retained to refuse a link inside the installation that points out.
+    selected_runtime_named: Option<PathBuf>,
+}
+
+/// App-owned child environment name that tells the hook which selected Vibe installation to guard.
+pub const SELECTED_RUNTIME_ENV: &str = "VW_SELECTED_VIBE_ENV";
+
+/// Vibe 3.1.5's local-skill roots, in the same first-wins order as `skills/local/list`.
+/// The caller supplies the global Agents root from the selected Vibe child environment.
+#[must_use]
+pub fn effective_skill_roots(
+    vibe_home: &Path,
+    agents_skills_root: Option<&Path>,
+    project_root: Option<&Path>,
+) -> Vec<PathBuf> {
+    if let Some(project) = project_root {
+        return vec![project.join(".vibe/skills"), project.join(".agents/skills")];
+    }
+    let mut roots = vec![vibe_home.join("skills")];
+    if let Some(agents) = agents_skills_root {
+        roots.push(agents.to_path_buf());
+    }
+    roots
+}
+
+fn component_is(part: Component<'_>, name: &str) -> bool {
+    match part {
+        Component::Normal(value) if cfg!(windows) || cfg!(target_os = "macos") => {
+            value.eq_ignore_ascii_case(std::ffi::OsStr::new(name))
+        }
+        Component::Normal(value) => value == std::ffi::OsStr::new(name),
+        _ => false,
+    }
+}
+
+// The project root is intentionally not required: a chat can name a skill in any project it can access.
+fn names_project_skill_area(path: &Path) -> bool {
+    path.components()
+        .any(|part| component_is(part, ".vibe") || component_is(part, ".agents"))
+}
+
+fn configured_agents_skills_root() -> Option<PathBuf> {
+    let explicit = std::env::var_os("AGENTS_HOME").map(PathBuf::from);
+    if let Some(root) = explicit {
+        return Some(root.join("skills"));
+    }
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .map(PathBuf::from)
+        .map(|home| home.join(".agents/skills"))
+}
+
+fn path_within(root: &Path, path: &Path) -> bool {
+    let mut parts = path.components();
+    root.components().all(|part| {
+        parts.next().is_some_and(|other| {
+            if cfg!(windows) || cfg!(target_os = "macos") {
+                part.as_os_str().eq_ignore_ascii_case(other.as_os_str())
+            } else {
+                part == other
+            }
+        })
+    })
+}
+
+fn names_global_agents_skill(path: &Path, root: Option<&Path>) -> bool {
+    root.is_some_and(|root| {
+        path_within(root, path)
+            || root
+                .parent()
+                .is_some_and(|parent| path_within(parent, path) && path_within(path, parent))
+            || resolve(root).is_ok_and(|resolved| {
+                path_within(&resolved, path)
+                    || resolved.parent().is_some_and(|parent| {
+                        path_within(parent, path) && path_within(path, parent)
+                    })
+            })
+    })
+}
+
+fn skill_write_refusal(
+    access: Access,
+    named: &Path,
+    real: &Path,
+    joined: &Path,
+    own: &str,
+) -> Option<String> {
+    let agents_root = configured_agents_skills_root();
+    if access != Access::Read
+        && (names_project_skill_area(named)
+            || names_project_skill_area(real)
+            || names_global_agents_skill(named, agents_root.as_deref())
+            || names_global_agents_skill(real, agents_root.as_deref()))
+    {
+        return Some(format!(
+            "Not run: this is a skill folder ({}). {own} To change a skill, use propose_protected_change so the user can review the change, or ask the user to use the Skills editor.",
+            shown::shown(joined)
+        ));
+    }
+    None
 }
 
 /// What a tool does with a path, for [`Layout::check`].
@@ -76,8 +184,7 @@ pub enum Access {
 pub const CHROME_CONTROL_STATE: &str = "chrome-control";
 
 /// Same plain refusal as the core's document/search protected-file identity check.
-pub const PROTECTED_IDENTITY_REASON: &str =
-    "Not run: this file belongs to the vault or app state. Choose a file outside those folders.";
+pub const PROTECTED_IDENTITY_REASON: &str = "Not run: this file belongs to the vault or app state, or to the selected Vibe installation. Choose a file outside those folders.";
 
 // Reserve spellings Windows can interpret as this file before it exists, including default data streams.
 fn approval_path(path: &Path, data: &Path) -> bool {
@@ -106,6 +213,19 @@ impl Layout {
     /// # Errors
     /// The Vibe home is not absolute, or a folder cannot be resolved. The error names the failing path.
     pub fn new(vibe_home: &Path, cwd: &Path) -> std::io::Result<Self> {
+        Self::new_with_runtime(vibe_home, cwd, None)
+    }
+
+    /// Add the selected existing Vibe environment to the guard: readable, never written, run or used as a folder.
+    /// An invalid supplied environment refuses construction instead of leaving it unguarded.
+    ///
+    /// # Errors
+    /// Returns an error when the Vibe home or selected environment is invalid or cannot be resolved.
+    pub fn new_with_runtime(
+        vibe_home: &Path,
+        cwd: &Path,
+        selected_runtime: Option<&Path>,
+    ) -> std::io::Result<Self> {
         if vibe_home.as_os_str().is_empty() || !vibe_home.is_absolute() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -115,8 +235,25 @@ impl Layout {
                 ),
             ));
         }
-        let named_worktrees = normalize_prefix(&normalize_separators(vibe_home)).join("worktrees");
+        let vibe_home_named = normalize_prefix(&normalize_separators(vibe_home));
+        let named_worktrees = vibe_home_named.join("worktrees");
         let named_cwd = normalize_prefix(&normalize_separators(cwd));
+        let selected_runtime_named =
+            selected_runtime.map(|path| normalize_prefix(&normalize_separators(path)));
+        let selected_runtime = selected_runtime
+            .map(|path| {
+                if path.as_os_str().is_empty() || !path.is_absolute() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "Selected Vibe environment is not an absolute folder: {}",
+                            path.display()
+                        ),
+                    ));
+                }
+                resolve(path)
+            })
+            .transpose()?;
         let vibe_home = resolve(vibe_home)?;
         let worktrees = resolve(&vibe_home.join("worktrees"))?;
         let here = resolve(cwd)?;
@@ -157,9 +294,13 @@ impl Layout {
         });
         Ok(Self {
             vibe_home,
+            vibe_home_named,
             worktrees,
             own,
             cwd: cwd.to_path_buf(),
+            rule_roots: vec![cwd.to_path_buf()],
+            selected_runtime,
+            selected_runtime_named,
         })
     }
 
@@ -171,6 +312,17 @@ impl Layout {
             (Some(repo), Some(name)) => Some(self.worktrees.join(repo).join(name)),
             _ => None,
         }
+    }
+
+    fn own_folder_message(&self) -> String {
+        match &self.own {
+            Some(own) => format!("Your own folder is {}.", shown::shown(own)),
+            None => format!("Your folder is {}.", shown::shown(&self.cwd)),
+        }
+    }
+
+    fn names_vibe_home(&self, named: &Path) -> bool {
+        path_within(&self.vibe_home, named) || path_within(&self.vibe_home_named, named)
     }
 
     /// The refusal for `path` (absolute or relative to `base`) used as `access`, or `None` when it may be used.
@@ -185,20 +337,50 @@ impl Layout {
         permits: &Permits<'_>,
     ) -> Option<String> {
         let joined = join_for_resolution(base, path);
-        let own = match &self.own {
-            Some(own) => format!("Your own folder is {}.", shown::shown(own)),
-            None => format!("Your folder is {}.", shown::shown(&self.cwd)),
-        };
+        let own = self.own_folder_message();
+        let named = normalize_prefix(&normalize_separators(&joined));
+        // The selected Vibe installation may be read; every other use of it is refused.
+        if access != Access::Read
+            && self
+                .selected_runtime_named
+                .as_ref()
+                .is_some_and(|root| path_within(root, &named))
+        {
+            return Some(format!(
+                "Not run: the selected Vibe installation ({}) is private to Vibe Work. {own}",
+                shown::shown(&joined)
+            ));
+        }
         let real = match resolve(&joined) {
             Ok(real) => real,
             Err(error) => {
                 eprintln!("folder path {}: {error}", joined.display());
+                if access != Access::Read && self.names_vibe_home(&named) {
+                    return Some(shown::own_home_refusal(&joined, &own));
+                }
                 return Some(format!(
                     "Not run: Vibe Work could not resolve {}. Check the path and its links, then try again. {own}",
                     shown::shown(&joined)
                 ));
             }
         };
+        if access != Access::Read
+            && self
+                .selected_runtime
+                .as_ref()
+                .is_some_and(|root| path_within(root, &real))
+        {
+            return Some(format!(
+                "Not run: the selected Vibe installation ({}) is private to Vibe Work. {own}",
+                shown::shown(&joined)
+            ));
+        }
+        // The rule-file check runs before the wider skill-area refusal: a rule file gets the reason that fits it.
+        if let Some(refusal) = rule_sources::refusal(self, access, &joined, &real, &own)
+            .or_else(|| skill_write_refusal(access, &named, &real, &joined, &own))
+        {
+            return Some(refusal);
+        }
         if let Some(data) = self.vibe_home.parent()
             && data_entry_named(&real, data, CHROME_CONTROL_STATE)
         {
@@ -253,11 +435,7 @@ impl Layout {
             ));
         }
         if access != Access::Read && real.starts_with(&self.vibe_home) {
-            return Some(format!(
-                "Not run: Vibe Work's own configuration and chat data, the Vibe home ({}); this tool cannot read or \
-                 change it. {own} Read skills with the skill tool or read_file. To change files there, propose the change with propose_protected_change; the user reviews it.",
-                shown::shown(&joined)
-            ));
+            return Some(shown::own_home_refusal(&joined, &own));
         }
         app_data::check(self, &real, access, &own)
     }
@@ -295,8 +473,22 @@ pub const SHELL_TOOLS: &[&str] = &[
     "process_start",
     "git_bash",
     "windows_shell",
+    "powershell",
+    "powershell_stdin",
     "start",
 ];
+
+/// Refuse malformed native shell hook calls when a selected Vibe runtime needs path protection.
+pub fn selected_runtime_shell_context_missing(payload: &serde_json::Value, leaf: &str) -> bool {
+    std::env::var_os(SELECTED_RUNTIME_ENV).is_some()
+        && SHELL_TOOLS.contains(&leaf)
+        && (payload["cwd"].as_str().is_none_or(str::is_empty)
+            || std::env::var_os("VIBE_HOME").is_none()
+            || payload
+                .pointer("/tool_input/command")
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(str::is_empty))
+}
 
 fn strings(value: &serde_json::Value) -> Vec<&str> {
     match value {
@@ -366,12 +558,18 @@ pub fn check_tool_input(
     None
 }
 
-/// `word` with a leading `~`, `$HOME`, `${HOME}`, `$VIBE_HOME` or `${VIBE_HOME}` replaced.
+/// `word` with known home variables replaced, including Vibe's configured `AGENTS_HOME`.
 pub(crate) fn expand(word: &str, home: Option<&Path>, vibe_home: &Path) -> String {
     let vibe = vibe_home.to_string_lossy();
     let mut out = word.to_owned();
     for name in ["${VIBE_HOME}", "$VIBE_HOME"] {
         out = out.replace(name, &vibe);
+    }
+    if let Some(agents) = std::env::var_os("AGENTS_HOME") {
+        let agents = agents.to_string_lossy();
+        for name in ["${AGENTS_HOME}", "$AGENTS_HOME"] {
+            out = out.replace(name, &agents);
+        }
     }
     if let Some(home) = home {
         let home = home.to_string_lossy();
@@ -430,8 +628,11 @@ fn computed_shell_word(source: &Word, expanded: &str) -> bool {
 
 mod app_data;
 pub use app_data::{PRIVATE_VAULT_CONTAINER, private_vault_container};
+mod command_words;
+mod git_messages;
 mod mentions;
 mod shown;
+use git_messages::git_commit_message_word;
 use mentions::raw_mentions;
 
 /// The refusal for a bash `command` run in `cwd`, or `None`. `home` = `$HOME` of the hook's process.
@@ -449,8 +650,25 @@ pub fn check_command(
     // The raw text first: absolute paths under the Vibe home (both its given and resolved spellings).
     let given = std::env::var_os("VIBE_HOME").map(PathBuf::from);
     let mut roots: Vec<String> = vec![layout.vibe_home.to_string_lossy().into_owned()];
+    // Its given spelling too: a link in the path (macOS /var) makes it differ from the resolved one.
+    roots.push(layout.vibe_home_named.to_string_lossy().into_owned());
     if let Some(given) = given.filter(|g| g.is_absolute()) {
         roots.push(given.to_string_lossy().into_owned());
+    }
+    if let Some(selected) = &layout.selected_runtime {
+        roots.push(selected.to_string_lossy().into_owned());
+    }
+    // Its given spelling too: a link in the path (macOS /var) makes it differ from the resolved one.
+    if let Some(named) = &layout.selected_runtime_named {
+        roots.push(named.to_string_lossy().into_owned());
+    }
+    if let Some(given) = std::env::var_os(SELECTED_RUNTIME_ENV).map(PathBuf::from)
+        && given.is_absolute()
+    {
+        roots.push(given.to_string_lossy().into_owned());
+    }
+    if let Some(agents) = configured_agents_skills_root().filter(|root| root.is_absolute()) {
+        roots.push(agents.to_string_lossy().into_owned());
     }
     for root in &mentions::with_windows_spellings(roots) {
         for mention in raw_mentions(&expanded, root) {
@@ -521,26 +739,14 @@ fn check_segments(
             // A leading shell assignment is not a path named `NAME=...`.
             if index < first_command
                 || computed_shell_word(&segment.words[index], word)
+                || git_commit_message_word(&words, first_command, index)
                 || data && crate::heredoc_input::operator(&segment.words, index)
             {
                 continue;
             }
-            // Bare executable names use PATH, not the current folder, even if a local file has that name.
-            if index == first_command
-                && !word.contains('/')
-                && !word.contains(std::path::MAIN_SEPARATOR)
-                && !word.starts_with('.')
-                && !word.starts_with('~')
+            if let Some(refusal) =
+                command_words::check(layout, &words, first_command, index, &dir, access, permits)
             {
-                continue;
-            }
-            let Some(part) =
-                shell_path_part(word, &dir).or((index == first_command).then_some(word.as_str()))
-            else {
-                continue;
-            };
-            let part = mentions::native(if part.is_empty() { "." } else { part });
-            if let Some(refusal) = layout.check(Path::new(&*part), &dir, access, permits) {
                 return Some(refusal);
             }
         }

@@ -14,7 +14,7 @@ An independent open-source project, part of the ShellX family of apps
   <img src="docs/public/images/vibe-work-016-dark.webp" alt="Vibe Work with three projects, a pending one-line edit to approve, and the Changes panel." width="1920">
 </picture>
 
-Version 0.1.19 is built for Vibe 3.1.5 on Python 3.14.8.
+Version 0.1.20 is built for Vibe 3.1.5 on Python 3.14.8.
 Something specific you want Vibe Work to do? Post it in
 [Discussions](https://github.com/martinsbrezauckis/vibe-work/discussions). Changes per version: `CHANGELOG.md`.
 Questions and reports: `CONTRIBUTING.md`.
@@ -37,11 +37,14 @@ Questions and reports: `CONTRIBUTING.md`.
 - **Approvals.** An edit card shows the change with the file's line numbers, a command card the exact command,
   before you answer. Access modes:
   [docs/public/VOCABULARY.md](docs/public/VOCABULARY.md#access-modes). A card says what Allow once or Allow for this
-  session covers. Saying No on a card for Vibe's own tools (commands, file edits) stops the turn. A No in Vibe Work's
-  own prompts (Git guard, processes, vault, documents, protected folders, cards for Vibe Work's tools) answers only
+  session covers. Saying No on Vibe's own approval card stops the turn. No on a card for a tool rule you set refuses
+  that call; the turn can continue. A No in Vibe Work's own prompts (Git guard, processes, vault, documents,
+  protected folders, cards for Vibe Work's tools) answers only
   that call and the turn goes on; the agent receives: `Not run: the user declined this. Nothing was done, so report it as not done, never as done. Explain why it is needed for the user's delegated task.` A tool guard prefixes this reason with its name.
-  Unanswered cards wait until you answer; Stop or closing the chat counts as No. A new card waits until you stop
-  typing, and a held key does not answer it.
+  Unanswered cards wait until you answer. Stop closes pending cards as not run, including child chats' cards;
+  later steps from the stopped turn cannot run. If Vibe does not answer Stop, it restarts and asks you to try the
+  chat again when it reconnects. Closing the chat also declines its cards. A new card waits until you stop typing,
+  and a held key does not answer it.
   Review and revoke permissions in Settings > Allowed without asking.
 - **Changes and line comments.** Everything a session changed, hunk by hunk, with keep and revert. A line comment
   goes back to the agent.
@@ -64,8 +67,11 @@ Questions and reports: `CONTRIBUTING.md`.
 - **Agent browser.** Web tabs the agent opens, reads, fills in and clicks through while you watch, with Stop. Logins
   come from the vault for sites you allow; the agent never sees the password. It also works inside embedded frames
   such as sign-in boxes. It clicks canvas and image controls, and controls that only accept a real mouse click, only
-  while the page still shows what it checked. In Ask mode reading and browsing run without a card; entering or sending
-  information asks first, in every browser. On Windows, macOS and Linux, Settings > Browser blocks ads and trackers
+  while the page still shows what it checked. Choose Accept edits or Full access for each chat; old Ask chats reopen
+  in Accept edits. In both modes, the agent can browse, type, fill and submit forms without a send confirmation.
+  Full access also allows private browser data and page scripts.
+  Vault sign-in works in both modes with its separate vault and site permissions.
+  On Windows, macOS and Linux, Settings > Browser blocks ads and trackers
   (Off, Balanced, Strict).
 - **Your Chrome, Your Edge, Your Safari and Your Firefox.** Connect the extension in Settings > Browser > Your Chrome
   or Your Edge (Connect Chrome or Connect Edge), or on macOS in Settings > Browser > Your Safari. The agent works in
@@ -153,7 +159,7 @@ is too old.
 
 Updates are signed and installed when you click Install and restart. How to check a download's checksum and
 signature: [docs/public/RELEASE_VERIFICATION.md](docs/public/RELEASE_VERIFICATION.md). Vibe Work installs the Vibe versions it has been
-tested with (3.1.4 for this release); newer tested versions arrive through a signed list, without a new app release.
+tested with (3.1.5 for this release); newer tested versions arrive through a signed list, without a new app release.
 
 ## Send files or text to a chat
 
@@ -176,8 +182,9 @@ vault opens unlocked at the next start and after an update; Lock keeps it locked
 vault when Vibe Work quits turns on locking at every quit. After updating from 0.1.1 or 0.1.0 with Remember on this
 computer on, enter the password once.
 
-Permission cards show the action and wait until you answer. Saying No on a card for Vibe's own tools stops the
-turn; write what to do instead in the chat. A No in Vibe Work's own prompts answers only that call and the turn
+Permission cards show the action and wait until you answer. Saying No on Vibe's own approval card stops the
+turn; write what to do instead in the chat. No on a card for a tool rule you set refuses only that call; the turn
+can continue. A No in Vibe Work's own prompts answers only that call and the turn
 goes on; the agent receives: `Not run: the user declined this. Nothing was done, so report it as not done, never as done. Explain why it is needed for the user's delegated task.` A tool guard prefixes this reason with its name. Ctrl/Cmd+Shift+A goes to a waiting prompt. The session header lists its permissions; Settings > Allowed without asking lists permissions
 you can revoke and links to the controls for lasting choices.
 
@@ -201,8 +208,8 @@ folder; keys stay in the encrypted vault.
 
 The agent runs commands with your user's permissions. Vibe's approval policies decide
 what it may do without asking. With Developer permissions on, the agent can ask Vibe Work to push the chat's branch:
-Full access pushes without asking, the other modes show a confirmation first. Pull requests and vault changes stay your
-actions. Changes to Vibe's settings,
+Full access pushes without asking unless you set the push tool to Ask or Never. Accept edits shows a confirmation
+first; Never refuses the push in either mode. Pull requests and vault changes stay your actions. Changes to Vibe's settings,
 skills and agent profiles can be proposed as file changes for your approval. The bell groups refusals and permission
 decisions with links to the chat. Reports: `SECURITY.md`.
 
@@ -219,15 +226,15 @@ Requirements: Rust 1.99.0 (pinned by `rust-toolchain.toml`), Node 22 or later, p
 A development build starts Vibe from a `data/` folder in the repository (git-ignored):
 
 ```sh
-# The pinned Vibe (version in tools/public/codegen/vibe.pin), hash-locked like the app installs it, in data/vibe-3.1.4/venv.
-uv venv --python 3.14.8 data/vibe-3.1.4/venv
-uv pip install --python data/vibe-3.1.4/venv --require-hashes --only-binary :all: --no-deps -r crates/vw-vibe-install/pin/vibe.requirements.txt
+# The pinned Vibe (version in tools/public/codegen/vibe.pin), hash-locked like the app installs it, in data/vibe-3.1.5/venv.
+uv venv --python 3.14.8 data/vibe-3.1.5/venv
+uv pip install --python data/vibe-3.1.5/venv --require-hashes --only-binary :all: --no-deps -r crates/vw-vibe-install/pin/vibe.requirements.txt
 # The included minimal Vibe config is copied into each run folder; your own ~/.vibe stays untouched.
 mkdir -p data/vibe-home-template
 cp tools/public/dev/vibe-config.template.toml data/vibe-home-template/config.toml
 
 pnpm install --frozen-lockfile
-VW_DEV_SERVER_BIN="$PWD/data/vibe-3.1.4/venv/bin/vibe-app-server" VW_DEV_KEYS=1 pnpm tauri dev
+VW_DEV_SERVER_BIN="$PWD/data/vibe-3.1.5/venv/bin/vibe-app-server" VW_DEV_KEYS=1 pnpm tauri dev
 ```
 
 `VW_DEV_SERVER_BIN`, `VW_DEV_HOME_TEMPLATE` and `VW_DEV_RUN_DIR` (absolute paths) override the Vibe program, the

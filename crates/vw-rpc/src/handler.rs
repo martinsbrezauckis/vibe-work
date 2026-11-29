@@ -22,7 +22,7 @@ pub type HandlerFuture = Pin<Box<dyn Future<Output = Result<Value, HandlerError>
 ///
 /// Implemented for any `Fn(ServerRequest) -> impl Future<Output = Result<Value, HandlerError>>`.
 /// A handler must not keep a strong [`crate::Connection`] (that would keep the connection's tasks
-/// alive forever); capture a [`crate::WeakConnection`] instead.
+/// alive forever); avoid retaining a strong connection reference in handlers.
 pub trait ServerRequestHandler: Send + Sync + 'static {
     /// Produces the `result` (or error) for one request.
     fn handle(&self, request: ServerRequest) -> HandlerFuture;

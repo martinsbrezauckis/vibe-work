@@ -13,18 +13,22 @@ fn media_uses_the_same_shared_read_tier_in_both_browsers() {
     ] {
         let args = json!({"action":action});
         assert_eq!(
-            super::mapping::ask_required("chrome_execute", &args),
-            Some(Tier::Ask),
+            super::mapping::required("chrome_execute", &args),
+            Some(Tier::AcceptEdits),
             "{action}"
         );
         assert_eq!(
             super::mapping::required("chrome_execute", &args),
-            Some(Tier::Ask),
+            Some(Tier::AcceptEdits),
             "{action}"
         );
-        assert_eq!(super::builtin::required(&args), Some(Tier::Ask), "{action}");
+        assert_eq!(
+            super::builtin::required(&args),
+            Some(Tier::AcceptEdits),
+            "{action}"
+        );
     }
-    assert!(!super::mapping::capabilities(Tier::Ask).contains(&"raw.execute"));
+    assert!(!super::mapping::capabilities(Tier::AcceptEdits).contains(&"raw.execute"));
     assert_eq!(
         super::mapping::required("chrome_execute", &json!({"action":"raw.execute"})),
         Some(Tier::FullAccess)

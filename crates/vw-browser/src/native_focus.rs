@@ -11,10 +11,11 @@ use serde_json::{Value, json};
 
 use crate::act::Action;
 use crate::driver::{ActError, Browser, NavFuture, Navigate, refused};
+use crate::sessions::unknown_input::Key;
 use crate::sessions::{Actor, Outcome, Sessions};
 
-pub(crate) const FOCUS_REQUEST: &str = "No input has been sent: Vibe Work needs to be in front. Ask the user to bring it forward; this click will try once.";
-pub(crate) const CLICK_WAITING: &str = "A native click is already waiting for Vibe Work to come to the front. Do not repeat it; ask the user to bring the window forward or press Stop to cancel.";
+pub(crate) const FOCUS_REQUEST: &str = "No input has been sent: Vibe Work needs to be in front. Ask the user to bring it forward; this action will try once.";
+pub(crate) const CLICK_WAITING: &str = "A native action is already waiting for Vibe Work to come to the front. Do not repeat it; ask the user to bring the window forward or press Pause or Stop to cancel.";
 const FOCUS_WAIT: Duration = Duration::from_secs(60);
 
 struct Pending {
@@ -31,7 +32,7 @@ impl Drop for Pending {
 struct StayInPage;
 impl Navigate for StayInPage {
     fn open<'a>(&'a self, _: &'a str, _: &'a str) -> NavFuture<'a> {
-        Box::pin(async { Err("A pending native click cannot navigate".to_owned()) })
+        Box::pin(async { Err("A pending native action cannot navigate".to_owned()) })
     }
 }
 
@@ -40,9 +41,10 @@ impl Browser {
         &self,
         session: &str,
         action: Action,
-        token: Value,
+        token: Option<Value>,
         target: String,
         cancel: tokio::sync::watch::Receiver<u64>,
+        unknown_key: Option<Key>,
     ) -> Result<Value, ActError> {
         if !self.sessions.queue_native_click(session) {
             return Err(refused(CLICK_WAITING));
@@ -56,7 +58,7 @@ impl Browser {
         // Keep the original act's cancellation generation across mount protection's await.
         if self.sessions.stopped(session) || !matches!(cancel.has_changed(), Ok(false)) {
             return Err(refused(
-                "The pending native click was canceled before it could wait for focus.",
+                "The pending native action was canceled before it could wait for focus.",
             ));
         }
         self.sessions.end(
@@ -69,23 +71,25 @@ impl Browser {
         );
         let browser = self.clone();
         let session = session.to_owned();
-        let waits_for_send_check = token["allowSend"] == false;
         let work = async move {
             let _pending = pending;
             let _keep_mount = keep_mount;
             browser
-                .retry_when_focused(&session, &action, &token, &target, cancel)
+                .retry_when_focused(
+                    &session,
+                    &action,
+                    token.as_ref(),
+                    &target,
+                    cancel,
+                    unknown_key,
+                )
                 .await
         };
-        // The Ask hook must remain available for a newly discovered send instead of losing its card path.
-        if waits_for_send_check {
-            return Box::pin(work).await;
-        }
         tokio::spawn(work);
         Ok(
             json!({"Outcome": FOCUS_REQUEST, "ok": false, "pending": true,
             "expiresInSeconds": FOCUS_WAIT.as_secs(),
-            "note": "No input has been sent. This authorized act will try once when the window is key. Do not repeat it: it is already queued, and a repeat is refused while it waits. Ask the user to press Stop if they want to cancel. Its result will appear in Browser actions."}),
+            "note": "No input has been sent. This authorized act will try once when the window is key. Do not repeat it: it is already queued, and a repeat is refused while it waits. Ask the user to press Pause or Stop if they want to cancel. Its result will appear in Browser actions."}),
         )
     }
 
@@ -93,39 +97,31 @@ impl Browser {
         &self,
         session: &str,
         action: &Action,
-        token: &Value,
+        token: Option<&Value>,
         target: &str,
         mut cancel: tokio::sync::watch::Receiver<u64>,
+        unknown_key: Option<Key>,
     ) -> Result<Value, ActError> {
         let sent = Arc::new(AtomicBool::new(false));
         let work = async {
             loop {
                 tokio::time::sleep(Duration::from_millis(250)).await;
-                if token["allowSend"] == false {
-                    self.send_before_action(session, action, Some(token))
-                        .await?;
-                }
                 let result = self
                     .perform(
                         session,
                         action,
                         &StayInPage,
-                        Some(token),
+                        token,
                         Actor::Agent,
                         sent.clone(),
                     )
                     .await;
-                if !sent.load(Ordering::Acquire) {
-                    if result
+                if !sent.load(Ordering::Acquire)
+                    && result
                         .as_ref()
                         .is_err_and(|error| error.text == FOCUS_REQUEST)
-                    {
-                        continue;
-                    }
-                    if token["allowSend"] == false && result.is_err() {
-                        self.send_before_action(session, action, Some(token))
-                            .await?;
-                    }
+                {
+                    continue;
                 }
                 return result;
             }
@@ -133,24 +129,20 @@ impl Browser {
         let result = tokio::select! {
             biased;
             _ = cancel.changed() => Err(ActError { capture_block: None, protected_values_withheld: None, outcome: Outcome::Stopped,
-                text: "The pending native click was canceled before completion.".to_owned() }),
+                text: "The pending native action was canceled before completion.".to_owned() }),
             result = tokio::time::timeout(FOCUS_WAIT, work) => result.unwrap_or_else(|_| Err(refused(
-                "Not run: the window did not come to the front within 60 seconds; the pending click was canceled."
+                "Not run: the window did not come to the front within 60 seconds; the pending action was canceled."
             ))),
         };
         // Session deletion cancels this wait; do not recreate its state or durable receipts.
         if self.sessions.state(session).pending_native_click.is_none() {
             return Err(refused(
-                "The pending native click was canceled before completion.",
+                "The pending native action was canceled before completion.",
             ));
         }
-        let result = Self::finish_native_action(result, sent.load(Ordering::Acquire));
-        if !result
-            .as_ref()
-            .is_err_and(|error| error.text == crate::SEND_REQUIRED)
-        {
-            self.log(session, Actor::Agent, action, target, &result);
-        }
+        let result =
+            self.finish_unknown_input(session, unknown_key, result, sent.load(Ordering::Acquire));
+        self.log(session, Actor::Agent, action, target, &result);
         result
     }
 }

@@ -4,7 +4,8 @@
 //! broker, navigation policy). Called by: `main.rs`.
 //! Invariants:
 //! - Linux: the accessibility bus check ([`vw_platform::a11y_bus`]) runs first, before GTK starts; it turns
-//!   GTK's accessibility bridge off for the run only when the advertised bus refuses this process.
+//!   GTK's accessibility bridge off for the run only when the advertised bus refuses this process,
+//!   and gives the main window the condition for one retained bell notice.
 //! - The dialog plugin is registered for Rust's own use only: no capability grants it to the webview.
 //! - No logic here: commands forward to [`vw_host::Host`], and the
 //!   navigation hook forwards to [`vw_host::navigation::navigation_allowed`].
@@ -31,6 +32,7 @@ compile_error!(
     "the e2e-script feature is for debug test builds only; it must never be in a release build"
 );
 
+mod a11y_notice;
 mod attention;
 mod browser_video;
 mod commands;
@@ -172,7 +174,7 @@ pub(crate) fn report_native_window_visibility<R: tauri::Runtime>(window: &tauri:
     });
 }
 
-fn initialize_process() {
+fn initialize_process() -> Option<a11y_notice::A11yNotice> {
     // Windows, first, before any WebView2 environment exists: the WebView2 loader's own variables (which anything
     // running as the user can set with `setx`, and which could take previews off the network guard's proxy) are
     // removed from this process; admin policies stay in force.
@@ -203,6 +205,8 @@ fn initialize_process() {
     }
     #[cfg(target_os = "linux")]
     log_a11y_bus(&a11y_bus);
+    #[cfg(target_os = "linux")]
+    let accessibility_notice = a11y_notice::notice_for_check(&a11y_bus);
     // Names only, never values (a value can carry a path or a switch the user set).
     #[cfg(windows)]
     if !webview2_env.removed.is_empty() {
@@ -214,6 +218,14 @@ fn initialize_process() {
     // no ptrace or /proc reads by other same-user processes.
     let hardening = vw_platform::harden_process();
     tracing::info!(?hardening, "process hardening");
+    #[cfg(target_os = "linux")]
+    {
+        accessibility_notice
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 /// Logs the accessibility bus check: one warning when the bridge is off for this run.
@@ -249,6 +261,7 @@ fn bridge_commands() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'sta
     tauri::generate_handler![
         commands::core_execute,
         commands::desktop_settings,
+        commands::desktop_startup_accessibility_notice,
         attention::desktop_attention,
         commands::desktop_subscribe,
         commands::desktop_focus_subscribe,
@@ -300,7 +313,7 @@ fn bridge_commands() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'sta
 /// Returns Tauri's error when the runtime cannot start (for example no display is available) or
 /// the embedded context is invalid. The caller reports it and exits non-zero.
 pub fn run() -> tauri::Result<()> {
-    initialize_process();
+    let accessibility_notice = initialize_process();
     #[cfg(feature = "e2e-script")]
     tracing::warn!(
         "test build: the Debug API's /e2e/script channel is compiled in; not for everyday use"
@@ -346,6 +359,7 @@ pub fn run() -> tauri::Result<()> {
     }
     let app = builder
         .manage(handle.clone())
+        .manage(a11y_notice::A11yNoticeState(accessibility_notice))
         .manage(browser_video::BrowserVideo::default())
         .manage(window_focus::WindowFocus::default())
         .manage(updater::UpdatesHandle::default())
@@ -403,6 +417,46 @@ mod tests {
     use tauri::{
         LogicalPosition, LogicalSize, Manager, WebviewBuilder, WebviewUrl, WebviewWindowBuilder,
     };
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn broken_accessibility_service_becomes_a_startup_notice() {
+        use vw_platform::a11y_bus::{A11yBusCheck, BusState};
+
+        let check = A11yBusCheck {
+            state: BusState::Refused("dead socket".to_owned()),
+            bridge_turned_off: true,
+            left_on_threads: false,
+            elapsed: std::time::Duration::ZERO,
+        };
+        assert_eq!(
+            crate::a11y_notice::notice_for_check(&check),
+            Some(crate::a11y_notice::A11yNotice::Off)
+        );
+        let working = A11yBusCheck {
+            state: BusState::Registered,
+            bridge_turned_off: false,
+            ..check
+        };
+        assert_eq!(crate::a11y_notice::notice_for_check(&working), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unanswered_service_left_on_threads_becomes_a_cautious_notice() {
+        use vw_platform::a11y_bus::{A11yBusCheck, BusState};
+
+        let check = A11yBusCheck {
+            state: BusState::NoAnswer,
+            bridge_turned_off: false,
+            left_on_threads: true,
+            elapsed: std::time::Duration::ZERO,
+        };
+        assert_eq!(
+            crate::a11y_notice::notice_for_check(&check),
+            Some(crate::a11y_notice::A11yNotice::Unavailable)
+        );
+    }
 
     /// A preview or Browser page is a child webview of the main window: the window must still be found then.
     #[test]

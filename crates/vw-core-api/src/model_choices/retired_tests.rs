@@ -30,6 +30,13 @@ const VIBE: &str = include_str!("retired_vibe_fixture.py");
 
 const CHAT: &str = "chat-large-4";
 
+#[path = "retired_fixture_launch.rs"]
+mod fixture_launch;
+#[path = "retired_retry_browser_tests.rs"]
+mod retry_browser_tests;
+#[path = "retired_retry_tests.rs"]
+mod retry_tests;
+
 fn models() -> Value {
     json!([
         {"alias":"mistral-large-4-0","name":"mistral-large-4-0","source":"catalog","provider":"mistral",
@@ -85,8 +92,6 @@ async fn start_with_key_state(
     kept_marker: bool,
     locked: Option<bool>,
 ) -> Run {
-    use std::os::unix::fs::PermissionsExt;
-
     let base = std::env::var_os("VW_TEST_ROOT").map_or_else(std::env::temp_dir, PathBuf::from);
     let root = base.join(format!("vw-retired-choice-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
@@ -118,7 +123,11 @@ async fn start_with_key_state(
     .unwrap();
     let program = root.join("vibe.py");
     std::fs::write(&program, VIBE).unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     // Boxed (clippy large_futures): the start future exceeds 16 KiB on aarch64.
     let keys = if let Some(locked) = locked {
         let keys = crate::refresh_notice_tests::memory_keys(&root).await;
@@ -136,7 +145,7 @@ async fn start_with_key_state(
         None
     };
     let core = Box::pin(crate::Core::start(
-        vw_supervisor::SupervisorConfig::new(program, home.clone(), root.clone()),
+        fixture_launch::supervisor(program, home.clone(), root.clone()),
         Arc::new(vw_supervisor::NoSecret),
         NoPrompt,
         crate::CoreConfig {
@@ -145,6 +154,13 @@ async fn start_with_key_state(
             },
             sessions_dir: Some(sessions.clone()),
             keys,
+            preview: name
+                .starts_with("retry-browser-")
+                .then(|| crate::PreviewSetup {
+                    engine: Arc::new(retry_browser_tests::Engine),
+                    config: vw_preview::PreviewConfig::new(root.join("preview")),
+                    guard: None,
+                }),
             ..crate::CoreConfig::default()
         },
     ))

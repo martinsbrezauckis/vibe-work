@@ -17,6 +17,7 @@ pub(crate) fn pending_runtime(shared: &Shared, id: &str, runtime: &mut Value) {
     if runtime.is_object() && (!key_usable(shared) || shared.channels.is_restoring(id)) {
         runtime["modelChoiceRestore"] = json!("pending");
     }
+    super::warnings::project(shared, id, runtime);
 }
 
 /// A checked publication follows the actual saved-choice application or its visible fallback.
@@ -38,6 +39,7 @@ pub(crate) fn certify(shared: &Shared, id: &str, runtime: &mut Value) {
     } else {
         "checked"
     });
+    super::warnings::project(shared, id, runtime);
 }
 
 /// Called under the chat's send and restore locks before publishing a runtime/read or reload reply.

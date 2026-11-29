@@ -62,15 +62,16 @@ async fn a_main_chat_without_a_mode_is_not_mislabeled_as_a_subagent() {
             vw_session::LoadKind::New,
         )
         .unwrap();
-    assert_eq!(
+    assert!(
         authorize(
             shared,
             "main",
             "chrome_execute",
             &json!({"action":"page.read"})
         )
-        .unwrap_err(),
-        "Not run: this chat's access mode is unavailable. Ask the user to choose an available chat mode, then try again."
+        .is_ok(),
+        "a missing mode uses {} browser authority",
+        vw_vocabulary::label("accessModes", "accept-edits")
     );
     {
         let mode = "future-policy";
@@ -79,20 +80,16 @@ async fn a_main_chat_without_a_mode_is_not_mislabeled_as_a_subagent() {
             "main",
             &json!({"approvalPolicy":mode}),
         );
-        let reason = authorize(
+        let allowed = authorize(
             shared,
             "main",
             "chrome_execute",
             &json!({"action":"page.read"}),
-        )
-        .unwrap_err();
-        assert!(
-            reason.contains(vw_vocabulary::label("accessModes", mode)),
-            "{reason}"
         );
         assert!(
-            reason.contains("ask the user to change the chat mode"),
-            "{reason}"
+            allowed.is_ok(),
+            "unknown mode uses {}: {allowed:?}",
+            vw_vocabulary::label("accessModes", "accept-edits")
         );
     }
     fixture.finish().await;

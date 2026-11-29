@@ -7,6 +7,7 @@ import { act } from "@testing-library/react";
 
 import type { CoreEvent, JsonValue } from "../../../../ui/src/protocol/core";
 import { snapshot } from "./fakeClient";
+import { askOpened } from "./transcriptFixtures";
 import { type Rig, renderShell } from "./renderShell";
 
 export interface TranscriptRig extends Rig {
@@ -57,6 +58,28 @@ export async function transcriptRig(
   act(() => {
     rig.client.emit(event);
     rig.app.shell.actions.selectSession("s1");
+    // An open approval history row accompanies a core ask. Keep synthetic snapshots complete.
+    for (const entry of history) {
+      if (entry === null || typeof entry !== "object" || Array.isArray(entry))
+        continue;
+      const state = entry["state"];
+      const detail = entry["detail"];
+      const callbackId = entry["callbackId"];
+      if (
+        entry["type"] === "callback" &&
+        entry["vwToolAsk"] !== true &&
+        typeof callbackId === "string" &&
+        state !== null &&
+        typeof state === "object" &&
+        !Array.isArray(state) &&
+        state["status"] === "open" &&
+        detail !== null &&
+        typeof detail === "object" &&
+        !Array.isArray(detail) &&
+        detail["kind"] === "approval"
+      )
+        rig.client.emit(askOpened(callbackId) as CoreEvent);
+    }
   });
   if (options.openCallbackIds !== undefined)
     change({

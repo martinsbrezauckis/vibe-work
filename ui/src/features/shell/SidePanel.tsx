@@ -23,6 +23,62 @@ import { useLayout, useShellState } from "./hooks";
 
 const KEY_STEP = 24;
 
+/** Keep partial tab groups entirely out of paint and pointer hit testing, without changing their semantics. */
+function updateTabStrip(element: HTMLElement, alignEmpty = true): void {
+  const edge = element.parentElement;
+  if (!edge) return;
+  const max = Math.max(0, element.scrollWidth - element.clientWidth);
+  const left = element.scrollLeft > 1;
+  const right = element.scrollLeft < max - 1;
+  edge.classList.toggle("has-scroll-left", left);
+  edge.classList.toggle("has-scroll-right", right);
+  const bounds = element.getBoundingClientRect();
+  // A group under an active fade is partial too; never leave its lone close control exposed.
+  const start = bounds.left + (left ? 16 : 0);
+  const end = bounds.right - (right ? 16 : 0);
+  const groups = [...element.querySelectorAll<HTMLElement>(".ptab-group")].map((group) => ({
+    group,
+    box: group.getBoundingClientRect(),
+  }));
+  let whole = 0;
+  for (const { group, box } of groups) {
+    const clipped = box.left < start - 1 || box.right > end + 1;
+    group.classList.toggle("is-edge-clipped", clipped);
+    if (!clipped && box.width > 0) whole += 1;
+  }
+  // If two neighbors straddle both edges, a small alignment keeps the strip useful instead of blank.
+  if (alignEmpty && whole === 0 && max > 1) {
+    const middle = (start + end) / 2;
+    const nearest = groups
+      .filter(
+        ({ box }) =>
+          box.width > 0 &&
+          box.width <= end - start + 2 &&
+          box.right > bounds.left &&
+          box.left < bounds.right,
+      )
+      .sort(
+        (a, b) =>
+          Math.abs((a.box.left + a.box.right) / 2 - middle) -
+          Math.abs((b.box.left + b.box.right) / 2 - middle),
+      )[0];
+    if (nearest) {
+      nearest.group.scrollIntoView({ block: "nearest", inline: "nearest" });
+      updateTabStrip(element, false);
+    }
+  }
+}
+
+/** Reveal the whole group before painting or accepting focus on either of its separate controls. */
+function revealTabGroup(element: HTMLElement, group: HTMLElement | null): void {
+  group?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  updateTabStrip(element);
+}
+
+function revealSelectedTab(element: HTMLElement): void {
+  revealTabGroup(element, element.querySelector<HTMLElement>('.ptab-group[data-selected="true"]'));
+}
+
 /** The side panel. `onDragging` tells the grid to drop its transition while the grip moves. */
 export function SidePanel({ onDragging }: { onDragging: (dragging: boolean) => void }) {
   const { shell, panelTabs, files } = useApp();
@@ -79,23 +135,56 @@ export function SidePanel({ onDragging }: { onDragging: (dragging: boolean) => v
     const edge = element?.parentElement;
     if (!element || !edge) return;
     const update = () => {
-      const max = Math.max(0, element.scrollWidth - element.clientWidth);
-      edge.classList.toggle("has-scroll-left", element.scrollLeft > 1);
-      edge.classList.toggle("has-scroll-right", element.scrollLeft < max - 1);
+      updateTabStrip(element);
     };
-    const resize = new ResizeObserver(update);
+    const resize = new ResizeObserver(() => {
+      // Sibling widths can change after fonts/content load without resizing the selected tab.
+      revealSelectedTab(element);
+      update();
+    });
     const observeChildren = () => {
       resize.disconnect();
       resize.observe(element);
-      for (const child of element.children) resize.observe(child);
+      for (const child of element.children) resize.observe(child, { box: "border-box" });
+      revealSelectedTab(element);
       update();
     };
     const mutations = new MutationObserver(observeChildren);
     mutations.observe(element, { childList: true, subtree: true });
+    const onWheel = (event: WheelEvent) => {
+      if (
+        event.shiftKey ||
+        event.ctrlKey ||
+        event.deltaX !== 0 ||
+        event.deltaY === 0 ||
+        element.scrollWidth <= element.clientWidth
+      )
+        return;
+      const unit =
+        event.deltaMode === WheelEvent.DOM_DELTA_LINE
+          ? Number.parseFloat(getComputedStyle(element).lineHeight) || 16
+          : event.deltaMode === WheelEvent.DOM_DELTA_PAGE
+            ? element.clientWidth
+            : 1;
+      const before = element.scrollLeft;
+      element.scrollLeft += event.deltaY * unit;
+      // At either end, let the wheel continue scrolling the surrounding page.
+      if (element.scrollLeft !== before) event.preventDefault();
+    };
+    const onFocusIn = (event: FocusEvent) => {
+      if (!(event.target instanceof Element)) return;
+      const group = event.target.closest<HTMLElement>(".ptab-group");
+      if (group && element.contains(group)) revealTabGroup(element, group);
+    };
     element.addEventListener("scroll", update, { passive: true });
+    element.addEventListener("focusin", onFocusIn);
+    // Native registration must be non-passive so a handled vertical wheel does not scroll the page too.
+    element.addEventListener("wheel", onWheel, { passive: false });
     observeChildren();
     return () => {
       element.removeEventListener("scroll", update);
+      element.removeEventListener("focusin", onFocusIn);
+      element.removeEventListener("wheel", onWheel);
       mutations.disconnect();
       resize.disconnect();
     };
@@ -103,21 +192,7 @@ export function SidePanel({ onDragging }: { onDragging: (dragging: boolean) => v
   useLayoutEffect(() => {
     const element = tabStrip.current;
     if (!element || active === null) return;
-    // Scroll the whole group so its separate close control stays beside the selected tab.
-    const reveal = () => {
-      element
-        .querySelector<HTMLElement>('.ptab-group[data-selected="true"]')
-        ?.scrollIntoView({ block: "nearest", inline: "nearest" });
-    };
-    reveal();
-    const observer = new ResizeObserver(reveal);
-    observer.observe(element);
-    // Intrinsic tab width can change after fonts load without resizing the strip.
-    const selected = element.querySelector<HTMLElement>('.ptab-group[data-selected="true"]');
-    if (selected) observer.observe(selected);
-    return () => {
-      observer.disconnect();
-    };
+    revealSelectedTab(element);
   }, [active, panel.tabs, sessionId]);
   useLayoutEffect(() => {
     const element = tabStrip.current;

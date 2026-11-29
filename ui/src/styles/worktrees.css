@@ -118,8 +118,7 @@
   margin: 4px 0 8px;
   padding-left: 18px;
 }
-.wt-status,
-.wt-from {
+.wt-status {
   color: var(--text-3);
 }
 .wt-path {

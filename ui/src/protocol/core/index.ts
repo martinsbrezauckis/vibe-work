@@ -17,6 +17,7 @@ import type { WorktreesRequest, WorktreesResult } from "./worktrees";
 import type { FilesRequest, FilesResult } from "./files";
 import type { SecretsRequest, SecretsResult, SafetyRequest, SafetyResult } from "./secrets";
 import type { GitRequest } from "./git_request";
+import type { ToolsInstallOffer } from "./tools_install";
 import type { ProtectedChangeView } from "./proposals";
 import type { TerminalRequest, TerminalResult } from "./terminal";
 import type { KeyRequest, MistralKeyView, KeyStatusView, VibeKeyView } from "./keys";
@@ -26,7 +27,7 @@ import type { DocumentsRequest, DocumentsResult } from "./documents";
 import type { SpeechRequest, SpeechResult } from "./speech";
 import type { ConnectorsRequest, ConnectorsResult } from "./connectors";
 import type { MarketRequest, MarketResult } from "./market";
-import type { SkillsRequest, SkillsResult } from "./skills";
+import type { SkillsRequest, SkillsResult, SkillsLocalRequest, SkillsLocalResult } from "./skills";
 import type { NetworkRequest, NetworkResult } from "./network";
 import type { ProjectsRequest, ProjectsResult } from "./projects";
 import type { VibeRequest, InstallView } from "./vibe";
@@ -54,6 +55,7 @@ export type * from "./events";
 export type * from "./secrets";
 export type * from "./git_request";
 export type * from "./errors";
+export type * from "./tools_install";
 export type * from "./proposals";
 export type * from "./terminal";
 export type * from "./keys";
@@ -111,7 +113,27 @@ includeArchived?: boolean, } | { "type": "readSession",
 /**
  * Session id.
  */
-sessionId: string, } | { "type": "refreshPlugins",
+sessionId: string, } | { "type": "cancelOrphanedQueueEdit",
+/**
+ * Session id.
+ */
+sessionId: string,
+/**
+ * Queue item shown held in the server snapshot.
+ */
+queueItemId: string, } | { "type": "consumeRelayErrorReceipt",
+/**
+ * Opaque random id carried in the relay's error envelope.
+ */
+receipt: string,
+/**
+ * The chat displaying the failed turn.
+ */
+sessionId: string,
+/**
+ * The reserved relay error type in that envelope.
+ */
+errorType: string, } | { "type": "refreshPlugins",
 /**
  * Session id.
  */
@@ -379,7 +401,11 @@ request: ConnectorsRequest, } | { "type": "skills",
 /**
  * The skills operation.
  */
-request: SkillsRequest, } | { "type": "marketplace",
+request: SkillsRequest, } | { "type": "skillsLocal",
+/**
+ * The local-skill operation.
+ */
+request: SkillsLocalRequest, } | { "type": "marketplace",
 /**
  * What to do.
  */
@@ -494,7 +520,11 @@ snapshot: SessionSnapshot,
  * The server's result without its `state` (e.g. rewind's `restoredPaths`); `null` for
  * pure reads.
  */
-detail: JsonValue, } | { "type": "reply",
+detail: JsonValue, } | { "type": "relayErrorReceipt",
+/**
+ * True only for a matching receipt, once before expiry.
+ */
+valid: boolean, } | { "type": "reply",
 /**
  * The server's result.
  */
@@ -522,7 +552,11 @@ status: CoreStatus, } | { "type": "anomalies",
 /**
  * Counters and recent records.
  */
-report: AnomalyReport, } | { "type": "done", } | { "type": "vibeInstall",
+report: AnomalyReport, } | { "type": "done", } | { "type": "recoveryNotice",
+/**
+ * Plain words to show with the unlock result.
+ */
+message: string, } | { "type": "vibeInstall",
 /**
  * Phase, offer, existing installs.
  */
@@ -610,7 +644,11 @@ result: ConnectorsResult, } | { "type": "skills",
 /**
  * The skills response.
  */
-result: SkillsResult, } | { "type": "marketplace",
+result: SkillsResult, } | { "type": "skillsLocal",
+/**
+ * The local-skill operation's answer.
+ */
+result: SkillsLocalResult, } | { "type": "marketplace",
 /**
  * The marketplace request's answer.
  */
@@ -730,41 +768,3 @@ result: SessionToolsResult, } | { "type": "search",
 result: SearchResult, };
 
 export type Origin = "ui" | "debug-api";
-
-export type ToolsInstallOffer = {
-/**
- * Single-use id the click sends back.
- */
-offerId: string,
-/**
- * `skill`, `skillUpdate` or `marketplace`.
- */
-kind: string,
-/**
- * The name shown.
- */
-name: string,
-/**
- * Who publishes it, when known.
- */
-publisher: string | null,
-/**
- * Where it comes from (the skill registry and its id, or the reviewed Tools catalog).
- */
-source: string,
-/**
- * Its licence, when the source states one.
- */
-licence: string | null,
-/**
- * What it adds or runs, in plain words.
- */
-runs: string,
-/**
- * The version installed by the click, when known.
- */
-version: number | null,
-/**
- * Unix milliseconds after which the click is refused (ask the window for a fresh offer).
- */
-expiresAt: number, };

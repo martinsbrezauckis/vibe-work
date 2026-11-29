@@ -16,7 +16,7 @@ const kinds = source.vaultKinds;
 const permissions = source.vaultPermissions;
 const debugCopy = {
   fullAccess: source.accessModes["auto-approve"].name,
-  browser: `\nTab closing follows the chat access mode. Ask can close agent-owned tabs; Accept edits and Full access can close user-origin tabs. App preview cannot be closed.\n`,
+  browser: `\nTab closing follows the chat access mode. Accept edits and Full access can close this chat's agent-owned and handed-over tabs. App preview cannot be closed.\n`,
   vault: `\nThe window names them **${kinds.vibeWork.name}**, **${kinds.shellx.name}** and **${kinds.desktop.name}**. Its per-project entry\npermissions are **${permissions.askEachTime.name}**, **${permissions.allowed.name}** and **${permissions.never.name}** (\`askEachTime\`, \`allowed\`, \`never\` on the wire).\n**${source.locks.agentPause.name}** pauses agents' use of secrets while chats keep working;\n**${source.locks.vaultLock.name}** closes the vault (its contents stay encrypted) and pauses model requests until unlock.\n`,
 };
 const found = new Set();

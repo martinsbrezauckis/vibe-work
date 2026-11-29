@@ -2,11 +2,11 @@
 //! The parent fixture supplies a local catalog and model endpoint; these checks exercise Keys-page unlock and Send.
 use super::*;
 
-fn catalog_config(root: &Path) {
+fn catalog_config(root: &Path, policy: &str) {
     std::fs::write(
         root.join("vibe-home/config.toml"),
-        "enable_telemetry = false\nenable_otel = false\nenable_connectors = false\n\
-         enable_model_catalog = true\nactive_model = 'mistral-large-4-0'\n",
+        format!("enable_telemetry = false\nenable_otel = false\nenable_connectors = false\n\
+         enable_model_catalog = true\nactive_model = 'mistral-large-4-0'\ndefault_approval_policy = '{policy}'\n"),
     )
     .unwrap();
 }
@@ -46,8 +46,7 @@ async fn seeded_chat(
         .execute(
             crate::Origin::Ui,
             crate::Command::StartSession {
-                agent_config: Some(json!({"cwd":work,"approvalPolicy":"accept-edits",
-                    "trustWorkspace":true})),
+                agent_config: Some(json!({"cwd":work,"trustWorkspace":true})),
             },
         )
         .await
@@ -126,12 +125,24 @@ fn seed_018_record(root: &Path, first_id: &str, second_id: &str, pending: bool) 
     document
 }
 
-#[allow(clippy::too_many_lines)] // Two seeded chats cross the same real locked-start and typed unlock boundary.
 async fn run_catalog_unlock_case(
     effort: &str,
     pending: bool,
     first_origin: crate::Origin,
     checked_read: bool,
+) {
+    for policy in ["accept-edits", "auto-approve"] {
+        catalog_unlock_case(effort, pending, first_origin, checked_read, policy).await;
+    }
+}
+
+#[allow(clippy::too_many_lines)] // Two saved chats cross locked startup and typed unlock in the same real Vibe.
+async fn catalog_unlock_case(
+    effort: &str,
+    pending: bool,
+    first_origin: crate::Origin,
+    checked_read: bool,
+    policy: &str,
 ) {
     let api = LocalModelApi::start_with_catalog(true).await;
     let base = std::env::var_os("VW_TEST_ROOT").map_or_else(std::env::temp_dir, PathBuf::from);
@@ -141,7 +152,7 @@ async fn run_catalog_unlock_case(
     std::fs::create_dir_all(&work).unwrap();
     std::fs::create_dir_all(root.path().join("vibe-home")).unwrap();
     std::fs::create_dir_all(root.path().join("home")).unwrap();
-    catalog_config(root.path());
+    catalog_config(root.path(), policy);
     let keys = isolated_keys(root.path(), &api).await;
     let core = keyed_core(root.path(), &work, &keys).await;
     core.register_picked_folder(&work).unwrap();
@@ -174,6 +185,10 @@ async fn run_catalog_unlock_case(
     }
     let locked_runtime = call(&core, "runtime/read", json!({"sessionId":first})).await;
     assert_eq!(locked_runtime["ready"], true, "{locked_runtime}");
+    assert_eq!(
+        locked_runtime["runtime"]["activeApprovalPolicy"]["name"],
+        policy
+    );
     assert!(
         locked_runtime["runtime"]["config"]["models"]
             .as_array()
@@ -316,7 +331,7 @@ async fn run_catalog_unlock_case(
             .any(|route| { route.starts_with("GET /v1/model-catalog?") })
     );
     eprintln!(
-        "PINNED_315_CATALOG_UNLOCK effort={effort} pending={pending} origin={first_origin:?}"
+        "PINNED_315_CATALOG_UNLOCK policy={policy} effort={effort} pending={pending} origin={first_origin:?}"
     );
     core.shutdown().await;
     api.task.abort();
@@ -338,8 +353,14 @@ async fn pinned_315_catalog_unlock_read_checks_choice_before_notice_and_send() {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)] // One fixture records the same pinned default across three Vibe starts.
 async fn defaultpin_closed_catalog_then_networked_start_preserves_glm() {
+    for policy in ["accept-edits", "auto-approve"] {
+        closed_catalog_then_networked_start(policy).await;
+    }
+}
+
+#[allow(clippy::too_many_lines)] // Same saved default crosses offline, reload and networked starts.
+async fn closed_catalog_then_networked_start(policy: &str) {
     let api = LocalModelApi::start_with_catalog(true).await;
     let root = tempfile::tempdir().unwrap();
     let work = root.path().join("work");
@@ -349,8 +370,8 @@ async fn defaultpin_closed_catalog_then_networked_start_preserves_glm() {
     let config = root.path().join("vibe-home/config.toml");
     std::fs::write(
         &config,
-        "enable_telemetry = false\nenable_otel = false\nenable_connectors = false\n\
-         enable_model_catalog = true\nactive_model = 'zai-glm-5-3-flash'\n",
+        format!("enable_telemetry = false\nenable_otel = false\nenable_connectors = false\n\
+         enable_model_catalog = true\nactive_model = 'zai-glm-5-3-flash'\ndefault_approval_policy = '{policy}'\n"),
     )
     .unwrap();
     let original_config = std::fs::read_to_string(&config).unwrap();
@@ -394,21 +415,7 @@ async fn defaultpin_closed_catalog_then_networked_start_preserves_glm() {
     );
     assert_eq!(std::fs::read_to_string(&config).unwrap(), original_config);
     core.register_picked_folder(&work).unwrap();
-    let started = core
-        .execute(
-            crate::Origin::Ui,
-            crate::Command::StartSession {
-                agent_config: Some(
-                    json!({"cwd":work,"approvalPolicy":"ask","trustWorkspace":true}),
-                ),
-            },
-        )
-        .await
-        .unwrap();
-    let crate::CommandResult::Session { snapshot, .. } = started else {
-        panic!("expected new chat")
-    };
-    let offline_id = snapshot.session_id;
+    let offline_id = defaultpin_restart_runtime_tests::new_chat(&core, &work, policy).await;
     let blocked = core
         .execute(
             crate::Origin::Ui,
@@ -421,7 +428,8 @@ async fn defaultpin_closed_catalog_then_networked_start_preserves_glm() {
         .await
         .unwrap_err();
     assert!(
-        blocked.message.contains("could not reach Mistral"),
+        blocked.message
+            == "The saved model for this chat cannot be checked because Vibe Work has no model list from Mistral yet. If Vibe Work could not reach Mistral when it started, check the network or proxy settings and restart Vibe Work once the connection is back.",
         "{blocked:?}"
     );
     let api = LocalModelApi::start_with_catalog_on(true, &endpoint).await;

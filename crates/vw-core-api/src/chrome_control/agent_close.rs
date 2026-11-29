@@ -23,7 +23,7 @@ fn target(profile: &str) -> Result<Browser, String> {
     }
 }
 
-/// Ask's exact browser-session approval card. The one-use execution keeps its grant tied to this call.
+/// Accept edits' exact browser-session approval card. The one-use execution keeps its grant tied to this call.
 pub(crate) async fn prepare(
     shared: &Arc<Shared>,
     chat: &str,
@@ -39,7 +39,7 @@ pub(crate) async fn prepare(
     )?;
     let profile = args["profileId"].as_str().unwrap_or_default();
     target(profile)?;
-    let consent = Consent(Tier::AcceptEdits, false);
+    let consent = Consent(Tier::AcceptEdits);
     super::check::authorize_read(shared, chat, "chrome_session", &args, Some(&consent))?;
     super::gateway::halted(
         shared,

@@ -49,17 +49,16 @@ pub(crate) async fn failed(
     if method == "session/compact"
         && let (Some(id), Some(key)) = (params["sessionId"].as_str(), channel)
     {
-        // A client-close error is expected only when this request was actually overtaken by Stop.
-        // Inspect before cleanup: closing a failed request ourselves does not make it a person's Stop.
+        // A Stop may close the request's channel or the whole server may wedge while that
+        // compaction is still in flight. Match the recorded Stop generation before cleanup;
+        // closing a failed request here does not itself make it a person's Stop.
         let stopped = crate::stops::generation(shared, id) != key.generation
-            && matches!(error,
-            GateError::Transport(vw_rpc::RpcError::ServerDead(report))
-            if report.cause == vw_rpc::DeathCause::ClosedByClient);
+            && matches!(error, GateError::Transport(vw_rpc::RpcError::ServerDead(_)));
         shared.channels.close_if(id, key.key).await;
         if stopped {
             let mut cancelled = CoreError::new(
                 ErrorCode::Cancelled,
-                "Still compacting. Your next message is sent after that.",
+                "The compaction request's connection closed. Check the chat's context when it reconnects.",
             );
             cancelled.method = Some(method.into());
             cancelled.server_code = Some("compactionStopped".into());
@@ -105,11 +104,52 @@ pub(crate) async fn stop_lock(
         tokio::pin!(started);
         started.as_mut().enable();
         if crate::stops::compacting(shared, canonical) {
+            #[cfg(test)]
+            test_hook::after_compaction_observed(canonical).await;
             return None;
         }
         tokio::select! {
             held = shared.plugin_refresh.lock(canonical) => return Some(held),
             () = &mut started => {}
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_hook {
+    use std::{
+        collections::HashMap,
+        sync::{Mutex, OnceLock},
+    };
+    use tokio::sync::oneshot;
+
+    type Pause = (oneshot::Sender<()>, oneshot::Receiver<()>);
+
+    fn pauses() -> &'static Mutex<HashMap<String, Pause>> {
+        static PAUSES: OnceLock<Mutex<HashMap<String, Pause>>> = OnceLock::new();
+        PAUSES.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    /// Pause one named Stop after it observes compaction but before returning its lock decision.
+    pub(crate) fn pause(canonical: &str) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (observed_tx, observed_rx) = oneshot::channel();
+        let (resume_tx, resume_rx) = oneshot::channel();
+        assert!(
+            pauses()
+                .lock()
+                .unwrap()
+                .insert(canonical.to_owned(), (observed_tx, resume_rx))
+                .is_none(),
+            "one compaction pause per chat"
+        );
+        (observed_rx, resume_tx)
+    }
+
+    pub(super) async fn after_compaction_observed(canonical: &str) {
+        let pause = pauses().lock().unwrap().remove(canonical);
+        if let Some((observed, resume)) = pause {
+            let _ = observed.send(());
+            let _ = resume.await;
         }
     }
 }

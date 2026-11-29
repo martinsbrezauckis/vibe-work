@@ -95,19 +95,18 @@ async fn preserve_two_chats(core: &crate::Core, root: &Path, config: Value) {
 
 #[tokio::test]
 async fn usable_key_missing_catalog_is_undecided_and_preserves_default_and_two_chats() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("vibe");
     std::fs::create_dir_all(&home).unwrap();
-    let original = "enable_model_catalog = true\nactive_model = 'mistral-medium-latest'\n";
+    let original = "enable_model_catalog = true\nactive_model = 'mistral-medium-latest'\ndefault_approval_policy = 'accept-edits'\n";
     std::fs::write(home.join("config.toml"), original).unwrap();
     let program = root.path().join("lobby.py");
     std::fs::write(&program, super::LOBBY).unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    super::executable_fixture(&program);
     let keys = keys(root.path()).await;
     let core = boot(
         root.path(),
-        vw_supervisor::SupervisorConfig::new(program, home.clone(), root.path().to_path_buf()),
+        super::fixture_supervisor(program, home.clone(), root.path().to_path_buf()),
         keys,
     )
     .await;
@@ -170,14 +169,16 @@ async fn usable_key_missing_catalog_preserves_owned_facts() {
 
 #[tokio::test]
 async fn pinned_315_closed_catalog_port_preserves_default_and_two_saved_chats() {
-    for policy in ["ask", "accept-edits", "auto-approve"] {
+    for policy in ["accept-edits", "auto-approve"] {
         Box::pin(closed_catalog(policy, false)).await;
     }
 }
 
 #[tokio::test]
 async fn pinned_315_stalled_catalog_waits_for_refresh_before_checking_failure() {
-    Box::pin(closed_catalog("ask", true)).await;
+    for policy in ["accept-edits", "auto-approve"] {
+        Box::pin(closed_catalog(policy, true)).await;
+    }
 }
 
 async fn closed_catalog(policy: &str, stall_catalog: bool) {

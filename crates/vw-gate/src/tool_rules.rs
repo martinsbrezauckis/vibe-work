@@ -72,21 +72,6 @@ impl ToolRuleRemoval {
 }
 
 impl<T: Transport, C: crate::Confirmer> Gate<T, C> {
-    /// Sends the `config/write` that removes `removal` through the session `session_id` (a short-lived helper
-    /// chat of the core). Not reachable from a client command.
-    ///
-    /// # Errors
-    /// [`GateError::InvalidParams`] for a malformed tool name or list (nothing sent); [`GateError::Transport`]
-    /// when the send fails.
-    pub async fn remove_tool_rule(
-        &self,
-        session_id: &str,
-        removal: &ToolRuleRemoval,
-    ) -> Result<Reply, GateError> {
-        self.remove_tool_rules(session_id, std::slice::from_ref(removal))
-            .await
-    }
-
     /// Sends one `config/write` that removes every rule in `removals` (, "Revoke all"): one write for the whole
     /// set, each removal still only a removal or a list the core computed as the current list minus entries.
     ///

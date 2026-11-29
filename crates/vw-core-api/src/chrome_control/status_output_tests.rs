@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 #[tokio::test]
 async fn overview_keeps_mode_exceptions_and_shared_profile_lists() {
     let core = core("chrome-output-mode-tables").await;
-    for mode in ["ask", "accept-edits", "auto-approve"] {
+    for mode in ["accept-edits", "auto-approve"] {
         core.shared
             .access
             .observe_request("session/agent/update", "s", &json!({"agentName":mode}));
@@ -33,10 +33,7 @@ async fn overview_keeps_mode_exceptions_and_shared_profile_lists() {
         let capabilities = &status["capabilities"];
         assert!(action_row(capabilities, "page.read").get("needs").is_none());
         assert!(action_row(capabilities, "page.type").get("needs").is_none());
-        assert_eq!(
-            action_row(capabilities, "page.type")["approvalRequired"] == true,
-            mode == "ask"
-        );
+        assert!(action_row(capabilities, "page.type")["approvalRequired"] != true);
         assert_eq!(
             action_row(capabilities, "raw.execute")
                 .get("needs")
@@ -68,9 +65,11 @@ async fn full_session_records_keep_their_shared_context() {
         }
         result
     });
-    core.shared
-        .access
-        .observe_request("session/agent/update", "s", &json!({"agentName":"ask"}));
+    core.shared.access.observe_request(
+        "session/agent/update",
+        "s",
+        &json!({"agentName":"accept-edits"}),
+    );
     let expected_addons = super::installation::addons(&core.shared);
     let answer = gateway::call(&core.shared, "s", "chrome_status", json!({}))
         .await
@@ -83,7 +82,7 @@ async fn full_session_records_keep_their_shared_context() {
     assert_eq!(status["sessions"].as_array().unwrap().len(), 2);
     let capabilities = &status["capabilities"];
     assert_catalog_features(status);
-    assert_ask_authority(capabilities);
+    assert_accept_authority(capabilities);
     for action in ["history.read", "bookmarks.read"] {
         assert!(
             action_row(capabilities, action)
@@ -200,14 +199,26 @@ fn action_row<'a>(capabilities: &'a Value, id: &str) -> &'a Value {
     }
 }
 
-fn assert_ask_authority(capabilities: &Value) {
-    assert_eq!(
-        action_row(capabilities, "page.type")["approvalRequired"],
-        true
+fn assert_accept_authority(capabilities: &Value) {
+    assert!(
+        action_row(capabilities, "page.type")
+            .get("approvalRequired")
+            .is_none()
+    );
+    assert!(
+        action_row(capabilities, "page.key")
+            .get("typingKeysApprovalRequired")
+            .is_none()
     );
     assert_eq!(
-        action_row(capabilities, "page.key")["typingKeysApprovalRequired"],
-        true
+        action_row(capabilities, "files.upload")["approvalRequired"],
+        true,
+        "files.upload"
+    );
+    assert!(
+        action_row(capabilities, "page.commit")
+            .get("approvalRequired")
+            .is_none()
     );
     for action in ["raw.execute", "cookies.read", "clipboard.read_rich"] {
         let row = action_row(capabilities, action);

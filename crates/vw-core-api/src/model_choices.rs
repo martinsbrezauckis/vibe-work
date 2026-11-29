@@ -18,6 +18,7 @@ pub(crate) use handoff::{forked, handed_off};
 mod restore;
 pub(crate) use restore::restore;
 mod settled;
+mod warnings;
 pub(crate) use settled::{certify, finish_read, pending_runtime};
 
 /// The alias of a Settings default Vibe no longer offers (its own validation warning), else `None`.
@@ -40,9 +41,9 @@ pub(crate) use provider_recovery::completed as provider_completed;
 
 #[cfg(test)]
 mod persistence_tests;
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod retired_tests;
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod runtime_tests;
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
@@ -174,8 +175,7 @@ impl Choices {
 
     /// The model name reopening restores for `alias` (empty when none), in fallback/pending/remembered order:
     /// what Vibe's alias-only pin stands for in that chat ([`retired_row`]).
-    // Only the unix-only retired tests call it; on Windows a plain cfg(test) leaves it dead and clippy -D warnings fails.
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) fn saved_name(&self, id: &str, alias: &str) -> String {
         Self::saved_identity(&self.records.get(id), alias).0
     }
@@ -257,16 +257,21 @@ impl Choices {
     }
 
     fn accept_pick(&self, id: &str, params: &Value, choice: Choice) -> Result<(), CoreError> {
-        if params["modelAlias"]
+        let model_refused = params["modelAlias"]
             .as_str()
-            .is_some_and(|alias| alias != choice.alias)
+            .is_some_and(|alias| alias != choice.alias);
+        if model_refused
             || params["reasoningEffort"]
                 .as_str()
                 .is_some_and(|effort| effort != choice.effort)
         {
             return Err(CoreError::new(
                 ErrorCode::InvalidParams,
-                "This configuration did not apply the chat's model or thinking choice.",
+                if model_refused {
+                    "This configuration fixes the model for this chat."
+                } else {
+                    "This configuration fixes the thinking level for this chat."
+                },
             ));
         }
         self.records.update(id, |record| record.accepted(choice))
@@ -499,7 +504,7 @@ pub(crate) async fn turn_started(shared: &Arc<Shared>, params: &Value) {
     {
         return;
     }
-    let expected = shared.model_choices.records.get(id).replay();
+    let expected = shared.model_choices.records.get(id).awaiting_pin();
     let pinned = if let Some(choice) = &expected {
         shared
             .gate
@@ -519,7 +524,7 @@ pub(crate) async fn turn_started(shared: &Arc<Shared>, params: &Value) {
     };
     if let Err(error) = shared.model_choices.records.update(id, |record| {
         // A newer pick made during session/read must not be retired by the older turn.
-        if record.replay() != expected {
+        if record.awaiting_pin() != expected {
             return;
         }
         if let Some(choice) = served.filter(|choice| !choice.provider_key.is_empty()) {
@@ -528,6 +533,7 @@ pub(crate) async fn turn_started(shared: &Arc<Shared>, params: &Value) {
         if pinned {
             record.pending = None;
             record.fallback = None;
+            record.retired_seed = None;
         }
     }) {
         tracing::warn!(%error, "chat model identity could not be saved");

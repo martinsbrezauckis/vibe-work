@@ -149,6 +149,18 @@ export function createSessionControls(deps: {
     /** Reads the session's loops (`loops/list`) for the Loops list and the session row's mark. */
     loadLoops: (sessionId: string, force = false) =>
       owned(sessionId) ? Promise.resolve() : loops.loadLoops(sessionId, force),
+    runLoop: (
+      sessionId: string,
+      row: import("../features/composer/model/loops").LoopRow,
+      running: boolean,
+      turnId: string | null,
+    ) => loops.runLoop(sessionId, row, running, turnId),
+    updateLoop: (
+      sessionId: string,
+      row: import("../features/composer/model/loops").LoopRow,
+      prompt: string,
+      interval?: string,
+    ) => loops.updateLoop(sessionId, row, prompt, interval),
     /** Deletes one loop of the session (`loops/delete`). */
     deleteLoop: (sessionId: string, loopId: string) => loops.deleteLoop(sessionId, loopId),
     /** Deletes every loop of the session (`loops/clear`). */

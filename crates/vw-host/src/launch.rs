@@ -168,6 +168,7 @@ impl DevLaunch {
             })?;
         }
         let mut supervisor = SupervisorConfig::new(self.server_bin.clone(), vibe_home, work);
+        supervisor.require_guarded_vibe = true;
         supervisor.home = Some(home);
         supervisor.extra_env = vec![
             ("GIT_CONFIG_GLOBAL".to_owned(), gitconfig.into_os_string()),
@@ -277,6 +278,7 @@ impl ProductLaunch {
                 .unwrap_or(&vibe_home.join("logs").join("session")),
         );
         let mut supervisor = SupervisorConfig::new(self.server_bin.clone(), vibe_home, work);
+        supervisor.require_guarded_vibe = true;
         supervisor.extra_env = vec![("PYTHONUNBUFFERED".to_owned(), OsString::from("1"))];
         if let Some(dir) = &self.cli_session_dir {
             supervisor.extra_env.push((
@@ -288,7 +290,7 @@ impl ProductLaunch {
     }
 }
 
-/// Vibe's connector catalog cache in its `VIBE_HOME` (Vibe 2.26.1 `core/paths/_vibe_home.py:23`).
+/// Vibe's connector catalog cache in its `VIBE_HOME`.
 pub const CONNECTOR_CACHE: &str = "connector_bootstrap_cache.json";
 
 /// Removes Vibe's connector catalog cache before the server starts: Vibe then loads the catalog from

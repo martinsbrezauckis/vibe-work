@@ -10,6 +10,7 @@ import { createStore, useStore } from "../../state/createStore";
 import { projectInstructionsFor } from "../../state/projectInstructions";
 import type { ProjectInstructions } from "../../state/projectInstructions";
 import { DocEditorView } from "../settings/DocEditor";
+import { OwnSkillsSection } from "../settings/OwnSkillsSection";
 import { useApp } from "../shell/AppContext";
 
 const NO_TRUST_GUIDANCE = createStore<string | null>(null);
@@ -209,6 +210,28 @@ function Instructions({ controller, folder }: { controller: ProjectInstructions;
   );
 }
 
+/** Local skills use the same known project folder and trust action as project instructions. */
+function Skills({ controller, folder }: { controller: ProjectInstructions; folder: string }) {
+  const { sessions } = useApp();
+  const trust = useStore(controller.store, (state) => state.trust);
+  return (
+    <div className="pj-dsec">
+      <OwnSkillsSection
+        scope="project"
+        projectRoot={folder}
+        trust={trust}
+        onTrust={
+          sessions === null
+            ? undefined
+            : () => {
+                void sessions.trust(folder).then(() => controller.refreshTrust());
+              }
+        }
+      />
+    </div>
+  );
+}
+
 /** Shows settings for a saved project, including the folderless state. */
 export function ProjectSettings({
   projectId,
@@ -268,7 +291,10 @@ export function ProjectSettings({
           </Button>
         </div>
       ) : (
-        <Instructions key={folder} controller={controller} folder={folder ?? ""} />
+        <>
+          <Instructions key={folder} controller={controller} folder={folder ?? ""} />
+          <Skills key={`skills:${folder ?? ""}`} controller={controller} folder={folder ?? ""} />
+        </>
       )}
     </aside>
   );

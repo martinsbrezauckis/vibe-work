@@ -34,6 +34,16 @@ pub mod devtools_win;
 #[allow(unsafe_code)]
 pub mod dialogs;
 mod full_clip;
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+mod history_state_mac;
+#[cfg(target_os = "macos")]
+pub use history_state_mac::history_availability;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod history_state_win;
+#[cfg(windows)]
+pub use history_state_win::history_availability;
 /// Full-screen changes of a page (an agent act's is left again at once).
 #[cfg(windows)]
 #[allow(unsafe_code)]

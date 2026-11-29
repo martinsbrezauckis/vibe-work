@@ -186,15 +186,15 @@ async fn realistic_hard_links_work_in_all_access_modes_and_parallel_chats() {
     f.load("second", &folder, &[], false);
     let original = folder.join("a.txt");
     let alias = folder.join("b.txt");
-    std::fs::write(&original, "HARDLINKS3_ADAPTER_MARKER").unwrap();
+    std::fs::write(&original, "LINKED_FILE_ADAPTER_MARKER").unwrap();
     std::fs::hard_link(&original, &alias).unwrap();
     let protected = cache.join("protected.txt");
-    std::fs::write(&protected, "HARDLINKS3_PROTECTED_MARKER").unwrap();
+    std::fs::write(&protected, "LINKED_FILE_PROTECTED_MARKER").unwrap();
     let protected_alias = folder.join("protected.txt");
     std::fs::hard_link(&protected, &protected_alias).unwrap();
     for name in ["ask", "accept-edits", "auto-approve"] {
         mode(&f, name);
-        let args = json!({"query":"HARDLINKS3_"});
+        let args = json!({"query":"LINKED_FILE_"});
         let (first, second) = tokio::join!(
             search_tool::call(&f.core.shared, "s", args.clone()),
             search_tool::call(&f.core.shared, "second", args),
@@ -203,11 +203,11 @@ async fn realistic_hard_links_work_in_all_access_modes_and_parallel_chats() {
             let answer = answer.unwrap();
             let text = answer.as_str().unwrap();
             assert!(
-                text.contains("a.txt:1: HARDLINKS3_ADAPTER_MARKER"),
+                text.contains("a.txt:1: LINKED_FILE_ADAPTER_MARKER"),
                 "{name}: {text}"
             );
             assert!(
-                text.contains("b.txt:1: HARDLINKS3_ADAPTER_MARKER"),
+                text.contains("b.txt:1: LINKED_FILE_ADAPTER_MARKER"),
                 "{name}: {text}"
             );
             assert!(!text.contains("PROTECTED"), "{name}: {text}");
@@ -217,7 +217,7 @@ async fn realistic_hard_links_work_in_all_access_modes_and_parallel_chats() {
             read["text"]
                 .as_str()
                 .unwrap()
-                .contains("HARDLINKS3_ADAPTER_MARKER")
+                .contains("LINKED_FILE_ADAPTER_MARKER")
         );
         assert!(
             prepare(
@@ -233,7 +233,7 @@ async fn realistic_hard_links_work_in_all_access_modes_and_parallel_chats() {
         );
         assert_eq!(f.core.asks(), [] as [vw_ask::Ask; 0]);
         println!(
-            "HARDLINKS3 adapters: {name}: parallel search + document positive/negative passed"
+            "linked-file adapters: {name}: parallel search + document positive/negative passed"
         );
     }
     for path in ["", "missing.txt"] {
@@ -256,7 +256,7 @@ async fn realistic_hard_links_work_in_all_access_modes_and_parallel_chats() {
             .is_err()
     );
     assert!(
-        search_tool::call(&f.core.shared, "missing", json!({"query":"HARDLINKS3_"}))
+        search_tool::call(&f.core.shared, "missing", json!({"query":"LINKED_FILE_"}))
             .await
             .is_err()
     );

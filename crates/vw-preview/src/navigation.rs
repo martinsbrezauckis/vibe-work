@@ -3,34 +3,83 @@
 //! The browser engine handles DNS; no address-policy continuation reopens a URL.
 
 use std::sync::Arc;
-
-use url::Url;
+use std::sync::{Mutex, PoisonError};
 
 use crate::hooks::{Hooks, Inner};
 use crate::service::PreviewService;
 use crate::state::Entry;
 
 /// Distinct even for two attempts at the same URL. Mount labels also change on every remount.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct Navigation {
     pub(crate) load_addresses: crate::load_addresses::LoadAddresses,
-    generation: u64,
-    pub(crate) pending: Option<Url>,
+    pub(crate) generation: u64,
+    /// Current-generation media sends subscribe before dispatch; invalidation cancels their transfer.
+    pub(crate) capture_dispatch: Arc<DispatchGate>,
+}
+
+/// Serializes each short network-future poll with page invalidation. No lock is held while I/O waits.
+#[derive(Debug)]
+pub(crate) struct DispatchGate {
+    revoked: Mutex<bool>,
+    cancelled: tokio::sync::watch::Sender<bool>,
+}
+
+impl Default for DispatchGate {
+    fn default() -> Self {
+        Self {
+            revoked: Mutex::new(false),
+            cancelled: tokio::sync::watch::channel(false).0,
+        }
+    }
+}
+
+impl DispatchGate {
+    pub(crate) fn revoke(&self) {
+        *self.revoked.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.cancelled.send_replace(true);
+    }
+
+    pub(crate) fn revoked(&self) -> bool {
+        *self.revoked.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) async fn run<F: std::future::Future>(&self, future: F) -> Result<F::Output, ()> {
+        let mut cancelled = self.cancelled.subscribe();
+        let mut future = std::pin::pin!(future);
+        tokio::select! {
+            biased;
+            () = async {
+                while !*cancelled.borrow() && cancelled.changed().await.is_ok() {}
+            } => Err(()),
+            answer = std::future::poll_fn(|cx| {
+                let revoked = self.revoked.lock().unwrap_or_else(PoisonError::into_inner);
+                if *revoked {
+                    std::task::Poll::Ready(Err(()))
+                } else {
+                    future.as_mut().poll(cx).map(Ok)
+                }
+            }) => answer,
+        }
+    }
+}
+
+impl Default for Navigation {
+    fn default() -> Self {
+        Self {
+            load_addresses: crate::load_addresses::LoadAddresses::default(),
+            generation: 0,
+            capture_dispatch: Arc::new(DispatchGate::default()),
+        }
+    }
 }
 
 impl Entry {
-    pub(crate) fn navigation_held(&self) -> bool {
-        self.mount
-            .as_ref()
-            .is_some_and(|m| m.navigation.pending.is_some())
-    }
-
     pub(crate) fn cancel_navigation(&mut self) {
         if let Some(mount) = &mut self.mount {
+            mount.navigation.capture_dispatch.revoke();
+            mount.navigation.capture_dispatch = Arc::new(DispatchGate::default());
             mount.navigation.generation = mount.navigation.generation.wrapping_add(1);
-            if mount.navigation.pending.take().is_some() {
-                self.set_loading(false);
-            }
         }
     }
 }

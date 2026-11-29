@@ -107,12 +107,11 @@ async fn a_select_inserted_inside_an_observed_container_is_refused_at_the_final_
         };
         let result = rig
             .browser
-            .act_with_sending(
+            .act(
                 SESSION,
                 vw_browser::parse(&action).unwrap(),
                 vw_browser::Actor::Agent,
                 &NoNavigation,
-                false,
             )
             .await;
         let native = rig

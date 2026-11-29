@@ -55,7 +55,7 @@ pub(crate) fn is_server_toggle(method: &str, params: &Value) -> bool {
 }
 
 /// Variables that would change how the app's own programs load code or find their settings.
-fn env_name_refusal(name: &str) -> Option<&'static str> {
+pub(crate) fn env_name_refusal(name: &str) -> Option<&'static str> {
     let ok_shape = !name.is_empty()
         && name.len() <= 128
         && name
@@ -206,7 +206,7 @@ fn derived_name(program: &str) -> String {
 
 impl Core {
     /// The rule of the module docs: the person's window, with Developer permissions on.
-    fn command_server_gate(&self, origin: Origin) -> Result<(), CoreError> {
+    pub(crate) fn command_server_gate(&self, origin: Origin) -> Result<(), CoreError> {
         if crate::command_origin::debug_api_acts(&self.shared, origin) {
             return Err(refused(vw_vocabulary::texts::COMMAND_SERVER_WINDOW_ONLY));
         }
@@ -381,6 +381,15 @@ impl Core {
             ),
             _ => None,
         };
+        if existing
+            .as_ref()
+            .and_then(crate::command_vault_env::binding_id)
+            .is_some()
+        {
+            return Err(invalid(
+                "remove and add this command server again to change its vault-bound command",
+            ));
+        }
         let Checked { args, env, cwd } = checked(draft, existing.as_ref())?;
         let (command_text, cwd_text) = (draft.command.clone(), cwd.clone());
         let program = crate::worktrees::blocking(move || {

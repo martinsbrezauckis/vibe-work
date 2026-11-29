@@ -43,7 +43,7 @@ async fn connected_core(profile: &str, label: &str) -> crate::Core {
 }
 
 #[tokio::test]
-async fn closing_owned_and_handed_tabs_runs_without_cards_in_ask() {
+async fn closing_owned_and_handed_tabs_runs_without_cards_in_accept_edits() {
     let mut profiles = vec!["chrome:p"];
     if cfg!(feature = "your-edge") {
         profiles.push("edge:p");

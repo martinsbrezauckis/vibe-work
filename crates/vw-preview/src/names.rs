@@ -12,8 +12,6 @@ use vw_netguard::ip::{IpClass, classify};
 
 /// Longest wait for one lookup (then it counts as failed: refused).
 pub const LOOKUP_LIMIT: Duration = Duration::from_millis(1500);
-/// Longest wait on the engine's UI thread before answering "pending".
-pub const UI_WAIT: Duration = Duration::from_millis(5);
 /// How long an answer is reused.
 pub const TTL: Duration = Duration::from_secs(60);
 /// How long a failed or timed-out lookup is reused before a new try.

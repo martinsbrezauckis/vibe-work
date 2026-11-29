@@ -1,7 +1,7 @@
 //! Rig for the Vibe install tests (the fixture): a uv release archive that holds the fake uv (`.tar.gz` on Unix,
 //! `.zip` on Windows, laid out like Astral's), a loopback download server that counts requests, `Sources` that
 //! point at it with the archive's real SHA-256, and an installer over a scratch root whose steps run the fake uv
-//! with its settings in `extra_env`. Used by `vw_vibe_install.rs` and `vw_vibe_install_debug_api.rs`.
+//! with its settings in `extra_env`. Used by installer tests.
 
 use std::ffi::OsString;
 use std::io::Write as _;

@@ -44,6 +44,8 @@ pub(crate) fn callback_handler(
                 .to_owned()
         };
         let (callback_id, session_id) = (text("id"), text("sessionId"));
+        // Capture the call's Stop generation before its carried Yes is consumed.
+        let checked_generation = crate::stops::generation(&shared, &session_id);
         let owner = shared.channels.key_of(&session_id).map(|key| key.1);
         if let (Some(owner), Some(arrived)) = (owner, request.channel_id)
             && owner != arrived
@@ -88,8 +90,9 @@ pub(crate) fn callback_handler(
                 let carried = handle
                     .as_ref()
                     .and_then(|_| carried_for(&shared, &session_id, &entry, kind.as_str()));
-                // Shipped reference reads are app policy, not a prompt: do not emit an AskOpened flash.
-                if !matches!(carried, Some(Carried::OwnSkillRead)) {
+                // A person-rule card already asked for this exact call. Do not open its
+                // automatically answered native duplicate, even for one event-loop turn.
+                if !matches!(carried, Some(Carried::OwnSkillRead | Carried::PersonRule)) {
                     crate::ask::callback_opened(&shared, &entry, kind.as_str(), &owner);
                 }
                 if let (Some(handle), Some(carried)) = (handle, carried) {
@@ -98,6 +101,7 @@ pub(crate) fn callback_handler(
                         session_id,
                         callback_id.clone(),
                         carried,
+                        checked_generation,
                     ));
                 } else {
                     // remembered so the user's answer counts for the guard inside our own tool.
@@ -141,6 +145,12 @@ fn carried_for(
         .is_some_and(|tool| shared.connectors.removed_tool(tool));
     if kind == "approval"
         && !removed
+        && crate::one_ask::of(shared).is_some_and(|ledger| ledger.take_person_rule_answer(entry))
+    {
+        return Some(Carried::PersonRule);
+    }
+    if kind == "approval"
+        && !removed
         && let Some(grant) = shared.ask_grants.matching(session_id, entry)
     {
         return Some(Carried::Grant(grant.id));
@@ -161,7 +171,9 @@ fn carried_for(
 
 /// Why the core answers an approval card itself instead of showing it.
 #[derive(Clone)]
-enum Carried {
+pub(crate) enum Carried {
+    /// The person's app card already answered this exact native call.
+    PersonRule,
     /// The user's yes in a guard's dialog for the same call (`one_ask`).
     GuardAnswer,
     /// The sound-only read-aloud tool (`read_aloud`).
@@ -177,6 +189,7 @@ enum Carried {
 impl Carried {
     fn source(&self) -> &'static str {
         match self {
+            Self::PersonRule => "person's tool rule answer",
             Self::GuardAnswer => "user's guard answer",
             Self::ReadAloud => "read-aloud playback policy",
             Self::OwnSkillRead => "reading a shipped skill reference",
@@ -191,9 +204,11 @@ impl Carried {
             Self::Grant(_) => {
                 crate::ask::allowed(vw_ask::AnsweredBy::Grant, vw_ask::Scope::Session)
             }
-            Self::GuardAnswer | Self::ReadAloud | Self::OwnSkillRead | Self::OnDemand => {
-                crate::ask::allowed(vw_ask::AnsweredBy::Core, vw_ask::Scope::Once)
-            }
+            Self::PersonRule
+            | Self::GuardAnswer
+            | Self::ReadAloud
+            | Self::OwnSkillRead
+            | Self::OnDemand => crate::ask::allowed(vw_ask::AnsweredBy::Core, vw_ask::Scope::Once),
         }
     }
 }
@@ -201,15 +216,39 @@ impl Carried {
 /// Answers Vibe's approval card `callback_id` once (`approve`): the user's earlier guard answer, the read-aloud
 /// playback policy, or a session grant. The audit row records the app origin and the ask record why. When the
 /// send fails, the audit says the answer was not confirmed; a claimed callback cannot be offered again.
-async fn carry_answer(
+pub(crate) async fn carry_answer(
     shared: Arc<Shared>,
     session_id: String,
     callback_id: String,
     carried: Carried,
+    checked_generation: u64,
 ) {
+    let admission = shared.supervisor.admission();
+    carry_answer_after_admission(
+        &shared,
+        &session_id,
+        &callback_id,
+        carried,
+        checked_generation,
+        admission,
+        std::future::ready(()),
+    )
+    .await;
+}
+
+async fn carry_answer_after_admission<A>(
+    shared: &Arc<Shared>,
+    session_id: &str,
+    callback_id: &str,
+    carried: Carried,
+    checked_generation: u64,
+    admission: impl std::future::Future<Output = A>,
+    before_claim: impl std::future::Future<Output = ()>,
+) {
+    let _admission = admission.await;
     let source = carried.source();
-    shared.ask_grants.forget_callback(&callback_id);
-    let delivery = if matches!(carried, Carried::OwnSkillRead) {
+    shared.ask_grants.forget_callback(callback_id);
+    let delivery = if matches!(carried, Carried::OwnSkillRead | Carried::PersonRule) {
         None
     } else {
         let Some(delivery) = shared.asks.reserve(
@@ -223,15 +262,23 @@ async fn carry_answer(
         };
         Some(delivery)
     };
+    before_claim.await;
+    // Stop and the native approval claim share the chat's generation lock. A carried
+    // person-rule Yes has no open app ask to cancel, so a stopped call must lose here.
     match shared
         .gate
-        .answer_callback(&session_id, &callback_id, crate::one_ask::approve_once())
+        .answer_callback_with_claim_guard(
+            session_id,
+            callback_id,
+            crate::one_ask::approve_once(),
+            || crate::stops::claim_generation_guard(shared, session_id, checked_generation),
+        )
         .await
     {
         Ok(_) => {
             shared.emit(CoreEvent::CallbackAnswered {
-                session_id: session_id.clone(),
-                callback_id: callback_id.clone(),
+                session_id: session_id.to_owned(),
+                callback_id: callback_id.to_owned(),
                 origin: crate::command::Origin::Ui,
             });
             if let Some(delivery) = delivery {
@@ -247,7 +294,7 @@ async fn carry_answer(
             if let Carried::Grant(grant) = &carried
                 && shared.ask_grants.record_use(grant, shared.asks.now_ms())
             {
-                shared.emit(crate::ask::grants::event(&shared));
+                shared.emit(crate::ask::grants::event(shared));
             }
         }
         Err(problem) => {
@@ -255,6 +302,10 @@ async fn carry_answer(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "pump_callbacks_stop_tests.rs"]
+mod stop_tests;
 
 #[cfg(test)]
 #[path = "ask/delivery_tests.rs"]

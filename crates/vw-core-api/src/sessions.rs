@@ -86,7 +86,7 @@ pub(crate) async fn observe(
         crate::chrome_control::mode_changed(shared, id, previous_mode.as_deref());
     }
     // `model_choices::pick` already saved a confirmed model write with its resolved backend.
-    if method == "turn/start" {
+    if matches!(method, "turn/start" | "turn/retry") {
         // The chat runs the turn Vibe answered with before Vibe's own events for it arrive. Subscribers (the window,
         // the Debug API) see it now; the pump's turn bookkeeping waits for Vibe's events, as before.
         if let (Some(id), Some(turn)) = (params["sessionId"].as_str(), result.get("turn")) {
@@ -217,6 +217,7 @@ pub(crate) fn detail(result: &Value) -> Value {
 /// bookkeeping and before returning the reply, so the window and Debug API read the stream's meaning.
 pub(crate) fn project_result(shared: &Shared, method: &str, params: &Value, result: &mut Value) {
     crate::provider_errors::value(result);
+    crate::ask::tool_calls::project_never(result);
     super::agent_tools::shell_commands::project(shared, result);
     #[cfg(feature = "video")]
     crate::video_projection::apply(shared, result);

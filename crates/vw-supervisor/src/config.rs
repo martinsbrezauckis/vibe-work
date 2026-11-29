@@ -24,6 +24,10 @@ pub struct SupervisorConfig {
     /// The server executable (from `Discovery`). Must be absolute; `Supervisor::start`
     /// canonicalizes it and spawns exactly that path.
     pub program: PathBuf,
+    /// The app's own launches require the Vibe safety adapter regardless of the selected executable's filename.
+    /// A protocol fixture may leave this false to use its explicit direct test-server route. A named Vibe server
+    /// still requires the adapter either way.
+    pub require_guarded_vibe: bool,
     /// Optional launcher argv placed before the program (e.g. a bubblewrap sandbox in tests).
     pub launcher: Vec<OsString>,
     /// Extra server arguments.
@@ -81,6 +85,7 @@ impl SupervisorConfig {
     pub fn new(program: PathBuf, vibe_home: PathBuf, cwd: PathBuf) -> Self {
         Self {
             program,
+            require_guarded_vibe: false,
             launcher: Vec::new(),
             extra_args: Vec::new(),
             vibe_home,
@@ -164,7 +169,7 @@ pub enum SupervisorState {
         /// Exit status of the last server, if known.
         exit: Option<ExitInfo>,
     },
-    /// Gave up after too many restarts.
+    /// Gave up automatic restarts; explicit chat work can request a fresh attempt.
     Failed {
         /// Restarts tried.
         attempts: u32,
@@ -247,7 +252,7 @@ pub enum SupervisorError {
 mod tests {
     use super::*;
 
-    /// F1 (fresh Windows 11, Defender on): the first start after an install answered `initialize` after 42.6 s, and on
+    /// On a fresh Windows 11 install with Defender on, the first start answered `initialize` after 42.6 s, and on
     /// a fresh test VM after 100-120 s, so a first start waits up to 300 s while a restart keeps the 30 s bound;
     /// raising the restart bound raises both.
     #[test]

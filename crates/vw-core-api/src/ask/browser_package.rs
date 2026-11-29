@@ -22,17 +22,16 @@ fn requested_actions(
         let steps = crate::chrome_control::batch_steps(input).ok()?;
         let mut requested = Vec::new();
         for step in steps {
-            let required = vw_ask::chrome::actions::ask_required("chrome_execute", &step)?;
+            let required = vw_ask::chrome::actions::required("chrome_execute", &step)?;
             if required > tier {
                 return None;
             }
-            if required > Tier::Ask {
-                let action = step["action"]
-                    .as_str()
-                    .filter(|action| actions.contains(action))?;
-                if !requested.iter().any(|held| held == action) {
-                    requested.push(action.to_owned());
-                }
+            if let Some(action) = step["action"]
+                .as_str()
+                .filter(|action| actions.contains(action))
+                && !requested.iter().any(|held| held == action)
+            {
+                requested.push(action.to_owned());
             }
         }
         return (!requested.is_empty()).then_some(requested);

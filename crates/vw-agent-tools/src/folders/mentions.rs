@@ -35,7 +35,9 @@ fn collect(word: &str, root: &str, out: &mut Vec<String>) {
         // Windows reads `C:\a`, `c:/A` and `C:\a/b` as one folder: every start where the root follows that way.
         for (at, _) in word.char_indices() {
             if starts_with_windows_path(&word[at..], root) {
-                out.push(word[at..].to_owned());
+                // An outer quoted `python -c` keeps inner string quotes in this word. A Windows
+                // filename cannot contain either quote, so the following code is not path text.
+                out.push(windows_path_before_quote(&word[at..], root).to_owned());
             }
         }
     } else {
@@ -43,6 +45,17 @@ fn collect(word: &str, root: &str, out: &mut Vec<String>) {
             out.push(word[at..].to_owned());
         }
     }
+}
+
+fn windows_path_before_quote<'a>(text: &'a str, root: &str) -> &'a str {
+    let root_end = text
+        .char_indices()
+        .nth(root.chars().count())
+        .map_or(text.len(), |(at, _)| at);
+    let quote = text[root_end..]
+        .find(['\'', '"'])
+        .map_or(text.len(), |at| root_end + at);
+    &text[..quote]
 }
 
 /// `text` starts with `root` as Windows compares path text: letters in either case, `/` and `\` alike.
@@ -93,4 +106,25 @@ pub(super) fn native(text: &str) -> std::borrow::Cow<'_, str> {
         return std::borrow::Cow::Owned(native);
     }
     std::borrow::Cow::Borrowed(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::windows_path_before_quote;
+
+    #[test]
+    fn quoted_python_code_ends_after_the_windows_filename() {
+        assert_eq!(
+            windows_path_before_quote("C:/Vibe/home/x.txt\", \"w\").write(\"x\")", "C:/Vibe/home"),
+            "C:/Vibe/home/x.txt"
+        );
+        assert_eq!(
+            windows_path_before_quote("C:/Vibe/home/x.txt', 'w').write('x')", "C:/Vibe/home"),
+            "C:/Vibe/home/x.txt"
+        );
+        assert_eq!(
+            windows_path_before_quote("C:/O'Brien/home/x.txt\", \"w\")", "C:/O'Brien/home"),
+            "C:/O'Brien/home/x.txt"
+        );
+    }
 }

@@ -32,11 +32,19 @@ pub const BIN: &str = match (
 /// A lease range of 24 ports inside this test binary's own claimed block (`procmon::port`, the per-run port
 /// blocks: two worktrees never share one), below Linux's ephemeral range. Each call gets the
 /// next range of the block, so tests running in parallel in one binary never share ports either.
+/// The first 20 ranges keep offsets 500..=979. The whole `vw_browser` target needs 22 rigs:
+/// the last two use the free 476..=499 and 452..=475 gaps;
+/// offsets 981..=996 belong to other tests when this helper shares their binary.
 pub fn per_run_leases() -> LeaseConfig {
     static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    assert!(n < 20, "at most 20 lease ranges per test binary");
-    let first = crate::procmon::port(500 + n * 24);
+    assert!(n < 22, "at most 22 lease ranges per test binary");
+    let offset = match n {
+        21 => 452,
+        20 => 476,
+        _ => 500 + n * 24,
+    };
+    let first = crate::procmon::port(offset);
     LeaseConfig {
         first,
         last: first + 23,
@@ -127,6 +135,26 @@ pub async fn rig_with_script(
     script: crate::common::scripted_model::Script,
     tweak: impl FnOnce(&mut CoreConfig),
 ) -> Rig {
+    rig_with_script_and_fault(dirs, tag, script, None, tweak).await
+}
+
+/// The same real server with a disposable delay on one native request.
+pub async fn rig_with_fault(
+    dirs: &Dirs,
+    tag: &str,
+    plan: Value,
+    tweak: impl FnOnce(&mut CoreConfig),
+) -> Rig {
+    rig_with_script_and_fault(dirs, tag, model_script(), Some(plan), tweak).await
+}
+
+async fn rig_with_script_and_fault(
+    dirs: &Dirs,
+    tag: &str,
+    script: crate::common::scripted_model::Script,
+    fault: Option<Value>,
+    tweak: impl FnOnce(&mut CoreConfig),
+) -> Rig {
     let run = dirs.app_data.join(tag);
     std::fs::create_dir_all(&run).unwrap();
     let model = crate::common::scripted_model::ScriptedModel::start(script).await;
@@ -138,6 +166,9 @@ pub async fn rig_with_script(
     );
     config.cwd.clone_from(&dirs.root);
     crate::common::core::record(&mut config, &run);
+    if let Some(plan) = fault {
+        crate::common::process_fault::install(&mut config, &run, plan);
+    }
     let agent_log = run.join("agent-config.jsonl");
     let params_log = run.join("params.jsonl");
     let mut core_config = CoreConfig::default();
@@ -195,6 +226,20 @@ impl Rig {
                     .unwrap()
                     .to_owned();
                 self.bind_hook(&id);
+                let CommandResult::Session { snapshot, .. } = self
+                    .core
+                    .execute(
+                        Origin::Ui,
+                        Command::ReadSession {
+                            session_id: id.clone(),
+                        },
+                    )
+                    .await
+                    .unwrap()
+                else {
+                    panic!("expected the current session");
+                };
+                assert_eq!(snapshot.access_mode.as_deref(), Some(agent));
                 id
             }
             other => panic!("{other:?}"),

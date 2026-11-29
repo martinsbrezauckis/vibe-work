@@ -38,6 +38,7 @@ const NEEDS_CHANNEL: &[&str] = &[
     "skills/updates",
     "skills/remove",
     "turn/start",
+    "turn/retry",
     "turn/steer",
     "turn/interrupt",
     "callback/result",
@@ -169,6 +170,7 @@ mod tests {
         assert_eq!(route("session/resume", &sid), Route::Resume("s".into()));
         assert_eq!(route("session/delete", &sid), Route::Delete("s".into()));
         assert_eq!(route("turn/start", &sid), Route::Session("s".into()));
+        assert_eq!(route("turn/retry", &sid), Route::Session("s".into()));
         assert_eq!(route("session/pin", &sid), Route::Session("s".into()));
         assert_eq!(
             route("session/fork", &json!({"sourceSessionId": "s"})),
@@ -182,6 +184,7 @@ mod tests {
     fn calls_that_need_a_channel_name_their_session() {
         let sid = json!({"sessionId": "s"});
         assert_eq!(needs_channel("turn/start", &sid), Some("s"));
+        assert_eq!(needs_channel("turn/retry", &sid), Some("s"));
         assert_eq!(needs_channel("callback/result", &sid), Some("s"));
         // Settings > Network reads and writes the proxy settings through a session like the other settings.
         assert_eq!(needs_channel("config/proxy/read", &sid), Some("s"));

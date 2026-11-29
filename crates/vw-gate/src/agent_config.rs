@@ -159,7 +159,7 @@ pub(crate) fn filter(
 
 fn escalation_text() -> String {
     format!(
-        "Start with {}: the agent will run every tool without asking",
+        "Start with {}: tools run without asking, including outside the folder, except tools you set to Ask or Never.",
         vw_vocabulary::label("accessModes", "auto-approve")
     )
 }

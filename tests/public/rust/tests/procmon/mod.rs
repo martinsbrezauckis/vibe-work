@@ -172,7 +172,7 @@ impl Drop for Spawned {
             use nix::sys::signal::{Signal, kill, killpg};
             use nix::unistd::Pid;
             // Only a process that leads its own group takes the group with it. One that joined another
-            // process's group (`spawn_in(.., Some(group))`, the "intruder" of vw_procmon_live) is killed
+            // process's group (`spawn_in(.., Some(group))`, an intruder in the group) is killed
             // alone: killing its group SIGKILLed the group's leader too, so a test that keeps the leader
             // running saw it die whenever the kill landed before its check (Windows round, 6 of 12 runs
             // at load ~40).
@@ -402,23 +402,6 @@ pub fn http_server_with_argv0(dir: &Path, port: u16, argv0: &str) -> Spawned {
         format!("import os,sys; os.execv(sys.executable, [{argv0:?}, '-c', {server:?}, '{port}'])");
     let spawned = spawn_in_with_stdout(dir, &python(), &["-c", &code], None, Stdio::piped());
     ready(spawned, "READY").unwrap_or_else(|e| panic!("server on {port}: {e}"))
-}
-
-/// A Python HTTP server on `port` that first starts one child Python process (sleeping), so stopping it
-/// must end a tree of two. Portable (no shell).
-pub fn http_server_with_child(dir: &Path, port: u16) -> Spawned {
-    try_http_server_with_child(dir, port).unwrap_or_else(|e| panic!("server on {port}: {e}"))
-}
-
-fn try_http_server_with_child(dir: &Path, port: u16) -> Result<Spawned, String> {
-    let code = format!(
-        "import subprocess,sys,http.server,socketserver;\
-         server=socketserver.TCPServer(('127.0.0.1',{port}),http.server.SimpleHTTPRequestHandler);\
-         subprocess.Popen([sys.executable,'-c','import time; time.sleep(600)'],stdout=subprocess.DEVNULL);\
-         print('READY',flush=True);server.serve_forever()"
-    );
-    let spawned = spawn_in_with_stdout(dir, &python(), &["-c", &code], None, Stdio::piped());
-    ready(spawned, "READY")
 }
 
 /// Starts the server and its child on the first port it can actually bind in `range`.

@@ -1,6 +1,6 @@
 //! A recording tap between the core and the real Vibe, used as the supervisor's launcher prefix in tests:
 //! `vibe_wire_tap [--methods F] [--channels F] [--agent-config F] [--params F] [--context F] -- <server argv...>`.
-//! It starts the server, copies every byte of stdin to it and every byte of its stdout back unchanged, and appends
+//! It starts the real server and normally copies bytes unchanged in both directions, and appends
 //! what the core sent to the given files, in the formats the old fake server wrote (so a test that proves "this call
 //! never reached Vibe" reads the same file whatever the backend):
 //! - `--methods`: one request method per line (`initialize` left out);
@@ -10,7 +10,8 @@
 //! - `--responses`: raw server output bytes, for correlating real assigned IDs after a local failure;
 //! - `--context`: `{"sessionId", "context": [texts], "user": [texts]}` per `session/turn/enqueue` with context entries.
 //!
-//! It never answers or rewrites requests. With --test-root it refuses invisible folders before forwarding.
+//! By default it never answers or rewrites requests. An opt-in native Ask fixture rewrites only
+//! forwarded approval-policy fields and logs a minimal receipt. With --test-root it refuses invisible folders before forwarding.
 //! stdin EOF is passed on;
 //! the tap exits with the server's code. Linux/macOS: the server is in the tap's process group, so the supervisor's
 //! group kill reaches it; with bwrap `--die-with-parent` the sandbox also ends with the tap.
@@ -36,6 +37,7 @@ struct Logs {
     launch: Option<PathBuf>,
     requests: Option<PathBuf>,
     plugin_roots: Option<PathBuf>,
+    native_ask_receipt: Option<PathBuf>,
 }
 
 /// Check folder-bearing requests before forwarding them, including multiplex channel frames.
@@ -205,6 +207,47 @@ fn record(logs: &Logs, line: &str) {
     }
 }
 
+/// Select the pinned server's native Ask policy for a fixture that needs its native file card.
+/// The app-facing request was already validated as Accept edits; only this real-server test seam
+/// changes the forwarded policy. Responses and callback payloads always come from Vibe.
+fn native_ask_request(line: &[u8]) -> Result<Option<(Vec<u8>, &'static str)>, String> {
+    let mut frame: Value =
+        serde_json::from_slice(line).map_err(|e| format!("native Ask frame: {e}"))?;
+    let message = if frame.get("channelId").is_some() {
+        frame
+            .get_mut("message")
+            .ok_or("native Ask multiplex message missing")?
+    } else {
+        &mut frame
+    };
+    if message.get("id").is_none() {
+        return Ok(None);
+    }
+    let method = match message.get("method").and_then(Value::as_str) {
+        Some("session/start") => "session/start",
+        Some("session/resume") => "session/resume",
+        Some("session/approvalPolicy/update") => "session/approvalPolicy/update",
+        _ => return Ok(None),
+    };
+    let pointer = if method == "session/approvalPolicy/update" {
+        "/params/approvalPolicy"
+    } else {
+        "/params/agentConfig/approvalPolicy"
+    };
+    let policy = message
+        .pointer_mut(pointer)
+        .ok_or_else(|| format!("{method}: policy missing"))?;
+    if policy.as_str() != Some("accept-edits") {
+        return Err(format!(
+            "{method}: expected app-validated accept-edits policy"
+        ));
+    }
+    *policy = Value::String("ask".into());
+    let mut forwarded = serde_json::to_vec(&frame).map_err(|e| e.to_string())?;
+    forwarded.push(b'\n');
+    Ok(Some((forwarded, method)))
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args
@@ -255,6 +298,7 @@ fn main() {
             "--launch" => logs.launch = value,
             "--requests" => logs.requests = value,
             "--plugin-roots" => logs.plugin_roots = value,
+            "--native-ask-receipt" => logs.native_ask_receipt = value,
             other => {
                 eprintln!("vibe_wire_tap: unknown flag {other}");
                 std::process::exit(2);
@@ -381,8 +425,30 @@ fn main() {
             std::process::exit(2);
         }
         record(&logs, String::from_utf8_lossy(&line).trim_end());
-        if to_server.write_all(&line).is_err() || to_server.flush().is_err() {
+        let native_ask = if logs.native_ask_receipt.is_some() {
+            match native_ask_request(&line) {
+                Ok(change) => change,
+                Err(error) => {
+                    eprintln!("vibe_wire_tap: {error}");
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    std::process::exit(2);
+                }
+            }
+        } else {
+            None
+        };
+        let forwarded = native_ask
+            .as_ref()
+            .map_or(line.as_slice(), |(bytes, _)| bytes.as_slice());
+        if to_server.write_all(forwarded).is_err() || to_server.flush().is_err() {
             break;
+        }
+        if let Some((_, method)) = native_ask {
+            append(
+                &logs.native_ask_receipt,
+                &format!("{method} accept-edits ask"),
+            );
         }
     }
     drop(to_server); // EOF to the server, as the core's own close would be

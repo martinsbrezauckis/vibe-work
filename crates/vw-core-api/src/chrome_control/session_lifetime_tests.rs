@@ -115,7 +115,7 @@ async fn a_completed_turn_keeps_the_same_session_for_reads_and_batches() {
         other.unwrap_err(),
         "Not run: this Chrome browser session belongs to another chat. Open a Chrome browser session for this chat with chrome_session."
     );
-    // An id no chat ever had says so (Mistral passed a made-up "default" in T34/T35).
+    // An id no chat ever had is reported as unknown.
     let unknown = super::gateway::call(
         shared,
         "s",

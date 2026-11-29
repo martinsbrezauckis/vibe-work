@@ -32,6 +32,8 @@ const RELEASE_WAIT: Duration = Duration::from_secs(3);
 pub(crate) struct Holders {
     held: Mutex<BTreeMap<String, Option<(u32, String)>>>,
     inventory: inventory::Inventory,
+    /// Full launcher-chain proofs for this Core's current Windows server, keyed by OS identity.
+    own_server: Mutex<crate::own_server::ProvenServer>,
     /// Source chats whose Vibe backend detached during a handoff and may still be settling.
     handed_off: Mutex<BTreeSet<String>>,
     wake: Arc<tokio::sync::Notify>,
@@ -48,6 +50,7 @@ impl Default for Holders {
         Self {
             held: Mutex::default(),
             inventory: inventory::Inventory::default(),
+            own_server: Mutex::default(),
             handed_off: Mutex::default(),
             wake: Arc::new(tokio::sync::Notify::new()),
             changed: Mutex::default(),
@@ -183,11 +186,22 @@ async fn read_once(
         let program = shared.supervisor.program();
         let launchers = shared.supervisor.launcher_programs();
         let adapter = shared.supervisor.adapter_path();
+        let guarded = shared.supervisor.mcp_refresh_guard_installed();
+        let shared_for_check = shared.clone();
         tokio::task::spawn_blocking(move || {
-            crate::own_server::is_server(pid, leader, &program, &launchers, &adapter)
+            let leader_identity = vw_procmon::identity(leader);
+            let holder_identity = vw_procmon::identity(pid);
+            let full_chain =
+                crate::own_server::is_server(pid, leader, &program, &launchers, &adapter, guarded);
+            shared_for_check
+                .holders
+                .own_server
+                .lock_or_recover()
+                .classify(leader_identity, holder_identity, full_chain)
         })
         .await
         .unwrap_or(false)
+            && shared.supervisor.server_pid() == Some(leader)
     } else {
         false
     };

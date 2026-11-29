@@ -7,7 +7,7 @@
 //! command through `changes_ops`), `core` (start, drop).
 //! Invariants:
 //! - Git work runs on `spawn_blocking`, never on the async runtime, holding only that session's tracker.
-//! - The baseline exists before Vibe receives the session's first `turn/start`, `session/turn/enqueue` or
+//! - The baseline exists before Vibe receives the session's first `turn/start`, `turn/retry`, `session/turn/enqueue` or
 //!   `session/shellCommand` (`before_work` runs inside `forward`, before the gate call). A baseline that
 //!   takes longer than `CoreConfig::changes_baseline_limit` is discarded (taken late, it could contain the agent's first edits)
 //!   and the review is reported unavailable.
@@ -43,8 +43,18 @@ pub(crate) const BASELINE_LIMIT: Duration = Duration::from_secs(15);
 pub(crate) fn starts_work(method: &str) -> bool {
     matches!(
         method,
-        "turn/start" | "session/turn/enqueue" | "session/shellCommand"
+        "turn/start" | "turn/retry" | "session/turn/enqueue" | "session/shellCommand"
     )
+}
+
+#[cfg(test)]
+mod retry_work_tests {
+    #[test]
+    fn a_retry_gets_the_same_prework_baseline_as_send() {
+        assert!(super::starts_work("turn/start"));
+        assert!(super::starts_work("turn/retry"));
+        assert!(!super::starts_work("session/read"));
+    }
 }
 
 /// The git review of a tracked session.

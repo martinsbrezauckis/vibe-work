@@ -2,13 +2,13 @@
 
 See [actions.md](actions.md) (support, contracts) for the owned Firefox window (profileId `firefox:agent`, or `firefox`).
 
-Your Firefox is Vibe Work's separate, empty-profile window. If enabled in Settings > Browser > Your Firefox, `chrome_session` open with `firefox:agent` starts it automatically. Opening follows Chrome/Edge mode checks; actions keep approval cards. On startup failure, report the returned reason and next step. Stop or chat end closes this chat's owned tabs. The process ends when no chat or personal tab needs it or Vibe Work quits; sign-ins end. Sign in through a vault login or ask the user. If it stops answering or Stop is unconfirmed, stop the session, then `chrome_session {action:"close_browser",profileId:"firefox:agent"}` closes only this agent window, never the user's Firefox.
+Your Firefox uses a separate, empty-profile window. If enabled in Settings > Browser > Your Firefox, `chrome_session` open with `firefox:agent` starts it automatically. Chrome/Edge mode checks apply; Accept edits keeps upload/close cards. Form sends need no confirmation in either mode. Report why startup failed and next step. Stop or chat end closes this chat's owned tabs. Process ends when no chat or personal tab needs it or Vibe Work quits; sign-ins end. Sign in through a vault login or ask the user. If unresponsive or Stop is unconfirmed, stop the session, then `chrome_session {action:"close_browser",profileId:"firefox:agent"}` closes only this agent window, never the user's Firefox.
 
 The user's Firefox add-on only sends pages, links, images or selected text they share with **Ask Vibe Work**; it never hands over their tabs.
 
 | Topic | Firefox behaviour |
 |---|---|
-| Frames | Frame refs and `frameId` reach ordinary web frames. Sandboxed, `data:` and other opaque frames are refused with a reason; open their content in an owned tab instead |
+| Frames | Frame refs and `frameId` reach web frames. Sandboxed, `data:` and other opaque frames are refused with a reason; open their content in an owned tab instead |
 | Popups | Click/key receipts report loaded popups as effect:new_tab with tab IDs, keeping the original target; opened-then-closed before load = effect:popup_closed; unrelated tabs are not claimed. Confirmed loaded popups are owned by this chat; inspect the returned tab ID before acting in one |
 | Ref input | Ref clicks, typing, selection, pointer and focus actions wait ≤2 s for the same node to be visible, uncovered, enabled and stable. Stop, detachment or document change ends the wait; timeout sends no input. Coordinate-only actions check immediately |
 | `page.read {selector:{kind,value,index?}}` | kind css/xpath/alt/title/testId, zero-based index; `selectorCount` counts before indexing/paging; CSS/attribute selectors include observed closed shadow roots; XPath follows document semantics; the selected frame bounds the search; unreadable frames and scan limits are in coverage |

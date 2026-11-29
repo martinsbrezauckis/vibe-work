@@ -1,5 +1,5 @@
 //! Native feedback entry wiring. Menus reveal the window and offer the core's existing form; never attach or send.
-//! Called by setup and tray. The optional build feature gates every native entry.
+//! Called by setup and tray; both wire feedback into the app.
 use tauri::{AppHandle, Manager};
 use vw_core_api::{Command, CommandResult, FeedbackDraft, FeedbackKind, FeedbackRequest};
 use vw_host::HostHandle;

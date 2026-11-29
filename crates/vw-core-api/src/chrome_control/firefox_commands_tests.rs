@@ -12,6 +12,8 @@ async fn native_session_opens_firefox_without_a_settings_click() {
     let root =
         std::path::PathBuf::from(std::env::var_os("VW_TEST_ROOT").unwrap()).join("native-keys");
     let keys = super::super::owner_credential_tests::memory_keys(&root).await;
+    // The person already connected Firefox; opening its window for an agent uses that identity.
+    keys.create_chrome_owner().await.unwrap();
     let core = crate::offline_core::start_with("firefox-native-auto-open", |config, dir| {
         config.keys = Some(keys.clone());
         config.agent_tools = Some(crate::AgentToolsConfig::new(
@@ -242,6 +244,11 @@ async fn window_core(name: &str) -> crate::Core {
         )
         .join(format!("{name}-keys-{}", std::process::id()));
     let keys = super::super::owner_credential_tests::memory_keys(&root).await;
+    // These window lifecycle tests use a scripted owner already connected to Firefox.
+    assert!(
+        keys.create_chrome_owner().await.is_ok(),
+        "fixture must start with a browser owner"
+    );
     let core = crate::offline_core::start_with(name, |config, dir| {
         config.keys = Some(keys);
         config.chrome_control.package = Some(dir.join("package"));

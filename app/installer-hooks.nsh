@@ -10,7 +10,7 @@
 ; Program files: install and uninstall also delete the install-folder files earlier versions shipped and this one
 ; does not (VIBE_DELETE_RETIRED_FILES), so an update leaves no stale file and an uninstall no install folder.
 
-!include "${__FILEDIR__}/installer-process.nsh"
+!include "${__FILEDIR__}\installer-process.nsh"
 
 Var DeleteCredentialsIncomplete
 Var DeleteSessionsVaultIncomplete
@@ -290,9 +290,9 @@ FunctionEnd
 !macroend
 
 ; Registrations are program integration, removed at every standalone level. Foreign values/children stay.
-!macro VIBE_BROWSER_HOST_REMOVE KEY
+!macro VIBE_BROWSER_HOST_REMOVE KEY DIRECTORY
   ReadRegStr $0 HKCU "${KEY}" ""
-  ${If} $0 == "$LOCALAPPDATA\VibeWork\ChromeControl\host\${VIBE_BROWSER_HOST}.json"
+  ${If} $0 == "$LOCALAPPDATA\VibeWork\ChromeControl\${DIRECTORY}\${VIBE_BROWSER_HOST}.json"
     DeleteRegValue HKCU "${KEY}" ""
     DeleteRegKey /ifempty HKCU "${KEY}"
   ${EndIf}
@@ -315,8 +315,9 @@ FunctionEnd
     nsExec::ExecToStack `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "$$helper = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'VibeWork\ChromeControl\bin\chrome-control.exe'; Get-CimInstance Win32_Process | Where-Object { $$_.ExecutablePath -eq $$helper } | ForEach-Object { $$p = Get-Process -Id $$_.ProcessId -ErrorAction SilentlyContinue; if ($$p) { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue; [void]$$p.WaitForExit(10000) } }"`
     Pop $0
     Pop $1
-    !insertmacro VIBE_BROWSER_HOST_REMOVE "Software\Google\Chrome\NativeMessagingHosts\${VIBE_BROWSER_HOST}"
-    !insertmacro VIBE_BROWSER_HOST_REMOVE "Software\Microsoft\Edge\NativeMessagingHosts\${VIBE_BROWSER_HOST}"
+    !insertmacro VIBE_BROWSER_HOST_REMOVE "Software\Google\Chrome\NativeMessagingHosts\${VIBE_BROWSER_HOST}" "host"
+    !insertmacro VIBE_BROWSER_HOST_REMOVE "Software\Microsoft\Edge\NativeMessagingHosts\${VIBE_BROWSER_HOST}" "host"
+    !insertmacro VIBE_BROWSER_HOST_REMOVE "Software\Mozilla\NativeMessagingHosts\${VIBE_BROWSER_HOST}" "firefox-host"
     !insertmacro VIBE_BROWSER_EXTENSION_REMOVE "Software\Google\Chrome\Extensions\${VIBE_BROWSER_EXTENSION}"
     !insertmacro VIBE_BROWSER_EXTENSION_REMOVE "Software\Microsoft\Edge\Extensions\${VIBE_BROWSER_EXTENSION}"
     !insertmacro VIBE_DELETE_DATA_PATH "$LOCALAPPDATA" "VibeWork\ChromeControl"

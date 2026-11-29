@@ -45,6 +45,11 @@ Both `spctl` checks must say `accepted` and `source=Notarized Developer ID`.
 
 The `.AppImage` and `.deb` are not signed with an operating-system mechanism; check them against `SHA256SUMS`.
 
+Starting with 0.1.20, the AppImage bundles zstd 1.6.0 from the vendor's signed source archive. Packaging verifies
+the source signature and the library used in the bundle. The Linux package scan reads a library inventory made
+at build time and checks it against the exact package; it does not identify bundled libraries from the scanning
+computer's installed packages.
+
 ## Updates
 
 In version 0.1.19, an update check does not send a request until the network route is ready. If it is not ready, the check reports that instead.

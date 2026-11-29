@@ -73,7 +73,11 @@ async fn a_chat_that_saved_the_built_in_medium_gets_the_unavailable_notice() {
     ))
     .await;
     let config = std::fs::read_to_string(run.home.join("config.toml")).unwrap();
-    assert_eq!(config, UNTOUCHED, "no row is kept for a saved Medium 3.5");
+    assert_eq!(
+        config,
+        format!("{UNTOUCHED}default_approval_policy = \"accept-edits\"\n"),
+        "no row is kept for a saved Medium 3.5; default access is normalized"
+    );
     reopen_gets_the_notice(&run).await;
     run.finish().await;
 }
@@ -89,7 +93,11 @@ async fn the_row_an_older_version_kept_is_removed_and_the_chat_gets_the_notice()
     ))
     .await;
     let config = std::fs::read_to_string(run.home.join("config.toml")).unwrap();
-    assert_eq!(config, UNTOUCHED, "the kept row and its comment are gone");
+    assert_eq!(
+        config,
+        format!("{UNTOUCHED}default_approval_policy = \"accept-edits\"\n"),
+        "the kept row and its comment are gone; default access is normalized"
+    );
     assert!(
         !run.sessions.join("built-in-medium-choice-v1").exists(),
         "the marker is gone"

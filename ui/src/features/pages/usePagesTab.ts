@@ -75,6 +75,17 @@ export function usePagesTab(pages: Pages, sessionId: string) {
   const viewer = hub?.viewer ?? null;
   const path = viewer?.path ?? null;
   const showingPage = path !== null && !hubView;
+  useEffect(() => {
+    if (!showingPage) return;
+    const refresh = () => {
+      if (document.visibilityState === "visible") void pages.refreshViewer(sessionId);
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 1000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [pages, sessionId, showingPage]);
   const folder = hub?.settings.folder ?? "docs/handbook";
   const cwd = typeof entry?.session["cwd"] === "string" ? entry.session["cwd"] : null;
   // the folder chips name pages by (absolute when the handbook is the project's main folder's).

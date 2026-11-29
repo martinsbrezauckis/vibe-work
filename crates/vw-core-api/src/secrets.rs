@@ -260,10 +260,7 @@ async fn list(
         if unlocked {
             (
                 crate::mcp_keys::grant_views(shared).await,
-                keys.logins()
-                    .await
-                    .map(|l| l.into_iter().map(Into::into).collect())
-                    .unwrap_or_default(),
+                login_views(keys.logins().await)?,
                 crate::fill_grants::views(shared).await,
             )
         } else {
@@ -305,6 +302,14 @@ async fn list(
             .filter(|identity| identity.link_unverified)
             .map(|_| vw_vocabulary::texts::PROJECT_LINK_UNVERIFIED.to_owned()),
     })
+}
+
+fn login_views(
+    result: Result<Vec<vw_keys::Login>, vw_keys::KeyError>,
+) -> Result<Vec<crate::secrets_view::LoginView>, CoreError> {
+    result
+        .map(|logins| logins.into_iter().map(Into::into).collect())
+        .map_err(|error| crate::keys::key_error(&error))
 }
 
 /// Builds one row's default, selected project and explicit exception metadata without values.
@@ -488,4 +493,15 @@ async fn logins(
             ));
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn login_list_read_errors_are_not_rendered_as_an_empty_list() {
+        assert!(
+            super::login_views(Err(vw_keys::KeyError::PermissionsUnreadable)).is_err(),
+            "an unreadable login list must remain an error"
+        );
+    }
 }

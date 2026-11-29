@@ -144,10 +144,25 @@ pub enum HistoryStep {
 pub enum PageEvent {
     /// Check a completed URL's navigation policy before reading its document, without changing load state.
     Probe(Url),
-    /// The main document committed (native page-load Started); child frames never report this.
+    /// URL-only main-document load event for recording and legacy engines; child frames never report this.
     Started(Url),
+    /// A native main document committed at its final address. `document` is a private-world
+    /// per-document token; repeated callbacks for the old document retain the old token.
+    NativeCommitted {
+        /// Final address supplied by the native main frame.
+        url: Url,
+        /// Opaque private-world document identity.
+        document: String,
+    },
     /// A load finished.
     Finished(Url),
+    /// The matching native main document finished.
+    NativeFinished {
+        /// Final address supplied by the native main frame.
+        url: Url,
+        /// Opaque private-world document identity.
+        document: String,
+    },
     /// The document title changed.
     Title(String),
     /// A document title with the URL of the document that reported it.
@@ -202,6 +217,11 @@ impl std::fmt::Debug for RequestCheck {
 /// Callbacks from the engine into the model. Called on the engine's thread (the UI thread for Tauri): every
 /// method must return quickly and never block on the async runtime.
 pub trait PreviewHooks: Send + Sync {
+    /// This registry accepts native main-document identity events instead of URL-only load events.
+    fn native_document_events(&self) -> bool {
+        false
+    }
+
     /// The app-tracked URL for this live mount; absent after close or before an address is known.
     /// Native adapters use this instead of querying a possibly closing native view.
     fn current_url(&self, label: &str) -> Option<Url> {
@@ -525,6 +545,11 @@ pub trait PreviewEngine: Send + Sync {
     }
     /// Back, forward or reload.
     fn history(&self, id: &MountId, step: HistoryStep) -> EngineFuture<'_, ()>;
+    /// Whether the mounted document has a back or forward entry. Engines without a native history query report
+    /// neither direction rather than enabling an action that may do nothing.
+    fn history_availability(&self, _id: &MountId) -> EngineFuture<'_, (bool, bool)> {
+        Box::pin(async { Ok((false, false)) })
+    }
     /// Shows the webview at `placement`, or hides it (`None`; a hidden webview keeps its last size).
     fn place(&self, id: &MountId, placement: Option<Placement>) -> EngineFuture<'_, ()>;
     /// Temporarily parks the live child for HTML chrome without changing its page or scroll.

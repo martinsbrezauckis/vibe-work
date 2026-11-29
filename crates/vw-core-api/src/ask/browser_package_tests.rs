@@ -326,7 +326,17 @@ fn builtin_package_discloses_every_executable_action_at_its_tier() {
         for (wire, action) in vw_agent_tools::browser_input::actions() {
             let needed = crate::chrome_control::builtin_required(&json!({"action":wire}))
                 .expect("every executable action has a tier");
-            if needed > Tier::Ask && needed <= tier {
+            let need = vw_ask::chrome::actions::need("chrome_execute", &json!({"action":action}));
+            let ordinary_read = matches!(
+                need,
+                vw_ask::chrome::Need::Nothing
+                    | vw_ask::chrome::Need::Group(
+                        vw_ask::chrome::Group::Read
+                            | vw_ask::chrome::Group::Navigate
+                            | vw_ask::chrome::Group::SignIn
+                    )
+            );
+            if needed <= tier && !ordinary_read {
                 assert!(
                     covered["actions"]
                         .as_array()

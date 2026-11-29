@@ -81,8 +81,8 @@ pub use page::{
 };
 pub use page_menu::{
     MAX_COPY, PageMenuAt, copy_script as menu_copy_script, page_script as page_menu_script,
-    parse_click as parse_menu_click, parse_copy as parse_menu_copy, selection_script,
-    selection_script_from, target_script as menu_target_script,
+    parse_click as parse_menu_click, parse_copy as parse_menu_copy, selection_script_from,
+    target_script as menu_target_script,
 };
 pub use paths::{
     DEFAULT_FOLDER, INDEX, PagePath, PathError, asset_allowed, clean_relative, is_page_name,

@@ -2,7 +2,7 @@
  * Context labels for the composer model selector. Depends on projected model fields; called by
  * models.ts. Known API models use Mistral's published window, never a compaction threshold.
  * Other models show only a valid configured count. This changes display, never Vibe's config.
- * The 2.26.1 projection omits provider; exact names identify published model capacity, not endpoint caps.
+ * A projected model may omit provider; exact names identify published model capacity, not endpoint caps.
  */
 import { TEXT } from "../../../vocabulary";
 import { type Obj } from "../../transcript/model/entries";

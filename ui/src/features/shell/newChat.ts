@@ -18,7 +18,7 @@ import { goHome } from "./home";
 
 /**
  * The project's main folder, falling back to an ordinary session's working folder. A temporary chat gives none: a
- * folder Vibe Work made for it is deleted with it, so a chat started there would lose its files (F7).
+ * folder Vibe Work made for it is deleted with it, so a chat started there would lose its files.
  */
 function folderOf(app: App, id: string): string | null {
   if (app.sessionTools?.isTemporary(id) === true) return null;

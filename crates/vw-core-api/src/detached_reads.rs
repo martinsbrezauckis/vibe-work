@@ -33,7 +33,7 @@ pub(crate) async fn answer(
             .gate
             .call("session/read", json!({"sessionId":id}), None)
             .await
-            .map_err(|e| CoreError::from_gate("session/read", &e))?
+            .map_err(|e| crate::config_validation::from_gate(shared, "session/read", &e))?
             .result["state"]
             .clone()
     };

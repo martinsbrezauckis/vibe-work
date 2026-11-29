@@ -18,6 +18,8 @@ use crate::sessions::{Actor, Outcome};
 
 #[path = "run_answer.rs"]
 mod answer;
+#[path = "run_failed_load.rs"]
+mod failed_load;
 #[path = "run_record.rs"]
 mod record;
 #[path = "run_steps.rs"]
@@ -149,6 +151,12 @@ impl Browser {
         }
 
         let bound = self.bind_read(session_id, by).await.map_err(refused)?;
+        let mount = bound
+            .read_mount
+            .as_ref()
+            .ok_or_else(|| refused("this page is no longer shown"))?;
+        target.fetch.bind_page(mount).map_err(refused)?;
+        bound.check_read_mount().map_err(refused)?;
         let _flight = self.sessions().begin(session_id, by);
         let mut cancel = self.sessions().cancel_signal(session_id);
         cancel.borrow_and_update();
@@ -161,7 +169,7 @@ impl Browser {
                     ))
                 })
         };
-        let result = if by == Actor::Agent {
+        let mut result = if by == Actor::Agent {
             tokio::select! {
                 result = work => result,
                 _ = cancel.changed() => Err(ActError { capture_block: None, protected_values_withheld: None, outcome: Outcome::Stopped, text: STOPPED.to_owned() }),
@@ -169,6 +177,11 @@ impl Browser {
         } else {
             work.await
         };
+        if let Err(error) = &mut result
+            && let Some(message) = failed_load::message(&bound, session_id, &error.text).await
+        {
+            error.text = message;
+        }
         // A selected proxy failure may be recorded per asset by media or omitted by single_html.
         // It must still refuse the capture before the action log claims success.
         let result = match (result, target.fetch.capture_refusal()) {

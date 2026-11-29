@@ -7,6 +7,7 @@
 //!   The app stops its host (bounded), starts itself again and ends; the next start tells the person once. At most
 //!   once per [`AGAIN_WITHIN`], so a start that keeps getting stuck never loops (later ones are only logged).
 //!
+//! On Windows the restart notice is a desktop notification, so it cannot disable the first-run setup window.
 //! Only the start is watched, on purpose: later, a native dialog or menu the person has open can hold the UI thread's
 //! queued tasks for as long as it stays open, and that must never restart the app.
 //! Depends on: `page_crash`, `vw_host` (instance restart mark, exit), the native dialogs. Called by: setup, lib
@@ -32,6 +33,7 @@ const MARKER: &str = "start-restart";
 /// The notice at the start after such a restart (heading, then the detail); its one button.
 const RESTARTED: &str = "Vibe Work stopped answering while it started and was started again.\n\nYour chats and \
                          settings are kept.";
+#[cfg(not(windows))]
 const OK: &str = "OK";
 
 /// What a silent start is, once the UI thread was asked.
@@ -90,12 +92,14 @@ pub(crate) fn page_connected(app: &AppHandle) {
     }
     if let Some(watch) = app.try_state::<StartWatch>() {
         watch.connected.store(true, Ordering::Release);
+        tracing::info!("start watch: the main page connected");
     }
 }
 
 /// Arms the watch (setup, before the main window exists).
 pub(crate) fn start(app: &AppHandle) {
     app.manage(StartWatch::default());
+    tracing::info!("start watch: armed before main window creation");
     let data = crate::startup::data_dir(app).ok();
     stick_for_test(app, data.as_deref());
     let watched = app.clone();
@@ -232,6 +236,7 @@ fn relaunch(app: &AppHandle) {
 }
 
 /// At the start after a restart from a stuck start: tells the person once (after the main window exists).
+/// Windows uses its notification surface so the setup review stays enabled and clickable.
 pub(crate) fn notice(app: &AppHandle) {
     let Ok(data) = crate::startup::data_dir(app) else {
         return;
@@ -239,11 +244,39 @@ pub(crate) fn notice(app: &AppHandle) {
     let Some((at, false)) = read_marker(&data) else {
         return;
     };
-    write_marker(&data, at, true);
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        crate::dialogs::ask_person(&app, RESTARTED.to_owned(), &[OK.to_owned()]).await;
-    });
+    #[cfg(windows)]
+    {
+        use vw_platform::Notifier as _;
+
+        let Some((title, body)) = RESTARTED.split_once("\n\n") else {
+            return;
+        };
+        let request = vw_platform::NotificationRequest {
+            title: title.to_owned(),
+            body: body.to_owned(),
+        };
+        let focus = app.clone();
+        let shown = crate::notifications::notifier(app, !crate::startup::DEV_BUILD).show(
+            request,
+            Box::new(move || {
+                let _ = crate::tray::reveal_main_window(&focus);
+            }),
+        );
+        match shown {
+            Ok(()) => write_marker(&data, at, true),
+            Err(error) => {
+                tracing::warn!(%error, "start watch: the restart notification could not be shown");
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        write_marker(&data, at, true);
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            crate::dialogs::ask_person(&app, RESTARTED.to_owned(), &[OK.to_owned()]).await;
+        });
+    }
 }
 
 /// Development builds only: `VW_E2E_START_WATCH_STUCK_UI` holds the UI thread at start (once: not after the watch's

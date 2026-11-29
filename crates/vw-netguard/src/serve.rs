@@ -2,17 +2,12 @@
 //! decision, connect, relay). A CONNECT tunnel is one checked target by nature; a plain request goes through
 //! `forward` (one checked target per client connection).
 //!
-//! After the decision, a public target goes through the user's proxy when one applies (`upstream`).
-//! Browser local targets use their existing direct policy; the app-owned automatic system relay also routes
-//! checked local targets through PAC. A WebSocket handshake to this computer
-//! must carry an `Origin` on this computer, and one to the user's local-network page that page's own origin
-//! (`ws_origin`), in absolute form and inside a tunnel.
+//! Public targets use the selected proxy; the automatic relay may use PAC for checked local targets.
+//! Local WebSocket handshakes require a matching absolute `Origin` inside the tunnel (`ws_origin`).
 //!
 //! Depends on: tokio, `guard` (shared state, scope), `decide`, `head`, `forward`, `upstream`, `ws_origin`. Called by:
 //! `guard`.
-//! Invariants: refusals are answered before any upstream connection (a tunnel's in-tunnel WebSocket refusal: the
-//! server connection is open but gets no byte); the semaphore caps connections over all listeners; the head must
-//! arrive within [`HEAD_LIMIT`].
+//! Refusals precede upstream connections; the semaphore caps connections, and heads have [`HEAD_LIMIT`].
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -29,13 +24,15 @@ use crate::head::{self, Target};
 #[path = "serve_tunnel.rs"]
 mod tunnel_relay;
 use tunnel_relay::relay_tunnel;
+#[cfg(feature = "proxy-transports")]
+#[path = "serve_system_error.rs"]
+mod system_error;
+#[cfg(feature = "proxy-transports")]
+use system_error::{answer_lookup_failure, answer_system_error};
 
-/// Longest wait for a request head.
 const HEAD_LIMIT: Duration = Duration::from_secs(15);
-/// Longest upstream connect per address.
 const CONNECT_LIMIT: Duration = Duration::from_secs(10);
 
-/// Accepts connections on `listener` with `who`'s rights until aborted.
 pub(crate) fn accept_loop(
     inner: Arc<Inner>,
     listener: TcpListener,
@@ -54,16 +51,10 @@ pub(crate) fn accept_loop(
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             };
-            #[cfg(feature = "proxy-transports")]
-            if !inner.native_route_ready() {
-                drop(stream);
-                continue;
-            }
             let (inner, who) = (inner.clone(), who.clone());
             let mut enabled = inner.enabled.subscribe();
             let credential = credential.clone();
             connections.spawn(async move {
-                enabled.borrow_and_update();
                 tokio::select! {
                     biased;
                     _ = enabled.changed() => {},
@@ -248,6 +239,30 @@ async fn serve_one(
             return;
         }
     };
+    #[cfg(feature = "proxy-transports")]
+    {
+        let scheme = match &head.target {
+            Target::Forward { url, .. } => url.scheme(),
+            Target::Tunnel { .. } => "https",
+            Target::Direct { .. } => "",
+        };
+        let uses_system = inner
+            .upstream
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .uses_system_for(scheme);
+        if uses_system && inner.system_client_mode && !inner.native_route_ready() {
+            answer_lookup_failure(&mut stream).await;
+            return;
+        }
+        let mut route_changed = inner.system_changed.subscribe();
+        route_changed.borrow_and_update();
+        tokio::select! {
+            _ = route_changed.changed(), if uses_system => {},
+            () = serve_target(&inner, stream, &who, &head) => {},
+        }
+    }
+    #[cfg(not(feature = "proxy-transports"))]
     serve_target(&inner, stream, &who, &head).await;
 }
 
@@ -507,15 +522,21 @@ async fn open(
     addrs: &[SocketAddr],
     target: &Target,
     detected: Option<crate::connect_protocol::Protocol>,
-) -> Result<(crate::stream::Stream, Option<crate::upstream::Route>), String> {
+) -> Result<(crate::stream::Stream, Option<crate::upstream::Route>), (String, &'static str)> {
     if !public && !decided.system_client {
         return connect(addrs)
             .await
             .map(|s| (Box::new(s) as crate::stream::Stream, None))
-            .map_err(|e| unreachable(decided.bare, decided.port, &e));
+            .map_err(|e| {
+                (
+                    unreachable(decided.bare, decided.port, &e),
+                    "502 Bad Gateway",
+                )
+            });
     }
-    let url = proxy_routing_url(target)?;
-    let system_url = proxy_system_lookup_url(target, detected)?;
+    let url = proxy_routing_url(target).map_err(|e| (e, "502 Bad Gateway"))?;
+    let system_url =
+        proxy_system_lookup_url(target, detected).map_err(|e| (e, "502 Bad Gateway"))?;
     let opened = tokio::time::timeout(
         Duration::from_secs(45),
         decided
@@ -533,7 +554,12 @@ async fn open(
                 decided.port,
                 error.outcome(),
             );
-            Err(error.state().to_owned())
+            let status = match error {
+                crate::upstream::Error::Discovery => "490 System Proxy Lookup Failed",
+                crate::upstream::Error::ProxyUnreachable => "491 Proxy Unreachable",
+                _ => "502 Bad Gateway",
+            };
+            Err((error.state().to_owned(), status))
         }
     }
 }
@@ -657,12 +683,21 @@ async fn relay(
     .await;
     let (upstream, route) = match opened {
         Ok(open) => open,
+        #[cfg(not(feature = "proxy-transports"))]
         Err(text) => {
-            #[cfg(feature = "proxy-transports")]
+            answer(&mut stream, "502 Bad Gateway", &text).await;
+            return;
+        }
+        #[cfg(feature = "proxy-transports")]
+        Err((text, status)) => {
             if acknowledged {
                 return;
             }
-            answer(&mut stream, "502 Bad Gateway", &text).await;
+            if decided.system_client && (status.starts_with("490") || status.starts_with("491")) {
+                answer_system_error(&mut stream, status, &text).await;
+            } else {
+                answer(&mut stream, "502 Bad Gateway", &text).await;
+            }
             return;
         }
     };

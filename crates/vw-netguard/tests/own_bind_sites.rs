@@ -71,6 +71,68 @@ fn product_lines(text: &str) -> Vec<(usize, &str)> {
 }
 
 #[test]
+fn model_api_fixture_is_excluded_only_while_reached_through_test_modules() {
+    let root = workspace();
+    let choices =
+        std::fs::read_to_string(root.join("crates/vw-core-api/src/model_choices.rs")).unwrap();
+    let runtime =
+        std::fs::read_to_string(root.join("crates/vw-core-api/src/model_choices/runtime_tests.rs"))
+            .unwrap();
+    let unlock = std::fs::read_to_string(
+        root.join("crates/vw-core-api/src/model_choices/unlock_runtime_tests.rs"),
+    )
+    .unwrap();
+    assert!(
+        choices.contains("#[cfg(test)]\nmod runtime_tests;")
+            || choices.contains("#[cfg(all(test, unix))]\nmod runtime_tests;")
+    );
+    assert!(runtime.contains("mod unlock_runtime_tests;"));
+    assert!(unlock.contains("#[path = \"unlock_model_api_tests.rs\"]\nmod model_api;"));
+    let fixture = root.join("crates/vw-core-api/src/model_choices/unlock_model_api_tests.rs");
+    assert!(fixture.is_file());
+    // A future product module must not import this conventionally named test file.
+    let mut pending = vec![root.join("crates/vw-core-api/src")];
+    let mut imports = Vec::new();
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                if text.contains("unlock_model_api_tests.rs")
+                    || text.contains("mod unlock_model_api_tests")
+                {
+                    imports.push(path);
+                }
+            }
+        }
+    }
+    assert_eq!(
+        imports,
+        [root.join("crates/vw-core-api/src/model_choices/unlock_runtime_tests.rs")]
+    );
+    let mut files = Vec::new();
+    rust_files(&root.join("crates/vw-core-api/src"), &mut files);
+    assert!(
+        !files.contains(&fixture),
+        "test-only model API fixture was scanned as product"
+    );
+}
+
+#[test]
+fn raw_product_bind_remains_visible_to_the_scanner() {
+    let root = workspace();
+    let product = root.join("crates/vw-netguard/src/serve.rs");
+    let mut files = Vec::new();
+    rust_files(&root.join("crates/vw-netguard/src"), &mut files);
+    assert!(files.contains(&product));
+    let lines = product_lines("let listener = TcpListener::bind(\"127.0.0.1:0\");");
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].1.contains("Listener::bind("));
+}
+
+#[test]
 fn every_product_tcp_listener_binds_through_the_own_listener_helper() {
     let root = workspace();
     let mut files = Vec::new();

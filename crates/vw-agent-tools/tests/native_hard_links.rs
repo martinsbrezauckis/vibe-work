@@ -40,8 +40,13 @@ fn grep_directory_asks_the_core_about_linked_files() {
                     let mut line = String::new();
                     BufReader::new(&stream).read_line(&mut line).unwrap();
                     let request: Value = serde_json::from_str(&line).unwrap();
+                    if request["tool"] == "rule_roots" {
+                        stream.write_all(b"{\"ok\":{\"roots\":[]}}\n").unwrap();
+                        continue;
+                    }
                     assert_eq!(request["tool"], "native_file_identity");
                     assert_eq!(request["args"]["search"], true);
+                    assert_eq!(request["args"]["defaultIgnore"], false);
                     stream.write_all(b"{\"ok\":{\"allowed\":false}}\n").unwrap();
                     return true;
                 }
@@ -62,7 +67,7 @@ fn grep_directory_asks_the_core_about_linked_files() {
         .spawn()
         .unwrap();
     let payload = json!({"session_id":"test","cwd":project,"tool_name":"file_system.grep",
-        "tool_call_id":"grep-dir","tool_input":{"path":".","pattern":"synthetic"}});
+        "tool_call_id":"grep-dir","tool_input":{"path":".","pattern":"synthetic","use_default_ignore":false}});
     child
         .stdin
         .take()
@@ -79,6 +84,70 @@ fn grep_directory_asks_the_core_about_linked_files() {
             .unwrap()
             .contains("vault or app state")
     );
+    assert!(server.join().unwrap(), "the core was not consulted");
+}
+
+#[test]
+fn grep_without_an_ignore_option_forwards_vibes_default() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("app-data/vibe-home");
+    let project = root.path().join("project");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = root.path().join("hook-endpoint.json");
+    std::fs::write(
+        &endpoint,
+        json!({"endpoint":listener.local_addr().unwrap().to_string(),"credential":"synthetic-hook"}).to_string(),
+    )
+    .unwrap();
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let mut line = String::new();
+                    BufReader::new(&stream).read_line(&mut line).unwrap();
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    if request["tool"] == "rule_roots" {
+                        stream.write_all(b"{\"ok\":{\"roots\":[]}}\n").unwrap();
+                        continue;
+                    }
+                    assert_eq!(request["tool"], "native_file_identity");
+                    assert_eq!(request["args"]["search"], true);
+                    assert_eq!(request["args"]["defaultIgnore"], true);
+                    stream.write_all(b"{\"ok\":{\"allowed\":false}}\n").unwrap();
+                    return true;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+        false
+    });
+    let mut child = Command::new(env!("CARGO_BIN_EXE_vw-agent-tools"))
+        .args(["guard", "folder", "--endpoint-file"])
+        .arg(&endpoint)
+        .env("VIBE_HOME", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let payload = json!({"session_id":"test","cwd":project,"tool_name":"file_system.grep",
+        "tool_call_id":"grep-default","tool_input":{"path":".","pattern":"synthetic"}});
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.to_string().as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let answer: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+    assert_eq!(answer["decision"], "deny", "{answer}");
     assert!(server.join().unwrap(), "the core was not consulted");
 }
 
@@ -134,6 +203,55 @@ fn native_file_calls_without_context_or_path_fail_closed() {
         if let Some(cwd) = cwd {
             payload["cwd"] = json!(cwd);
         }
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{name}: {output:?}");
+        let answer: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+        assert_eq!(answer["decision"], "deny", "{name}: {answer}");
+    }
+}
+
+#[test]
+fn selected_runtime_shell_calls_without_context_fail_closed() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("app-data/vibe-home");
+    let runtime = root.path().join("external/vibe-environment");
+    let project = root.path().join("project");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&runtime).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    for (name, payload) in [
+        (
+            "missing cwd",
+            json!({"tool_name":"file_system.bash","tool_input":{"command":format!("cat {}", runtime.display())}}),
+        ),
+        (
+            "empty cwd",
+            json!({"cwd":"","tool_name":"file_system.bash","tool_input":{"command":format!("cat {}", runtime.display())}}),
+        ),
+        (
+            "missing input",
+            json!({"cwd":project,"tool_name":"file_system.bash"}),
+        ),
+        (
+            "missing command",
+            json!({"cwd":project,"tool_name":"file_system.bash","tool_input":{}}),
+        ),
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_vw-agent-tools"))
+            .args(["guard", "folder", "--endpoint-file"])
+            .arg(root.path().join("absent-endpoint.json"))
+            .env("VIBE_HOME", &home)
+            .env("VW_SELECTED_VIBE_ENV", &runtime)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
         child
             .stdin
             .take()

@@ -62,6 +62,7 @@ async fn reload(shared: &Arc<Shared>, id: &str, deadline: Option<tokio::time::In
             )
             .await
             .map_err(|error| CoreError::from_rpc("config/reload", &error))?;
+        crate::ask::tool_calls::invalidate_person_rules(shared);
         if shared.developer_permissions.enabled() && !resume::apply(shared, id).await {
             return Err(CoreError::new(
                 ErrorCode::ServerUnavailable,
@@ -72,6 +73,8 @@ async fn reload(shared: &Arc<Shared>, id: &str, deadline: Option<tokio::time::In
     };
     match tokio::time::timeout(shared.config.reopen_timeout, reload).await {
         Ok(Ok(())) => {
+            #[cfg(test)]
+            barrier::before_mark(shared).await;
             shared.channels.switch_applied(id, generation);
             true
         }
@@ -82,6 +85,42 @@ async fn reload(shared: &Arc<Shared>, id: &str, deadline: Option<tokio::time::In
         Err(_) => {
             warn!(session_id = %id, "developer permissions: a chat's config reload timed out");
             false
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod barrier {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    use tokio::sync::oneshot;
+    use vw_platform::sync::LockRecover;
+
+    use crate::core::Shared;
+
+    pub(crate) struct Hook {
+        pub entered: oneshot::Sender<()>,
+        pub resume: oneshot::Receiver<()>,
+    }
+
+    static HOOKS: OnceLock<Mutex<HashMap<usize, Hook>>> = OnceLock::new();
+
+    pub(crate) fn install(shared: &Shared, hook: Hook) {
+        HOOKS
+            .get_or_init(Mutex::default)
+            .lock_or_recover()
+            .insert(std::ptr::from_ref(shared) as usize, hook);
+    }
+
+    pub(super) async fn before_mark(shared: &Shared) {
+        let hook = HOOKS
+            .get_or_init(Mutex::default)
+            .lock_or_recover()
+            .remove(&(std::ptr::from_ref(shared) as usize));
+        if let Some(hook) = hook {
+            let _ = hook.entered.send(());
+            let _ = hook.resume.await;
         }
     }
 }
@@ -173,6 +212,8 @@ pub(crate) fn published(shared: &Arc<Shared>) {
             let (shared, id) = (shared.clone(), id.clone());
             workers.spawn(async move {
                 let apply = async {
+                    // Match foreground dispatch: admission precedes the chat and mutation locks.
+                    let _admission = shared.supervisor.admission().await;
                     let _held = shared.plugin_refresh.lock(&id).await;
                     if tokio::time::Instant::now() < deadline
                         && shared.channels.switch_stale(&id)
@@ -202,6 +243,8 @@ pub(crate) fn published(shared: &Arc<Shared>) {
 /// A stale chat's turn ended: apply the change now if the chat is idle (a loop or a later message then starts
 /// from the current config). A failure leaves it stale for [`before_work`].
 pub(crate) async fn after_turn(shared: Arc<Shared>, id: String) {
+    // A late turn-end worker must not reload a cached channel during a controlled restart.
+    let _admission = shared.supervisor.admission().await;
     let _held = shared.plugin_refresh.lock(&id).await;
     if shared.channels.switch_stale(&id) && !busy(&shared, &id) {
         reload(&shared, &id, None).await;

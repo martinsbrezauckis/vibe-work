@@ -20,7 +20,6 @@
 mod browser_batch;
 #[cfg(test)]
 mod browser_dialog_tests;
-mod browser_sending;
 mod browser_tools;
 mod browser_waiting;
 pub(crate) use browser_tools::check_current as check_browser_current;
@@ -32,8 +31,10 @@ pub(crate) use browser_tools::attach_tab;
 pub(crate) mod copycheck;
 mod gitcheck;
 mod handbook_tool;
+mod hook_rules;
 mod killcheck;
 mod launches;
+mod mcp_vault_server;
 pub(crate) mod panel;
 mod preview_tools;
 mod process_reply;
@@ -55,6 +56,7 @@ mod push_jobs;
 #[cfg(test)]
 mod push_tests;
 mod push_tool;
+mod rename_chat;
 mod search_tool;
 mod server;
 pub(crate) mod session;
@@ -571,7 +573,7 @@ mod server_args_tests {
         let tools = core.shared.agent_tools.as_ref().unwrap();
         assert_eq!(
             tools.chrome_launch(&json!({"agentConfig":{"agent":"default",
-            "approvalPolicy":"ask"}})),
+            "approvalPolicy":"accept-edits"}})),
             ChromeLaunch::Catalog
         );
         let new_chat = tools.chrome_launch(&json!({"agentConfig":{"agent":"default"}}));
@@ -586,7 +588,7 @@ mod server_args_tests {
         core.shared.access.observe_request(
             "session/approvalPolicy/update",
             "s",
-            &json!({"approvalPolicy":"ask"}),
+            &json!({"approvalPolicy":"accept-edits"}),
         );
         let remembered =
             tools.chrome_launch(&json!({"sessionId":"s","agentConfig":{"agent":"default"}}));
@@ -639,7 +641,8 @@ mod server_args_tests {
     fn the_chrome_choice_is_in_the_launch_line() {
         for (package, enabled, mode, expected) in [
             (true, false, Some("ask"), ChromeLaunch::Hidden),
-            (true, true, Some("ask"), ChromeLaunch::Catalog),
+            (true, true, Some("ask"), ChromeLaunch::Hidden),
+            (true, true, Some("smart-approve"), ChromeLaunch::Hidden),
             (true, true, Some("accept-edits"), ChromeLaunch::Catalog),
             (true, true, Some("auto-approve"), ChromeLaunch::Catalog),
             (true, true, Some("vw-plan"), ChromeLaunch::Hidden),

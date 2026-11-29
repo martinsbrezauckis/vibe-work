@@ -151,7 +151,7 @@ async fn default_choice(shared: &Shared, choice: &mut Choice) -> Result<(Choice,
         .gate
         .call("config/read", json!({}), None)
         .await
-        .map_err(|error| CoreError::from_gate("config/read", &error))?;
+        .map_err(|error| crate::config_validation::from_gate(shared, "config/read", &error))?;
     if choice.display_name.is_empty()
         && let Some(row) =
             super::live::selection(&json!({"modelAlias":choice.alias}), &reply.result)
@@ -176,7 +176,83 @@ pub(super) async fn read(shared: &Shared, id: &str) -> Result<Value, CoreError> 
         .call("runtime/read", json!({"sessionId":id}), None)
         .await
         .map(|reply| reply.result["runtime"].clone())
-        .map_err(|error| CoreError::from_gate("runtime/read", &error))
+        .map_err(|error| crate::config_validation::from_gate(shared, "runtime/read", &error))
+}
+
+#[cfg(all(test, unix))]
+mod rule_copy_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    const SERVER: &str = r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    frame = json.loads(line)
+    msg = frame.get('message')
+    if not msg or 'id' not in msg:
+        continue
+    method = msg.get('method')
+    if method in ('config/read', 'runtime/read'):
+        body = {'error': {'code': 'invalid_params',
+            'message': "Cannot load the Vibe config. tools: tools.bash: permission 'sometimes' is not one of 'always', 'never', 'ask'.",
+            'data': {'kind': 'configuration'}}}
+    elif method == 'initialize':
+        body = {'result': {'serverInfo': {'name': 'rule-copy-restore-test', 'version': '0'}}}
+    elif method == 'session/list':
+        body = {'result': {'items': [], 'nextCursor': None}}
+    else:
+        body = {'result': {}}
+    frame['message'] = {'jsonrpc': '2.0', 'id': msg['id'], **body}
+    print(json.dumps(frame), flush=True)
+"#;
+
+    #[tokio::test]
+    async fn model_restore_reads_name_the_broken_rule_and_repair_file() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("vibe-home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            "[tools.bash]\npermission = \"sometimes\"\n",
+        )
+        .unwrap();
+        let program = root.path().join("server.py");
+        std::fs::write(&program, SERVER).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let core = Box::pin(crate::Core::start(
+            vw_supervisor::SupervisorConfig::new(program, home.clone(), root.path().to_path_buf()),
+            std::sync::Arc::new(vw_supervisor::NoSecret),
+            crate::refresh_notice_tests::AlwaysAllow,
+            crate::CoreConfig {
+                instructions: crate::InstructionsConfig {
+                    cli_home: Some(root.path().join("cli")),
+                },
+                ..crate::CoreConfig::default()
+            },
+        ))
+        .await
+        .unwrap();
+        let expected = format!(
+            "tools.bash.permission: Input should be 'always', 'never' or 'ask'. Open {} to fix the rule.",
+            home.join("config.toml").display()
+        );
+        let choice = Choice {
+            alias: "mistral-large-4-0".into(),
+            effort: "high".into(),
+            name: String::new(),
+            display_name: String::new(),
+            provider: String::new(),
+            provider_key: String::new(),
+        };
+        let config_error = default_choice(&core.shared, &mut choice.clone())
+            .await
+            .err()
+            .expect("configuration error");
+        assert_eq!(config_error.message, expected, "config/read");
+        let runtime_error = read(&core.shared, "saved-chat").await.unwrap_err();
+        assert_eq!(runtime_error.message, expected, "runtime/read");
+        core.shutdown().await;
+    }
 }
 
 /// A listed model is not proof that Vibe's first-turn catalog work has finished. Wait before

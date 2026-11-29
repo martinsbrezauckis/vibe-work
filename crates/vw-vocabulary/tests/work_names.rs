@@ -34,3 +34,23 @@ fn removed_plan_access_is_not_offered_by_the_vocabulary() {
             .contains("Plan on a page")
     );
 }
+
+#[test]
+fn offline_start_gives_one_restart_sentence() {
+    assert_eq!(
+        vw_vocabulary::text("offlineStartRestart"),
+        Some(
+            "If Vibe Work could not reach the provider when it started, restart Vibe Work once the connection is back."
+        )
+    );
+}
+
+#[test]
+fn unfetched_model_list_refusal_keeps_the_exact_conditional_action() {
+    assert_eq!(
+        vw_vocabulary::text("offlineModelListRefusal"),
+        Some(
+            "The saved model for this chat cannot be checked because Vibe Work has no model list from Mistral yet. If Vibe Work could not reach Mistral when it started, check the network or proxy settings and restart Vibe Work once the connection is back."
+        )
+    );
+}

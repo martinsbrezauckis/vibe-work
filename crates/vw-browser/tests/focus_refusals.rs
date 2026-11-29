@@ -1,12 +1,5 @@
-//! Native input while the app's window is not in front: the agent gets ONE plain "bring it forward" answer for
-//! keyboard (`type`, `insert_text`) and pointer (`hover`) actions, nothing is sent, and the same action runs once
-//! the window is in front. (A click that carries an authorization token instead waits once for focus; see
-//! `send_permissions`.) The fake host engine reports the OS adapters' shared not-in-front outcome as
-//! `EngineError::FocusRequired`, the same answer the native engine gives on every OS.
-//!
-//! PREDICT: the hover half fails before the fix: hover answered the click's focus-wait text ("... this click will
-//! try once"), which names a click and promises a retry that hover never gets, while `type` / `insert_text`
-//! answered the keyboard text. After the fix all three answer the same text, and it never says "click".
+//! Hover and the person's own native keyboard input require a fresh call after the window comes forward.
+//! Uses production page scripts and a fake host focus refusal; agent click/typing waits live in `focus_wait.rs`.
 #![cfg(feature = "e2e-script")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 mod support;
@@ -45,26 +38,26 @@ async fn page() -> (Rig, String, String) {
     (rig, field, menu)
 }
 
-async fn act(rig: &Rig, request: Value) -> Result<Value, vw_browser::ActError> {
+async fn act(rig: &Rig, request: Value, by: Actor) -> Result<Value, vw_browser::ActError> {
     rig.browser
         .act(
             SESSION,
             vw_browser::parse(&request).unwrap(),
-            Actor::Agent,
+            by,
             &NoNavigation,
         )
         .await
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn keyboard_input_while_the_window_is_not_in_front_gets_the_plain_refusal() {
+async fn user_keyboard_input_while_the_window_is_not_in_front_gets_the_plain_refusal() {
     let (rig, field, _) = page().await;
     rig.engine.focus_required.store(true, Ordering::Relaxed);
     for request in [
         json!({"action":"type","clear":false,"ref":field,"text":"!"}),
         json!({"action":"insert_text","ref":field,"text":"!"}),
     ] {
-        let error = act(&rig, request.clone()).await.unwrap_err();
+        let error = act(&rig, request.clone(), Actor::User).await.unwrap_err();
         assert_eq!(error.text, NOT_IN_FRONT_REFUSAL, "{request}");
     }
     assert_eq!(rig.engine.native_clicks.load(Ordering::Relaxed), 0);
@@ -75,6 +68,7 @@ async fn keyboard_input_while_the_window_is_not_in_front_gets_the_plain_refusal(
     act(
         &rig,
         json!({"action":"type","clear":false,"ref":field,"text":"!"}),
+        Actor::User,
     )
     .await
     .unwrap();
@@ -87,7 +81,7 @@ async fn hover_while_the_window_is_not_in_front_gets_the_plain_refusal_and_runs_
  {
     let (rig, _, menu) = page().await;
     rig.engine.focus_required.store(true, Ordering::Relaxed);
-    let error = act(&rig, json!({"action":"hover","ref":menu}))
+    let error = act(&rig, json!({"action":"hover","ref":menu}), Actor::Agent)
         .await
         .unwrap_err();
     assert_eq!(error.text, NOT_IN_FRONT_REFUSAL);
@@ -96,7 +90,7 @@ async fn hover_while_the_window_is_not_in_front_gets_the_plain_refusal_and_runs_
     assert_eq!(rig.engine.eval("overs").await, 0);
     // Brought forward: the same action runs.
     rig.engine.focus_required.store(false, Ordering::Relaxed);
-    act(&rig, json!({"action":"hover","ref":menu}))
+    act(&rig, json!({"action":"hover","ref":menu}), Actor::Agent)
         .await
         .unwrap();
     assert!(rig.engine.eval("overs").await.as_u64().unwrap() > 0);

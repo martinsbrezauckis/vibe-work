@@ -50,6 +50,14 @@ pub type FetchFuture<'a> = Pin<Box<dyn Future<Output = Result<Fetched, String>> 
 
 /// Fetches one URL for a session's capture (the core: policy, pinned DNS, no cookies, caps).
 pub trait Fetch: Send + Sync {
+    /// Binds this capture's fetches to the admitted native page before inventory.
+    ///
+    /// # Errors
+    /// The page was already closed or replaced.
+    fn bind_page(&self, _mount: &vw_preview::MountId) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Fetches `url` for `session_id`, at most `max_bytes` (more is an error).
     fn fetch<'a>(&'a self, session_id: &'a str, url: &'a str, max_bytes: u64) -> FetchFuture<'a>;
 

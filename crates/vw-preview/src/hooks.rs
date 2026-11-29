@@ -9,6 +9,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
+mod native_commit;
+mod page_events;
 mod requests;
 
 use url::Url;
@@ -305,6 +307,10 @@ fn add_layer(entry: &mut crate::state::Entry, layer: GuardLayer) {
 pub(crate) struct Hooks(pub(crate) Arc<Inner>);
 
 impl PreviewHooks for Hooks {
+    fn native_document_events(&self) -> bool {
+        true
+    }
+
     fn content_rule_refused_own_address(&self, label: &str, host: &str, port: u16) {
         const REASON: &str = "web pages cannot reach this Mac's own network address on macOS";
         let (session, first) = {
@@ -535,109 +541,7 @@ impl PreviewHooks for Hooks {
     }
 
     fn page_event(&self, label: &str, event: PageEvent) -> bool {
-        let mut state = self.0.lock();
-        let Some(session) = state.session_of(label).map(str::to_owned) else {
-            return false;
-        };
-        let policy = &self.0.policy;
-        let pinned_app =
-            state.tabs.contains_key(&session) && !state.page_owners.contains_key(&session);
-        let entry = state.entry(&session);
-        let mut keep = true;
-        match event {
-            // Canary loads are never the page and never a reason to unload, whenever the engine reports them: the
-            // announced canary stays allowed until the check ends (`Done`), not until a load event (WebKitGTK reports
-            // the cancelled previous load as `Finished` with the NEW pending URI, observed in the app), and a report
-            // that arrives after `Done` is for a canary the engine announced (`ended_canaries`), not a page.
-            PageEvent::Started(url) | PageEvent::Finished(url) | PageEvent::Probe(url)
-                if entry.announced_canary(&url) || policy.is_canary(&url) =>
-            {
-                return true;
-            }
-            PageEvent::Started(url) | PageEvent::Finished(url) | PageEvent::Probe(url)
-                if url.as_str() != "about:blank"
-                    && !requests::page_allowed(policy, entry, pinned_app, &url) =>
-            {
-                entry.note_refused(
-                    url.as_str(),
-                    "the page ended up outside what this browser opens",
-                );
-                entry.set_loading(false);
-                entry.title = None;
-                tracing::info!(session = %session, "preview page outside its ports: unloaded");
-                keep = false;
-            }
-            // The old document cannot finish a held load; the out-of-policy unload above still applies.
-            _ if entry.navigation_held() => return true,
-            PageEvent::Probe(_) => return true,
-            PageEvent::Started(url) => {
-                if let Some(requested) = &entry.pending_open {
-                    if (entry.pending_previous_url.as_ref() == Some(&url) && &url != requested)
-                        || (!entry.pending_started
-                            && &url != requested
-                            && !entry.pending_admitted_urls.contains(&url))
-                    {
-                        return true;
-                    }
-                    entry.pending_started = true;
-                    entry.pending_requested_admitted = None;
-                    entry.pending_admitted_urls.clear();
-                    entry.title = None;
-                } else if entry.pending_previous_url.as_ref() == Some(&url) {
-                    return true;
-                }
-                if let Some(mount) = &mut entry.mount {
-                    mount.navigation.load_addresses.commit(&url);
-                }
-                entry.reset_console();
-                entry.favicon = None;
-                entry.set_loading(true);
-                if url.as_str() != "about:blank" {
-                    entry.url = Some(url);
-                }
-            }
-            PageEvent::Finished(url) => {
-                if entry.url.as_ref() != Some(&url)
-                    || (entry.pending_open.is_some()
-                        && (!entry.pending_started
-                            || (entry.pending_previous_url.as_ref() == Some(&url)
-                                && entry.pending_open.as_ref() != Some(&url))))
-                {
-                    return true;
-                }
-                entry.pending_open = None;
-                entry.pending_requested_admitted = None;
-                entry.pending_admitted_urls.clear();
-                entry.pending_started = false;
-                entry.set_loading(false);
-                if url.as_str() != "about:blank" {
-                    entry.url = Some(url);
-                }
-                entry.loads.send_modify(|n| *n += 1);
-                // Another document ends a vault fill's screenshot block.
-                crate::browse::unprotect(label);
-            }
-            PageEvent::TitleAt { url, text } => {
-                if entry.url.as_ref() == Some(&url)
-                    && (entry.pending_open.is_none() || entry.pending_started)
-                {
-                    entry.title = Some(text.chars().take(200).collect());
-                }
-            }
-            PageEvent::Title(title) if entry.pending_open.is_none() => {
-                entry.title = Some(title.chars().take(200).collect());
-            }
-            PageEvent::Title(_) => {}
-        }
-        drop(state);
-        if !keep {
-            self.0.guard_refused(
-                &session,
-                "the page ended up outside what this browser opens",
-            );
-        }
-        self.0.changed(&session);
-        keep
+        page_events::handle(self, label, event)
     }
 
     fn new_window_requested(&self, label: &str, url: &Url) {

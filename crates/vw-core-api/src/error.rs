@@ -16,6 +16,12 @@ use serde::{Deserialize, Serialize};
 use vw_gate::{CallbackFault, GateError};
 use vw_rpc::RpcError;
 
+pub(crate) const STOP_RESTART_MESSAGE: &str =
+    "Stop took too long, so Vibe is restarting; try this chat again when it reconnects.";
+
+/// No timeout or restart-state claim when native Stop release cannot be confirmed.
+pub(crate) const STOP_UNCONFIRMED_MESSAGE: &str = "Vibe Work could not confirm that this chat's work has ended. Check the chat when it reconnects.";
+
 /// Why a core could not start.
 #[derive(Debug, thiserror::Error)]
 pub enum CoreStartError {
@@ -281,12 +287,26 @@ impl CoreError {
             }
         };
         let message = match error {
+            RpcError::ServerDead(report)
+                if matches!(method, "turn/interrupt" | "session/subagents/interrupt")
+                    && matches!(
+                        &report.cause,
+                        vw_rpc::DeathCause::Wedged { method: waiting, .. } if waiting == method
+                    ) =>
+            {
+                // The cause has only method, id and duration; the report's sensitive stderr tail stays out of logs.
+                tracing::warn!(cause = %report.cause, "core: Stop interrupt deadline expired");
+                STOP_RESTART_MESSAGE.to_owned()
+            }
+            RpcError::ServerDead(_) => {
+                "Vibe could not finish this request. Try again when Vibe reconnects.".to_owned()
+            }
             RpcError::Remote { error, .. } if method == "session/delete"
                 && error.code.as_str() == "conflict"
                 && error.message.starts_with("Session is already open:") => {
                 "This chat is still in use. Close it where it is open, then try again.".to_owned()
             }
-            RpcError::Remote { error, .. } if error.code.as_str() == "conflict" && error.message.starts_with("A turn is already running") && matches!(method, "session/history/clear" | "session/rewind") => {
+            RpcError::Remote { error, .. } if error.code.as_str() == "conflict" && error.message.starts_with("A turn is already running") && matches!(method, "session/history/clear" | "session/rewind" | "turn/start") => {
                 "A reply is still running. Answer the pending approval or press Stop, then try again.".to_owned()
             }
             RpcError::Timeout { id: 0, after, .. } => {
@@ -372,6 +392,7 @@ fn callback_code(fault: &CallbackFault) -> ErrorCode {
 #[cfg(test)]
 mod tests {
     use super::{CoreError, ErrorCode};
+    use serde_json::{Value, json};
     use vw_rpc::RpcError;
 
     fn local(error: impl std::error::Error + Send + Sync + 'static) -> RpcError {
@@ -379,6 +400,75 @@ mod tests {
             method: "session/start".to_owned(),
             source: Box::new(error),
         }
+    }
+
+    fn remote(method: &str, code: &str, message: &str, data: &Value) -> RpcError {
+        RpcError::Remote {
+            method: method.to_owned(),
+            error: serde_json::from_value(json!({
+                "code": code,
+                "message": message,
+                "data": data,
+            }))
+            .unwrap(),
+        }
+    }
+
+    #[test]
+    fn an_active_scheduled_turn_gives_manual_send_the_existing_busy_message() {
+        let plain_busy =
+            "A reply is still running. Answer the pending approval or press Stop, then try again.";
+        for data in [
+            json!({
+                "harnessCode": "turn_conflict",
+                "details": {"active_turn_id": "turn-scheduled"},
+            }),
+            json!({}),
+        ] {
+            let busy = remote(
+                "turn/start",
+                "conflict",
+                "A turn is already running: turn-scheduled",
+                &data,
+            );
+            let mapped = CoreError::from_rpc("turn/start", &busy);
+            assert_eq!(mapped.code, ErrorCode::ServerError);
+            assert_eq!(mapped.server_code.as_deref(), Some("conflict"));
+            assert_eq!(mapped.method.as_deref(), Some("turn/start"));
+            assert_eq!(mapped.message, plain_busy);
+        }
+
+        for unrelated in [
+            remote(
+                "turn/start",
+                "conflict",
+                "An unrelated conflict",
+                &json!({"harnessCode":"turn_conflict"}),
+            ),
+            remote(
+                "turn/start",
+                "invalid_params",
+                "A turn is already running: turn-scheduled",
+                &json!({"harnessCode":"turn_conflict"}),
+            ),
+        ] {
+            assert_ne!(
+                CoreError::from_rpc("turn/start", &unrelated).message,
+                plain_busy,
+                "unrelated failures retain their own diagnostic"
+            );
+        }
+        let other_method = remote(
+            "config/model/write",
+            "conflict",
+            "A turn is already running: turn-scheduled",
+            &json!({}),
+        );
+        assert_ne!(
+            CoreError::from_rpc("config/model/write", &other_method).message,
+            plain_busy,
+            "a model write conflict is not a Send conflict"
+        );
     }
 
     #[test]
@@ -423,3 +513,7 @@ mod tests {
         assert_eq!(mapped.method.as_deref(), Some("session/resume"));
     }
 }
+
+#[cfg(test)]
+#[path = "error_close_tests.rs"]
+mod close_tests;

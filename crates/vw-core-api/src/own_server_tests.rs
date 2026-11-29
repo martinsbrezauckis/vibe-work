@@ -2,7 +2,43 @@
 //! Exercises the Windows image order without depending on a native process scan.
 use super::*;
 use std::{collections::BTreeMap, time::Duration};
-use vw_procmon::{SelfInfo, StartToken};
+use vw_procmon::{ProcessRef, SelfInfo, StartToken};
+
+#[test]
+fn a_proven_server_child_survives_only_its_own_windows_parent_exit() {
+    let leader = ProcessRef {
+        pid: 10,
+        start: StartToken(100),
+    };
+    let holder = ProcessRef {
+        pid: 20,
+        start: StartToken(200),
+    };
+    let mut proof = ProvenServer::default();
+    assert!(!proof.classify(Some(leader), Some(holder), false));
+    assert!(proof.classify(Some(leader), Some(holder), true));
+    assert_eq!(
+        proof.classify(Some(leader), Some(holder), false),
+        cfg!(windows)
+    );
+    assert!(!proof.classify(
+        Some(leader),
+        Some(ProcessRef {
+            start: StartToken(201),
+            ..holder
+        }),
+        false
+    ));
+    assert!(!proof.classify(
+        Some(ProcessRef {
+            start: StartToken(101),
+            ..leader
+        }),
+        Some(holder),
+        false
+    ));
+    assert!(!proof.classify(Some(leader), None, false));
+}
 
 fn snapshot(rows: &[(u32, u32, &str, bool)]) -> Snapshot {
     Snapshot {
@@ -184,6 +220,26 @@ fn a_unix_script_server_is_matched_by_the_interpreter_its_first_line_names() {
     );
     assert_eq!(launcher_images(&binary), std::slice::from_ref(&binary));
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_renamed_guarded_server_uses_the_actual_adapter_interpreter_for_lease_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("venv/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let python = bin.join("python");
+    std::fs::write(&python, b"fixture").unwrap();
+    let server = bin.join("renamed-vibe-server");
+    std::fs::write(&server, "#!/bin/sh\n").unwrap();
+    assert_eq!(
+        launcher_images_for_guard(&server, true),
+        [python.canonicalize().unwrap()]
+    );
+    assert_eq!(
+        launcher_images_for_guard(&server, false),
+        [std::fs::canonicalize("/bin/sh").unwrap()]
+    );
 }
 /// The fixed verifier and private adapter file used by the actual supervisor launch.
 fn adapter_path() -> PathBuf {

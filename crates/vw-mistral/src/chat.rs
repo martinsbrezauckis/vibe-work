@@ -53,6 +53,11 @@ pub async fn chat(
     key: &str,
     request: ChatRequest<'_>,
 ) -> Result<String, ChatError> {
+    if crate::network::key_traffic_rejected() {
+        return Err(ChatError::Network(
+            crate::network::REJECTED_SETTINGS_REASON.to_owned(),
+        ));
+    }
     let ChatRequest {
         model,
         system,

@@ -39,8 +39,22 @@ impl Channels {
             Route::New => self.on_new_channel(method, params).await,
             Route::Resume(id) => self.resume(&id, params).await,
             Route::Delete(id) => {
-                self.close(&id).await;
-                self.lobby(method).await?.request(method, params).await
+                // A finished backend can delete its own live session and release its lease. Closing
+                // first can park that backend while it still holds the lease, blocking lobby delete.
+                // A late turn may make Vibe refuse deletion; keep its channel on that failure.
+                if self.history_loading.completed_idle(&id)
+                    && !self.is_restoring(&id)
+                    && let Some((conn, key)) = self.bound_with_key(&id)
+                {
+                    let result = conn.request(method, params).await;
+                    if result.is_ok() {
+                        self.close_if(&id, key).await;
+                    }
+                    result
+                } else {
+                    self.close(&id).await;
+                    self.lobby(method).await?.request(method, params).await
+                }
             }
             Route::Session(id) => {
                 if method == "turn/interrupt"

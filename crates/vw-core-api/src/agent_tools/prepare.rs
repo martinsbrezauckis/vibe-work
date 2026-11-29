@@ -63,7 +63,7 @@ async fn prepare_inner(
     if names::CHROME_TOOLS.contains(&tool) {
         if tool == "chrome_session"
             && args["action"] == "close_browser"
-            && crate::chrome_control::chat_mode(shared, owner).as_deref() == Some("ask")
+            && crate::chrome_control::chat_mode(shared, owner).as_deref() == Some("accept-edits")
         {
             return crate::chrome_control::prepare_close(shared, owner, source, call, args.clone())
                 .await
@@ -86,7 +86,7 @@ async fn prepare_inner(
             .map(Some);
     }
     if tool == "chrome_execute"
-        && crate::chrome_control::chat_mode(shared, owner).as_deref() == Some("ask")
+        && crate::chrome_control::chat_mode(shared, owner).as_deref() == Some("accept-edits")
         && crate::chrome_control::interaction_checked(args)
     {
         return crate::chrome_control::prepare_interaction(
@@ -102,7 +102,7 @@ async fn prepare_inner(
     }
     if tool == "chrome_execute"
         && args["steps"].as_array().is_some_and(|steps| {
-            crate::chrome_control::chat_mode(shared, owner).as_deref() == Some("ask")
+            crate::chrome_control::chat_mode(shared, owner).as_deref() == Some("accept-edits")
                 || steps.iter().any(|step| {
                     ["auth.fill", "auth.basic"]
                         .contains(&step["action"].as_str().unwrap_or_default())

@@ -104,31 +104,27 @@ impl Core {
             .ok_or_else(|| invalid(vw_vocabulary::texts::CHROME_NO_APP_FOLDER))?;
         if installed && edge {
             setup::register_edge(&chrome.config, state).map_err(|reason| invalid(&reason))?;
+            let recovered =
+                super::super::owner::ensure_on_person_connect(&self.shared, origin, Browser::Edge)
+                    .await
+                    .map_err(|reason| invalid(&reason))?;
             if !store_review(&self.shared) {
                 super::super::enroll::connect_edge(&self.shared, origin)
                     .await
                     .map_err(|reason| invalid(&reason))?;
             }
-            return Ok(self.with_setup_notice(self.chrome_result(None)));
+            return Ok(Self::with_credential_notice(
+                self.with_setup_notice(self.chrome_result(None)),
+                recovered,
+            ));
         }
-        let keys = self
-            .shared
-            .config
-            .keys
-            .as_ref()
-            .ok_or_else(|| invalid(vw_vocabulary::texts::CHROME_NEEDS_KEYRING))?;
-        if !installed {
-            keys.create_chrome_owner().await.map_err(|error| {
-                invalid(
-                    &if edge {
-                        super::Browser::Edge
-                    } else {
-                        super::Browser::Chrome
-                    }
-                    .words(setup::owner_store_failed(&error)),
-                )
-            })?;
-        }
+        let recovered = super::super::owner::ensure_on_person_connect(
+            &self.shared,
+            origin,
+            if edge { Browser::Edge } else { Browser::Chrome },
+        )
+        .await
+        .map_err(|reason| invalid(&reason))?;
         if let Err(reason) = setup::install_for(
             &chrome.config,
             state,
@@ -139,7 +135,10 @@ impl Core {
                 "Google Chrome"
             },
         ) {
-            if !installed {
+            if recovered
+                && !installed
+                && let Some(keys) = &self.shared.config.keys
+            {
                 let _ = keys.delete_chrome_owner().await;
             }
             return Err(CoreError::new(ErrorCode::Internal, {
@@ -149,7 +148,10 @@ impl Core {
             }));
         }
         let result = self.finish_browser_setup(origin, edge).await?;
-        Ok(self.with_setup_notice(result))
+        Ok(Self::with_credential_notice(
+            self.with_setup_notice(result),
+            recovered,
+        ))
     }
 
     /// The result line says once that Connect replaced a stale browser connection (helper registration).
@@ -169,6 +171,29 @@ impl Core {
                 hint: Some(notice),
             },
             (result, _) => result,
+        }
+    }
+
+    pub(in crate::chrome_control) fn with_credential_notice(
+        result: CommandResult,
+        recovered: bool,
+    ) -> CommandResult {
+        if !recovered {
+            return result;
+        }
+        match result {
+            CommandResult::ChromeControl { view, offer, hint } => {
+                let notice = "Vibe Work created a browser credential. Any browsers connected to an earlier app profile need to be connected again.";
+                CommandResult::ChromeControl {
+                    view,
+                    offer,
+                    hint: Some(match hint {
+                        Some(hint) => format!("{hint} {notice}"),
+                        None => notice.to_owned(),
+                    }),
+                }
+            }
+            result => result,
         }
     }
 

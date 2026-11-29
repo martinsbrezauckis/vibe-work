@@ -8,7 +8,7 @@
 // - service workers are off : a worker outlives its page and could send requests later under
 //   another page's rights; the engine also clears registrations at every mount.
 // The accessor name is random per mount and non-enumerable: a collision guard, not a secret.
-/* global pageSelection, pageShare */
+/* global pageSelection, pageShare, sameTabForms */
 (() => {
   const NAME = __VW_NAME__;
   const TRUSTED = false;
@@ -37,6 +37,7 @@
     return APP_THEME;
   };
   if (Object.prototype.hasOwnProperty.call(window, NAME)) return;
+  __VW_FORM_TARGETS__
   __VW_SELECTION__
   const dialogs = [];
   const stability = new WeakMap();
@@ -289,6 +290,7 @@
       return choice;
     },
     dialogs,
+    takeSameTabForm: sameTabForms.take,
     stability,
     mutations: () => mutations,
     takeContextChoice: () => {

@@ -17,7 +17,7 @@ import { startPromptActivity } from "../ask/permissionArrival";
 import { startCardKeys } from "../ask/cardKeys";
 import { editorLayoutOf } from "../../state/editorLayout";
 import { startChromeSelections } from "../composer/chromeSelections";
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { attachSecretScanActivity } from "../../state/secretScanActivity";
 import { registerClipboard } from "../../state/clipboard";
 
@@ -52,10 +52,28 @@ import { registerDefaultModelRoutes } from "../setup/defaultModelRoutes";
 import { registerProcessRoutes } from "./processRoutes";
 import { registerSearchRoutes } from "../search/searchRoutes";
 import { keyReadiness, vaultReadiness } from "../../state/keyReadiness";
+import { TEXT } from "../../vocabulary";
 
 /** Installs the shell's wiring for the lifetime of the component. */
 export function useShellWiring(): void {
   const app = useApp();
+  const accessibilityNoticeRequested = useRef(false);
+  useEffect(() => {
+    const read = app.core?.client.desktop?.startupAccessibilityNotice;
+    if (read === undefined || accessibilityNoticeRequested.current) return;
+    accessibilityNoticeRequested.current = true;
+    void read()
+      .then((notice) => {
+        if (notice === null) return;
+        app.toasts.push({
+          kind: "warn",
+          bellKind: "failure",
+          text:
+            notice === "off" ? TEXT.accessibilityOffNotice : TEXT.accessibilityUnavailableNotice,
+        });
+      })
+      .catch(() => undefined);
+  }, [app]);
   useEffect(() => startDesktopLifecycle(app), [app]);
   useEffect(() => startAppAttention(app), [app]);
   useEffect(() => startAccessibility(app), [app]);

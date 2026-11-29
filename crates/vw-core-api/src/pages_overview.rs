@@ -65,7 +65,7 @@ impl Core {
             settings,
             hub,
             comment_counts: counts,
-            viewer: service.view(session_id),
+            viewer: service.view_with_history(session_id).await,
             visual,
         })
     }

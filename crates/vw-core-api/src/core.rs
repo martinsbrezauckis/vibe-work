@@ -62,6 +62,8 @@ pub(crate) struct Shared {
     pub(crate) developer_permissions: crate::developer_permissions::DeveloperPermissions,
     /// The Vibe process folder when a new session omits its own cwd (project config discovery).
     pub(crate) default_cwd: std::path::PathBuf,
+    /// The `AGENTS_HOME/skills` root resolved from the Vibe child environment at startup.
+    pub(crate) agents_skills_root: Option<std::path::PathBuf>,
     /// The New chat screen's owner of terminals, browser and port lease before the first message (`new_chat`).
     pub(crate) new_chat: crate::new_chat::Draft,
     /// Orders skills changes with admitting new work so a busy check cannot race a turn start.
@@ -77,6 +79,8 @@ pub(crate) struct Shared {
     /// means never (`command_origin::debug_api_acts`).
     pub(crate) window_drive: std::sync::OnceLock<crate::command_origin::WindowDrive>,
     pub(crate) supervisor: Arc<Supervisor>,
+    /// One saved-default recovery per core; the deferred retry owns this lock until it ends.
+    pub(crate) default_recovery_lock: Arc<tokio::sync::Mutex<()>>,
     /// Mock channels explicitly model an adapter-backed server; never present in production builds.
     #[cfg(test)]
     pub(crate) mock_mcp_refresh_guard: std::sync::atomic::AtomicBool,
@@ -100,6 +104,8 @@ pub(crate) struct Shared {
     /// inside its future, which must stay within the large-future limit on every platform.
     pub(crate) paused_tools: Box<crate::paused_tools::PausedTools>,
     pub(crate) queue_returns: crate::queue_return::Returns,
+    /// Queue locks acquired through this core, released before its server stops.
+    pub(crate) queue_edits: crate::queue_edit_locks::Edits,
     /// Sessions Vibe could not reopen after a restart (`stuck.rs`).
     pub(crate) stuck: crate::stuck::StuckSessions,
     /// `session/read` resyncs the pump started (status report; asserts none while sessions run).
@@ -385,6 +391,7 @@ impl Core {
     /// Stops the pump and owned processes, returns leases, then shuts the server down cleanly.
     /// Agent processes stay in the ledger; stdin closes before the grace period and kill.
     pub async fn shutdown(&self) {
+        crate::queue_edit_locks::release_at_shutdown(&self.shared).await;
         if let Some(requests) = &self.shared.model_requests {
             requests.shutdown();
         }
