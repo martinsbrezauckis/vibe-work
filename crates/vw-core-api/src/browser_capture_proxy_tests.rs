@@ -106,9 +106,12 @@ async fn fixture(
     let engine = Arc::new(Engine::default());
     let owned_engine = engine.clone();
     let core = crate::offline_core::start_with(name, move |config, dir| {
+        let mut preview = PreviewConfig::new(dir.join("preview"));
+        // The fake engine needs two slots regardless of the host's memory.
+        preview.memory_probe = Some(Arc::new(|| (Some(8), Some(4096))));
         config.preview = Some(crate::previews::PreviewSetup {
             engine: owned_engine,
-            config: PreviewConfig::new(dir.join("preview")),
+            config: preview,
             guard: Some(owned),
         });
     })
@@ -385,6 +388,33 @@ async fn two_chats_fetch_public_media_through_separate_checked_proxy_requests() 
         requests
             .iter()
             .any(|head| head.starts_with("GET http://93.184.216.34/second.png HTTP/1.1"))
+    );
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn evicted_capture_page_refuses_public_media_before_proxy() {
+    let (core, guard, fetch, _) =
+        fixture("capture-evicted-media", "https://93.184.216.34/", None).await;
+    let service = &fetch.service;
+    assert_eq!(service.set_engine_pool("1").await.unwrap().effective_cap, 1);
+    service
+        .open(OpenRequest {
+            session_id: "second-page".into(),
+            url: "https://93.184.216.34/".parse().unwrap(),
+            allowed_ports: vec![],
+            downloads_dir: None,
+            wait: false,
+            lan: false,
+        })
+        .await
+        .unwrap();
+    assert!(service.page_mount("capture-page").is_none());
+    assert!(service.page_mount("second-page").is_some());
+    expect_stale_media_refused(&guard, &fetch, "capture-page").await;
+    assert_eq!(
+        fetch.capture_refusal().as_deref(),
+        Some("refused: this page is no longer shown")
     );
     core.shutdown().await;
 }
