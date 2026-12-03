@@ -178,7 +178,7 @@ async fn rpc(core: &crate::Core, method: &str, id: &str) -> Value {
 pub(super) fn supervisor(
     root: &Path,
     home: PathBuf,
-    closed: std::net::SocketAddr,
+    endpoint: std::net::SocketAddr,
     delayed: Option<&DelayedCatalog>,
 ) -> vw_supervisor::SupervisorConfig {
     let python = std::env::var_os("VIBE_PYTHON").map_or_else(
@@ -221,11 +221,11 @@ pub(super) fn supervisor(
     supervisor.extra_env = vec![
         (
             "VIBE_CONSOLE_BASE_URL".into(),
-            format!("http://{closed}/console").into(),
+            format!("http://{endpoint}/console").into(),
         ),
         (
             "VIBE_VIBE_BASE_URL".into(),
-            format!("http://{closed}/chat").into(),
+            format!("http://{endpoint}/chat").into(),
         ),
         (
             "PYTHON_KEYRING_BACKEND".into(),
@@ -234,7 +234,7 @@ pub(super) fn supervisor(
     ];
     if let Some(catalog) = delayed {
         // A stalled catalog outlives the host read cap; it is a separate ordering
-        // case from the closed-port cases above, which have no provider override.
+        // case from the immediate failures above, which have no provider override.
         supervisor.extra_env.push((
             "VIBE_PROVIDERS".into(),
             json!([{"name":"mistral","api_base":format!("{}/v1", catalog.base),

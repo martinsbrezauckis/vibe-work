@@ -104,7 +104,10 @@ async fn setup_page(
 ) {
     let dir = ScratchDir::new(name);
     let engine = Arc::new(StubEngine::default());
-    let service = PreviewService::new(engine.clone(), PreviewConfig::new(dir.0.join(name)));
+    let mut config = PreviewConfig::new(dir.0.join(name));
+    // The two-page cases need both mounts resident at the same time.
+    config.memory_probe = Some(Arc::new(|| (Some(8), Some(2048))));
+    let service = PreviewService::new(engine.clone(), config);
     let page = service.create_web_tab("chat").unwrap();
     open_url(&service, &page, url, Vec::new()).await;
     let label = service.page_mount(&page).unwrap().label;

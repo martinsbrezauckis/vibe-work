@@ -1,5 +1,5 @@
 //! Missing account catalogs with a usable key preserve defaults and both chats' choices.
-//! Uses the parent stdio fixture and real pinned Vibe against a reserved, non-listening local port.
+//! Uses the parent stdio fixture and real pinned Vibe against a local endpoint that closes connections.
 
 use super::{NoPrompt, check};
 use serde_json::{Value, json};
@@ -168,52 +168,47 @@ async fn usable_key_missing_catalog_preserves_owned_facts() {
 }
 
 #[tokio::test]
-async fn pinned_315_closed_catalog_port_preserves_default_and_two_saved_chats() {
+async fn pinned_315_unavailable_catalog_preserves_default_and_two_saved_chats() {
     for policy in ["accept-edits", "auto-approve"] {
-        Box::pin(closed_catalog(policy, false)).await;
+        Box::pin(unavailable_catalog(policy, false)).await;
     }
 }
 
 #[tokio::test]
 async fn pinned_315_stalled_catalog_waits_for_refresh_before_checking_failure() {
     for policy in ["accept-edits", "auto-approve"] {
-        Box::pin(closed_catalog(policy, true)).await;
+        Box::pin(unavailable_catalog(policy, true)).await;
     }
 }
 
-async fn closed_catalog(policy: &str, stall_catalog: bool) {
+async fn unavailable_catalog(policy: &str, stall_catalog: bool) {
     let delayed = if stall_catalog {
         Some(refreshed::DelayedCatalog::start().await)
     } else {
         None
     };
-    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
-    socket
-        .bind(
-            &"127.0.0.1:0"
-                .parse::<std::net::SocketAddr>()
-                .unwrap()
-                .into(),
-        )
-        .unwrap();
-    let closed = socket.local_addr().unwrap().as_socket().unwrap();
-    eprintln!("PINNED_315_CATALOG_CLOSED_ENDPOINT={closed} policy={policy}");
-    assert!(
-        std::net::TcpStream::connect(closed).is_err(),
-        "fixture port is not closed"
-    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    // Keep ownership of the port and fail every request before it gets an HTTP response.
+    let mut connections = tokio::task::JoinSet::new();
+    connections.spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            drop(stream);
+        }
+    });
+    eprintln!("PINNED_315_CATALOG_UNAVAILABLE_ENDPOINT={endpoint} policy={policy}");
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("vibe");
     std::fs::create_dir_all(&home).unwrap();
     let original = format!(
         "enable_telemetry = false\nenable_otel = false\nenable_connectors = false\n\
         enable_model_catalog = true\nactive_model = '{SAVED}'\ndefault_approval_policy = '{policy}'\n\
-        [[providers]]\nname = 'mistral'\napi_base = 'http://{closed}/v1'\n\
+        [[providers]]\nname = 'mistral'\napi_base = 'http://{endpoint}/v1'\n\
         api_key_env_var = 'MISTRAL_API_KEY'\nbackend = 'mistral'\n"
     );
     std::fs::write(home.join("config.toml"), &original).unwrap();
     let keys = keys(root.path()).await;
-    let supervisor = refreshed::supervisor(root.path(), home.clone(), closed, delayed.as_ref());
+    let supervisor = refreshed::supervisor(root.path(), home.clone(), endpoint, delayed.as_ref());
     let core = boot(root.path(), supervisor, keys).await;
     let reply = core
         .shared
