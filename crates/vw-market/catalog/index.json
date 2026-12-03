@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "version": "2026-10-10.3",
+  "version": "2026-11-30.1",
   "entries": [
     {
       "id": "headless-browser",
@@ -487,6 +487,38 @@
           }
         }
       }
+    },
+    {
+      "id": "shellx-cut",
+      "kind": "program",
+      "name": "ShellX Cut",
+      "publisher": "ShellX",
+      "category": "design",
+      "summary": "Read and edit video projects in ShellX Cut. Its tools can also record the screen, export files, and download and install Cut's optional components.",
+      "licence": "MIT",
+      "review": "Made by the developer of Vibe Work. Vibe Work uses the ShellX Cut that you install and does not check that program.",
+      "notes": [
+        "Needs ShellX Cut, installed separately. Vibe Work does not include or download it.",
+        "Open ShellX Cut before you ask Vibe to use it. If it was closed, opening it is enough. Connected means only that its tool server started. After you update ShellX Cut, turn this server off and on again.",
+        "Its tools can read and change your video projects, and they follow each chat's access mode. ShellX Cut accepts calls from any program on this computer; the access mode controls only what Vibe asks it to do.",
+        "ShellX Cut keeps one project, shared with its window: what Vibe opens or changes, you see in Cut. If a long action stops waiting, it may still be running in Cut: look in Cut before you try again.",
+        "Windows 10 or 11 (x64), macOS 15 or newer (Apple silicon), or Linux x64 (Ubuntu 24.04+, Debian 13+, Fedora 43+)."
+      ],
+      "program": {
+        "serverName": "shellx-cut",
+        "programNames": ["cutd", "cutd.exe"],
+        "args": ["mcp"],
+        "pathHint": "In ShellX Cut, open Settings > Agent control to find the full path of cutd.",
+        "targets": ["win-x64", "darwin-arm64", "linux-x64"],
+        "places": {
+          "win-x64": [{ "base": "localAppData", "path": "ShellX Cut/cutd.exe" }],
+          "darwin-arm64": [
+            { "base": "absolute", "path": "/Applications/ShellX Cut.app/Contents/MacOS/cutd" }
+          ],
+          "linux-x64": [{ "base": "absolute", "path": "/usr/bin/cutd" }]
+        }
+      },
+      "homepage": "https://theshellx.com/cut"
     },
     {
       "id": "gitlab",

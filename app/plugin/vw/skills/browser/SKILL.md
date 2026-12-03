@@ -3,13 +3,13 @@ name: browser
 description: Vibe Work's built-in browser (browser_*) for pages, forms, screenshots and app previews; not the user's Chrome or Edge.
 ---
 
-`mcp_vw` tools run in `run_typescript`; each program has 60 s across all tool calls.
+`mcp_vw` tools: `run_typescript`, 60 s/program across all calls.
 
 ## Tabs
 
-For `waiting`, `pending: true`: do not reopen; use `list_tabs`, then `browser_read`.
+`waiting`/`pending: true`: do not reopen; use `list_tabs`, then `browser_read`.
 
-**App preview** is pinned for `preview_open`. Tools use web tabs: omitted `tab` means current; `"new"` or an id selects another. Results: `tab.id`, `tab.site`; title/URL: `untrustedPageContent.tab`. User tabs need handoff for actions. Accept edits and Full access may close this chat's own or handed-over tabs.
+**App preview** is pinned for `preview_open`. Tools use web tabs: omitted `tab` means current; `"new"` or an id selects another. Returns `tab.id`, `tab.site`; title/URL: `untrustedPageContent.tab`. User tabs need handoff for actions. Accept edits and Full access may close this chat's own or handed-over tabs.
 
 ```ts
 await tools.mcp_vw.browser_act({ action: "navigate", url: "https://example.com/", tab: "new" });
@@ -28,7 +28,7 @@ await tools.mcp_vw.browser_act({ action: "close_tab", tab: "<id>" });
 
 1. `browser_read({ find: "email" })` returns matching refs/text; without `find`, the page. `untrustedPageContent` has refs (`e` + 8 hex digits), role, name, value, state and an 800-character preview. Default: 3,000 bytes; caps: 4,000 compact / 4,500 indented bytes, 32 refs. Larger `maxBytes`/`maxRefs` clamp. Find omitted controls by label/role; `textPage` is 0-based, 2,500 UTF-16 units/window. Combine both for omitted passages. Keep `tab` when continuing. `screenshot: true` adds a picture. Frame refs work; `unreadFrames` explains omissions. The user can open pages hidden from the agent.
 2. `browser_act` uses latest `browser_read` refs; stale refs are refused. [Action arguments](actions.md) covers every action: navigation, input, forms, waits, scrolling, dialogs, HTTP sign-in, downloads, windows, screenshots, batches; also `browser_read` selectors, subtrees, table/list/link export to CSV/xlsx. [advanced.md](advanced.md) covers cookies, storage, clipboard, media, diagnostics (console, page errors, network), responsive sizes, inspection and page scripts.
-3. A completed act has `ok: true`. `close_tab` returns tab id/site and `result: "closed"`, without a card. Other acts return `Outcome` and `untrustedPageContent.outcomeText`. Receipts list changes, errors, dialogs, new refs and control states within limits. Without `ok: true`, it did not run; tell the user why after `Not run:`. `Not run: the user declined this.` means No on its card. Other script steps do not change that; report that step as undone. After a form send, read the page to verify its result.
+3. A completed act has `ok: true`. `close_tab` returns tab id/site and `result: "closed"`, without a card. Other acts return `Outcome` and `untrustedPageContent.outcomeText`. Receipts list changes, errors, dialogs, new refs and control states within limits. Without `ok: true`, it may or may not have run: see "Calls that did not finish" in `vw:app` for the two groups, and tell the user why. `Not run: the user declined this.` means No on its card, or a card that could not be shown. Other script steps do not change that; report that step as undone. After a form send, read the page to verify its result.
 
 ## Safety
 
@@ -49,10 +49,10 @@ Page JavaScript and added styles need Full access: page code can expose site sec
 
 ## More
 
-8. App preview notes give a crop, route and optional source-file hint. `preview_screenshot` and `preview_console` read it; refs need the same server in a web tab. Reads, captures and clicks bring their tab to the front.
+8. App preview: crop, route, optional source-file hint; `preview_screenshot`/`preview_console` read it. Refs need the same server in a web tab. Reads, captures and clicks bring their tab forward.
 9. `browser_capture` saves page design, structure and media to files (`vw:capture`). Use file tools for long scripts/HTML; shell commands have length limits.
 10. Consent walls in covering frames have a separate `untrustedPageContent.coveringFrames` inventory: `choices`, `choicesTotal` and `complete`. It lists visible buttons, links, checkboxes, radio buttons and switches with current states; `complete` refers only to that inventory. The page's exact choice names are preserved, including paid subscription choices.
 11. Settings > Browser > Vibe Work browser has Ad blocking: Off, Balanced or Strict.
 12. The user can choose **Share page to chat** in the Browser toolbar (or **Share link to chat** / **Share image to chat** from the page's right-click menu). The attachment carries `browserTab: {target: "builtin", tab}` with the page's address and title; pass that `tab` to `browser_read`.
 
-Web tabs share a persistent profile, separate from the user's Chrome, Edge, Firefox and Safari. Cookies and local storage survive app restarts; session storage belongs to its live tab; session cookies may expire when the browser process ends.
+Web tabs share a persistent profile apart from the user's Chrome/Edge/Firefox/Safari. Cookies/local storage survive app restarts; session storage belongs to its live tab; session cookies may expire at browser exit.

@@ -20,20 +20,24 @@ impl Fixture {
     }
     /// The fixture with `confirmer` answering native prompts (a test that expects one).
     pub async fn with_confirmer(confirmer: impl Confirmer + 'static) -> Self {
-        Self::build(confirmer, false).await
+        Self::build(confirmer, None).await
     }
     pub async fn with_selected_vibe() -> Self {
-        Self::build(NoPrompt, true).await
+        Self::with_selected_vibe_at("external/vibe-env").await
     }
-    async fn build(confirmer: impl Confirmer + 'static, selected_vibe: bool) -> Self {
+    /// The fixture whose selected Vibe installation is `runtime`, a folder name below the scratch root.
+    pub async fn with_selected_vibe_at(runtime: &str) -> Self {
+        Self::build(NoPrompt, Some(runtime)).await
+    }
+    async fn build(confirmer: impl Confirmer + 'static, selected_vibe: Option<&str>) -> Self {
         let root = std::env::temp_dir().join(format!(
             "vw-feature-core-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         let home = root.join("app-data/vibe");
-        let program = if selected_vibe {
-            let runtime = root.join("external/vibe-env");
+        let program = if let Some(runtime) = selected_vibe {
+            let runtime = root.join(runtime);
             let bin = runtime.join(if cfg!(windows) { "Scripts" } else { "bin" });
             std::fs::create_dir_all(&bin).unwrap();
             std::fs::write(runtime.join("pyvenv.cfg"), "").unwrap();

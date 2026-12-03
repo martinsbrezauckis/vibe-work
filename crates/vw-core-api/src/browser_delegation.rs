@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 
-use vw_browser::delegation::{BrowserPermissions, DelegationAuthorizer};
+use vw_browser::delegation::{BrowserPermissions, DelegationAuthorizer, PendingRuleCheck};
 
 use crate::browser_view::BrowserResult;
 use crate::core::Shared;
@@ -37,6 +37,22 @@ struct NativeDelegation {
 }
 
 impl DelegationAuthorizer for NativeDelegation {
+    fn pending_rule_check(&self, page_key: &str) -> Option<PendingRuleCheck> {
+        // Core always has person rules: a missing state, preview or page owner fails the agent act closed.
+        let Some(owner) = self.shared.upgrade().and_then(|shared| {
+            shared
+                .preview
+                .as_ref()
+                .and_then(|hub| hub.service.owner_session_id(page_key))
+        }) else {
+            return Some(vw_browser::delegation::rule_check_unavailable());
+        };
+        Some(crate::ask::tool_calls::pending_browser_rule_check(
+            self.shared.clone(),
+            owner,
+        ))
+    }
+
     fn page_authorized(&self, page_key: &str, actor: vw_browser::Actor) -> bool {
         let Some(shared) = self.shared.upgrade() else {
             return false;
@@ -114,3 +130,8 @@ pub(crate) fn install(shared: &Arc<Shared>) {
             }));
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[path = "browser_delegation_rule_tests.rs"]
+mod rule_tests;

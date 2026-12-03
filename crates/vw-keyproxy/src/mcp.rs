@@ -5,7 +5,7 @@
 //! the key added.
 //!
 //! Request order (each step refuses before anything leaves the machine):
-//! 1. `Authorization: Bearer <token>` is the current proxy token → else 401 (`vibe_work_proxy_token`);
+//! 1. `Authorization: Bearer <token>` is the current proxy token → else 401 (`vibe_work_mcp_token`);
 //! 2. the path is exactly `/vw-mcp/<id>` (`id`: 1 to 64 of `a-z 0-9 -`), no query → else 404 / 400;
 //! 3. the resolver answers the binding (it may first wait while the person answers the core's first-use key dialog):
 //!    unknown → 404, no grant → 403 (`vibe_work_mcp_not_allowed`), vault locked
@@ -211,7 +211,7 @@ fn refusal_response(refusal: McpRefusal) -> Response {
         McpRefusal::Unknown => error(
             StatusCode::NOT_FOUND,
             "vibe_work_mcp_unknown",
-            "Vibe Work has no MCP server with a key at this address. Add it again in Vibe Work's Tools page.",
+            "Vibe Work does not know this MCP server, so it did not send the request. Ask the user to check the server in Tools.",
         ),
         McpRefusal::NotAllowed => error(
             StatusCode::FORBIDDEN,
@@ -263,15 +263,15 @@ pub(crate) async fn handle(
         warn!("mcp forwarder: refused a request without the current token");
         return error(
             StatusCode::UNAUTHORIZED,
-            "vibe_work_proxy_token",
-            "Vibe Work's MCP forwarder refused this request: it does not carry the current proxy token.",
+            "vibe_work_mcp_token",
+            "Vibe Work refused this MCP request before sending it. Try the request again. If it keeps happening, ask the user to restart Vibe Work.",
         );
     }
     let Some(id) = binding_id(parts.uri.path()) else {
         return error(
             StatusCode::NOT_FOUND,
             "vibe_work_mcp_unknown",
-            "Vibe Work's MCP forwarder has no such address.",
+            "This MCP address is not valid, so Vibe Work did not send the request. Ask the user to check the server in Tools.",
         );
     };
     // Owned: `parts` moves into the forwarded request below.
@@ -280,7 +280,7 @@ pub(crate) async fn handle(
         return error(
             StatusCode::BAD_REQUEST,
             "vibe_work_mcp_query",
-            "Vibe Work's MCP forwarder takes no query.",
+            "This MCP request used an address with extra text, so Vibe Work did not send it. Try the request again. If it keeps happening, ask the user to add the server again in Tools.",
         );
     }
     let (resolver, problems) = (&config.mcp, &config.mcp_problems);
@@ -384,7 +384,7 @@ async fn forward(
         return refused_answer(
             call.as_ref(),
             "vibe_work_mcp_header_key",
-            "This MCP server sent your key back in a header of its answer, so Vibe Work did not pass the answer on.",
+            "A header in this MCP server's answer matched the key, so Vibe Work did not pass the answer on. Your saved messages are kept. Ask the user to check this server in Tools.",
         );
     }
     if status.is_client_error() || status.is_server_error() {
@@ -403,7 +403,7 @@ async fn forward(
             error(
                 StatusCode::BAD_GATEWAY,
                 "vibe_work_upstream_unreachable",
-                "The MCP server's answer could not be passed on.",
+                crate::server::sentences::UPSTREAM_UNREACHABLE,
             )
         })
 }
@@ -456,7 +456,7 @@ async fn relay_upstream_error(
         error(
             StatusCode::BAD_GATEWAY,
             "vibe_work_upstream_unreachable",
-            "The MCP server's answer could not be passed on.",
+            crate::server::sentences::UPSTREAM_UNREACHABLE,
         )
     })
 }
@@ -516,7 +516,7 @@ fn upstream_failure(
         _ => (
             McpProblem::Unreachable,
             "vibe_work_upstream_unreachable",
-            "Vibe Work could not reach this MCP server. Ask the user to check that it is running and that the address and port are right.",
+            crate::server::sentences::UPSTREAM_UNREACHABLE,
         ),
     };
     warn!(binding = %short, kind, "mcp forwarder: upstream not reached");

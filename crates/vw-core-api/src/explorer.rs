@@ -251,6 +251,7 @@ fn workspace_review(root: &Path, scratch: &Path) -> Result<ExplorerResult, CoreE
             offer_history: false,
             watching: false,
             took_ms: 0,
+            review_id: None,
         },
     })
 }

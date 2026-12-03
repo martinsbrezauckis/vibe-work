@@ -34,6 +34,8 @@ mod close_family_tests;
 mod close_runtime_tests;
 #[cfg(test)]
 mod close_tests;
+#[cfg(test)]
+mod commit_check_tests;
 mod config;
 mod connection;
 #[cfg(test)]
@@ -44,6 +46,8 @@ mod handler;
 mod message;
 mod mux;
 mod reader;
+#[cfg(test)]
+mod refused_open_tests;
 #[cfg(test)]
 mod session_stop_tests;
 mod shared;
@@ -60,6 +64,10 @@ pub use handler::{HandlerError, HandlerFuture, ServerRequestHandler};
 pub use message::{GapReason, Inbound, Notification, ServerRequest};
 pub use mux::{MAX_CHANNEL_ID, Multiplexer, MultiplexerBuilder, MuxStats};
 pub use stderr_ring::{REDACTED, Redactions, StderrLimits, StderrRing, TRUNCATION_MARKER};
+
+/// A synchronous last check, invoked after outbound capacity is reserved. On success it commits exactly once;
+/// on refusal it returns an error without calling the commit closure.
+pub type CommitCheck<'a> = Box<dyn FnOnce(&mut dyn FnMut()) -> Result<(), RpcError> + Send + 'a>;
 
 /// One-line statement of what this crate is responsible for, exposed so tests and diagnostics
 /// can assert which crate they are looking at.

@@ -23,6 +23,7 @@ import { announce } from "./announcer";
 import { currentModeId } from "../features/composer/model/access";
 import type { CoreController } from "./coreStore";
 import { sessionTitle, summarize } from "./sessionSummary";
+import { repairOf } from "./notifications";
 import { reportMissingChat } from "./sessionOpenError";
 import { createStore } from "./createStore";
 import type { Shell } from "./shellStore";
@@ -56,7 +57,7 @@ export function createSessionActions(deps: {
     const error = toCallError(thrown).error;
     if (error.code === "confirmationDeclined" || error.code === "accessModeUnverified") return;
     if (sessionId !== undefined && reportMissingChat(thrown, toasts, sessionId)) return;
-    toasts.push({ kind: "error", bellKind: "failure", text: error.message });
+    toasts.push({ kind: "error", bellKind: "failure", text: error.message, ...repairOf(error) });
   };
   const call = (method: string, params: Record<string, JsonValue>, token?: string) => {
     const command: Command = {

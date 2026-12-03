@@ -93,6 +93,7 @@ enum Request {
     ),
     WriteContent(
         content::ClipboardContent,
+        content::PngLimit,
         Arc<AtomicBool>,
         oneshot::Sender<Result<content::ClipboardContent, ClipboardError>>,
     ),
@@ -264,17 +265,20 @@ fn run_worker(
                 let _ = reply.send(result);
             }
             Some(Request::ReadContent(format, reply)) => {
+                // Only the agent browser reads rich content, so a read always keeps the agent's limit.
                 if !reply.is_closed() {
                     let result = if current.is_some() {
                         Err(ClipboardError::Operation)
                     } else {
-                        backend.get_content(format)
+                        backend
+                            .get_content(format)
+                            .and_then(|value| value.checked(content::PngLimit::Agent))
                     };
                     let _ = reply.send(result);
                 }
             }
-            Some(Request::WriteContent(value, cancelled, reply)) => {
-                if content::write(backend.as_mut(), &value, &cancelled, reply) {
+            Some(Request::WriteContent(value, limit, cancelled, reply)) => {
+                if content::write(backend.as_mut(), &value, limit, &cancelled, reply) {
                     current = None;
                 }
             }

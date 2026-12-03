@@ -23,7 +23,7 @@ fn windows_markup_is_not_a_file_path() -> std::io::Result<()> {
         "",
     ] {
         assert_eq!(
-            check_command(&layout, command, None, &|_, _| Ok(())),
+            check_command("bash", &layout, command, None, &|_, _| Ok(())),
             None,
             "{command}"
         );
@@ -49,7 +49,7 @@ fn windows_identity_fix_keeps_protected_spellings_refused() -> std::io::Result<(
             format!("type '{}\\secret.txt'", home.display()),
             format!("Set-Content '{}\\.ViBe\\CoNfIg.ToMl' x", project.display()),
         ] {
-            let refusal = check_command(&layout, &command, None, &|_, _| {
+            let refusal = check_command("bash", &layout, &command, None, &|_, _| {
                 if permits_edits {
                     Ok(())
                 } else {

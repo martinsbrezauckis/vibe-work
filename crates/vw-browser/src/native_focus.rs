@@ -1,15 +1,13 @@
 //! One-use focus waits for authorized native input. Depends on the browser, original authorization and Stop signal.
 //! Called by the action loop only after an OS focus refusal with no press sent; never activates a window itself.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, atomic::Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
 use crate::act::Action;
+use crate::delegation::PendingRuleCheck;
 use crate::driver::{ActError, Browser, NavFuture, Navigate, refused};
 use crate::sessions::unknown_input::Key;
 use crate::sessions::{Actor, Outcome, Sessions};
@@ -36,16 +34,50 @@ impl Navigate for StayInPage {
     }
 }
 
+/// The refusal when the rule check itself could not run (its worker thread ended abnormally).
+use crate::delegation::RULE_CHECK_FAILED;
+
+/// Runs the current-rule check off the async worker: it locks the rule table and reads the rule files.
+pub(crate) async fn rule_allows(check: Option<&PendingRuleCheck>) -> Result<(), ActError> {
+    let Some(check) = check.cloned() else {
+        return Ok(());
+    };
+    match tokio::task::spawn_blocking(move || check()).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(reason)) => Err(refused(reason)),
+        Err(_) => Err(refused(RULE_CHECK_FAILED)),
+    }
+}
+
 impl Browser {
+    /// Captures the person's current rule for this agent act, the rule it is about to be authorized under. The act
+    /// takes it before its first attempt, so a rule that changes (for example from none to Ask) while that attempt
+    /// runs is still seen by the queued retry's check. Capturing locks the rule table and reads the rule files: off
+    /// the async worker, like each check.
+    ///
+    /// # Errors
+    /// The refusal when the capture's worker thread ended abnormally (nothing has been done yet).
+    pub(crate) async fn capture_rule_check(
+        &self,
+        session: &str,
+    ) -> Result<Option<PendingRuleCheck>, ActError> {
+        let (browser, session) = (self.clone(), session.to_owned());
+        tokio::task::spawn_blocking(move || browser.pending_rule_check(&session))
+            .await
+            .map_err(|_| refused(RULE_CHECK_FAILED))
+    }
+
     pub(crate) async fn queue_focus_retry(
         &self,
         session: &str,
-        action: Action,
-        token: Option<Value>,
+        input: (Action, Option<Value>),
         target: String,
         cancel: tokio::sync::watch::Receiver<u64>,
         unknown_key: Option<Key>,
+        rule_check: Option<PendingRuleCheck>,
     ) -> Result<Value, ActError> {
+        let (action, token) = input;
+        rule_allows(rule_check.as_ref()).await?;
         if !self.sessions.queue_native_click(session) {
             return Err(refused(CLICK_WAITING));
         }
@@ -77,11 +109,11 @@ impl Browser {
             browser
                 .retry_when_focused(
                     &session,
-                    &action,
-                    token.as_ref(),
+                    (&action, token.as_ref()),
                     &target,
                     cancel,
                     unknown_key,
+                    rule_check,
                 )
                 .await
         };
@@ -96,16 +128,18 @@ impl Browser {
     async fn retry_when_focused(
         &self,
         session: &str,
-        action: &Action,
-        token: Option<&Value>,
+        input: (&Action, Option<&Value>),
         target: &str,
         mut cancel: tokio::sync::watch::Receiver<u64>,
         unknown_key: Option<Key>,
+        rule_check: Option<PendingRuleCheck>,
     ) -> Result<Value, ActError> {
-        let sent = Arc::new(AtomicBool::new(false));
+        let (action, token) = input;
+        let sent = Arc::new(crate::act_effect::ActState::default());
         let work = async {
             loop {
                 tokio::time::sleep(Duration::from_millis(250)).await;
+                rule_allows(rule_check.as_ref()).await?;
                 let result = self
                     .perform(
                         session,

@@ -423,7 +423,7 @@ fn build_shared(state: Startup) -> Shared {
         agents_skills_root: state.agents_skills_root,
         new_chat: crate::new_chat::Draft::new(config.sessions_dir.as_deref()),
         skills_lock: tokio::sync::Mutex::new(()),
-        queue_returns: crate::queue_return::Returns::default(),
+        queue_returns: state.channels.queue_returns.clone(),
         queue_edits: crate::queue_edit_locks::Edits::default(),
         vibe_rules_lock: tokio::sync::Mutex::new(()),
         network_notice: std::sync::atomic::AtomicBool::new(config.network_settings_rejected),
@@ -571,13 +571,9 @@ impl Core {
         let default_cwd = supervisor.cwd.clone();
         let agents_skills_root = agents_skills_root(&supervisor);
         let supervisor = start_supervisor(supervisor, secrets, &config).await?;
-        let first = supervisor.current().map(|conn| conn.subscribe());
+        let first = initial_subscription(&supervisor);
         let (feeds, feeds_rx) = mpsc::unbounded_channel();
-        let agent_tools = crate::agent_tools::open(
-            config.agent_tools.clone(),
-            &procmon,
-            config.chrome_control.available(),
-        );
+        let agent_tools = open_agent_tools(&config, &procmon);
         let store = SessionStore::new();
         let history_loading = Arc::new(crate::history_loading::HistoryLoading::new(store.clone()));
         let channels = Arc::new(Channels::new(
@@ -589,6 +585,7 @@ impl Core {
             plugin_approvals.clone(),
             history_loading.clone(),
         ));
+        channels.bind_store(store.clone());
         let transport = SupervisedTransport {
             channels: channels.clone(),
         };
@@ -641,15 +638,34 @@ impl Core {
     }
 }
 
+fn initial_subscription(supervisor: &Supervisor) -> Option<(vw_rpc::Subscription, u64)> {
+    supervisor
+        .current_tagged()
+        .map(|(conn, generation)| (conn.subscribe(), generation))
+}
+
+fn open_agent_tools(
+    config: &CoreConfig,
+    procmon: &vw_procmon::ProcMon,
+) -> Option<Arc<crate::agent_tools::AgentTools>> {
+    crate::agent_tools::open(
+        config.agent_tools.clone(),
+        procmon,
+        config.chrome_control.available(),
+    )
+}
+
 /// Installs the initial pump, then starts services and finishes recovery before startup returns.
 async fn start_tasks(
     shared: &Arc<Shared>,
-    first: Option<vw_rpc::Subscription>,
+    first: Option<(vw_rpc::Subscription, u64)>,
     loads_rx: mpsc::Receiver<vw_session::Applied>,
     feeds_rx: mpsc::UnboundedReceiver<crate::channels::Feed>,
 ) {
     // Before any notification is applied: an open vault's values withhold titles from the first listing on.
     crate::title_guard::refresh(shared).await;
+    // The registry checks a project's command servers at its writes against this core (`channels_admit.rs`).
+    shared.channels.bind_last_admit(Arc::downgrade(shared));
     let watcher = tokio::spawn(crate::title_guard::watch(
         Arc::downgrade(shared),
         shared.events.subscribe(),

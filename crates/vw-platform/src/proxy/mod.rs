@@ -136,11 +136,12 @@ pub fn observe() -> Result<ProxyObservation, &'static str> {
 }
 
 /// Refresh a recent Windows negative discovery result on a background worker.
-/// Revokes older relay streams if the probe finds a proxy or cannot confirm absence. Returns true
+/// Calls hold(true) before lookup and hold(false) after publication or an abandoned probe.
+/// Revokes older relay streams while held if the probe cannot confirm absence. Returns true
 /// when a probe ran and the relay must observe its result.
 #[cfg(windows)]
-pub fn refresh_discovery_if_due(revoke: impl FnMut()) -> bool {
-    windows::refresh_discovery_if_due(revoke)
+pub fn refresh_discovery_if_due(hold: impl FnMut(bool), revoke: impl FnMut()) -> bool {
+    windows::refresh_discovery_if_due(hold, revoke)
 }
 
 /// Read the current native proxy configuration without resolving a destination or downloading PAC.

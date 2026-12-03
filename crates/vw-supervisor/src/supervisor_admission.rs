@@ -57,9 +57,9 @@ impl Supervisor {
         if *self.shutdown.borrow() || self.monitor.lock_or_recover().is_none() {
             return None;
         }
-        let conn = self.inner.conn.borrow().clone()?;
+        let (conn, conn_generation) = self.inner.conn.borrow().clone()?;
         let mux = self.inner.mux.borrow().clone()?;
-        if mux.1 != generation || conn.death().is_some() {
+        if conn_generation != generation || mux.1 != generation || conn.death().is_some() {
             return None;
         }
         self.inner.conn.send_replace(None);
@@ -107,7 +107,9 @@ impl Drop for RestartHold {
                 && self.inner.conn.borrow().is_none()
                 && self.inner.mux.borrow().is_none()
             {
-                self.inner.conn.send_replace(Some(self.conn.clone()));
+                self.inner
+                    .conn
+                    .send_replace(Some((self.conn.clone(), self.generation)));
                 self.inner.mux.send_replace(Some(self.mux.clone()));
             }
             return;

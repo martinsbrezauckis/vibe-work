@@ -16,7 +16,10 @@ workspace = true
 ts = ["dep:ts-rs"]
 
 [dependencies]
+cap-std = { workspace = true }
+cap-fs-ext = { workspace = true }
 vw-platform = { workspace = true }
+vw-vocabulary = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -35,3 +38,7 @@ sha2 = { workspace = true }
 # Lowercase hex of ids, digests and tokens (the workspace hex crate, as vw-market and vw-pages).
 hex = { workspace = true }
 ts-rs = { workspace = true, optional = true, features = ["serde-json-impl", "no-serde-warnings"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+nix = { workspace = true, features = ["signal", "process"] }

@@ -191,8 +191,14 @@ pub(crate) fn check_config_command(
         return Err(reason);
     }
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    match vw_agent_tools::folders::check_command(&layout, command, home.as_deref(), &|_, _| Ok(()))
-    {
+    let shell = if cfg!(windows) { "powershell" } else { "bash" };
+    match vw_agent_tools::folders::check_command(
+        shell,
+        &layout,
+        command,
+        home.as_deref(),
+        &|_, _| Ok(()),
+    ) {
         Some(reason) => Err(reason),
         None => Ok(()),
     }

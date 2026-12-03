@@ -311,6 +311,27 @@ impl PreviewHooks for Hooks {
         true
     }
 
+    fn navigation_generation(&self, label: &str) -> Option<u64> {
+        let state = self.0.lock();
+        let session = state.session_of(label)?;
+        state
+            .entries
+            .get(session)?
+            .mount
+            .as_ref()
+            .filter(|m| m.label == label)
+            .map(|m| m.navigation.generation)
+    }
+
+    fn page_events_at_generation(
+        &self,
+        label: &str,
+        generation: u64,
+        events: Vec<PageEvent>,
+    ) -> Option<bool> {
+        page_events::handle_at_generation(self, label, generation, events)
+    }
+
     fn content_rule_refused_own_address(&self, label: &str, host: &str, port: u16) {
         const REASON: &str = "web pages cannot reach this Mac's own network address on macOS";
         let (session, first) = {
@@ -409,6 +430,11 @@ impl PreviewHooks for Hooks {
                 if let Some(session) = state.session_of(label).map(str::to_owned) {
                     let entry = state.entry(&session);
                     entry.navigation_target = crate::local_access::navigation_target(url);
+                    if entry.pending_open.as_ref() == Some(url) {
+                        entry.load_failure.navigation_admitted(url);
+                    } else {
+                        entry.load_failure.navigation_ambiguous(url, false);
+                    }
                     if entry.pending_open.as_ref() == Some(url) {
                         entry.pending_requested_admitted = Some(url.clone());
                     } else if entry.pending_requested_admitted.is_some()

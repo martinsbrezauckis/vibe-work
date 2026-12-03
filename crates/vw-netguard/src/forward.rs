@@ -46,7 +46,16 @@ pub fn body_length(headers: &[(String, String)]) -> Result<u64, &'static str> {
 fn status(head: &[u8]) -> Option<u16> {
     let line = head.split(|b| *b == b'\r').next()?;
     let text = std::str::from_utf8(line).ok()?;
-    text.split(' ').nth(1)?.parse().ok()
+    let (version, rest) = text.split_once(' ')?;
+    if version != "HTTP/1.0" && version != "HTTP/1.1" {
+        return None;
+    }
+    let code = rest.split(' ').next()?;
+    if code.len() != 3 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let value: u16 = code.parse().ok()?;
+    (100..=599).contains(&value).then_some(value)
 }
 
 /// `head` (without the blank line) with every connection header replaced by `Connection: close` and
@@ -101,7 +110,6 @@ async fn read_head(reader: &mut (impl AsyncRead + Unpin)) -> Option<(Vec<u8>, Ve
 /// Sends the request (head, `rest` up to `body` bytes, then the remaining body from the client) and relays the
 /// answer; returns when the exchange is over (both sockets are dropped by the caller).
 /// An empty proxy refusal gets a plain reason; response bodies from the proxy/origin are otherwise retained.
-#[cfg_attr(feature = "proxy-transports", allow(clippy::too_many_arguments))]
 pub async fn exchange(
     mut client: TcpStream,
     mut upstream: impl AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -109,18 +117,22 @@ pub async fn exchange(
     rest: &[u8],
     body: u64,
     upgrade: bool,
-    proxied: bool,
-    #[cfg(feature = "proxy-transports")] on_proxy_error: impl Fn(&str),
+    route: (bool, impl Fn(Option<&str>)),
 ) {
+    let (proxied, report) = route;
     let early = usize::try_from(body).map_or(rest.len(), |b| b.min(rest.len()));
     if upstream.write_all(request_head).await.is_err()
         || upstream.write_all(&rest[..early]).await.is_err()
     {
-        #[cfg(feature = "proxy-transports")]
         if proxied {
-            let error = crate::upstream::Error::Unreachable;
-            on_proxy_error(error.outcome());
-            crate::serve::answer(&mut client, "502 Bad Gateway", error.state()).await;
+            #[cfg(not(feature = "proxy-transports"))]
+            report(Some("the upstream did not accept the request"));
+            #[cfg(feature = "proxy-transports")]
+            {
+                let error = crate::upstream::Error::Unreachable;
+                report(Some(error.outcome()));
+                crate::serve::answer(&mut client, "502 Bad Gateway", error.state()).await;
+            }
         }
         return;
     }
@@ -135,16 +147,20 @@ pub async fn exchange(
     let Some((head, after)) = read_head(&mut upstream).await else {
         if proxied {
             #[cfg(not(feature = "proxy-transports"))]
-            let text = "The checked address could not be reached through your proxy: it did not answer the request.";
+            let text = {
+                report(Some("the upstream did not answer the request"));
+                "The checked address could not be reached through your proxy: it did not answer the request."
+            };
             #[cfg(feature = "proxy-transports")]
             let text = {
                 let error = crate::upstream::Error::Protocol;
-                on_proxy_error(error.outcome());
+                report(Some(error.outcome()));
                 error.state()
             };
             crate::serve::answer(&mut client, "502 Bad Gateway", text).await;
             return;
         }
+        report(Some("the upstream did not answer the request"));
         let _ = client
             .write_all(
                 b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -155,7 +171,7 @@ pub async fn exchange(
     #[cfg(feature = "proxy-transports")]
     if proxied && status(&head) == Some(407) {
         let error = crate::upstream::Error::Authentication;
-        on_proxy_error(error.outcome());
+        report(Some(error.outcome()));
         crate::serve::answer(
             &mut client,
             "407 Proxy Authentication Required",
@@ -164,23 +180,17 @@ pub async fn exchange(
         .await;
         return;
     }
-    if proxied && let Some(code) = empty_refusal(&head) {
-        #[cfg(not(feature = "proxy-transports"))]
-        let text = format!(
-            "The request to the checked address was refused through your proxy (status {code})."
-        );
-        #[cfg(feature = "proxy-transports")]
-        let text = {
-            let error = if code == 407 {
-                crate::upstream::Error::Authentication
-            } else {
-                crate::upstream::Error::Refused
-            };
-            on_proxy_error(error.outcome());
-            error.state().to_owned()
-        };
-        crate::serve::answer(&mut client, &format!("{code} Request refused"), &text).await;
+    #[cfg(not(feature = "proxy-transports"))]
+    if proxied && empty_proxy_auth(&head) {
+        let reason =
+            "The request to the checked address was refused through your proxy (status 407).";
+        report(Some(reason));
+        crate::serve::answer(&mut client, "407 Request refused", reason).await;
         return;
+    }
+    // An invalid status line is still relayed as before, but is not evidence of a response head.
+    if status(&head).is_some() {
+        report(None);
     }
     if upgrade && status(&head) == Some(101) {
         let mut whole = head;
@@ -207,21 +217,30 @@ pub async fn exchange(
     }
 }
 
+/// The plain forwarder historically makes its own readable page only for a bodyless 407.
+#[cfg(not(feature = "proxy-transports"))]
+fn empty_proxy_auth(head: &[u8]) -> bool {
+    status(head) == Some(407)
+        && String::from_utf8_lossy(head).split("\r\n").any(|line| {
+            line.split_once(':').is_some_and(|(name, value)| {
+                name.eq_ignore_ascii_case("content-length") && value.trim() == "0"
+            })
+        })
+}
+
 /// Reads and drops whatever the client still sends, until it closes.
 async fn drain(reader: &mut (impl AsyncRead + Unpin)) {
     let mut sink = [0u8; 4096];
     while matches!(reader.read(&mut sink).await, Ok(n) if n > 0) {}
 }
 
-/// A proxy/origin error with explicitly no body needs a readable explanation, never a hostname retry.
-fn empty_refusal(head: &[u8]) -> Option<u16> {
-    let code = status(head).filter(|code| (400..600).contains(code))?;
-    let text = String::from_utf8_lossy(head);
-    text.split("\r\n")
-        .any(|line| {
-            line.split_once(':').is_some_and(|(name, value)| {
-                name.eq_ignore_ascii_case("content-length") && value.trim() == "0"
-            })
-        })
-        .then_some(code)
+#[cfg(test)]
+mod status_tests {
+    use super::status;
+
+    #[test]
+    fn delimited_non_http_status_is_not_a_valid_head() {
+        assert_eq!(status(b"garbage 200 OK\r\nHeader: value"), None);
+        assert_eq!(status(b"HTTP/1.1 200 OK\r\nHeader: value"), Some(200));
+    }
 }

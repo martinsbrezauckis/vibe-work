@@ -1,4 +1,5 @@
 /** One permission answer inside voice chat. The core owns codes, policy, recognition and settlement. */
+import { TEXT } from "../vocabulary";
 import type { SpeechRequest, SpeechResult } from "../protocol/core";
 import type { CoreController } from "./coreStore";
 import type { Accessibility } from "./accessibility";
@@ -158,7 +159,7 @@ export function createVoicePrompt(deps: {
     ready: () => store.get()?.ready === true && enabled(),
     async start(sampleRate: number, language: string | null) {
       const current = store.get();
-      if (current?.ready !== true || !enabled()) throw new Error("Answer on the card.");
+      if (current?.ready !== true || !enabled()) throw new Error(TEXT.promptQuestionAnswer);
       const r = await deps.speech({
         op: "promptStart",
         ticket: current.ticket,
@@ -170,12 +171,12 @@ export function createVoicePrompt(deps: {
     },
     async answer(streamId: string): Promise<{ again: string | null; note: string; said?: string }> {
       const current = store.get();
-      if (current === null || !enabled()) return { again: null, note: "Answer on the card." };
+      if (current === null || !enabled()) return { again: null, note: TEXT.promptQuestionAnswer };
       store.set({ ...current, ready: false });
       try {
         const r = await deps.speech({ op: "promptAnswer", ticket: current.ticket, streamId });
         if (store.get()?.ticket !== current.ticket)
-          return { again: null, note: "Answer on the card." };
+          return { again: null, note: TEXT.promptQuestionAnswer };
         // A miss carries what the core heard ("" when nothing was): said first, like a question card's miss.
         const heard = r.kind === "promptAnswer" ? r.heard : undefined;
         const lead = heard === undefined ? "" : heardSentence(heard, false);
@@ -202,7 +203,7 @@ export function createVoicePrompt(deps: {
               ? "Allowed once by voice."
               : r.kind === "promptAnswer" && r.status === "refused"
                 ? "Said No by voice."
-                : `${lead} Answer on the card.`.trim(),
+                : `${lead} ${TEXT.promptQuestionAnswer}`.trim(),
         };
       } catch (thrown) {
         if (endedError(thrown)) {
@@ -210,7 +211,7 @@ export function createVoicePrompt(deps: {
           return { again: null, note: expired, said: expired };
         }
         cancel();
-        return { again: null, note: "Answer on the card." };
+        return { again: null, note: TEXT.promptQuestionAnswer };
       }
     },
   };

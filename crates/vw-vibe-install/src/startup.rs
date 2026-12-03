@@ -27,7 +27,7 @@ impl VibeInstaller {
             return;
         };
         let (version, warning, warning_kind) = if let Some(warning) =
-            crate::existing::interpreter_warning(&choice.path)
+            crate::existing::interpreter_warning(&choice.path, &self.inner.pinned)
         {
             (None, Some(warning), Some(crate::view::FailKind::Unproven))
         } else {

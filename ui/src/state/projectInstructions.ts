@@ -8,7 +8,8 @@ import type { ProjectInstructionFile, ProjectInstructionsRequest } from "../prot
 import { toCallError } from "../protocol/client/types";
 import type { CoreController } from "./coreStore";
 import { createStore } from "./createStore";
-import { type DocView, isDirty } from "./instructions";
+import { type DocView, isDirty, savedNotice } from "./instructions";
+import { TEXT } from "../vocabulary";
 
 const emptyView = (): DocView => ({
   doc: null,
@@ -175,21 +176,39 @@ function createProjectInstructions(core: CoreController, projectId: string, fold
             ? { op: "write", ...common, expected: view.doc.text }
             : { op: "create", ...common },
         );
-        if (result.type !== "doc") throw new Error("Unexpected save result.");
+        if (result.type !== "doc" && result.type !== "savedUnreadable")
+          throw new Error("Unexpected save result.");
         await controller.refreshTrust();
+        const applied = result.apply;
+        const notice =
+          applied?.status === "applied"
+            ? savedNotice(applied.waiting)
+            : TEXT.savedInstructionsNotSwitched;
+        const trust =
+          name === "AGENTS.md" || store.get().files.some((f) => f.name === name && f.linked)
+            ? store.get().trust === "trusted"
+              ? ""
+              : store.get().trust === "untrusted"
+                ? "Vibe will not read these project instructions until you trust this folder; then start a new chat."
+                : "Check folder trust before starting a new chat to use these instructions."
+            : "Link this file from AGENTS.md so the agent knows to read it.";
+        if (result.type === "savedUnreadable") {
+          patchView({
+            busy: "idle",
+            reviewing: false,
+            stale: true,
+            notice:
+              `${notice} The saved file could not be read back. Reload it before editing again. ${trust}`.trim(),
+          });
+          await controller.refresh();
+          return;
+        }
         patchView({
           doc: result.doc,
           draft: result.doc.text,
           busy: "idle",
           reviewing: false,
-          notice:
-            name === "AGENTS.md" || store.get().files.some((f) => f.name === name && f.linked)
-              ? store.get().trust === "trusted"
-                ? "Saved."
-                : store.get().trust === "untrusted"
-                  ? "Saved. Vibe will not read these project instructions until you trust this folder; then start a new chat."
-                  : "Saved. Check folder trust before starting a new chat to use these instructions."
-              : "Saved. Link this file from AGENTS.md so the agent knows to read it.",
+          notice: `${notice} ${trust}`.trim(),
         });
         await controller.refresh();
       } catch (thrown) {
@@ -233,7 +252,13 @@ function createProjectInstructions(core: CoreController, projectId: string, fold
           expected: loaded.doc.text,
         });
         if (result.type === "deleted") {
-          store.set((s) => ({ ...s, name: null, view: emptyView() }));
+          const apply = result.apply;
+          const notice = (
+            apply.status === "applied"
+              ? savedNotice(apply.waiting)
+              : TEXT.savedInstructionsNotSwitched
+          ).replace(/^Saved/, "Deleted");
+          store.set((s) => ({ ...s, name: null, view: { ...emptyView(), notice } }));
           await controller.refresh();
         } else {
           patchView({ busy: "idle" });

@@ -106,7 +106,11 @@ pub use chrome_control::{
 };
 mod command_admission;
 mod command_decode;
+mod config_file;
+pub use config_file::CheckedConfigFile;
 mod config_validation;
+#[cfg(test)]
+mod config_validation_routes_tests;
 mod confirmer;
 mod connector_consent;
 mod connectors;
@@ -190,6 +194,7 @@ mod handoff;
 mod helper_chat;
 pub(crate) mod install_offers;
 mod instructions;
+mod instructions_refresh;
 mod instructions_view;
 mod vibe_rules;
 pub use github_reads_view::{GithubReadsRequest, GithubReadsStatus, GithubReadsView};
@@ -224,6 +229,7 @@ mod market;
 mod market_controls;
 mod market_discovery;
 mod market_local;
+mod market_program;
 mod market_project;
 mod market_view;
 mod mcp_keys;
@@ -248,6 +254,7 @@ mod pages_overview;
 mod pages_plan;
 mod pages_share;
 mod pages_view;
+mod picture;
 mod plan;
 mod plan_profile;
 mod plugin_approvals;
@@ -424,7 +431,7 @@ pub use documents_view::{
     DocumentRefusal, DocumentRefusalKind, DocumentSource, DocumentView, DocumentsRequest,
     DocumentsResult, DroppedFile, KeptUnitView, KeptView,
 };
-pub use error::{CoreError, ErrorCode};
+pub use error::{CoreError, ErrorCode, RepairTarget};
 pub use event::{AlertKind, CoreEvent, SessionChange, SubagentCard};
 pub use files_read::{FileKind, FileRead, IMAGE_LIMIT, TEXT_LIMIT, fingerprint, read_file};
 pub use files_view::{
@@ -453,8 +460,8 @@ pub use line_comments_view::{
 pub use market::MarketConfig;
 pub use market_view::{
     CategoryView, ComponentView, DroppedView, InstallProgress, InstalledView, LocalPluginView,
-    MarketEntryView, MarketRequest, MarketResult, MarketView, PluginServerView, SessionPluginView,
-    SkillStateView,
+    MarketEntryView, MarketRequest, MarketResult, MarketView, PluginServerView, ProgramFind,
+    ProgramView, SessionPluginView, SkillStateView,
 };
 /// The native dialog's method name for giving an MCP server a vault secret (the host labels its buttons).
 pub use mcp_keys::METHOD as MCP_KEY_DIALOG_METHOD;
@@ -465,12 +472,14 @@ pub use network_view::{
 pub use pages::PagesSetup;
 pub use pages_view::{PagesRequest, PagesResult, ProjectHub};
 pub use panel_view::{PanelEditor, PanelFiles, PanelSelection, PanelView};
+pub use picture::Picture;
 pub use preview_view::{
     BusyOption, BusyPortView, PickTarget, PreviewRequest, PreviewResult, PreviewTarget,
 };
 pub use previews::PreviewSetup;
 pub use project_instructions_view::{
-    ProjectInstructionFile, ProjectInstructionsRequest, ProjectInstructionsResult,
+    ProjectInstructionApply, ProjectInstructionFile, ProjectInstructionsRequest,
+    ProjectInstructionsResult,
 };
 pub use projects_view::{ProjectView, ProjectsRequest, ProjectsResult};
 pub use resync_budget::{Budget, ResyncBudget};
@@ -590,4 +599,10 @@ pub use feedback_view::{
 };
 
 #[cfg(test)]
+mod queue_abandon_order_tests;
+#[cfg(test)]
 mod queue_edit_shutdown_tests;
+#[cfg(test)]
+mod queue_resume_return_race_tests;
+#[cfg(test)]
+mod queue_settle_tests;

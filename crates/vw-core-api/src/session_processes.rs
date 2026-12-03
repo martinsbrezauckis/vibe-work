@@ -11,12 +11,13 @@
 //!
 //! Depends on: the gate (Vibe calls), `agent_tools::panel`, `processes` (blocking, `stop_process_for_user`),
 //! base64. Called by: `left_running` (`processes` command ops `session`, `output`, `stopSession`).
-//! Invariants: an id names a process of THIS session (a `vibe:` id must be in the session's state, a `started:` id
-//! among its live started processes, a `terminal:` id among the listening processes of its terminals) or the request
-//! is `notFound`; nothing is stopped without that check.
+//! Invariants: an id names a process of THIS session, or an explicitly labelled live Vibe process of a predecessor.
+//! The predecessor remains its original owner; an ancestor Stop is person-only, separately confirmed and proven
+//! against that original owner by the monitor. A continuing chat's agent gains no predecessor authority.
 
 use base64::Engine as _;
 use serde_json::{Value, json};
+use vw_gate::Confirmer;
 use vw_procmon::{ProcessRef, StartToken};
 
 use crate::core::Core;
@@ -32,6 +33,48 @@ fn not_here() -> CoreError {
         ErrorCode::NotFound,
         "that process is not one of this chat's (it may have ended)",
     )
+}
+
+const BACKGROUND_STOP: &str = "session/backgroundProcess/stop";
+
+fn ownership_unconfirmed() -> CoreError {
+    CoreError::new(
+        ErrorCode::Denied,
+        "Vibe Work cannot confirm this process still belongs to this chat, so it was not stopped.",
+    )
+    .with_method(BACKGROUND_STOP)
+}
+
+pub(crate) fn stop_record_unconfirmed() -> CoreError {
+    CoreError::new(
+        ErrorCode::ServerError,
+        "The process has stopped, but Vibe could not confirm its own record.",
+    )
+    .with_method(BACKGROUND_STOP)
+}
+
+/// A successful native response must name the intended process and report a terminal state.
+pub(crate) fn stop_record_confirmed(result: &Value, params: &Value) -> bool {
+    result.get("processId").and_then(Value::as_str)
+        == params.get("processId").and_then(Value::as_str)
+        && matches!(
+            result.get("status").and_then(Value::as_str),
+            Some("stopped" | "completed" | "failed" | "orphaned")
+        )
+}
+
+fn earlier_id(owner: &str, id: &str) -> String {
+    let codec = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    format!("vibe-earlier:{}:{}", codec.encode(owner), codec.encode(id))
+}
+
+fn parse_earlier(id: &str) -> Option<(String, String)> {
+    let (owner, process) = id.strip_prefix("vibe-earlier:")?.split_once(':')?;
+    let codec = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    Some((
+        String::from_utf8(codec.decode(owner).ok()?).ok()?,
+        String::from_utf8(codec.decode(process).ok()?).ok()?,
+    ))
 }
 
 fn started_id(process: ProcessRef) -> String {
@@ -55,6 +98,94 @@ fn parse_ref(id: &str) -> Option<ProcessRef> {
 }
 
 impl Core {
+    /// Shared admission and native signal boundary for panel and direct Stop. The gate checks the
+    /// typed, unconfirmed Vibe method first; `ProcMon` then proves the original owner and exact identity.
+    pub(crate) async fn stop_background_locally(
+        &self,
+        params: &Value,
+        token: Option<&vw_gate::ConfirmationToken>,
+    ) -> Result<(), CoreError> {
+        self.stop_background_locally_expected(params, token, None)
+            .await
+    }
+
+    async fn stop_background_locally_expected(
+        &self,
+        params: &Value,
+        token: Option<&vw_gate::ConfirmationToken>,
+        expected: Option<ProcessRef>,
+    ) -> Result<(), CoreError> {
+        self.shared
+            .gate
+            .check(BACKGROUND_STOP, params, token)
+            .map_err(|e| CoreError::from_gate(BACKGROUND_STOP, &e))?;
+        let (Some(session), Some(id)) =
+            (params["sessionId"].as_str(), params["processId"].as_str())
+        else {
+            return Err(ownership_unconfirmed());
+        };
+        let tracked = self
+            .shared
+            .vibe_processes
+            .live(session)
+            .into_iter()
+            .find(|item| item.id == id)
+            .ok_or_else(ownership_unconfirmed)?;
+        if expected.is_some_and(|process| process != tracked.process) {
+            return Err(ownership_unconfirmed());
+        }
+        if !self
+            .shared
+            .procmon
+            .registry()
+            .for_session(session)
+            .iter()
+            .any(|item| item.process == tracked.process)
+        {
+            return Err(ownership_unconfirmed());
+        }
+        #[cfg(test)]
+        self.shared.vibe_processes.pause_stop_for_test().await;
+        let outcome = self
+            .stop_registered_process(session, tracked.process)
+            .await
+            .map_err(|error| {
+                if error.code == ErrorCode::Denied {
+                    ownership_unconfirmed()
+                } else {
+                    error
+                }
+            })?;
+        if outcome.already_gone {
+            return Err(not_here());
+        }
+        if !outcome.gone {
+            return Err(CoreError::new(
+                ErrorCode::Internal,
+                "Background process is still running",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Bound the Vibe record step after the local stop and require its terminal response.
+    async fn finish_background_stop(&self, params: &Value) -> Result<(), CoreError> {
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            self.shared.gate.call(BACKGROUND_STOP, params.clone(), None),
+        )
+        .await;
+        if !matches!(reply, Ok(Ok(reply)) if stop_record_confirmed(&reply.result, params)) {
+            return Err(stop_record_unconfirmed());
+        }
+        Ok(())
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn vibe_processes_for_test(&self, session_id: &str) -> Vec<SessionProcessView> {
+        self.vibe_processes(session_id)
+    }
+
     /// Vibe's background processes of the session, from the store's copy of its state.
     fn vibe_processes(&self, session_id: &str) -> Vec<SessionProcessView> {
         let state = self.shared.store.view(session_id).map(|v| v.state);
@@ -70,18 +201,23 @@ impl Core {
                     id: format!("vibe:{id}"),
                     kind: "vibe".to_owned(),
                     command: p.get("command").and_then(Value::as_str).map(str::to_owned),
-                    status: p
-                        .get("status")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown")
-                        .to_owned(),
+                    status: match p.get("status").and_then(Value::as_str) {
+                        Some("running") => "unconfirmed",
+                        Some(status) => status,
+                        None => "unknown",
+                    }
+                    .to_owned(),
                     pid: None,
                     ports: Vec::new(),
                     earlier: false,
                 })
             })
             .collect();
-        for tracked in self.shared.vibe_processes.live(session_id) {
+        let owners = self.shared.vibe_processes.predecessors(session_id);
+        let mut visible = vec![session_id.to_owned()];
+        visible.extend(owners.iter().cloned());
+        let live = self.shared.vibe_processes.live_for(&visible);
+        for tracked in live.iter().filter(|t| t.session == session_id).cloned() {
             let id = format!("vibe:{}", tracked.id);
             if let Some(item) = items.iter_mut().find(|item| item.id == id) {
                 item.pid = Some(tracked.process.pid);
@@ -98,7 +234,48 @@ impl Core {
                 });
             }
         }
+        for tracked in live.into_iter().filter(|t| t.session != session_id) {
+            items.push(SessionProcessView {
+                id: earlier_id(&tracked.session, &tracked.id),
+                kind: "vibeEarlier".into(),
+                command: Some(tracked.command),
+                status: "running".into(),
+                pid: Some(tracked.process.pid),
+                ports: Vec::new(),
+                earlier: false,
+            });
+        }
         items
+    }
+
+    /// Look up a predecessor receipt only while its lineage and original monitor ownership still agree.
+    fn earlier_process(
+        &self,
+        session_id: &str,
+        id: &str,
+    ) -> Option<crate::vibe_processes::Tracked> {
+        let (owner, process_id) = parse_earlier(id)?;
+        if !self
+            .shared
+            .vibe_processes
+            .predecessors(session_id)
+            .contains(&owner)
+        {
+            return None;
+        }
+        let tracked = self
+            .shared
+            .vibe_processes
+            .live(&owner)
+            .into_iter()
+            .find(|item| item.id == process_id)?;
+        self.shared
+            .procmon
+            .registry()
+            .for_session(&owner)
+            .iter()
+            .any(|entry| entry.process == tracked.process)
+            .then_some(tracked)
     }
 
     /// The agent's live `process_start` processes of the session.
@@ -214,6 +391,14 @@ impl Core {
         session_id: &str,
         id: &str,
     ) -> Result<ProcessesResult, CoreError> {
+        if id.starts_with("vibe-earlier:") {
+            self.earlier_process(session_id, id).ok_or_else(not_here)?;
+            return Ok(ProcessesResult::Output {
+                id: id.to_owned(),
+                available: false,
+                text: String::new(),
+            });
+        }
         if let Some(process_id) = id.strip_prefix("vibe:") {
             if !self.vibe_processes(session_id).iter().any(|p| p.id == id) {
                 return Err(not_here());
@@ -274,6 +459,56 @@ impl Core {
         })
     }
 
+    /// Stop a predecessor only as a person, after a second native confirmation naming the process.
+    pub(crate) async fn panel_stop_as(
+        &self,
+        origin: crate::Origin,
+        session_id: &str,
+        id: &str,
+    ) -> Result<ProcessesResult, CoreError> {
+        if !id.starts_with("vibe-earlier:") {
+            return self.panel_stop(session_id, id).await;
+        }
+        if crate::command_origin::debug_api_acts(&self.shared, origin) {
+            return Err(CoreError::new(
+                ErrorCode::Denied,
+                "That process belongs to an earlier chat. Only a person can stop it from this chat's Processes panel.",
+            ));
+        }
+        let tracked = self.earlier_process(session_id, id).ok_or_else(not_here)?;
+        let request = vw_gate::ConfirmationRequest {
+            method: "processes/stopSession".into(),
+            requester: crate::command_origin::requester(origin),
+            summary: format!(
+                "Stop {} (pid {}) from the earlier chat {}?",
+                vw_gate::dialog_quote(&tracked.command),
+                tracked.process.pid,
+                vw_gate::dialog_quote(&tracked.session)
+            ),
+            params: json!({"sessionId": tracked.session, "command": tracked.command, "pid": tracked.process.pid}),
+            always: None,
+        };
+        if self.shared.confirmer.confirm(&request).await != vw_gate::Confirmation::Approved {
+            return Err(CoreError::new(
+                ErrorCode::Denied,
+                "The process was not stopped.",
+            ));
+        }
+        let current = self.earlier_process(session_id, id).ok_or_else(not_here)?;
+        if current.process != tracked.process {
+            return Err(not_here());
+        }
+        let params = json!({"sessionId": tracked.session, "processId": tracked.id});
+        self.stop_background_locally_expected(&params, None, Some(tracked.process))
+            .await?;
+        // Do not reopen a deleted or detached predecessor just to update its Vibe record.
+        if !self.shared.channels.has_channel(&tracked.session) {
+            return Err(stop_record_unconfirmed());
+        }
+        self.finish_background_stop(&params).await?;
+        Ok(ProcessesResult::StoppedSession { id: id.to_owned() })
+    }
+
     /// `processes stopSession`.
     pub(crate) async fn panel_stop(
         &self,
@@ -284,32 +519,10 @@ impl Core {
             if !self.vibe_processes(session_id).iter().any(|p| p.id == id) {
                 return Err(not_here());
             }
-            let tracked = self
-                .shared
-                .vibe_processes
-                .live(session_id)
-                .into_iter()
-                .find(|item| item.id == process_id);
-            let stop = self.shared.gate.call(
-                "session/backgroundProcess/stop",
-                json!({"sessionId": session_id, "processId": process_id}),
-                None,
-            );
-            if let Some(tracked) = tracked {
-                // Vibe can stop the OS process yet never resolve its startup barrier.
-                // Bound that wait; the monitor always checks the captured native identity.
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), stop).await;
-                let outcome = self.stop_process(session_id, tracked.process).await?;
-                if !outcome.gone {
-                    return Err(CoreError::new(
-                        ErrorCode::Internal,
-                        "Background process is still running",
-                    ));
-                }
-            } else {
-                stop.await
-                    .map_err(|e| CoreError::from_gate("session/backgroundProcess/stop", &e))?;
-            }
+            let params = json!({"sessionId": session_id, "processId": process_id});
+            self.stop_background_locally(&params, None).await?;
+            // Vibe may not answer even after the native process ended; never report that as a confirmed update.
+            self.finish_background_stop(&params).await?;
             return Ok(ProcessesResult::StoppedSession { id: id.to_owned() });
         }
         let process = if let Some(rest) = id.strip_prefix("terminal:") {

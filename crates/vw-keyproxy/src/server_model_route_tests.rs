@@ -386,7 +386,7 @@ async fn active_model_body_stops_when_route_epoch_changes() {
         .expect("route revocation must interrupt a stalled response")
         .expect("a route change must emit an SSE reason")
         .unwrap();
-    let prefix = b"event: vibe_work_upstream_unreachable\ndata: \"r:";
+    let prefix = b"event: vibe_work_route_changed\ndata: \"r:";
     assert!(cut.starts_with(prefix));
     assert!(cut.ends_with(b"\"\n\n"));
     assert_eq!(cut.len(), prefix.len() + 32 + 3);

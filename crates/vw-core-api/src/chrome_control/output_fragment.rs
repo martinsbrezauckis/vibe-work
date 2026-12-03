@@ -11,6 +11,7 @@ pub(super) fn header(body: &Value, limit: usize) -> Value {
         "sessionReopened",
         "profileId",
         "error",
+        "brokerFailure",
         "status",
         "state",
         "action",

@@ -119,7 +119,7 @@ fn an_opened_check_crossing_the_deadline_cannot_return_a_last_name_hit() {
             Duration::from_millis(50),
         )
         .unwrap();
-        assert_eq!(answer, "Search limit reached.");
+        assert_eq!(answer, format!("{LIMIT_NOTE}\nNo hits."));
     }
 }
 
@@ -220,6 +220,47 @@ fn ignores_apply_even_without_a_git_repository() {
 }
 
 #[test]
+fn dot_ignore_only_and_combined_ignores_match_native_walk_rules() {
+    let only_ignore = Tree::new();
+    only_ignore.put(".ignore", "ignored/\n*.secret\n!keep.secret\n");
+    only_ignore.put("nested/.ignore", "private.txt\n");
+    for path in [
+        "ignored/a.txt",
+        "a.secret",
+        "nested/private.txt",
+        "keep.secret",
+        "nested/ok.txt",
+    ] {
+        only_ignore.put(path, "needle");
+    }
+    assert_eq!(
+        only_ignore.search(json!({"query":"needle"}), &|_| true),
+        "keep.secret:1: needle\nnested/ok.txt:1: needle"
+    );
+
+    let both = Tree::new();
+    both.put(".gitignore", "gitignored/\n*.log\n");
+    both.put(".ignore", "ignored/\n!keep.log\n");
+    both.put("nested/.gitignore", "git_private.txt\n");
+    both.put("nested/.ignore", "ignore_private.txt\n");
+    for path in [
+        "gitignored/a.txt",
+        "a.log",
+        "ignored/b.txt",
+        "nested/git_private.txt",
+        "nested/ignore_private.txt",
+        "keep.log",
+        "nested/ok.txt",
+    ] {
+        both.put(path, "needle");
+    }
+    assert_eq!(
+        both.search(json!({"query":"needle"}), &|_| true),
+        "keep.log:1: needle\nnested/ok.txt:1: needle"
+    );
+}
+
+#[test]
 fn denied_files_and_folders_never_return_names_or_content() {
     let t = Tree::new();
     for p in [
@@ -302,7 +343,7 @@ fn result_line_file_size_and_time_limits_are_observable() {
         Duration::ZERO,
     )
     .unwrap();
-    assert!(answer.contains("Search limit reached."), "{answer}");
+    assert!(answer.starts_with(LIMIT_NOTE), "{answer}");
     assert!(!answer.contains("small.txt"));
 }
 
@@ -334,5 +375,18 @@ fn exceeding_the_ignore_budget_never_exposes_a_file_from_the_unread_rules() {
     t.put("secret.txt", "needle");
     let answer = t.search(json!({"query":"needle"}), &|_| true);
     assert!(!answer.contains("secret.txt"), "{answer}");
-    assert!(answer.contains("Search limit reached."), "{answer}");
+    assert!(answer.starts_with(LIMIT_NOTE), "{answer}");
+}
+
+#[test]
+fn exceeding_the_dot_ignore_budget_never_exposes_a_file_from_the_unread_rules() {
+    let t = Tree::new();
+    t.put(
+        ".ignore",
+        &format!("{}secret.txt\n", "# comment\n".repeat(4096)),
+    );
+    t.put("secret.txt", "needle");
+    let answer = t.search(json!({"query":"needle"}), &|_| true);
+    assert!(!answer.contains("secret.txt"), "{answer}");
+    assert!(answer.starts_with(LIMIT_NOTE), "{answer}");
 }

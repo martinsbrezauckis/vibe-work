@@ -2,7 +2,12 @@
 //! Depends on the scope formatter; called by the crate's unit-test runner.
 //! Keeps wider access explicit and unknown scopes quoted without guessing.
 
-use super::describe_scope;
+use super::{NativeConsent, describe_scope};
+use std::sync::Arc;
+use vw_browser::{
+    Actor,
+    consent::{ConsentConfirmer as _, ConsentRequest, Provider},
+};
 
 #[test]
 fn wider_scope_labels_do_not_understate_access() {
@@ -179,4 +184,52 @@ fn unknown_scope_keeps_the_raw_value_visibly_escaped() {
         describe_scope("mail.\"read\"\n\u{202e}"),
         "Unrecognized permission (\"mail.\\\"read\\\"\\u000A\\u202E\")",
     );
+}
+
+/// Two overlapping calls on the same page must not consume each other's refusal sentence.
+#[tokio::test]
+async fn overlapping_provider_denials_keep_their_own_reason() {
+    let fixture = crate::feature_test_core::Fixture::new().await;
+    let consent = NativeConsent::new(Arc::downgrade(&fixture.core.shared));
+    let request = ConsentRequest {
+        session_id: "same-page".into(),
+        actor: Actor::Agent,
+        provider: Provider::Google,
+        title: "Mail".into(),
+        client: "Mail app".into(),
+        scopes: vec!["Mail.Read".into()],
+    };
+    // Both invocations produce their own answer, even when polled together for the same page.
+    let (a, b) = tokio::join!(consent.confirm(request.clone()), consent.confirm(request));
+    for reason in [a, b] {
+        let text = reason.expect_err("not shown").expect("own reason");
+        assert!(text.contains("no question could be shown"), "{text}");
+    }
+    fixture.finish().await;
+}
+
+/// A question that could not be shown is not a No: its refusal says so, in a sentence of its own, and never the
+/// sentence for a person's No (an earlier question's record in the chat must not stand in for it either).
+#[tokio::test]
+async fn a_question_that_could_not_be_shown_never_reads_as_a_no() {
+    let fixture = crate::feature_test_core::Fixture::new().await;
+    let consent = NativeConsent::new(Arc::downgrade(&fixture.core.shared));
+    let request = ConsentRequest {
+        session_id: "no-such-browser-session".into(),
+        actor: Actor::Agent,
+        provider: Provider::Google,
+        title: "Mail".into(),
+        client: "Mail app".into(),
+        scopes: vec!["Mail.Read".into()],
+    };
+    let text = consent
+        .confirm(request)
+        .await
+        .expect_err("the question cannot be shown")
+        .expect("a refusal that was never shown has a sentence of its own");
+    assert!(text.starts_with("Not done:"), "{text}");
+    assert!(text.contains("no question could be shown"), "{text}");
+    assert_ne!(text, vw_ask::DECLINED);
+    assert!(!text.contains("declined"), "{text}");
+    fixture.finish().await;
 }

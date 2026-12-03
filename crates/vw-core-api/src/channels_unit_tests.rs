@@ -10,6 +10,23 @@ use vw_supervisor::{NoSecret, Supervisor, SupervisorConfig};
 
 use super::Channels;
 
+#[tokio::test]
+async fn background_stop_with_no_original_channel_never_falls_back_to_lobby() {
+    let core = crate::offline_core::start("stop-no-lobby-fallback").await;
+    assert!(!core.shared.channels.has_channel("original"));
+    let reply = core
+        .shared
+        .channels
+        .request_routed(
+            "session/backgroundProcess/stop",
+            json!({"sessionId":"original", "processId":"p"}),
+        )
+        .await;
+    assert!(matches!(reply, Err(RpcError::Timeout { after, .. }) if after == Duration::ZERO));
+    assert!(!core.shared.channels.has_channel("original"));
+    core.shutdown().await;
+}
+
 /// Closing a channel is not itself proof that the native chat lease was released. If no Vibe
 /// lease service can confirm the handoff, Stop must return an error instead of `stopped: true`.
 #[tokio::test]

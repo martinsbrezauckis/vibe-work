@@ -97,7 +97,19 @@ sessionId?: string, } | { "type": "copyText",
 /**
  * The text to copy (at most one million bytes).
  */
-text: string, } | { "type": "listSessions",
+text: string, } | { "type": "copyPicture",
+/**
+ * The PNG, base64 without a `data:` prefix.
+ */
+png: string, } | { "type": "savePicture",
+/**
+ * The PNG, base64 without a `data:` prefix.
+ */
+png: string,
+/**
+ * The absolute path of the file to write; its folder must exist.
+ */
+destination: string, } | { "type": "listSessions",
 /**
  * Page size (server default when absent).
  */
@@ -552,7 +564,11 @@ status: CoreStatus, } | { "type": "anomalies",
 /**
  * Counters and recent records.
  */
-report: AnomalyReport, } | { "type": "done", } | { "type": "recoveryNotice",
+report: AnomalyReport, } | { "type": "done", } | { "type": "pictureSaved",
+/**
+ * The path written.
+ */
+path: string, } | { "type": "recoveryNotice",
 /**
  * Plain words to show with the unlock result.
  */

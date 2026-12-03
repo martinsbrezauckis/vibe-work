@@ -41,6 +41,7 @@ fn pump(shared: &Arc<Shared>) -> Pump {
     Pump {
         weak: Arc::downgrade(shared),
         generation: 0,
+        boundary_seen: BTreeSet::new(),
         items: mpsc::channel(1).0,
         resyncs: JoinSet::new(),
         browser_releases: JoinSet::new(),

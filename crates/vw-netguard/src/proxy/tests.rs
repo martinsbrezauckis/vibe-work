@@ -308,6 +308,10 @@ fn every_proxy_outcome_tells_the_agent_to_ask_the_user() {
             Error::Protocol,
             "The proxy returned an invalid handshake. Ask the user to check the proxy type and address, then retry. Do not bypass the guard.",
         ),
+        (
+            Error::RouteChanged,
+            "The network route changed while this request was opening, so it was not sent. Ask the user to try again. Do not bypass the guard.",
+        ),
     ];
     for (error, text) in expected {
         assert_eq!(error.outcome(), text, "{error:?}");

@@ -3,6 +3,7 @@
  * Depends on the local-skill protocol view. Called by ownSkills and its Settings form.
  */
 import type { LocalSkillView } from "../protocol/generated/skills_1";
+import { plural } from "../features/settings/allowed/wording";
 
 const NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const BODY_LIMIT = 256 * 1024;
@@ -72,7 +73,7 @@ export function validateOwnSkill(input: {
 /** A local read can contain files the editor cannot safely round-trip. */
 export function ownSkillReadOnlyReason(skill: LocalSkillView): string | null {
   if (skill.skippedPaths.length > 0)
-    return `This skill has ${String(skill.skippedPaths.length)} files the editor cannot show, so it cannot be changed here. Edit it in its folder.`;
+    return `This skill has ${plural(skill.skippedPaths.length, "file")} the editor cannot show, so it cannot be changed here. Edit it in its folder.`;
   const bodyBytes = bytes(skill.body);
   if (bodyBytes > BODY_LIMIT)
     return `This skill is ${String(kilobytes(bodyBytes))} KB; the limit is 256 KB.`;

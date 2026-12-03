@@ -23,6 +23,8 @@ pub enum Delivery {
     Snapshot(Box<SessionView>),
     /// An incremental change, to be applied after the snapshot it follows.
     Change(Change),
+    /// A channel-produced incremental change and the generation that produced it.
+    TaggedChange(Change, u64),
 }
 
 /// Called (without store locks held) after items were queued for a subscriber.

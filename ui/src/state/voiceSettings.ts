@@ -8,6 +8,8 @@
  * or tampered value falls back to the default); storage can be missing or blocked, so every access is
  * wrapped and writes never throw.
  */
+import { savePreference } from "./persist";
+
 import { createStore } from "./createStore";
 
 /** Shortest and longest pause a user can choose (the Settings slider). */
@@ -113,7 +115,7 @@ export function createVoiceSettings(persist: boolean) {
       store.set((s) => parseVoiceSettings({ ...s, ...patch }));
       if (!persist) return;
       try {
-        localStorage.setItem(KEY, JSON.stringify(store.get()));
+        savePreference(KEY, JSON.stringify(store.get()));
       } catch {
         // Not remembered; the choice still applies until the window closes.
       }

@@ -6,7 +6,7 @@
  * Depends on: protocol/core types, askBell. Called by: coreStore.
  */
 import { sessionTitle } from "./sessionSummary";
-import type { CoreEvent } from "../protocol/core";
+import type { CoreError, CoreEvent, RepairTarget } from "../protocol/core";
 import { askWords, securityGuard, securityLine } from "./askBell";
 import type { CoreState } from "./coreModel";
 
@@ -48,6 +48,17 @@ export interface ToastSpec {
   secretLeak?: { findingId: string };
   /** Explicit app-owned failure; severity or upstream error prose alone never offers feedback. */
   feedback?: true;
+  /** The file the core named for repairing this failure (its `repair`, never read from the text). */
+  repair?: RepairTarget;
+}
+
+function knownRepair(value: unknown): value is RepairTarget {
+  return value === "appConfig";
+}
+
+/** The `repair` part of a toast when the core named a file to repair (a name it knows). */
+export function repairOf(error: CoreError): Pick<ToastSpec, "repair"> {
+  return knownRepair(error.repair) ? { repair: error.repair } : {};
 }
 
 /** Retained counts include decisions beyond the disclosure's visible lines. */
@@ -140,6 +151,7 @@ export function notificationFor(event: CoreEvent, core?: CoreState): ToastSpec |
     // A protected change's outcome follows the ask rule above:
     // your own No leaves only the audit row.
     case "alert":
+    case "repairAlert":
       return {
         kind: event.kind === "temporaryCleanupRecovered" ? "info" : "warn",
         bellKind:
@@ -150,6 +162,9 @@ export function notificationFor(event: CoreEvent, core?: CoreState): ToastSpec |
             ? "security"
             : "failure",
         text: event.message,
+        ...(event.type === "repairAlert" && knownRepair(event.repair)
+          ? { repair: event.repair }
+          : {}),
         ...(event.kind === "temporaryCleanupFailed" ? { feedback: true as const } : {}),
         ...(event.sessionId === null ? {} : { sessionId: event.sessionId }),
       };

@@ -1,9 +1,39 @@
-//! Capture-specific wording for a failed native document load. Called only after a capture step fails.
-//! Uses current-mount native request records; page text and native error strings never enter the answer.
+//! Capture-specific wording for a failed native document load. Called only after a capture step fails, and by
+//! the capture's own check of a document the app's network guard could not load.
+//! Uses current-mount native request records and the guard's typed failure; page text never enters the answer and
+//! a page or a server cannot choose the reason.
 
 use serde_json::Value;
+use vw_preview::{ERROR_PAGE_READ, LoadFailure, MAIN_DOCUMENT_UNAVAILABLE, NetworkFailure};
 
-use crate::driver::Browser;
+use crate::driver::{ActError, Browser, failed, refused};
+
+const PROXY: &str = "The page did not load because the proxy connection failed. No complete capture was saved. Ask the user to check the proxy address and its port in Settings > Network, and that this computer is on the company network or VPN. Then reload the page and try again.";
+const NAME_NOT_FOUND: &str = "The page did not load because the site address could not be found. No complete capture was saved. Check that the address is spelled right, and ask the user to check their network. Then reload the page and try again.";
+const TIMED_OUT: &str = "The page did not load because the connection timed out. No complete capture was saved. Ask the user to check their network and the proxy in Settings > Network. Then reload the page and try again.";
+const NETWORK: &str = "The page did not load because its network connection failed. No complete capture was saved. Ask the user to check their network and the proxy in Settings > Network. Then reload the page and try again.";
+const ERROR_PAGE: &str = "The page did not load: the browser showed its own error page instead of the site. No complete capture was saved. Ask the user to check their network and the proxy in Settings > Network. Then reload the page and try again.";
+const STILL_LOADING: &str = "The page is still loading, so capture could not read it yet. No complete capture was saved. Wait for the page to finish or reload it, then try again.";
+const UNREAD: &str = "The page could not be read: it may still be loading, or it may have failed to load. No complete capture was saved. Reload the page. If it still fails to load, ask the user to check their network and the proxy in Settings > Network.";
+
+// The guard knows the address and the failure, not which request to that address caused it.
+const GUARD_PROXY: &str = "While the page was loading, a connection to its address could not be opened because the proxy connection failed. No complete capture was saved. Ask the user to check the proxy address and its port in Settings > Network, and that this computer is on the company network or VPN. Then reload the page and try again.";
+const GUARD_NAME: &str = "While the page was loading, a connection to its address could not be opened because the site address could not be found. No complete capture was saved. Check that the address is spelled right, and ask the user to check their network. Then reload the page and try again.";
+const GUARD_TIMEOUT: &str = "While the page was loading, an operation for its address timed out. No complete capture was saved. Ask the user to check their network and the proxy in Settings > Network. Then reload the page and try again.";
+const GUARD_NETWORK: &str = "While the page was loading, the network connection to its address failed. No complete capture was saved. Ask the user to check their network and the proxy in Settings > Network. Then reload the page and try again.";
+
+/// The answer for a page the app's own network guard answered itself: chosen from the guard's typed failure. A
+/// network failure gets the decided sentence of its reason; a policy refusal keeps its own sentence.
+pub(super) fn guard_error(failure: LoadFailure) -> ActError {
+    match failure {
+        LoadFailure::Network(NetworkFailure::Proxy) => failed(GUARD_PROXY),
+        LoadFailure::Network(NetworkFailure::TimedOut) => failed(GUARD_TIMEOUT),
+        LoadFailure::Network(NetworkFailure::NameNotFound) => failed(GUARD_NAME),
+        LoadFailure::Network(NetworkFailure::Other) => failed(GUARD_NETWORK),
+        LoadFailure::Refused(sentence) => refused(sentence),
+        LoadFailure::Loading => failed(STILL_LOADING),
+    }
+}
 
 fn recorded_main_failure<'a>(records: &'a Value, current_url: Option<&str>) -> Option<&'a str> {
     let requests = records["requests"].as_array()?;
@@ -24,8 +54,25 @@ fn recorded_main_failure<'a>(records: &'a Value, current_url: Option<&str>) -> O
     })
 }
 
-fn fixed_reason(error: &str) -> Option<&'static str> {
-    let text = error.to_ascii_lowercase();
+/// The engine's error text without the page's own address. A host name is chosen by the page, a link or a
+/// redirect and some engines write it into their error text, so a name such as `err_timed_out.example` must not be
+/// able to choose the reason. An address the engine spells another way (an international name) is not removed.
+fn without_address(text: &str, url: Option<&str>) -> String {
+    let mut text = text.to_ascii_lowercase();
+    let Some(url) = url.and_then(|url| url::Url::parse(url).ok()) else {
+        return text;
+    };
+    for part in [url.as_str(), url.host_str().unwrap_or_default()] {
+        if !part.is_empty() {
+            text = text.replace(&part.to_ascii_lowercase(), " ");
+        }
+    }
+    text
+}
+
+/// The sentence for an engine's own error text of the main document, or `None` for a cancelled load.
+fn fixed_reason(error: &str, url: Option<&str>) -> Option<&'static str> {
+    let text = without_address(error, url);
     if text.contains("aborted")
         || text.contains("cancelled")
         || text.contains("canceled")
@@ -39,29 +86,35 @@ fn fixed_reason(error: &str) -> Option<&'static str> {
             || text.contains("could not connect to proxy")
             || text.contains("proxy server could not be reached")
         {
-            "The page did not load because the proxy connection failed. No complete capture was saved. Check the proxy in Settings > Network. Reload the page, then try again."
+            PROXY
         } else if text.contains("err_name_not_resolved")
             || text.contains("name not resolved")
             || text.contains("name or service not known")
             || text.contains("dns")
             || text.contains("cannot find host")
         {
-            "The page did not load because the site address could not be found. No complete capture was saved. Check the address and your network. Reload the page, then try again."
+            NAME_NOT_FOUND
         } else if text.contains("err_timed_out")
             || text.contains("err_connection_timed_out")
             || text.contains("timed out")
             || text.contains("timeout")
         {
-            "The page did not load because the connection timed out. No complete capture was saved. Check your network or proxy settings. Reload the page, then try again."
+            TIMED_OUT
         } else {
-            "The page did not load because its network connection failed. No complete capture was saved. Check your network or proxy settings. Reload the page, then try again."
+            NETWORK
         },
     )
 }
 
+/// True for the two answers of a read of a page the engine could not show: its own error page, or no main frame at all.
+/// Both are the app's own whole texts, never page text. Any other answer of a capture is left as it is.
+pub(super) fn page_unreadable(error: &str) -> bool {
+    error.contains(ERROR_PAGE_READ) || error.contains(MAIN_DOCUMENT_UNAVAILABLE)
+}
+
 pub(super) async fn message(browser: &Browser, session_id: &str, error: &str) -> Option<String> {
-    let chrome_error = error.contains("chrome-error:");
-    let missing_main = error.contains("the main document is unavailable");
+    let chrome_error = error.contains(ERROR_PAGE_READ);
+    let missing_main = error.contains(MAIN_DOCUMENT_UNAVAILABLE);
     if !chrome_error && !missing_main {
         return None;
     }
@@ -80,26 +133,35 @@ pub(super) async fn message(browser: &Browser, session_id: &str, error: &str) ->
         return None;
     }
     if before.loading && !chrome_error {
-        return Some("The page is still loading, so capture could not read it yet. No complete capture was saved. Wait for the page to finish or reload it, then try again.".into());
+        return Some(STILL_LOADING.into());
     }
     if let Some(reason) = records
         .as_ref()
         .and_then(|records| recorded_main_failure(records, before.url.as_deref()))
-        && let Some(sentence) = fixed_reason(reason)
+        && let Some(sentence) = fixed_reason(reason, before.url.as_deref())
     {
         return Some(sentence.to_owned());
     }
-    if chrome_error {
-        Some("The browser returned an error page, so capture could not read it. No complete capture was saved. Check your network or proxy settings, reload the page, then try again.".into())
-    } else {
-        Some("The page could not be read; it may still be loading or may have failed to load. No complete capture was saved. Reload the page. If it still fails to load, check your network or proxy settings.".into())
-    }
+    Some(if chrome_error { ERROR_PAGE } else { UNREAD }.into())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{fixed_reason, recorded_main_failure};
+    use super::{
+        ERROR_PAGE, GUARD_NAME, GUARD_NETWORK, GUARD_PROXY, GUARD_TIMEOUT, NAME_NOT_FOUND, NETWORK,
+        PROXY, TIMED_OUT, fixed_reason, guard_error, recorded_main_failure,
+    };
+    use crate::sessions::Outcome;
     use serde_json::json;
+    use vw_preview::{LoadFailure, NetworkFailure};
+
+    #[test]
+    fn guard_network_wording_covers_connection_and_response_failures() {
+        assert_eq!(
+            GUARD_NETWORK,
+            "While the page was loading, the network connection to its address failed. No complete capture was saved. Ask the user to check their network and the proxy in Settings > Network. Then reload the page and try again."
+        );
+    }
 
     #[test]
     fn all_three_native_log_shapes_find_only_the_current_main_failure() {
@@ -108,21 +170,16 @@ mod tests {
         let mac = json!({"requests":[{"url":url,"type":0,"error":"Could not connect to proxy","finished":true}]});
         let linux =
             json!({"requests":[{"url":url,"error":"Name or service not known","finished":true}]});
-        assert!(
-            fixed_reason(recorded_main_failure(&windows, Some(url)).unwrap())
-                .unwrap()
-                .contains("proxy connection failed")
-        );
-        assert!(
-            fixed_reason(recorded_main_failure(&mac, Some(url)).unwrap())
-                .unwrap()
-                .contains("proxy connection failed")
-        );
-        assert!(
-            fixed_reason(recorded_main_failure(&linux, Some(url)).unwrap())
-                .unwrap()
-                .contains("site address could not be found")
-        );
+        let sentence = |records| {
+            fixed_reason(
+                recorded_main_failure(records, Some(url)).unwrap(),
+                Some(url),
+            )
+            .unwrap()
+        };
+        assert_eq!(sentence(&windows), PROXY);
+        assert_eq!(sentence(&mac), PROXY);
+        assert_eq!(sentence(&linux), NAME_NOT_FOUND);
     }
 
     #[test]
@@ -136,27 +193,74 @@ mod tests {
             recorded_main_failure(&json!({"requests":[]}), Some("https://example.test/")).is_none()
         );
         assert!(recorded_main_failure(&json!({"requests":[{"url":"https://example.test/","type":"Document","error":"secret","finished":false}]}),Some("https://example.test/")).is_none());
-        assert!(
-            !fixed_reason("upstream secret=fixture-key")
-                .unwrap()
-                .contains("fixture-key")
+        assert_eq!(
+            fixed_reason("upstream secret=fixture-key", None),
+            Some(NETWORK)
         );
-        assert!(fixed_reason("net::ERR_ABORTED").is_none());
-        assert!(fixed_reason("NSURLErrorCancelled -999").is_none());
-        assert!(
-            fixed_reason("net::ERR_NAME_NOT_RESOLVED")
-                .unwrap()
-                .contains("site address could not be found")
+        assert!(fixed_reason("net::ERR_ABORTED", None).is_none());
+        assert!(fixed_reason("NSURLErrorCancelled -999", None).is_none());
+        assert_eq!(
+            fixed_reason("net::ERR_NAME_NOT_RESOLVED", None),
+            Some(NAME_NOT_FOUND)
         );
-        assert!(
-            fixed_reason("net::ERR_TIMED_OUT")
-                .unwrap()
-                .contains("connection timed out")
+        assert_eq!(fixed_reason("net::ERR_TIMED_OUT", None), Some(TIMED_OUT));
+        assert_eq!(
+            fixed_reason("net::ERR_CONNECTION_TIMED_OUT", None),
+            Some(TIMED_OUT)
         );
-        assert!(
-            fixed_reason("net::ERR_CONNECTION_TIMED_OUT")
-                .unwrap()
-                .contains("connection timed out")
+    }
+
+    #[test]
+    fn a_host_name_chosen_by_the_page_cannot_choose_the_reason() {
+        // Some engines write the address into their error text: the name is the page's choice, not the engine's.
+        let url = "http://err_proxy_connection_failed.example/";
+        let error =
+            "Error resolving 'err_proxy_connection_failed.example': Name or service not known";
+        assert_eq!(fixed_reason(error, Some(url)), Some(NAME_NOT_FOUND));
+        let url = "http://dns-timed-out.test:8080/start";
+        assert_eq!(
+            fixed_reason(
+                "could not connect to dns-timed-out.test:8080/start: timeout",
+                Some(url)
+            ),
+            Some(TIMED_OUT)
         );
+        // Without the address the engine's own words still choose.
+        assert_eq!(
+            fixed_reason("Could not connect to proxy", Some("http://example.test/")),
+            Some(PROXY)
+        );
+    }
+
+    #[test]
+    fn each_guard_failure_has_its_own_decided_sentence() {
+        for (failure, sentence) in [
+            (NetworkFailure::Proxy, GUARD_PROXY),
+            (NetworkFailure::TimedOut, GUARD_TIMEOUT),
+            (NetworkFailure::NameNotFound, GUARD_NAME),
+            (NetworkFailure::Other, GUARD_NETWORK),
+        ] {
+            let error = guard_error(LoadFailure::Network(failure));
+            assert_eq!(
+                (error.outcome, error.text.as_str()),
+                (Outcome::Failed, sentence)
+            );
+        }
+        let own =
+            "Vibe Work's browser does not open this address: private.test resolves to 10.20.30.40.";
+        let error = guard_error(LoadFailure::Refused(own.to_owned()));
+        assert_eq!(
+            (error.outcome, error.text.as_str()),
+            (Outcome::Refused, own)
+        );
+        for sentence in [PROXY, NAME_NOT_FOUND, TIMED_OUT, NETWORK, ERROR_PAGE] {
+            assert!(
+                sentence.starts_with("The page did not load")
+                    && sentence.contains("No complete capture was saved.")
+                    && sentence.ends_with("Then reload the page and try again."),
+                "{sentence}"
+            );
+            assert!(!sentence.contains("Check your"), "{sentence}");
+        }
     }
 }

@@ -1,14 +1,15 @@
 //! Fail-closed admission for command MCP entries in a project's Vibe config.
 //!
 //! Depends on Vibe's project config discovery order (nearest `.vibe/config.toml`), the core's recorded chat folders,
-//! and the shared vocabulary. Called before forwarded requests and live MCP refreshes. The project file is never edited.
+//! and the shared vocabulary. Called before forwarded requests and live MCP refreshes, and once more where a request that
+//! makes Vibe read the project is written to its channel (`channels_admit.rs`). The project file is never edited.
 //! Until Vibe offers a session-scoped mask for project stdio entries, an enabled entry cannot safely be admitted:
 //! folder trust is not command consent and a host-side dialog cannot pin a mutable repository file to Vibe's read.
 
 use std::collections::HashSet;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 use vw_changes::git::{Call, Index};
@@ -24,7 +25,11 @@ enum Risk {
     Command,
     PluginCommand(String, PathBuf),
     Uncheckable,
+    /// A folder written with a leading `~`: Vibe expands it to a home folder the app cannot name.
+    FolderForm,
     WorktreeMove,
+    /// A continue in a repository that has a Vibe-managed copy: Vibe may continue a chat stored in that copy.
+    ContinueTarget,
 }
 
 fn toml_risk(text: &str) -> Option<Risk> {
@@ -62,13 +67,73 @@ fn plugin_document_risk(bytes: &[u8], name: String, path: PathBuf) -> Option<Ris
     None
 }
 
+/// The place Vibe takes `folder` to be: `Path(folder).resolve()` (`_runtime.py:2586`), which is `os.path.realpath`
+/// without strictness. Each part is looked at in turn: a symlink is followed (an absolute target restarts at the
+/// root, a relative one continues in the folder that holds the link, and the target's own parts are looked at in
+/// their turn), `..` pops the folder resolved so far by name, even when it does not exist, `.` is dropped. The file
+/// system alone fails a whole path at a missing part, and `canonicalize` does too. A loop of links ends the walk
+/// early, which leaves the rest of the path as written.
+fn like_vibe(folder: &Path) -> PathBuf {
+    const MAX_LINKS: usize = 40;
+    let mut pending: Vec<std::ffi::OsString> = Vec::new();
+    let push_parts = |pending: &mut Vec<std::ffi::OsString>, path: &Path| {
+        for part in path.components().rev() {
+            pending.push(part.as_os_str().to_owned());
+        }
+    };
+    push_parts(&mut pending, folder);
+    let mut resolved = PathBuf::new();
+    let mut links = 0;
+    while let Some(part) = pending.pop() {
+        let part = Path::new(&part);
+        match part.components().next() {
+            Some(Component::RootDir | Component::Prefix(_)) => resolved = part.to_path_buf(),
+            Some(Component::ParentDir) => {
+                resolved.pop();
+            }
+            Some(Component::Normal(name)) => {
+                let candidate = resolved.join(name);
+                match fs::read_link(&candidate) {
+                    Ok(target) if links < MAX_LINKS => {
+                        links += 1;
+                        push_parts(&mut pending, &target);
+                    }
+                    Ok(_) => {
+                        resolved = candidate;
+                        while let Some(rest) = pending.pop() {
+                            resolved.push(rest);
+                        }
+                    }
+                    Err(_) => resolved = candidate,
+                }
+            }
+            Some(Component::CurDir) | None => {}
+        }
+    }
+    resolved
+}
+
+/// The places Vibe may take `folder` to be: as written, as the file system resolves it, and as Vibe resolves it
+/// (`like_vibe`).
+fn views(folder: &Path) -> Vec<PathBuf> {
+    let mut views = vec![folder.to_path_buf()];
+    for view in [folder.canonicalize().ok(), Some(like_vibe(folder))]
+        .into_iter()
+        .flatten()
+    {
+        // An empty path would be read as the process's own folder.
+        if !view.as_os_str().is_empty() && !views.contains(&view) {
+            views.push(view);
+        }
+    }
+    views
+}
+
 fn config_risk(folder: &Path) -> Option<Risk> {
     // Vibe 3.1.4 tries the nearest config first. A missing file is ordinary; an unreadable one cannot be
-    // certified safe. Inspect both the requested path and its resolved target when a parent is a symlink.
-    let resolved = folder
-        .canonicalize()
-        .unwrap_or_else(|_| folder.to_path_buf());
-    for root in [folder, resolved.as_path()] {
+    // certified safe. Inspect the requested path, its resolved target when a parent is a symlink, and the place
+    // Vibe resolves it to (`views`).
+    for root in views(folder) {
         for parent in root.ancestors() {
             let file = parent.join(".vibe/config.toml");
             let metadata = match fs::metadata(&file) {
@@ -98,10 +163,7 @@ fn config_risk(folder: &Path) -> Option<Risk> {
 fn plugin_risk(folder: &Path) -> Option<Risk> {
     // Vibe's project plugin root is the trusted cwd's own .vibe/plugins directory. User and
     // bundled plugin roots live elsewhere and are deliberately outside this project check.
-    let resolved = folder
-        .canonicalize()
-        .unwrap_or_else(|_| folder.to_path_buf());
-    for root in [folder, resolved.as_path()] {
+    for root in views(folder) {
         let directory = root.join(".vibe/plugins");
         let entries = match fs::read_dir(&directory) {
             Ok(entries) => entries,
@@ -146,17 +208,90 @@ fn plugin_risk(folder: &Path) -> Option<Risk> {
     None
 }
 
+/// Keeps each managed copy with its session's project context: a folder-based continue inside a repository with
+/// a live or retained managed copy is refused before handoff. The person chooses the intended chat from the chat
+/// list instead. Checked against the pinned Vibe 3.1.5 record layout and exercised by
+/// `channels_continue_target_tests.rs`: `<vibe home>/worktrees/.claims/<bucket>/<name>/{record,recovery}.json`, with
+/// `repo_root` in each. A record that cannot be read refuses as well: nothing is guessed.
+fn managed_copy_risk(vibe_root: &Path, folder: &Path) -> Option<Risk> {
+    const MAX_COPIES: usize = 4096;
+    let claims = vibe_root.join(".claims");
+    let buckets = match fs::read_dir(&claims) {
+        Ok(buckets) => buckets,
+        Err(error) if error.kind() == ErrorKind::NotFound => return None,
+        Err(_) => return Some(Risk::ContinueTarget),
+    };
+    let asked = views(folder);
+    let mut seen = 0_usize;
+    for bucket in buckets {
+        let Ok(bucket) = bucket else {
+            return Some(Risk::ContinueTarget);
+        };
+        let Ok(copies) = fs::read_dir(bucket.path()) else {
+            // Vibe reads only folders here; a stray file is not a copy.
+            if bucket.path().is_dir() {
+                return Some(Risk::ContinueTarget);
+            }
+            continue;
+        };
+        for copy in copies {
+            seen += 1;
+            let Ok(copy) = copy else {
+                return Some(Risk::ContinueTarget);
+            };
+            if seen > MAX_COPIES {
+                return Some(Risk::ContinueTarget);
+            }
+            for file in ["record.json", "recovery.json"] {
+                let text = match fs::read_to_string(copy.path().join(file)) {
+                    Ok(text) => text,
+                    Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                    Err(_) => return Some(Risk::ContinueTarget),
+                };
+                let root = serde_json::from_str::<Value>(&text).ok().and_then(|doc| {
+                    doc.get("repo_root")
+                        .and_then(Value::as_str)
+                        .map(PathBuf::from)
+                });
+                let Some(root) = root else {
+                    return Some(Risk::ContinueTarget);
+                };
+                let roots = views(&root);
+                if asked
+                    .iter()
+                    .any(|asked| roots.iter().any(|root| asked.starts_with(root)))
+                {
+                    return Some(Risk::ContinueTarget);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn project_risk(folder: &Path) -> Option<Risk> {
     config_risk(folder).or_else(|| plugin_risk(folder))
 }
 
-fn absolute(folder: &str, default_cwd: &Path) -> PathBuf {
+/// A folder named in a request, as an absolute path. Vibe expands a leading `~` to a home folder before it reads the
+/// project (`Path.expanduser()`, `_runtime.py:2586`); which home that is cannot be told here, so such a folder is not
+/// guessed to be a clean one below the default folder: it is refused, and the refusal says to use the full path.
+/// Python parses the folder first (empty and `.` parts drop out) and looks at the FIRST part, so `./~/x`, `.//~` and
+/// `./~user/x` expand like `~/x`, while `a/../~` and `/~` (the first part is `a` or the root) do not.
+fn absolute(folder: &str, default_cwd: &Path) -> Result<PathBuf, Risk> {
     let path = Path::new(folder);
-    if path.is_absolute() {
+    let first = path
+        .components()
+        .find(|part| !matches!(part, std::path::Component::CurDir));
+    if matches!(first, Some(std::path::Component::Normal(part)) if part.as_encoded_bytes().starts_with(b"~"))
+    {
+        return Err(Risk::FolderForm);
+    }
+    Ok(if path.is_absolute() {
         path.to_path_buf()
     } else {
         default_cwd.join(path)
-    }
+    })
 }
 
 fn add_workspace_roots(
@@ -174,7 +309,7 @@ fn add_workspace_roots(
         let Some(root) = root.as_str().filter(|root| !root.is_empty()) else {
             return Err(Risk::Uncheckable);
         };
-        roots.insert(absolute(root, default_cwd));
+        roots.insert(absolute(root, default_cwd)?);
     }
     Ok(())
 }
@@ -187,7 +322,7 @@ fn worktree_target(worktree: Option<&Value>, default_cwd: &Path) -> Result<Optio
         worktree.get("kind").and_then(Value::as_str),
         worktree.get("cwd").and_then(Value::as_str),
     ) {
-        (Some("existing"), Some(cwd)) if !cwd.is_empty() => Ok(Some(absolute(cwd, default_cwd))),
+        (Some("existing"), Some(cwd)) if !cwd.is_empty() => Ok(Some(absolute(cwd, default_cwd)?)),
         // Only the app's worktrees/start supplies create; it checks the immutable checkout tree
         // before forwarding. A caller-supplied worktree is refused earlier by raw_worktree_refusal.
         (Some("create"), _) => Ok(None),
@@ -283,7 +418,7 @@ fn folders(
     // Lobby MCP calls can use Vibe's process cwd without naming a session.
     let mut roots = HashSet::from([shared.default_cwd.clone()]);
     if let Some(root) = params.get("projectRoot").and_then(Value::as_str) {
-        roots.insert(absolute(root, &shared.default_cwd));
+        roots.insert(absolute(root, &shared.default_cwd)?);
     }
     if matches!(
         method,
@@ -299,7 +434,7 @@ fn folders(
             .or_else(|| params.pointer("/agentConfig/workdir"))
             .and_then(Value::as_str);
         if let Some(folder) = requested {
-            roots.insert(absolute(folder, &shared.default_cwd));
+            roots.insert(absolute(folder, &shared.default_cwd)?);
         }
         add_workspace_roots(
             &mut roots,
@@ -314,7 +449,7 @@ fn folders(
         .and_then(Value::as_str);
     if let Some(session) = session {
         if let Some(folder) = shared.names.cwd_of(&shared.store, session) {
-            roots.insert(absolute(&folder, &shared.default_cwd));
+            roots.insert(absolute(&folder, &shared.default_cwd)?);
             if let Some(view) = shared.store.view(session) {
                 add_workspace_roots(
                     &mut roots,
@@ -339,7 +474,7 @@ fn folders(
             unresolved.push(open.session_id.clone());
             continue;
         };
-        roots.insert(absolute(&folder, &shared.default_cwd));
+        roots.insert(absolute(&folder, &shared.default_cwd)?);
         if let Some(view) = shared.store.view(&open.session_id) {
             add_workspace_roots(
                 &mut roots,
@@ -357,6 +492,24 @@ async fn checked_roots(
     params: &Value,
 ) -> Result<Vec<PathBuf>, Risk> {
     let (mut roots, unresolved) = folders(shared, method, params)?;
+    if method == "session/continue" {
+        // `folders` refused a continue that names no folder, so one is here.
+        let asked = params
+            .pointer("/agentConfig/cwd")
+            .or_else(|| params.pointer("/agentConfig/workdir"))
+            .and_then(Value::as_str)
+            .map(|folder| absolute(folder, &shared.default_cwd))
+            .transpose()?;
+        let vibe_root = shared.worktrees.vibe_root().to_path_buf();
+        let risk = crate::worktrees::blocking(move || {
+            asked.and_then(|folder| managed_copy_risk(&vibe_root, &folder))
+        })
+        .await
+        .map_err(|_| Risk::Uncheckable)?;
+        if let Some(risk) = risk {
+            return Err(risk);
+        }
+    }
     // A folder the request names is already among the roots (`folders`); it is the folder Vibe uses
     // when the stored chat has none (older imported chats keep `cwd: null`).
     let requested_folder = params
@@ -381,7 +534,7 @@ async fn checked_roots(
             .and_then(Value::as_str)
             .filter(|cwd| !cwd.is_empty());
         match stored {
-            Some(cwd) => roots.push(absolute(cwd, &shared.default_cwd)),
+            Some(cwd) => roots.push(absolute(cwd, &shared.default_cwd)?),
             // No stored folder: the requested one (already checked) is the chat's folder.
             None if requested_folder => {}
             // Neither a stored nor a requested folder can be checked: refuse.
@@ -416,9 +569,17 @@ fn refusal(risk: Risk, method: &str) -> CoreError {
             vw_vocabulary::texts::PROJECT_COMMAND_SERVER_UNCHECKABLE.to_owned(),
             "projectCommandServerUncheckable",
         ),
+        Risk::FolderForm => (
+            vw_vocabulary::texts::PROJECT_COMMAND_SERVER_FOLDER_FORM.to_owned(),
+            "projectCommandServerFolderForm",
+        ),
         Risk::WorktreeMove => (
             vw_vocabulary::texts::PROJECT_COMMAND_SERVER_WORKTREE_MOVE.to_owned(),
             "projectCommandServerWorktreeMove",
+        ),
+        Risk::ContinueTarget => (
+            vw_vocabulary::texts::PROJECT_COMMAND_SERVER_CONTINUE_TARGET.to_owned(),
+            "projectCommandServerContinueTarget",
         ),
     };
     let mut error = CoreError::new(ErrorCode::Denied, message).with_method(method);
@@ -443,7 +604,16 @@ pub(crate) async fn admit(shared: &Shared, method: &str, params: &Value) -> Resu
     risk.map_or(Ok(()), |risk| Err(refusal(risk, method)))
 }
 
-/// Internal connector convergence has no direct caller to receive a denial; publish its reason.
+/// The refusal for a request whose project cannot be checked at all, because the core that checks is closing or was
+/// never handed to the channel registry (`channels_admit.rs`).
+pub(crate) fn unchecked(method: &str) -> CoreError {
+    refusal(Risk::Uncheckable, method)
+}
+
+/// Internal connector convergence has no direct caller to receive a denial; publish its reason. This is an early
+/// refusal in front of the write that the registry checks again (`channels_admit.rs`): it is what tells the person why
+/// a chat did not take a refresh or a switch (`connectors.rs` `converge_shared_locked`, `switch_resume.rs`), which
+/// nobody waits for and whose own refusal reaches no one.
 pub(crate) async fn admit_refresh(shared: &Shared, method: &str, params: &Value) -> bool {
     let Err(error) = admit(shared, method, params).await else {
         return true;

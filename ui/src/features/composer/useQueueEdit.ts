@@ -95,18 +95,21 @@ export function useQueueEdit(
     },
     [number],
   );
-  const returnFocus = (id: string) => {
-    requestAnimationFrame(() => {
-      const row = Array.from(document.querySelectorAll<HTMLElement>(".queue-item")).find(
-        (element) => element.dataset["queueId"] === id,
-      );
-      const button = row?.querySelector<HTMLButtonElement>(
-        '[data-testid="composer.composer-parts-on-edit"]',
-      );
-      if (button === null || button === undefined) requestComposerFocus(sessionId);
-      else button.focus();
-    });
-  };
+  const returnFocus = useCallback(
+    (id: string) => {
+      requestAnimationFrame(() => {
+        const row = Array.from(document.querySelectorAll<HTMLElement>(".queue-item")).find(
+          (element) => element.dataset["queueId"] === id,
+        );
+        const button = row?.querySelector<HTMLButtonElement>(
+          '[data-testid="composer.composer-parts-on-edit"]',
+        );
+        if (button === null || button === undefined) requestComposerFocus(sessionId);
+        else button.focus();
+      });
+    },
+    [sessionId],
+  );
   const open = useCallback(
     async (item: QueuedTurn, text: string, restored: boolean) => {
       if (pending.current || active.current !== null || core === null) return;
@@ -171,7 +174,7 @@ export function useQueueEdit(
             !latest.current.queued.some((queuedItem) => queuedItem.id === item.id)
           ) {
             if (restored) {
-              composer.restoreQueueEdit(sessionId, text, item.id);
+              composer.restoreQueueEdit(sessionId, text, item.id, { operation: lock.editId });
               composer.note(
                 sessionId,
                 "This queued message is no longer waiting. Your edit is in the message box.",
@@ -276,7 +279,7 @@ export function useQueueEdit(
         return;
       active.current = null;
       setLocked(false);
-      composer.restoreQueueEdit(sessionId, kept.text, kept.queueItemId);
+      composer.restoreQueueEdit(sessionId, kept.text, kept.queueItemId, { operation: lock.editId });
       composer.note(
         sessionId,
         "This queued message is no longer waiting. Your edit is in the message box.",
@@ -366,8 +369,51 @@ export function useQueueEdit(
         say(TEXT.queueEditCancelledAnnouncement, lock.queueItemId);
         returnFocus(lock.queueItemId);
       }
-    } catch {
-      composer.note(sessionId, TEXT.queueEditCancelError);
+    } catch (thrown) {
+      composer.note(sessionId, toCallError(thrown).error.message);
+      // Notifications may have been queued before the start. Only a read made after
+      // the failed cleanup can establish that this editor was released.
+      try {
+        const read = await core?.run({
+          type: "call",
+          method: "session/turn/queue/read",
+          params: { sessionId },
+        });
+        const result = read?.type === "reply" ? read.result : null;
+        const queue =
+          typeof result === "object" && result !== null && !Array.isArray(result)
+            ? result["queue"]
+            : null;
+        if (
+          mounted.current &&
+          active.current === lock &&
+          typeof queue === "object" &&
+          queue !== null &&
+          !Array.isArray(queue) &&
+          queue["paused"] === true &&
+          queue["editing"] === null &&
+          Array.isArray(queue["items"]) &&
+          queue["items"].some(
+            (item) =>
+              typeof item === "object" &&
+              item !== null &&
+              !Array.isArray(item) &&
+              item["id"] === lock.queueItemId,
+          )
+        ) {
+          active.current = null;
+          setLocked(false);
+          retry.current = null;
+          const kept = latest.current.editing;
+          if (kept !== null && kept.queueItemId === lock.queueItemId)
+            composer.restoreQueueEdit(sessionId, kept.text, kept.queueItemId, {
+              operation: lock.editId,
+            });
+          returnFocus(lock.queueItemId);
+        }
+      } catch {
+        // Ambiguous release: keep the editor and its lock, never orphan it.
+      }
       finish(false);
     } finally {
       inSave.current = false;

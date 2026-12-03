@@ -176,6 +176,50 @@ impl std::fmt::Debug for UploadFile {
 }
 
 impl Action {
+    /// How this act can change something (the page, the browser, a file or a setting). Every kind is decided here, with
+    /// no wildcard arm; a kind in doubt is not `Pure`.
+    #[must_use]
+    pub(crate) fn effect(&self) -> crate::act_effect::Effect {
+        use crate::act_effect::Effect::{Host, Page, Pure};
+        match self {
+            Self::ResolvePoint { .. }
+            | Self::WaitCondition(_)
+            | Self::Wait { .. }
+            | Self::Inspect(_)
+            | Self::TabAudio(None) => Pure,
+            Self::Recording(_)
+            | Self::TabAudio(Some(_))
+            | Self::Media(_)
+            | Self::Network(_)
+            | Self::PageScript(_)
+            | Self::Viewport(_)
+            | Self::Diagnostics(_)
+            | Self::Dialog(_)
+            | Self::Storage(_)
+            | Self::Cookies(_)
+            | Self::Downloads(_)
+            | Self::Screenshot(_) => Host,
+            Self::Control(_)
+            | Self::ScrollMotion(_)
+            | Self::Pointer { .. }
+            | Self::Navigate { .. }
+            | Self::Back
+            | Self::Forward
+            | Self::Reload
+            | Self::ReloadBypassCache
+            | Self::Click { .. }
+            | Self::ClickAt { .. }
+            | Self::Drag { .. }
+            | Self::Type { .. }
+            | Self::Select { .. }
+            | Self::Check { .. }
+            | Self::Press { .. }
+            | Self::Scroll { .. }
+            | Self::Hover { .. }
+            | Self::Upload { .. } => Page,
+        }
+    }
+
     /// Whether this act sends the page input a person's gesture would (a click, a key, typing, a choice, a drag):
     /// the engine then runs it as that gesture, so a popup or `target=_blank` link it opens is not blocked.
     #[must_use]

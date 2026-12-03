@@ -114,7 +114,9 @@ pub(super) fn path_refusal(
         input
             .get("command")
             .and_then(Value::as_str)
-            .and_then(|command| folders::check_command(layout, command, home.as_deref(), permits))
+            .and_then(|command| {
+                folders::check_command(leaf, layout, command, home.as_deref(), permits)
+            })
     })
 }
 

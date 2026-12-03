@@ -28,18 +28,38 @@ pub(super) fn eligible(tool: &str, args: &Value, previous: Option<&str>) -> bool
         })
 }
 
-fn reason(body: &Value) -> &'static str {
-    let code = body["error"]["code"]
-        .as_str()
-        .or_else(|| body["untrustedPageContent"]["error"]["code"].as_str())
-        .unwrap_or_default();
-    match code {
+/// Why one tab was not inspected, as one of the kinds in [`reason_descriptions`]. Only typed values choose it: the
+/// receipt's `status` and the core's own `error` (the helper's broker-failure marker, or a code of the closed list
+/// that `content::mark` maps to a fixed message). `untrustedPageContent` is never read: it holds the helper's whole
+/// answer, whatever fields a page reached in it, so a code there must not choose the app's reason.
+fn reason(status: &str, body: &Value) -> &'static str {
+    if status == "unknown" {
+        return "UNKNOWN";
+    }
+    match body["error"]["code"].as_str().unwrap_or_default() {
         "TARGET_CLOSED" | "window_closed" => "TARGET_CLOSED",
         "ADAPTER_DISCONNECTED" | "TRANSPORT_LOST" | "OWNER_REQUIRED" => "DISCONNECTED",
-        "CONTROL_SUSPENDED" | "PERSON_PAUSED" => "PAUSED",
+        "PERSON_PAUSED" => "PAUSED",
+        // The chat's browser session was not active (Stop pressed, or its start not confirmed): not a paused tab.
+        "CONTROL_SUSPENDED" => "NOT_RUNNING",
         "ACTION_TIMEOUT" | "timeout" | "OUTCOME_UNKNOWN" => "UNKNOWN",
+        "BUSY" | "TAB_BUSY" | "OPERATION_BUSY" | "busy" => "BUSY",
         _ => "UNAVAILABLE",
     }
+}
+
+/// What the agent reads for each kind of [`reason`].
+fn reason_descriptions() -> Value {
+    json!({
+        "TARGET_CLOSED":"The tab was closed.",
+        "UNAVAILABLE":"The tab is unavailable or outside this chat; inspect its details for the browser's reason.",
+        "DISCONNECTED":"The browser connection is unavailable.",
+        "PAUSED":"Browser control is paused.",
+        "NOT_RUNNING":vw_vocabulary::texts::BROWSER_NOT_RUNNING_CALL,
+        "BUSY":"The tab is busy. Try again when the current action has finished.",
+        "UNKNOWN":"The inspection outcome is unknown.",
+        "STOPPED":"The inspection stopped before this tab was inspected.",
+    })
 }
 
 /// The same per-tab gateway is used in every connected browser. A global failure stops further dispatch.
@@ -75,16 +95,23 @@ pub(super) async fn run(
             {
                 Ok(Ok(answer)) => {
                     let body = &answer["vwMcpResult"]["structuredContent"];
-                    let status =
-                        if answer["vwMcpResult"]["isError"] == true || !body["error"].is_null() {
-                            "failed"
-                        } else {
-                            body["status"].as_str().unwrap_or("failed")
-                        };
+                    // A copied adapter diagnostic can select wording, not the receipt's
+                    // outcome. Only MCP/core errors and the broker's provenance marker
+                    // override an explicit receipt status.
+                    let core_error =
+                        body.get("untrustedPageContent").is_none() && !body["error"].is_null();
+                    let status = if answer["vwMcpResult"]["isError"] == true
+                        || body["brokerFailure"] == true
+                        || core_error
+                    {
+                        "failed"
+                    } else {
+                        body["status"].as_str().unwrap_or("failed")
+                    };
                     item["status"] = json!(status);
                     if status != "completed" {
                         partial = true;
-                        item["reason"] = json!(reason(body));
+                        item["reason"] = json!(reason(status, body));
                     }
                     if let Some(content) = body.get("untrustedPageContent") {
                         item["untrustedPageContent"] = content.clone();
@@ -115,7 +142,7 @@ pub(super) async fn run(
         results.push(json!({"tabId":id,"result":item}));
     }
     let mut body = json!({"action":"tabs.inspect_other","status":if partial {"partial"} else {"completed"},"results":results,
-        "reasonDescriptions":{"TARGET_CLOSED":"The tab was closed.","UNAVAILABLE":"The tab is unavailable or outside this chat; inspect its details for the browser's reason.","DISCONNECTED":"The browser connection is unavailable.","PAUSED":"Browser control is paused.","UNKNOWN":"The inspection outcome is unknown.","STOPPED":"The inspection stopped before this tab was inspected."},
+        "reasonDescriptions":reason_descriptions(),
         "note":vw_browser::observe::UNTRUSTED_NOTE});
     if let Some(error) = stopped {
         if error.chars().count() > 256 {
@@ -183,5 +210,28 @@ mod tests {
             assert_eq!(reason, "TARGET_CLOSED");
         }
         assert!(body["outputLimit"].is_string());
+    }
+
+    #[test]
+    fn the_new_kinds_survive_the_output_limit_with_their_words() {
+        let rows: Vec<_> = (0..100)
+            .map(|id| {
+                let kind = if id % 2 == 0 { "BUSY" } else { "NOT_RUNNING" };
+                json!({"tabId":id,"result":{"status":"failed","reason":kind,
+                    "untrustedPageContent":{"error":{"message":"x".repeat(2000)}}}})
+            })
+            .collect();
+        let mut result = json!({"structuredContent":{"action":"tabs.inspect_other","status":"partial","results":rows,
+            "reasonDescriptions":reason_descriptions(),
+            "note":vw_browser::observe::UNTRUSTED_NOTE},"content":[]});
+        super::super::super::output::guard(&mut result);
+        let body = &result["structuredContent"];
+        assert!(body["outputLimit"].is_string(), "the details were dropped");
+        for (id, row) in body["results"].as_array().unwrap().iter().enumerate() {
+            let reason = row.get("reason").unwrap_or(&row["result"]["reason"]);
+            assert_eq!(reason, if id % 2 == 0 { "BUSY" } else { "NOT_RUNNING" });
+        }
+        assert!(body["reasonDescriptions"]["BUSY"].is_string());
+        assert!(body["reasonDescriptions"]["NOT_RUNNING"].is_string());
     }
 }

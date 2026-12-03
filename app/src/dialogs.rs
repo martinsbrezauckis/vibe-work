@@ -1,7 +1,7 @@
 //! The native dialogs the app owns: the confirmation for calls that need one (Rust shows it;
 //! the webview and the Debug API can only ask, never answer), the folder picker, the document
-//! picker, the library file picker, the certificate file picker of Settings > Network and the save dialog of
-//! "Share as one file".
+//! picker, the library file picker, the certificate file picker of Settings > Network and the save dialogs of
+//! "Share as one file", "Export as Markdown" and a diagram picture.
 //!
 //! Depends on: tauri, tauri-plugin-dialog (pickers), our own confirmation window per OS (GTK on Linux, an `AppKit`
 //! alert sheet on macOS, a common-controls task dialog on Windows), vw-host (`SharedConfirmer`, button order, heading),
@@ -401,6 +401,22 @@ pub async fn save_page<R: Runtime>(app: &AppHandle<R>, name: &str) -> Option<Pat
     choose_one(app, "Save the page as one file", Chooser::Save, |dialog| {
         dialog.set_file_name(name).add_filter("Web page", &["html"])
     })
+    .await
+}
+
+/// Opens the native save dialog for a diagram picture with `name` suggested and returns the chosen file, or `None`
+/// when cancelled. The webview never supplies the destination.
+pub async fn save_diagram_picture<R: Runtime>(app: &AppHandle<R>, name: &str) -> Option<PathBuf> {
+    choose_one(
+        app,
+        "Save the diagram as a picture",
+        Chooser::Save,
+        |dialog| {
+            dialog
+                .set_file_name(name)
+                .add_filter("PNG picture", &["png"])
+        },
+    )
     .await
 }
 

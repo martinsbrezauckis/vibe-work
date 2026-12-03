@@ -199,7 +199,7 @@ async fn authorized_native_ref_click_keeps_automatic_scroll() {
             &self,
             _: vw_browser::consent::ConsentRequest,
         ) -> vw_browser::consent::ConsentFuture<'_> {
-            Box::pin(async { true })
+            Box::pin(async { Ok(()) })
         }
     }
     let rig = Rig::new().await;

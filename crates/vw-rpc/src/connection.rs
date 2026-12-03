@@ -31,6 +31,41 @@ use crate::reader::{self, EndSignals};
 use crate::shared::{Shared, WriterCmd};
 use crate::stderr_ring;
 
+/// Commit only at the reserved writer slot, synchronously inside the caller's ordering guard.
+fn commit_frame(
+    method: &str,
+    slot: mpsc::Permit<'_, WriterCmd>,
+    bytes: Vec<u8>,
+    check: Option<crate::CommitCheck<'_>>,
+) -> Result<(), (RpcError, bool)> {
+    let mut slot = Some(slot);
+    let mut bytes = Some(bytes);
+    let mut commit = || {
+        if let (Some(slot), Some(bytes)) = (slot.take(), bytes.take()) {
+            slot.send(WriterCmd::Frame(bytes));
+        }
+    };
+    let refused = if let Some(check) = check {
+        check(&mut commit).err()
+    } else {
+        commit();
+        None
+    };
+    // The frame is on the wire exactly when the slot was consumed, whatever the check returned.
+    let sent = slot.is_none();
+    if let Some(refused) = refused {
+        return Err((refused, sent));
+    }
+    if !sent {
+        let error = RpcError::Local {
+            method: method.to_owned(),
+            source: Box::new(std::io::Error::other("request was not committed")),
+        };
+        return Err((error, false));
+    }
+    Ok(())
+}
+
 /// Snapshot of a connection's counters.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TransportStats {
@@ -268,7 +303,31 @@ impl Connection {
         params: Value,
         options: RequestOptions,
     ) -> Result<Value, RpcError> {
-        self.request_inner(method, params, options, false).await
+        self.request_inner(method, params, options, false, None)
+            .await
+    }
+
+    /// Reserves both the in-flight permit and the outbound writer slot before calling `check`.
+    /// The check must synchronously call the supplied commit exactly once on success, while holding
+    /// whatever ordering guard it needs. It must return an error without committing on refusal.
+    /// No caller lock is held while the response is awaited.
+    ///
+    /// # Errors
+    /// As [`Connection::request`], or the local error returned by the check.
+    pub async fn request_checked(
+        &self,
+        method: &str,
+        params: Value,
+        check: crate::CommitCheck<'_>,
+    ) -> Result<Value, RpcError> {
+        self.request_inner(
+            method,
+            params,
+            RequestOptions::default(),
+            false,
+            Some(check),
+        )
+        .await
     }
 
     pub(crate) async fn close_request(
@@ -276,7 +335,7 @@ impl Connection {
         method: &str,
         params: Value,
     ) -> Result<Value, RpcError> {
-        self.request_inner(method, params, RequestOptions::default(), true)
+        self.request_inner(method, params, RequestOptions::default(), true, None)
             .await
     }
 
@@ -286,6 +345,7 @@ impl Connection {
         params: Value,
         options: RequestOptions,
         closing: bool,
+        check: Option<crate::CommitCheck<'_>>,
     ) -> Result<Value, RpcError> {
         let shared = &*self.shared;
         let id = next_request_id();
@@ -345,8 +405,20 @@ impl Connection {
                 },
                 None => None,
             };
-            if shared.outbound.send(WriterCmd::Frame(bytes)).await.is_err() {
-                return Err(self.dead_error());
+            let slot = shared
+                .outbound
+                .reserve()
+                .await
+                .map_err(|_| self.dead_error())?;
+            if let Err((refused, sent)) = commit_frame(method, slot, bytes, check) {
+                if sent {
+                    // The frame was written: Vibe may still run it, so keep the usual caution.
+                    shared.forget(id);
+                } else {
+                    // Nothing was written: drop the entry without marking the channel uncertain.
+                    shared.forget_unsent(id);
+                }
+                return Err(refused);
             }
             rx.await.unwrap_or_else(|_| Err(self.dead_error()))
         };

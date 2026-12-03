@@ -676,6 +676,7 @@ impl Core {
                     path: path.clone(),
                     blob: new.clone(),
                 },
+                review_id: None,
             };
             if self.changes(Origin::Ui, keep).await.is_ok() {
                 kept += 1;

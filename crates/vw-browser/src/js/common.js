@@ -5,7 +5,7 @@
 // fingerprint), DOM traversal (bounded traversal of documents, same-origin frames and open shadow
 // roots, global rects across frames), actionability (attached, visible, stable, enabled, receives
 // events, the covering element).
-/* global REQ, formControl, nearbyLabel, labelledToggle, labelledSubmit, renderedLabelText -- Supplied by the Rust script assembler and its shared prelude. */
+/* global REQ, personOnlyKind, formControl, nearbyLabel, labelledToggle, labelledSubmit, renderedLabelText -- Supplied by the Rust script assembler and its shared prelude. */
 /* exported authorizationPage, editingHost, nodeIdentity, observedTarget, actionRef, actionableCandidate, visualCandidate, collect, consentSnapshot, describe, domPath, editable, findRef, globalRect, hideKeys, inFrame, keyHolder, loginRole, nativeKeyWrites, privateField, privateLabel, refOf, rememberLabelledKeys, secretKind, submitMethods, submitOrigins, vaultFilled */
 const ENV = (() => {
   try {
@@ -357,8 +357,8 @@ const editable = (el) => {
 };
 // Words that mark one-time-code fields (only to keep vault logins out of them; their values are ordinary) and
 // payment-card fields (by name, id, label, placeholder, test id).
-const OTP_META = /\b(otp|totp|one[-_ ]?time|passcode|verification[-_ ]?code|2fa|mfa|sms[-_ ]?code|auth(entication)?[-_ ]?code)\b/;
-const CARD_META = /(card[-_ ]?(number|no|num)|cc[-_ ]?(num|number)|ccnum|\bcvc\b|\bcvv\b|\bcsc\b|security[-_ ]?code|expir)/;
+const OTP_META = /\b(t?otp(?:[-_ ]?code)?|one[-_ ]?time(?:[-_ ]?(?:password|passwd|passcode|pin|code))?|passcode|verification[-_ ]?code|(?:2fa|mfa)(?:[-_ ]?code)?|sms[-_ ]?code|auth(entication)?[-_ ]?code)\b/;
+const CARD_META = /(card[-_ ]?(number|no|num)|cc[-_ ]?(num|number)|ccnum|\b(?:card)?(?:cvc|cvv|csc)\b|security[-_ ]?code|expir)/;
 // Labels in other languages (card words: lv, lt, et, de, fr, es, ru; password and PIN words also it, pl, nl, pt, Nordic,
 // fi, cs, sk, tr, hu, el) and English card phrases the English pattern lacks: reviewed whole-word phrases, matched after
 // folding diacritics on both sides ("Derīguma termiņš" = "deriguma_termins"; soft hyphens and zero-width characters
@@ -391,7 +391,7 @@ const LOCAL_ONE_TIME = ["vienreizējā parole", "vienreizējo paroli", "vienkart
   "mot de passe à usage unique", "mot de passe unique", "contraseña de un solo uso", "contraseña única",
   "одноразовый пароль", "одноразового пароля", "hasło jednorazowe", "jednorazowe hasło", "eenmalig wachtwoord",
   "senha de uso único", "kertakäyttöinen salasana", "jednorázové heslo", "tek kullanımlık şifre", "clave dinámica",
-  "clave de un solo uso"].map(foldWords);
+  "clave de un solo uso", "einmal code"].map(foldWords);
 // The same for Chinese, Japanese and Korean, removed wherever they occur.
 const LOCAL_ONE_TIME_GLUED = ["一次性密码", "一次性密碼", "动态密码", "動態密碼", "ワンタイムパスワード", "일회용 비밀번호", "일회용비밀번호"].map((phrase) => foldWords(phrase).trim());
 // The kind of secret a field (input, textarea, select, editor) holds (its value never leaves the page): "password" or "card". These, and values the
@@ -465,7 +465,7 @@ const privateLabel = el => {
   return labelOf(el);
 };
 // The text of a field's own <label> elements and aria-labelledby targets, lower case and bounded (no layout read).
-function fieldLabelText(el) {
+function fieldLabelText(el, limit = 300) {
   const parts = [];
   try {
     for (const label of Array.from(el.labels || []).slice(0, 4)) parts.push(label.textContent || "");
@@ -477,7 +477,7 @@ function fieldLabelText(el) {
   } catch {
     // A detached or foreign element: judged by its attributes only.
   }
-  return parts.join(" ").slice(0, 300).toLowerCase();
+  return parts.join(" ").slice(0, limit).toLowerCase();
 }
 const CARD_CODE = /^(code|cvc2?|cvv2?|csc|cid)$/;
 const CARD_NUMBER = /(card[-_ ]?(number|no|num)|cc[-_ ]?(num|number)|ccnum)/;
@@ -491,10 +491,8 @@ function holdsCardNumber(form) {
     return /\bcc-number\b/.test(auto) || CARD_NUMBER.test(text) || LOCAL_CARD.some((phrase) => foldWords(text).includes(phrase));
   });
 }
-// The role a field plays in a sign-in form, from its LIVE state:
-// "password" (an input whose current type is password and that is not a one-time-code or card field), "username" (a
-// text or email input with autocomplete "username", or the email / user-name field of a form that has a password
-// field), else null. Only these two roles may receive a vault login; one-time codes and cards stay the user's.
+// A sign-in target is a password input or its form's user-name/email field.
+// Payment, one-time-code and PIN fields never receive a saved login.
 const fieldMeta = (el) => ["name", "id", "aria-label", "placeholder", "data-testid"]
   .map((n) => String(el.getAttribute(n) || ""))
   .join(" ")
@@ -504,7 +502,7 @@ const loginRole = (el) => {
   const type = String(el.type || "").toLowerCase();
   const auto = String(el.getAttribute("autocomplete") || "").toLowerCase();
   const meta = fieldMeta(el);
-  if (/\bone-time-code\b|\bcc-/.test(auto) || OTP_META.test(meta) || CARD_META.test(meta)) return null;
+  if (personOnlyKind(el)) return null;
   if (type === "password") return "password";
   if (!["text", "email", "tel"].includes(type)) return null;
   if (secretKind(el)) return null;

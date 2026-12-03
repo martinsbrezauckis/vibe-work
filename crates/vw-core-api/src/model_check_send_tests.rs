@@ -4,7 +4,7 @@
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-const KEY_NOT_READY: &str = "The saved model for this chat cannot be checked until a Mistral key is ready. Unlock the vault or add a Mistral key, then try Send again.";
+const KEY_NOT_READY: &str = "The saved model for this chat cannot be checked until a Mistral key is ready. Unlock the vault or add a Mistral key, then try again.";
 pub(super) const NOT_FETCHED: &str = "The saved model for this chat cannot be checked because Vibe Work has no model list from Mistral yet. If Vibe Work could not reach Mistral when it started, check the network or proxy settings and restart Vibe Work once the connection is back.";
 
 fn attach_peer(core: &crate::Core, policy: &str) -> tokio::task::JoinHandle<()> {

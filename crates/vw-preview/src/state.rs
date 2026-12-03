@@ -220,6 +220,8 @@ pub(crate) struct Entry {
     /// The host (lowercase, no brackets) and port of the last top-level navigation the hooks admitted, and when:
     /// Local Network Access lets that navigation through like Chrome (a page that navigates away is not asked).
     pub(crate) navigation_target: Option<(String, u16, std::time::Instant)>,
+    /// The guard's failures for this page's main documents (`load_failure`).
+    pub(crate) load_failure: crate::load_failure::LoadRecord,
     pub(crate) browser_mount: BrowserMountState,
     pub(crate) width: DeviceWidth,
     pub(crate) viewport: Option<(u32, u32)>,
@@ -301,6 +303,7 @@ impl Entry {
             native_document: None,
             retired_native_documents: Vec::new(),
             navigation_target: None,
+            load_failure: crate::load_failure::LoadRecord::default(),
             browser_mount: BrowserMountState::Ready,
             width: DeviceWidth::Fit,
             viewport: None,

@@ -11,6 +11,13 @@ pub fn main_script(script: &str) -> String {
     format!("if (window === window.top) {{\n{script}\n}} else {{ null; }}")
 }
 
+/// What an engine says when no native main frame answered (the page may still be loading, or may have failed to load).
+pub const MAIN_DOCUMENT_UNAVAILABLE: &str = "the main document is unavailable";
+
+/// What a read of the browser's own error page (the address scheme `chrome-error:`) answers the agent. A capture
+/// recognises it by this whole text, never by scanning words.
+pub const ERROR_PAGE_READ: &str = "The page did not load: the browser shows its own error page instead of the site. Ask the user to check their network and the proxy in Settings > Network. Then reload the page and call browser_read again.";
+
 /// Selects exactly one native main frame; ambiguous or missing frame identity is never accepted.
 ///
 /// # Errors
@@ -19,7 +26,7 @@ pub fn main_answer(answers: Vec<FrameAnswer>) -> Result<FrameAnswer, EngineError
     let mut main = answers.into_iter().filter(|answer| answer.main);
     let answer = main
         .next()
-        .ok_or_else(|| EngineError::Platform("the main document is unavailable".into()))?;
+        .ok_or_else(|| EngineError::Platform(MAIN_DOCUMENT_UNAVAILABLE.into()))?;
     if main.next().is_some() {
         return Err(EngineError::Platform(
             "the main document is ambiguous".into(),

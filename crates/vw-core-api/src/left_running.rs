@@ -137,7 +137,7 @@ impl Core {
                 self.panel_output(&session_id, &id).await
             }
             ProcessesRequest::StopSession { session_id, id } => {
-                self.panel_stop(&session_id, &id).await
+                self.panel_stop_as(origin, &session_id, &id).await
             }
             ProcessesRequest::Stop { id } => {
                 let items = self.left_running_views().await?;

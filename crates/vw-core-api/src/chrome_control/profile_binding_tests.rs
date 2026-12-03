@@ -10,15 +10,11 @@ pub(super) async fn connected(name: &str) -> crate::Core {
     connected_impl(name, false).await
 }
 
-pub(super) async fn connected_with_tools(name: &str) -> crate::Core {
-    connected_impl(name, true).await
-}
-
 #[allow(
     clippy::unwrap_used,
     reason = "test setup requires a saved person default"
 )]
-async fn connected_impl(name: &str, with_tools: bool) -> crate::Core {
+pub(super) async fn connected_impl(name: &str, with_tools: bool) -> crate::Core {
     let profiles = json!([
             {"profileId":"chrome:work","name":"Work","connected":true},
             {"profileId":"chrome:personal","name":"Personal","connected":true},

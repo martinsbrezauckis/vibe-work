@@ -112,7 +112,7 @@ async fn a_prepared_action_keeps_person_stop_ahead_of_an_open_app_modal() {
             chat: "s".into(),
             browser: super::agent_browser::Browser::Chrome,
             turn: None,
-            connection_ended: false,
+            cause: super::person_stop::Cause::Person,
         }]);
     let args = json!({"sessionId":"t","action":"window.close","args":{}});
     for result in [

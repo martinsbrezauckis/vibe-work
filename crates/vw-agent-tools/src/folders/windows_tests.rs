@@ -161,3 +161,6 @@ fn unc_prefix_and_root_are_kept_as_separate_components() {
 
 // After `cd /c/...` the shell is in that Windows folder, so later relative paths are checked from it: a sibling
 // copy reached as `../` stays behind its permit.
+
+#[path = "windows_command_switch_tests.rs"]
+mod command_switches;

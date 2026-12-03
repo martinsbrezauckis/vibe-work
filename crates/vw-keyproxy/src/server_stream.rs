@@ -115,7 +115,7 @@ fn route_change_chunk(
     session: Option<&str>,
 ) -> Result<axum::body::Bytes, std::io::Error> {
     if sse {
-        Ok(owned_marker("vibe_work_upstream_unreachable", "r", session))
+        Ok(owned_marker("vibe_work_route_changed", "r", session))
     } else {
         Err(std::io::Error::other(OwnedRouteChange))
     }
@@ -126,7 +126,7 @@ fn frame_limit_chunk(
     session: Option<&str>,
 ) -> Result<axum::body::Bytes, std::io::Error> {
     if owned {
-        Ok(owned_marker("vibe_work_upstream_unreachable", "s", session))
+        Ok(owned_marker("vibe_work_upstream_too_large", "s", session))
     } else {
         Err(std::io::Error::other(
             "upstream SSE event exceeds relay limit",
@@ -333,7 +333,7 @@ pub(super) fn guarded_stream_with_coding_for_session(
                     }
                     if sse && pending.len() >= MAX_PENDING_SSE {
                         return Some((
-                            if compressed_sse {
+                            if compressed_sse && !owned {
                                 Ok(upstream_protocol_chunk(session.as_ref().as_deref()))
                             } else {
                                 frame_limit_chunk(owned, session.as_ref().as_deref())
@@ -470,3 +470,7 @@ async fn next_byte(
 #[cfg(test)]
 #[path = "server_stream_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "server_stream_marker_tests.rs"]
+mod marker_tests;

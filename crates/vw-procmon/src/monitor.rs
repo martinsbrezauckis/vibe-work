@@ -318,13 +318,41 @@ impl ProcMon {
         target: ProcessRef,
         sessions: &[SessionContext],
     ) -> Result<StopOutcome, StopError> {
+        self.stop_session(session_id, target, sessions, false)
+    }
+
+    /// Stops a receipt-backed process only if the exact identity and owner remain registered in the
+    /// monitor's admission snapshot. A vanished target still reports `already_gone`. Blocking.
+    ///
+    /// # Errors
+    /// [`StopError`] if registration or the usual authority checks fail, or on OS failures.
+    pub fn stop_registered(
+        &self,
+        session_id: &str,
+        target: ProcessRef,
+        sessions: &[SessionContext],
+    ) -> Result<StopOutcome, StopError> {
+        self.stop_session(session_id, target, sessions, true)
+    }
+
+    fn stop_session(
+        &self,
+        session_id: &str,
+        target: ProcessRef,
+        sessions: &[SessionContext],
+        exact: bool,
+    ) -> Result<StopOutcome, StopError> {
         let inputs = self.inputs(sessions);
-        let outcome = stop(
-            target,
-            &Authority::Session(session_id.to_owned()),
-            &inputs,
-            &self.inner.config.stop,
-        )?;
+        let outcome = if exact {
+            crate::stop::stop_registered(target, session_id, &inputs, &self.inner.config.stop)
+        } else {
+            stop(
+                target,
+                &Authority::Session(session_id.to_owned()),
+                &inputs,
+                &self.inner.config.stop,
+            )
+        }?;
         if outcome.gone {
             self.inner.registry.unregister_process(target);
             lock(&self.inner.adopted).retain(|a| a.process != target);

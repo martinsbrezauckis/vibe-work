@@ -106,6 +106,8 @@ pub struct Reply {
     /// For `session/turn/enqueue`: the `entryId` sent on each user entry, in order (empty for
     /// every other method).
     pub user_entry_ids: Vec<String>,
+    /// The server generation that produced this reply, when known by the transport.
+    pub generation: Option<u64>,
 }
 
 /// The validated call, ready to send.
@@ -183,6 +185,35 @@ impl<T: Transport, C: Confirmer> Gate<T, C> {
         result
     }
 
+    /// Authorises a call and checks it at the transport's synchronous outbound commitment point.
+    ///
+    /// # Errors
+    /// The same gate or transport errors as [`Gate::call`], including a refusal by `check`.
+    pub async fn call_checked(
+        &self,
+        method: &str,
+        params: Value,
+        token: Option<&ConfirmationToken>,
+        check: vw_rpc::CommitCheck<'_>,
+    ) -> Result<Reply, GateError> {
+        let result = async {
+            let plan = self.authorise(method, &params, token)?;
+            debug!(method, "gate: forwarding checked request");
+            let (result, generation) = self
+                .transport
+                .request_checked(method, plan.params.clone(), check)
+                .await?;
+            let mut reply = self.answered(method, plan, result);
+            reply.generation = generation;
+            Ok(reply)
+        }
+        .await;
+        if let Err(error) = &result {
+            log_refusal("call", method, error);
+        }
+        result
+    }
+
     async fn call_unlogged(
         &self,
         method: &str,
@@ -191,8 +222,13 @@ impl<T: Transport, C: Confirmer> Gate<T, C> {
     ) -> Result<Reply, GateError> {
         let plan = self.authorise(method, &params, token)?;
         debug!(method, "gate: forwarding");
-        let result = self.transport.request(method, plan.params.clone()).await?;
-        Ok(self.answered(method, plan, result))
+        let (result, generation) = self
+            .transport
+            .request_tagged(method, plan.params.clone())
+            .await?;
+        let mut reply = self.answered(method, plan, result);
+        reply.generation = generation;
+        Ok(reply)
     }
 
     /// The plan for a call the gate will forward: shape and policy checked, and its confirmation token redeemed
@@ -231,6 +267,7 @@ impl<T: Transport, C: Confirmer> Gate<T, C> {
             result,
             client_user_message_id: plan.client_user_message_id,
             user_entry_ids: plan.user_entry_ids,
+            generation: None,
         }
     }
 
@@ -247,6 +284,7 @@ impl<T: Transport, C: Confirmer> Gate<T, C> {
             result,
             client_user_message_id: None,
             user_entry_ids: Vec::new(),
+            generation: None,
         })
     }
 

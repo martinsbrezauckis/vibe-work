@@ -570,7 +570,6 @@ export function createGit(deps: {
         s.dialog?.kind === "pr" ? { ...s, dialog: { ...s.dialog, ...change } } : s,
       );
     },
-
     /** Creates the pull request (gh) or opens the forge's page; returns the address shown or opened. */
     async createPr(): Promise<string | null> {
       const d = store.get().dialog;
@@ -601,8 +600,9 @@ export function createGit(deps: {
           created.via === "browser" ? await openPrPage(core.client, created.url) : null;
         await controller.card(d.sessionId, created.via === "gh");
         await controller.load(d.sessionId);
-        if (openProblem !== null)
-          note(d.sessionId, "error", `Pull request page not opened: ${openProblem}`);
+        const pageOpenNote =
+          "The pull request was created, but its page did not open in your browser. Open it on GitHub yourself.";
+        if (openProblem !== null) note(d.sessionId, "error", pageOpenNote);
       });
       return address;
     },

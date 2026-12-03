@@ -23,6 +23,7 @@ fn started(entry: &mut Entry, url: Url) -> bool {
     }
     if let Some(mount) = &mut entry.mount {
         mount.navigation.load_addresses.commit(&url);
+        mount.navigation.generation = mount.navigation.generation.wrapping_add(1);
     }
     entry.reset_console();
     entry.favicon = None;
@@ -56,15 +57,20 @@ fn finished(entry: &mut Entry, label: &str, url: Url) -> bool {
     true
 }
 
-pub(super) fn handle(hooks: &Hooks, label: &str, event: PageEvent) -> bool {
-    let mut state = hooks.0.lock();
-    let Some(session) = state.session_of(label).map(str::to_owned) else {
-        return false;
-    };
-    let policy = &hooks.0.policy;
-    let pinned_app = state.tabs.contains_key(&session) && !state.page_owners.contains_key(&session);
-    let entry = state.entry(&session);
-    let mut keep = true;
+enum EventOutcome {
+    Ignored,
+    Applied,
+    Refused,
+}
+
+fn apply_event(
+    policy: &crate::policy::UrlPolicy,
+    pinned_app: bool,
+    session: &str,
+    label: &str,
+    entry: &mut Entry,
+    event: PageEvent,
+) -> EventOutcome {
     #[cfg(feature = "e2e-script")]
     if session == "heavy" {
         let kind = match &event {
@@ -93,7 +99,7 @@ pub(super) fn handle(hooks: &Hooks, label: &str, event: PageEvent) -> bool {
         | PageEvent::NativeFinished { url, .. }
             if entry.announced_canary(&url) || policy.is_canary(&url) =>
         {
-            return true;
+            return EventOutcome::Ignored;
         }
         PageEvent::Started(url)
         | PageEvent::Finished(url)
@@ -103,6 +109,7 @@ pub(super) fn handle(hooks: &Hooks, label: &str, event: PageEvent) -> bool {
             if url.as_str() != "about:blank"
                 && !requests::page_allowed(policy, entry, pinned_app, &url) =>
         {
+            entry.cancel_navigation();
             entry.note_refused(
                 url.as_str(),
                 "the page ended up outside what this browser opens",
@@ -110,9 +117,9 @@ pub(super) fn handle(hooks: &Hooks, label: &str, event: PageEvent) -> bool {
             entry.set_loading(false);
             entry.title = None;
             tracing::info!(session = %session, "preview page outside its ports: unloaded");
-            keep = false;
+            return EventOutcome::Refused;
         }
-        PageEvent::Probe(_) => return true,
+        PageEvent::Probe(_) => return EventOutcome::Ignored,
         PageEvent::NativeCommitted { url, document } => {
             native_commit::committed(entry, label, url, document);
         }
@@ -124,12 +131,12 @@ pub(super) fn handle(hooks: &Hooks, label: &str, event: PageEvent) -> bool {
         }
         PageEvent::Started(url) => {
             if !started(entry, url) {
-                return true;
+                return EventOutcome::Ignored;
             }
         }
         PageEvent::Finished(url) => {
             if !finished(entry, label, url) {
-                return true;
+                return EventOutcome::Ignored;
             }
         }
         PageEvent::TitleAt { url, text } => {
@@ -144,13 +151,98 @@ pub(super) fn handle(hooks: &Hooks, label: &str, event: PageEvent) -> bool {
         }
         PageEvent::Title(_) => {}
     }
+    EventOutcome::Applied
+}
+
+pub(super) fn handle(hooks: &Hooks, label: &str, event: PageEvent) -> bool {
+    let mut state = hooks.0.lock();
+    let Some(session) = state.session_of(label).map(str::to_owned) else {
+        return false;
+    };
+    let pinned_app = state.tabs.contains_key(&session) && !state.page_owners.contains_key(&session);
+    let entry = state.entry(&session);
+    let outcome = apply_event(&hooks.0.policy, pinned_app, &session, label, entry, event);
     drop(state);
-    if !keep {
+    match outcome {
+        EventOutcome::Ignored => true,
+        EventOutcome::Applied => {
+            hooks.0.changed(&session);
+            true
+        }
+        EventOutcome::Refused => {
+            hooks.0.guard_refused(
+                &session,
+                "the page ended up outside what this browser opens",
+            );
+            hooks.0.changed(&session);
+            false
+        }
+    }
+}
+
+pub(super) fn handle_at_generation(
+    hooks: &Hooks,
+    label: &str,
+    generation: u64,
+    events: Vec<PageEvent>,
+) -> Option<bool> {
+    let mut state = hooks.0.lock();
+    let session = state.session_of(label)?.to_owned();
+    let current_generation = state
+        .entries
+        .get(&session)
+        .and_then(|entry| entry.mount.as_ref())
+        .filter(|mount| mount.label == label)
+        .map(|mount| mount.navigation.generation);
+    if current_generation != Some(generation) {
+        return None;
+    }
+    let pinned_app = state.tabs.contains_key(&session) && !state.page_owners.contains_key(&session);
+    let entry = state.entry(&session);
+    if let Some(requested) = entry
+        .pending_open
+        .as_ref()
+        .filter(|_| !entry.pending_started)
+    {
+        let superseded = events.iter().any(|event| {
+            matches!(
+                event,
+                PageEvent::NativeCommitted { url, .. }
+                    if url.as_str() != "about:blank"
+                        && !hooks.0.policy.is_canary(url)
+                        && requests::page_allowed(&hooks.0.policy, entry, pinned_app, url)
+                        && url != requested
+                        && !entry.pending_admitted_urls.contains(url)
+            )
+        });
+        if superseded {
+            return None;
+        }
+    }
+    let mut any_changed = false;
+    let mut refused = false;
+    for event in events {
+        match apply_event(&hooks.0.policy, pinned_app, &session, label, entry, event) {
+            EventOutcome::Ignored => {}
+            EventOutcome::Applied => any_changed = true,
+            EventOutcome::Refused => {
+                any_changed = true;
+                refused = true;
+                break;
+            }
+        }
+    }
+    drop(state);
+    if refused {
         hooks.0.guard_refused(
             &session,
             "the page ended up outside what this browser opens",
         );
+        hooks.0.changed(&session);
+        return Some(false);
     }
-    hooks.0.changed(&session);
-    keep
+    if any_changed {
+        hooks.0.changed(&session);
+    }
+    Some(true)
 }

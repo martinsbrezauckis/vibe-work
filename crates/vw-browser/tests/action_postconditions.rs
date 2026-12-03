@@ -295,7 +295,7 @@ impl vw_browser::consent::ConsentConfirmer for Confirm {
         &self,
         _: vw_browser::consent::ConsentRequest,
     ) -> vw_browser::consent::ConsentFuture<'_> {
-        Box::pin(async { true })
+        Box::pin(async { Ok(()) })
     }
 }
 

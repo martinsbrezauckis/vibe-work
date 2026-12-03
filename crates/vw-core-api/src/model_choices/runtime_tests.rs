@@ -298,3 +298,6 @@ async fn provider_change_case(policy: &str) {
     );
     core.shutdown().await;
 }
+
+#[path = "reopen_selection_tests.rs"]
+mod reopen_selection_tests;

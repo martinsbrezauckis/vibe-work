@@ -10,17 +10,19 @@ use vw_gate::{ConfirmationToken, GateError, Reply, TRUSTED_SURFACE_METHODS};
 
 /// Give a new chat an explicit Accept edits policy when its own-home default is absent or
 /// unreadable. A configured Full default keeps its existing Vibe startup and confirmation path.
+/// An empty (`null`) agent config is the same request as `{}` in both cases: it grants nothing, so it is made
+/// an object before the Full default returns, and the start is accepted or refused like any other.
 pub(crate) fn explicit_start_policy(home: &std::path::Path, params: &mut Value) {
-    if crate::default_access_config::configured_default(home) == Some("auto-approve") {
-        return;
-    }
     let Some(root) = params.as_object_mut() else {
         return;
     };
-    let config = root.entry("agentConfig").or_insert_with(|| json!({}));
-    if config.is_null() {
-        *config = json!({});
+    if root.get("agentConfig").is_some_and(Value::is_null) {
+        root.insert("agentConfig".to_owned(), json!({}));
     }
+    if crate::default_access_config::configured_default(home) == Some("auto-approve") {
+        return;
+    }
+    let config = root.entry("agentConfig").or_insert_with(|| json!({}));
     let Some(config) = config.as_object_mut() else {
         return;
     };
@@ -141,10 +143,42 @@ impl Core {
         .await
     }
 
+    /// A failed cancel must not release a held queue into a stale runtime. Abandon releases the edit
+    /// while pausing the queue, including when a timed-out start arrives later; keep the original refusal.
+    pub(super) async fn forward_with_access_switch(
+        &self,
+        origin: Origin,
+        method: &str,
+        params: Value,
+        token: Option<String>,
+        trusted_access_switch: bool,
+        stop: Option<u64>,
+    ) -> Result<Reply, CoreError> {
+        let cleanup = (method == "session/turn/queue/edit/cancel").then(|| params.clone());
+        let result = Box::pin(self.forward_inner(
+            origin,
+            method,
+            params,
+            token,
+            trusted_access_switch,
+            stop,
+        ))
+        .await;
+        if result.is_err()
+            && let Some(params) = cleanup
+            && let Err(error) = self
+                .forward(origin, "session/turn/queue/edit/abandon", params, None)
+                .await
+        {
+            tracing::warn!(%error, "queue edit could not be safely released");
+        }
+        result
+    }
+
     /// The typed composer switch is the sole route that can use the trusted-window Full access
     /// exception. A raw `call` of the same method must still bring a native confirmation token.
     #[allow(clippy::too_many_lines)] // one ordered sequence of authority checks; splitting it hides the order
-    pub(super) async fn forward_with_access_switch(
+    async fn forward_inner(
         &self,
         origin: Origin,
         method: &str,
@@ -207,6 +241,8 @@ impl Core {
                 }
             }
         }
+        // An early refusal (`channels_admit.rs` checks again before connection hand-off): it comes before a pending
+        // Developer switch is applied for this chat (`switch_apply::before_work`), which writes config.
         if server_refresh {
             crate::project_mcp::admit(&self.shared, method, &params).await?;
         }
@@ -224,7 +260,7 @@ impl Core {
             return Ok(reply);
         }
         crate::session_ownership::check_delete(&self.shared, method, &params).await?;
-        let _refresh = if server_refresh {
+        let refresh = if server_refresh {
             refresh_lock
         } else {
             self.plugin_refresh_lock(method, &params, stop).await?
@@ -254,6 +290,9 @@ impl Core {
         let restore = self
             .resume_restore(method, &mut params, token.is_some())
             .await?;
+        // An early refusal (`channels_admit.rs` checks again before connection hand-off): it comes before the
+        // confirmation a person or the Debug API is asked for, the reopen below, the review baseline and
+        // the saved input, so a refused request leaves none of them behind.
         if !server_refresh {
             crate::project_mcp::admit(&self.shared, method, &params).await?;
         }
@@ -262,12 +301,20 @@ impl Core {
                 .own_token(origin, method, &params, trusted_access_switch)
                 .await?;
         }
+        // The waits above can outlast the turn a steer names, and the reopen below interrupts the old turn of a chat
+        // whose channel is gone: a steer that no longer belongs to the chat's running turn is refused before that.
+        if let Some(error) = crate::stops::steer_params_error(&self.shared, method, &params) {
+            return Err(error);
+        }
         // A stale picker is resolved against the current session in `pick`, after an implicit reopen.
         // The preliminary check still validates the session-only write before attaching a channel.
         let admission_params = crate::model_choices::admission(method, &params);
         self.ensure_command_channel(origin, method, &admission_params, token.as_ref())
             .await?;
         self.shared.channels.canonical_params(method, &mut params);
+        let _refresh = self
+            .refresh_turn_sources(origin, method, &params, stop, refresh)
+            .await?;
         // Attach first: reopening takes this same restore lock. Then read only the verified runtime.
         let _runtime_restore = self.runtime_restore_lock(method, &params).await;
         Box::pin(crate::model_choices::before(&self.shared, method, &params)).await?;
@@ -286,6 +333,9 @@ impl Core {
                 .check(method, &params, token.as_ref())
                 .map_err(|e| CoreError::from_gate(method, &e))?;
         }
+        if method == "session/start" && origin == Origin::DebugApi {
+            crate::default_model::admit_start(&self.shared, &params).await?;
+        }
         let entry_project = crate::entry_projects::before_open(&self.shared, method, &params).await;
         // Persist only byte-carrying input the gate has accepted; filenames never grant read access.
         if method != "config/model/write" {
@@ -300,7 +350,37 @@ impl Core {
         // Preparation above can await while the switch writes a new config and marks this channel stale.
         // Refuse at the final dispatch boundary; the next attempt applies the change before work.
         crate::switch_apply::at_send(&self.shared, method, &params)?;
-        let mut reply = Box::pin(self.send_call(crate::dispatch_call::Sending {
+        // And once more right before the send, after the reopen and the input preparation.
+        #[cfg(test)]
+        if method == "turn/steer"
+            && let Some(id) = params["sessionId"].as_str()
+        {
+            crate::dispatch_compaction::test_hook::after_compaction_observed(&format!(
+                "steer-final:{id}"
+            ))
+            .await;
+        }
+        if let Some(error) = crate::stops::steer_params_error(&self.shared, method, &params) {
+            return Err(error);
+        }
+        let background_stop = method == "session/backgroundProcess/stop";
+        if background_stop {
+            // This classified typed method needs no confirmation token. Verify the gate before signalling,
+            // then check the original session's native ownership at the signal boundary.
+            self.stop_background_locally(&params, token.as_ref())
+                .await?;
+        }
+        let resume_fences = match method {
+            "session/resume" => params["sessionId"]
+                .as_str()
+                .and_then(|id| self.shared.store.resume_fence(id))
+                .into_iter()
+                .collect(),
+            // Continue names no id; the server selects it only in its reply.
+            "session/continue" => self.shared.store.resume_fences(),
+            _ => Vec::new(),
+        };
+        let send = Box::pin(self.send_call(crate::dispatch_call::Sending {
             method,
             params: &params,
             token: token.as_ref(),
@@ -308,8 +388,19 @@ impl Core {
             opening: restore.is_some(),
             compaction,
             selected,
-        }))
-        .await?;
+        }));
+        let mut reply = if background_stop {
+            match tokio::time::timeout(std::time::Duration::from_secs(2), send).await {
+                Ok(Ok(reply))
+                    if crate::session_processes::stop_record_confirmed(&reply.result, &params) =>
+                {
+                    reply
+                }
+                _ => return Err(crate::session_processes::stop_record_unconfirmed()),
+            }
+        } else {
+            send.await?
+        };
         if matches!(method, "config/write" | "config/reload" | "session/resume") {
             crate::ask::tool_calls::invalidate_person_rules(&self.shared);
         }
@@ -352,7 +443,19 @@ impl Core {
         crate::session_loops::after(&self.shared, method, &params).await;
         sessions::project_result(&self.shared, method, &params, &mut reply.result);
         // A delete ends the session here, in one place (`session_end.rs`).
-        sessions::observe(&self.shared, method, &params, &reply.result).await?;
+        sessions::observe_fenced_from(
+            &self.shared,
+            method,
+            &params,
+            &reply.result,
+            reply.generation,
+            reply
+                .result
+                .pointer("/state/session/id")
+                .and_then(Value::as_str)
+                .and_then(|id| resume_fences.iter().find(|fence| fence.session_id() == id)),
+        )
+        .await?;
         for child in deleted_children {
             crate::session_end::deleted(&self.shared, &child).await;
         }

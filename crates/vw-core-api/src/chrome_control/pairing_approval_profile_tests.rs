@@ -234,17 +234,33 @@ async fn after_not_now_the_persons_connect_lets_the_profile_ask_again_without_a_
     core.shutdown().await;
 }
 
-/// A declined profile may still be remembered when the OS credential disappears.
-/// The person's Connect must restore the missing credential before it returns an ask-again hint.
-#[tokio::test]
-async fn connect_after_not_now_restores_a_deleted_owner_credential() {
+async fn bounded<T>(step: &str, future: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(std::time::Duration::from_secs(10), future)
+        .await
+        .unwrap_or_else(|_| panic!("{step} timed out"))
+}
+
+type PromptReceiver = mpsc::UnboundedReceiver<(
+    vw_gate::ConfirmationRequest,
+    tokio::sync::oneshot::Sender<Confirmation>,
+)>;
+
+async fn owner_deleted_core(
+    profile: &str,
+) -> (Arc<vw_keys::KeyService>, crate::Core, PromptReceiver) {
     let name = "pairing-not-now-owner-deleted";
     let root = std::env::var_os("VW_TEST_ROOT")
         .map_or_else(std::env::temp_dir, std::path::PathBuf::from)
         .join(format!("{name}-{}", std::process::id()));
-    let keys = super::owner_credential_tests::memory_keys(&root).await;
-    keys.create_chrome_owner().await.unwrap();
-    let (send, mut receive) = mpsc::unbounded_channel();
+    let keys = bounded(
+        "memory keys",
+        super::owner_credential_tests::memory_keys(&root),
+    )
+    .await;
+    bounded("create owner", keys.create_chrome_owner())
+        .await
+        .unwrap();
+    let (send, receive) = mpsc::unbounded_channel();
     let core = crate::offline_core::start_with_confirmer(
         name,
         |config, dir| {
@@ -273,11 +289,20 @@ async fn connect_after_not_now_restores_a_deleted_owner_credential() {
     )
     .unwrap();
     chrome.set_enabled(true).unwrap();
-    let profile = format!("chrome:{PROFILE}");
     super::test_support::observe_status(
         &core.shared,
         &json!({"profiles":[{"profileId":profile,"connected":true}]}),
     );
+    (keys, core, receive)
+}
+
+/// A declined profile may still be remembered when the OS credential disappears.
+/// The person's Connect must restore the missing credential before it returns an ask-again hint.
+#[tokio::test]
+async fn connect_after_not_now_restores_a_deleted_owner_credential() {
+    let profile = format!("chrome:{PROFILE}");
+    let (keys, core, mut receive) = owner_deleted_core(&profile).await;
+    let chrome = &core.shared.chrome_control;
     let _calls = chrome.owner.answering(|tool, _| match tool {
         "owner.profileUnpair" => json!({"unpaired":true}),
         "owner.pairing.approve" => json!({"approved":false}),
@@ -285,31 +310,57 @@ async fn connect_after_not_now_restores_a_deleted_owner_credential() {
     });
     notify(&core, ID, "chrome");
     let (_, answer) = prompt(&mut receive).await;
+    let mut events = core.subscribe(None);
     answer.send(Confirmation::Declined).unwrap();
-    settle().await;
-    assert_eq!(
+    let declined = || {
         chrome
             .owner
             .approvals
-            .declined_for(super::agent_browser::Browser::Chrome),
-        vec![profile.clone()]
+            .declined_for(super::agent_browser::Browser::Chrome)
+    };
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(event) = events.next().await {
+                if matches!(event, crate::CoreEvent::ChromeControl { .. })
+                    && declined().contains(&profile)
+                {
+                    return;
+                }
+            }
+            panic!("Chrome Control events ended while waiting for Not now");
+        })
+        .await
+        .is_ok(),
+        "Chrome did not record Not now for {profile}"
     );
+    assert_eq!(declined(), vec![profile.clone()]);
     chrome.owner.approvals.removed_by_person(&profile);
-    keys.delete_chrome_owner().await.unwrap();
-    assert!(keys.chrome_owner().await.unwrap().is_none());
-    let _ = core
-        .chrome_control(crate::Origin::Ui, super::ChromeControlRequest::Connect {})
+    bounded("delete owner", keys.delete_chrome_owner())
         .await
         .unwrap();
     assert!(
-        keys.chrome_owner().await.unwrap().is_some(),
+        bounded("read deleted owner", keys.chrome_owner())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let _ = bounded(
+        "Connect after Not now",
+        core.chrome_control(crate::Origin::Ui, super::ChromeControlRequest::Connect {}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        bounded("read restored owner", keys.chrome_owner())
+            .await
+            .unwrap()
+            .is_some(),
         "a person-initiated Connect must restore the missing browser credential even after Not now"
     );
     let next = "33333333-3333-4333-8333-333333333333";
     notify(&core, next, "chrome");
     let (_, answer) = prompt(&mut receive).await;
     answer.send(Confirmation::Declined).unwrap();
-    settle().await;
-    core.shutdown().await;
-    keys.shutdown().await;
+    bounded("core shutdown", core.shutdown()).await;
+    bounded("keys shutdown", keys.shutdown()).await;
 }

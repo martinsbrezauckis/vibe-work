@@ -48,6 +48,8 @@ pub(crate) async fn start_with_confirmer(
     edit: impl FnOnce(&mut crate::CoreConfig, &std::path::Path),
     confirmer: impl Confirmer + 'static,
 ) -> crate::Core {
+    // A test that installs a placeholder helper must not let Windows show a blocking error box.
+    vw_platform::process_command::fail_without_error_boxes();
     let root = std::env::var_os("VW_TEST_ROOT").map_or_else(
         || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp"),
         std::path::PathBuf::from,

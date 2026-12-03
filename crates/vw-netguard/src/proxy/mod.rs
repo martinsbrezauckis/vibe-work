@@ -49,6 +49,7 @@ pub struct Upstream {
     https: Option<String>,
     all: Option<String>,
     bypass: Matcher,
+    bypass_value: String,
     resolver: Option<Arc<dyn ProxyResolver>>,
     roots: Vec<Vec<u8>>,
     proxy_roots: std::collections::BTreeMap<String, Vec<Vec<u8>>>,
@@ -60,6 +61,21 @@ impl std::fmt::Debug for Upstream {
     }
 }
 impl Upstream {
+    /// Full routing identity; runtime diagnostics and successful connections are retained on an unchanged save.
+    pub(crate) fn same_configuration(&self, other: &Self) -> bool {
+        self.http == other.http
+            && self.https == other.https
+            && self.all == other.all
+            && self.bypass_value == other.bypass_value
+            && self.roots == other.roots
+            && self.proxy_roots == other.proxy_roots
+            && match (&self.resolver, &other.resolver) {
+                (None, None) => true,
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                _ => false,
+            }
+    }
+
     /// Whether any Settings or environment proxy endpoint is configured. A model pool
     /// requires absence across all schemes, even if this destination would bypass one.
     pub(crate) fn has_manual_proxy(&self) -> bool {
@@ -130,6 +146,7 @@ impl Upstream {
                 .all("http://bypass.invalid")
                 .no(no.unwrap_or_default())
                 .build(),
+            bypass_value: no.unwrap_or_default().to_owned(),
             resolver: None,
             roots: Vec::new(),
             proxy_roots: std::collections::BTreeMap::new(),
@@ -151,7 +168,7 @@ impl Upstream {
             env("ALL_PROXY").as_deref(),
             env("NO_PROXY").as_deref(),
         )
-        .with_resolver(Arc::new(System))
+        .with_system_resolver()
     }
     /// No proxy; does not consult the environment or desktop.
     #[must_use]
@@ -167,7 +184,8 @@ impl Upstream {
     /// Use the native resolver for schemes with no Settings proxy.
     #[must_use]
     pub fn with_system_resolver(self) -> Self {
-        self.with_resolver(Arc::new(System))
+        static SYSTEM: std::sync::OnceLock<Arc<dyn ProxyResolver>> = std::sync::OnceLock::new();
+        self.with_resolver(SYSTEM.get_or_init(|| Arc::new(System)).clone())
     }
     /// Extra trusted DER certificates from verified Settings snapshots; never rereads saved paths.
     #[must_use]
@@ -277,6 +295,8 @@ impl Upstream {
     }
 
     /// Open using the routing URL for Settings and a possibly distinct URL for native discovery.
+    /// A direct stream that only the system route decided (no Settings proxy, not bypassed) follows the
+    /// refresh hold of Windows proxy detection, whichever guard opens it: the host's relay or the built-in browser.
     pub(crate) async fn open_with_system_url(
         &self,
         routing_url: &url::Url,
@@ -284,6 +304,15 @@ impl Upstream {
         tunnel: bool,
         checked: &[SocketAddr],
     ) -> Result<(Stream, Option<Route>), Error> {
+        #[cfg(any(windows, test))]
+        let hold = {
+            let uri = routing_url
+                .as_str()
+                .parse()
+                .map_err(|_| Error::Configuration)?;
+            (self.uses_system_for(routing_url.scheme()) && self.bypass.intercept(&uri).is_some())
+                .then(|| crate::route_hold::global().permit())
+        };
         let routes = self
             .routes_with_system_url(routing_url, native_lookup_url)
             .await?;
@@ -304,6 +333,21 @@ impl Upstream {
                         .await?;
                         Ok((stream, if absolute { route.clone() } else { None }))
                     } else {
+                        #[cfg(any(windows, test))]
+                        if let Some(permit) = &hold {
+                            return permit
+                                .clone()
+                                .connect(*addr)
+                                .await
+                                .map(|stream| (stream, None))
+                                .map_err(|error| {
+                                    if crate::route_hold::withdrawn(&error) {
+                                        Error::RouteChanged
+                                    } else {
+                                        Error::Unreachable
+                                    }
+                                });
+                        }
                         tokio::net::TcpStream::connect(addr)
                             .await
                             .map(|s| (Box::new(s) as Stream, None))
@@ -318,6 +362,8 @@ impl Upstream {
                             .store(if route.is_some() { 2 } else { 1 }, Ordering::Relaxed);
                         return Ok(connection);
                     }
+                    // A withdrawn route ends the attempt: this list was decided before the change.
+                    Err(Error::RouteChanged) => return Err(Error::RouteChanged),
                     Err(e) => last = e,
                 }
             }
@@ -344,3 +390,7 @@ pub(crate) fn to_address(url: &url::Url, to: SocketAddr) -> Result<url::Url, Str
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "direct_hold_tests.rs"]
+mod direct_hold_tests;

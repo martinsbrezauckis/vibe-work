@@ -31,6 +31,8 @@ pub mod ip;
 pub mod listeners;
 pub mod own;
 pub mod resolve;
+#[cfg(all(feature = "proxy-transports", any(windows, test)))]
+mod route_hold;
 pub mod rules;
 mod serve;
 mod stream;
@@ -47,8 +49,8 @@ pub use guard::ModelRouteLease;
 #[cfg(feature = "proxy-transports")]
 pub use guard::ServiceStreamError;
 pub use guard::{
-    CANARY_SUFFIX, LOG_CAP, LOOPBACK_CANARY_PATH, MAX_CONNECTIONS, NetGuard, PageContext, Refusal,
-    SEEN_CAP,
+    CANARY_SUFFIX, GuardFailure, LOG_CAP, LOOPBACK_CANARY_PATH, MAX_CONNECTIONS, NetGuard,
+    PageContext, Refusal, SEEN_CAP,
 };
 pub use resolve::{Resolve, ResolveFuture, SystemResolver};
 pub use upstream::Upstream;

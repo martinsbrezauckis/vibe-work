@@ -51,6 +51,17 @@ pub(crate) async fn call_prepared(
     tool: &str,
     args: Value,
 ) -> Result<Value, String> {
+    call_prepared_with_rule(shared, tools, session_id, tool, args, None).await
+}
+
+pub(crate) async fn call_prepared_with_rule(
+    shared: &Arc<Shared>,
+    tools: &Arc<AgentTools>,
+    session_id: &str,
+    tool: &str,
+    args: Value,
+    check: Option<vw_browser::delegation::PendingRuleCheck>,
+) -> Result<Value, String> {
     if tool == names::DOCUMENT_READ {
         return super::document_tools::read(shared, session_id, &args).await;
     }
@@ -78,7 +89,7 @@ pub(crate) async fn call_prepared(
         if shared.store.view(session_id).is_none() {
             return Err("this chat is not open in Vibe Work right now".to_owned());
         }
-        return super::browser_tools::call(shared, session_id, tool, args).await;
+        return super::browser_tools::call_with_rule(shared, session_id, tool, args, check).await;
     }
     if names::SECRET_TOOLS.contains(&tool) {
         return super::secret_run::call(shared, tools, session_id, tool, args).await;
@@ -94,11 +105,7 @@ pub(crate) async fn call_prepared(
     let restarted_from = (tool == names::PROCESS_RESTART)
         .then(|| args.get("pid").cloned())
         .flatten();
-    let pending = json!({
-        "status": "start/restart pending",
-        "shell": null,
-        "note": "the request is still in progress and may have started the process; call processes_list before repeating it",
-    });
+    let pending = pending_start();
     let (spawned, received) = tokio::sync::oneshot::channel();
     let (shared, tools) = (shared.clone(), tools.clone());
     let (id, tool) = (session_id.to_owned(), tool.to_owned());
@@ -143,13 +150,24 @@ pub(crate) async fn call_prepared(
     });
     if is_start {
         let mut result = super::process_reply::finish(job, received, start_wait, pending).await?;
-        if let Some(pid) = restarted_from {
+        // A restart whose stop did not finish started nothing: it says `restarted: false`, never `restartedFrom`.
+        if let Some(pid) = restarted_from
+            && result["restarted"] != false
+        {
             result["restartedFrom"] = pid;
         }
         Ok(result)
     } else {
         job.await.map_err(|e| format!("the tool failed: {e}"))?
     }
+}
+
+fn pending_start() -> Value {
+    json!({
+        "status": "start/restart pending",
+        "shell": null,
+        "note": "the request is still in progress and may have started the process; call processes_list before repeating it",
+    })
 }
 
 /// The tools answered in one call by their own modules; `None` for every other tool.

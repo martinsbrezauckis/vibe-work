@@ -23,8 +23,86 @@ use crate::objects::write_tree;
 use crate::objects::{Entries, read_index, write_index};
 use crate::repo::{Repo, head_tree};
 use crate::statcache::StatCache;
-use crate::store::{BaselineState, STATE_VERSION, SessionDir, now_ms};
+use crate::store::{BaselineState, CheckoutIdentity, STATE_VERSION, SessionDir, now_ms};
 use crate::worktree::{self, LargeFile, Scan};
+
+fn checkout_identity(repo: &Repo) -> Result<CheckoutIdentity, ChangesError> {
+    fn directory_id(path: &Path) -> Result<(u64, u64), ChangesError> {
+        #[cfg(windows)]
+        let file = vw_platform::final_path::open_metadata(path);
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::fs::OpenOptionsExt;
+
+            let named = std::fs::symlink_metadata(path)
+                .map_err(|error| ChangesError::io("identify", path, error))?;
+            if !named.is_dir() && !named.file_type().is_symlink() {
+                return Err(ChangesError::Refused(
+                    "the checkout directory is not a folder".into(),
+                ));
+            }
+            let target = std::fs::metadata(path)
+                .map_err(|error| ChangesError::io("identify", path, error))?;
+            if !target.is_dir() {
+                return Err(ChangesError::Refused(
+                    "the checkout directory is not a folder".into(),
+                ));
+            }
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path)
+        };
+        #[cfg(not(any(unix, windows)))]
+        let file = Err(std::io::ErrorKind::Unsupported.into());
+        let file = file.map_err(|error| ChangesError::io("open", path, error))?;
+        #[cfg(unix)]
+        if !file
+            .metadata()
+            .map_err(|error| ChangesError::io("identify", path, error))?
+            .is_dir()
+        {
+            return Err(ChangesError::Refused(
+                "the checkout directory is not a folder".into(),
+            ));
+        }
+        vw_platform::final_path::identity(&file)
+            .map(|(id, _)| id.components())
+            .map_err(|error| ChangesError::io("identify", path, error))
+    }
+    fn created_ns(path: &Path) -> Result<u64, ChangesError> {
+        let created = std::fs::metadata(path)
+            .and_then(|meta| meta.created())
+            .map_err(|error| ChangesError::io("identify", path, error))?;
+        created
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| u64::try_from(d.as_nanos()).ok())
+            .ok_or_else(|| ChangesError::Refused("the checkout's creation time is unusable".into()))
+    }
+    let git_dir = std::fs::canonicalize(&repo.git_dir)
+        .map_err(|error| ChangesError::io("identify", &repo.git_dir, error))?;
+    let common_file = git_dir.join("commondir");
+    let common_dir = match crate::read_fixed::regular(&common_file)
+        .and_then(|bytes| String::from_utf8(bytes).map_err(std::io::Error::other))
+    {
+        Ok(path) => git_dir.join(path.trim_end_matches(['\r', '\n'])),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => git_dir.clone(),
+        Err(error) => return Err(ChangesError::io("read", &common_file, error)),
+    };
+    let objects = common_dir.join("objects");
+    Ok(CheckoutIdentity {
+        created_ns: Some([
+            created_ns(&repo.root)?,
+            created_ns(&git_dir)?,
+            created_ns(&objects)?,
+        ]),
+        root_id: directory_id(&repo.root)?,
+        git_dir_id: directory_id(&git_dir)?,
+        objects_id: directory_id(&common_dir.join("objects"))?,
+        git_dir,
+    })
+}
 
 /// How often a refresh ignores the stat cache and reads every file (review integrity: a cache fooled in a
 /// way we did not foresee is corrected within this time).
@@ -66,6 +144,11 @@ pub struct Baseline {
     repo: Repo,
     dir: SessionDir,
     state: BaselineState,
+    /// Identity of the root opened for this review, including older saved states.
+    root_identity: (u64, u64),
+    /// The checkout this review was opened for (root, git folder, object folder, creation times); compared
+    /// again before every scan, keep and revert so a repository re-created in place turns the review Lost.
+    identity: CheckoutIdentity,
     /// Untracked files left out for their size when the baseline was taken.
     large: Vec<LargeFile>,
     /// The baseline as index entries (what `base.idx` holds).
@@ -95,6 +178,7 @@ impl Baseline {
     }
 
     fn build(mut repo: Repo, dir: SessionDir, with_worktree: bool) -> Result<Self, ChangesError> {
+        let identity = checkout_identity(&repo)?;
         let base = dir.base_index();
         let current = dir.current_index();
         for stale in [&base, &current, &dir.path().join("stat.json")] {
@@ -111,7 +195,10 @@ impl Baseline {
                 &base,
                 &mut cache,
                 false,
-                None,
+                worktree::IgnoreEvidence {
+                    rules: None,
+                    ignored_at_start: None,
+                },
                 worktree::Compare::Bytes,
             )?;
             write_index(&repo, &base, &scan.entries)?;
@@ -124,20 +211,31 @@ impl Baseline {
         };
         let tree = write_tree(&repo, &base)?;
         let now = now_ms();
+        if checkout_identity(&repo)? != identity {
+            return Err(ChangesError::Refused(
+                "the checkout changed while starting the review".into(),
+            ));
+        }
+        let root_identity = identity.root_id;
+        let opened_identity = identity.clone();
         let state = BaselineState {
             version: STATE_VERSION,
             repo_root: repo.root.clone(),
             scope: repo.scope.clone(),
+            checkout_identity: Some(identity),
             tracked_only: repo.tracked_only,
             tree,
             taken_at_ms: now,
             updated_at_ms: now,
         };
         IgnoreSnapshot::take(&repo, &dir, &entries)?;
+        crate::ignored_start::take(&repo, &dir, &base)?;
         let baseline = Self {
             repo,
             dir,
             state,
+            root_identity,
+            identity: opened_identity,
             large,
             entries,
             cache: Mutex::new(cache),
@@ -173,16 +271,35 @@ impl Baseline {
         if state.repo_root != repo.root || state.scope != repo.scope {
             return Loaded::Lost("the stored starting point belongs to another folder".into());
         }
+        let Ok(identity) = checkout_identity(&repo) else {
+            return Loaded::Lost("the checkout could not be identified".into());
+        };
+        if state
+            .checkout_identity
+            .as_ref()
+            .is_some_and(|expected| !expected.is_same_checkout(&identity))
+        {
+            return Loaded::Lost("the checkout changed since this review started".into());
+        }
         let entries = match read_index(&repo, &dir.base_index()) {
             Ok(entries) => entries,
             Err(error) => {
                 return Loaded::Lost(format!("the stored starting point is damaged ({error})"));
             }
         };
-        let large = std::fs::read(dir.path().join("large.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        // `large.json` is written with the first baseline, so a state without a readable one is damaged:
+        // an empty list would let a pre-chat large file be deleted (fail closed).
+        let large = match std::fs::read(dir.path().join("large.json")) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(list) => list,
+                Err(error) => {
+                    return Loaded::Lost(format!("the list of large files is damaged ({error})"));
+                }
+            },
+            Err(error) => {
+                return Loaded::Lost(format!("the list of large files cannot be read ({error})"));
+            }
+        };
         // What the review covers was decided at baseline; a later `status.showUntrackedFiles=no` written
         // by the agent into `.git/config` must not hide new files.
         repo.tracked_only = state.tracked_only;
@@ -191,6 +308,8 @@ impl Baseline {
             repo,
             dir,
             state,
+            root_identity: identity.root_id,
+            identity,
             large,
             entries,
             cache: Mutex::new(cache),
@@ -210,12 +329,8 @@ impl Baseline {
                 return Loaded::Lost(format!("the stored starting point is damaged ({error})"));
             }
         }
-        if IgnoreSnapshot::load(&baseline.dir).is_none()
-            && let Err(error) =
-                IgnoreSnapshot::take(&baseline.repo, &baseline.dir, &baseline.entries)
-        {
-            return Loaded::Lost(format!("the stored ignore rules are missing ({error})"));
-        }
+        // Missing or damaged saved rules are never reconstructed from today's repository: their
+        // original contents cannot be inferred. Refresh will show the uncertainty and keep new files.
         Loaded::Ready(Box::new(baseline))
     }
 
@@ -229,6 +344,27 @@ impl Baseline {
     #[must_use]
     pub fn dir(&self) -> &SessionDir {
         &self.dir
+    }
+
+    /// Proves the checkout is still the one this review was opened for: same root, git folder, object
+    /// folder and creation times.
+    ///
+    /// # Errors
+    /// `BaselineLost` when any part changed or cannot be identified now.
+    pub(crate) fn verify_checkout(&self) -> Result<(), ChangesError> {
+        match checkout_identity(&self.repo) {
+            Ok(now) if now == self.identity => Ok(()),
+            Ok(_) => Err(ChangesError::BaselineLost(
+                "the checkout changed since this review started".into(),
+            )),
+            Err(error) => Err(ChangesError::BaselineLost(format!(
+                "the checkout could not be identified ({error})"
+            ))),
+        }
+    }
+
+    pub(crate) fn root_identity(&self) -> (u64, u64) {
+        self.root_identity
     }
 
     /// The persisted facts (tree id, times).
@@ -251,6 +387,7 @@ impl Baseline {
     /// Reads the working tree against `base` (the stat cache is updated and saved). With `trust` false, or
     /// when the last full pass is older than [`FULL_PASS`], every file is read and hashed again.
     pub(crate) fn scan(&self, base: &Entries, trust: bool) -> Result<Scan, ChangesError> {
+        self.verify_checkout()?;
         let full = {
             let mut last = self.last_full.lock_or_recover();
             let due = !trust || last.elapsed() >= FULL_PASS;
@@ -261,15 +398,27 @@ impl Baseline {
         };
         let mut cache = self.cache.lock_or_recover();
         let rules = IgnoreSnapshot::load(&self.dir);
-        let scan = worktree::scan(
+        let record = crate::ignored_start::load(&self.dir);
+        let start = match &record {
+            crate::ignored_start::Record::Present(start) => Some(start),
+            _ => None,
+        };
+        let mut scan = worktree::scan(
             &self.repo,
             base,
             &self.dir.base_index(),
             &mut cache,
             !full,
-            rules.as_ref(),
+            worktree::IgnoreEvidence {
+                rules: rules.as_ref(),
+                ignored_at_start: start,
+            },
             worktree::Compare::AsGit,
         )?;
+        if rules.is_none() {
+            scan.unsafe_new = true;
+            scan.notes.push("The ignore rules from the start of the chat could not be checked, and Revert keeps files that look new.".into());
+        }
         cache.save(&self.dir.path().join("stat.json"));
         Ok(scan)
     }
@@ -305,6 +454,7 @@ impl Baseline {
     /// # Errors
     /// `BaselineLost` when the rebuilt tree differs or cannot be written (blobs `HEAD` reached are gone too).
     pub fn ensure_objects(&self) -> Result<bool, ChangesError> {
+        self.verify_checkout()?;
         if self.has_object(&self.state.tree)? {
             return Ok(false);
         }
@@ -345,7 +495,12 @@ impl Baseline {
         let path = self.dir.path().join("large.json");
         let bytes = serde_json::to_vec(&self.large)
             .map_err(|e| ChangesError::Parse(format!("large.json: {e}")))?;
-        std::fs::write(&path, bytes).map_err(|e| ChangesError::io("write", &path, e))?;
+        vw_platform::atomic_file::replace_file(
+            &path,
+            &bytes,
+            vw_platform::atomic_file::MetadataPolicy::NewFile,
+        )
+        .map_err(|e| ChangesError::io("replace", &path, e))?;
         self.dir.write_state(&self.state)
     }
 
@@ -454,4 +609,39 @@ fn all_blobs(repo: &Repo, index: &Path) -> Result<HashSet<String>, ChangesError>
             (mode != "160000").then(|| id.to_owned())
         })
         .collect())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn a_fifo_named_git_objects_does_not_wait_for_checkout_identity() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let root = std::env::temp_dir().join(format!("vw-objects-fifo-{}", std::process::id()));
+    assert!(std::fs::create_dir(&root).is_ok());
+    let git_dir = root.join(".git");
+    assert!(std::fs::create_dir(&git_dir).is_ok());
+    assert!(
+        vw_platform::process_command::hidden("mkfifo")
+            .arg(git_dir.join("objects"))
+            .status()
+            .is_ok_and(|status| status.success())
+    );
+    let repo = Repo {
+        root: root.clone(),
+        git_dir,
+        scope: String::new(),
+        object_format: "sha1".into(),
+        tracked_only: false,
+    };
+    let (send, receive) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = send.send(checkout_identity(&repo).is_err());
+    });
+    let result = receive.recv_timeout(Duration::from_secs(2));
+    assert!(std::fs::remove_dir_all(&root).is_ok());
+    let Ok(result) = result else {
+        panic!("checkout identity waited on a FIFO named objects");
+    };
+    assert!(result);
 }

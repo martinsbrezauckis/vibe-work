@@ -158,7 +158,11 @@ export function createDebugApiClient(): CoreClient {
       unsupported("saving through the save dialog works in the app, not in browser dev mode"),
     exportSession: () =>
       unsupported("saving through the save dialog works in the app, not in browser dev mode"),
+    savePicture: () =>
+      unsupported("saving through the save dialog works in the app, not in browser dev mode"),
     revealFolder: () => unsupported("showing a folder works in the app, not in browser dev mode"),
+    openConfigFile: () =>
+      unsupported("opening the config file works in the app, not in browser dev mode"),
     openLink: () => unsupported("opening a link works in the app, not in browser dev mode"),
     openMailLink: () =>
       unsupported("opening a mail link works in the app, not in browser dev mode"),

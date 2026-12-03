@@ -1,6 +1,8 @@
 //! The folder guard keeps one session's agent out of another session's copy: the agent of one session
 //! never reads or changes another session's copy. Every copy lives under one `$VIBE_HOME/worktrees/<repo>-<hash>/<name>`
-//! (Vibe 2.26.1 worktree layout), so a `find` that starts at the Vibe home reaches every other session's files.
+//! (the Vibe 3.1.5 worktree layout: `<repo>` is the repository folder's name and `<hash>` the first twelve hex digits
+//! of the SHA-256 of the path of its common git folder; `worktrees` also holds the housekeeping folders `.templates`
+//! and `.claims`), so a `find` that starts at the Vibe home reaches every other session's files.
 //!
 //! **One active session per copy**: a copy is held by the session working in it while that
 //! session is active; another session is refused there while the holder is active, and may work there once the holder
@@ -37,7 +39,9 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use crate::killparse_shell::{Segment, Word, segments};
+#[cfg(test)]
+use crate::killparse_shell::segments;
+use crate::killparse_shell::{Segment, Word};
 
 pub mod diagnostics;
 mod resolution;
@@ -444,9 +448,10 @@ impl Layout {
 /// The core's answer for one copy: `(copy, is_own)` -> `Ok` = may work there now, `Err(why)`.
 pub type Permits<'a> = dyn Fn(&Path, bool) -> Result<(), String> + 'a;
 
-/// Tool input fields that name a path, checked for EVERY tool (Vibe 2.26.1: `read_file`/`write_file` `path` (the hook
-/// sees `file_path`), `edit` `file_path`, legacy `grep` `path`, `process.start` `cwd`, the scratchpad `path`; any
-/// other tool, an MCP server's or a future built-in, with one of these names is checked too: fails closed).
+/// Tool input fields that name a path, checked for EVERY tool (Vibe 3.1.5: `read_file`, `write_file` and `edit` take
+/// `file_path`, `grep` takes `path`, and `git_bash`, `windows_shell` and the experimental shell take an optional
+/// `cwd`, as does our `process.start`; any other tool, an MCP server's or a future built-in, with one of these names
+/// is checked too: fails closed).
 pub const PATH_FIELDS: &[&str] = &[
     "file_path",
     "path",
@@ -628,81 +633,22 @@ fn computed_shell_word(source: &Word, expanded: &str) -> bool {
 
 mod app_data;
 pub use app_data::{PRIVATE_VAULT_CONTAINER, private_vault_container};
+mod command_check;
+pub use command_check::check_command;
 mod command_words;
 mod git_messages;
 mod mentions;
 mod shown;
 use git_messages::git_commit_message_word;
+#[cfg(test)]
 use mentions::raw_mentions;
-
-/// The refusal for a bash `command` run in `cwd`, or `None`. `home` = `$HOME` of the hook's process.
-#[must_use]
-pub fn check_command(
-    layout: &Layout,
-    command: &str,
-    home: Option<&Path>,
-    permits: &Permits<'_>,
-) -> Option<String> {
-    if let Some(refusal) = layout.check(&layout.cwd, &layout.cwd, Access::Context, permits) {
-        return Some(refusal);
-    }
-    let expanded = expand(command, home, &layout.vibe_home);
-    // The raw text first: absolute paths under the Vibe home (both its given and resolved spellings).
-    let given = std::env::var_os("VIBE_HOME").map(PathBuf::from);
-    let mut roots: Vec<String> = vec![layout.vibe_home.to_string_lossy().into_owned()];
-    // Its given spelling too: a link in the path (macOS /var) makes it differ from the resolved one.
-    roots.push(layout.vibe_home_named.to_string_lossy().into_owned());
-    if let Some(given) = given.filter(|g| g.is_absolute()) {
-        roots.push(given.to_string_lossy().into_owned());
-    }
-    if let Some(selected) = &layout.selected_runtime {
-        roots.push(selected.to_string_lossy().into_owned());
-    }
-    // Its given spelling too: a link in the path (macOS /var) makes it differ from the resolved one.
-    if let Some(named) = &layout.selected_runtime_named {
-        roots.push(named.to_string_lossy().into_owned());
-    }
-    if let Some(given) = std::env::var_os(SELECTED_RUNTIME_ENV).map(PathBuf::from)
-        && given.is_absolute()
-    {
-        roots.push(given.to_string_lossy().into_owned());
-    }
-    if let Some(agents) = configured_agents_skills_root().filter(|root| root.is_absolute()) {
-        roots.push(agents.to_string_lossy().into_owned());
-    }
-    for root in &mentions::with_windows_spellings(roots) {
-        for mention in raw_mentions(&expanded, root) {
-            let folder = mentions::native(folder_part(&mention));
-            if let Some(refusal) =
-                layout.check(Path::new(&*folder), &layout.cwd, Access::Unknown, permits)
-            {
-                return Some(refusal);
-            }
-        }
-    }
-    let refusal = check_segments(layout, &segments(command), home, permits);
-    #[cfg(windows)]
-    {
-        // The hook supplies no shell identity. Check both Bash escaping and Windows' literal path separators.
-        // Each interpretation starts at the original cwd, so a cd in one cannot affect the other.
-        refusal.or_else(|| {
-            check_segments(
-                layout,
-                &crate::killparse_shell::windows_segments(command),
-                home,
-                permits,
-            )
-        })
-    }
-    #[cfg(not(windows))]
-    refusal
-}
 
 fn check_segments(
     layout: &Layout,
     parsed: &[Segment],
     home: Option<&Path>,
     permits: &Permits<'_>,
+    native_windows: bool,
 ) -> Option<String> {
     // Then word by word, following `cd` so relative paths resolve where the shell would be. Every `cd`/`pushd` target
     // is checked whatever its shape (`cd sibling`), and each later segment checks the folder the shell is in by then
@@ -744,9 +690,15 @@ fn check_segments(
             {
                 continue;
             }
-            if let Some(refusal) =
-                command_words::check(layout, &words, first_command, index, &dir, access, permits)
-            {
+            if let Some(refusal) = command_words::check(
+                layout,
+                &words[first_command..],
+                index - first_command,
+                &dir,
+                access,
+                permits,
+                native_windows,
+            ) {
                 return Some(refusal);
             }
         }
@@ -756,8 +708,12 @@ fn check_segments(
                 continue;
             }
             if let Some(part) = shell_path_part(&target, &dir)
-                && let Some(refusal) =
-                    layout.check(Path::new(&*mentions::native(part)), &dir, access, permits)
+                && let Some(refusal) = layout.check(
+                    Path::new(&*mentions::native(part, native_windows)),
+                    &dir,
+                    access,
+                    permits,
+                )
             {
                 return Some(refusal);
             }
@@ -768,7 +724,7 @@ fn check_segments(
         {
             // The folder the shell moves to: a Git Bash `/c/...` target is that Windows folder, also for the
             // relative paths checked after it.
-            let target = mentions::native(target);
+            let target = mentions::native(target, native_windows);
             let target = Path::new(&*target);
             if let Some(refusal) = layout.check(target, &dir, Access::Context, permits) {
                 return Some(refusal);

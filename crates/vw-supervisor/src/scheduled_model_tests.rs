@@ -1,5 +1,5 @@
-//! Pinned Python regression for the launcher guard at Vibe's scheduled-turn boundary.
-//! The real harness entrypoint runs with a tiny turn body and no provider credentials.
+//! Pinned Python regressions for the launcher's root and child scheduled-turn guard.
+//! Native admission runs with a recording turn body and no provider credentials.
 #![allow(clippy::unwrap_used)]
 
 use std::path::PathBuf;
@@ -23,18 +23,21 @@ fn scheduled_turn_uses_its_saved_model_or_refuses_before_dispatch() {
         },
         PathBuf::from,
     );
-    let output = Command::new(python)
-        .args(["-I", "-B"])
-        .arg(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/public/python/test_scheduled_model_guard.py"
-        ))
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let tests = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/public/python");
+    for file in [
+        "test_scheduled_model_guard.py",
+        "test_child_scheduled_model_after_restart.py",
+    ] {
+        let output = Command::new(&python)
+            .args(["-I", "-B"])
+            .arg(tests.join(file))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{file}: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }

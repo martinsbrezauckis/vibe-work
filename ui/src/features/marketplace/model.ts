@@ -7,6 +7,7 @@
  */
 import { TEXT } from "../../vocabulary";
 import type { InstallProgress, MarketEntryView, MarketView, ServerView } from "../../protocol/core";
+import { type ProgramContext, addedProgram, programInfo } from "./programModel";
 
 /** The filter chips. */
 export type MarketFilter = "all" | "installed" | "updates";
@@ -35,7 +36,7 @@ const GROUPS: readonly { id: GroupId; label: string; line: string }[] = [
   {
     id: "server",
     label: "MCP servers",
-    line: "Remote servers. Vibe signs in for you where the vendor allows it.",
+    line: "Servers on the internet, or in an app on this computer. Vibe signs in for you where needed.",
   },
 ];
 
@@ -100,12 +101,30 @@ function serverStatus(e: MarketEntryView, servers: readonly ServerView[]): Statu
   }
 }
 
-/** The status of any entry. */
+/** The group an entry is listed in: an app's program is one of the MCP servers. */
+function groupOf(e: MarketEntryView): GroupId {
+  return e.entry.kind === "program" ? "server" : e.entry.kind;
+}
+
+/** What `statusOf` assumes for an entry of kind `program` when the caller has no context: nothing is known yet. */
+export const NO_PROGRAM_CONTEXT: ProgramContext = {
+  loaded: false,
+  developer: false,
+  servers: [],
+  platform: null,
+  checking: false,
+  adding: null,
+};
+
+/** The status of any entry (`program`: what an entry of kind `program` needs to know of the rest of the app). */
 export function statusOf(
   e: MarketEntryView,
   installing: InstallProgress | null,
   servers: readonly ServerView[],
+  program: ProgramContext = NO_PROGRAM_CONTEXT,
 ): Status {
+  if (e.entry.kind === "program")
+    return programInfo(e, program)?.status ?? installStatus(e, installing);
   return e.entry.kind === "server" ? serverStatus(e, servers) : installStatus(e, installing);
 }
 
@@ -134,18 +153,26 @@ export function progressText(p: InstallProgress): string {
   }
 }
 
+/** True when the entry counts as installed: a server or a program is added, a pack or plugin is installed. */
+function isInstalled(
+  e: MarketEntryView,
+  servers: readonly ServerView[],
+  platform: string | null,
+): boolean {
+  if (e.entry.kind === "server") return addedServer(e, servers) !== null;
+  if (e.entry.kind === "program") return addedProgram(e, servers, platform) !== null;
+  return e.installed !== null;
+}
+
 /** True when the entry passes the filter and the search text. */
 function matches(
   e: MarketEntryView,
   filter: MarketFilter,
   search: string,
   servers: readonly ServerView[],
+  platform: string | null,
 ): boolean {
-  if (filter === "installed") {
-    const installed =
-      e.entry.kind === "server" ? addedServer(e, servers) !== null : e.installed !== null;
-    if (!installed) return false;
-  }
+  if (filter === "installed" && !isInstalled(e, servers, platform)) return false;
   if (filter === "updates" && e.installed?.updateAvailable !== true) return false;
   const q = search.trim().toLowerCase();
   if (q === "") return true;
@@ -174,7 +201,7 @@ export function marketGroups(
   return GROUPS.map((g) => ({
     ...g,
     entries: view.entries.filter(
-      (e) => e.entry.kind === g.id && matches(e, filter, search, servers),
+      (e) => groupOf(e) === g.id && matches(e, filter, search, servers, view.platform),
     ),
   })).filter((g) => g.entries.length > 0);
 }
@@ -185,12 +212,13 @@ export function marketCounts(
   servers: readonly ServerView[],
 ): Record<MarketFilter, number> {
   const all = view?.entries ?? [];
+  const platform = view?.platform ?? null;
   return {
     all: all.length + (view?.discovered.length ?? 0),
     installed:
-      all.filter((e) => matches(e, "installed", "", servers)).length +
+      all.filter((e) => matches(e, "installed", "", servers, platform)).length +
       (view?.discovered.length ?? 0),
-    updates: all.filter((e) => matches(e, "updates", "", servers)).length,
+    updates: all.filter((e) => matches(e, "updates", "", servers, platform)).length,
   };
 }
 

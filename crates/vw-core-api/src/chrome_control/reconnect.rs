@@ -110,12 +110,12 @@ pub(super) fn pending(browser: Browser) -> Value {
 }
 
 pub(super) fn stopped(shared: &Shared, session: &str, browser: Browser) -> Result<(), String> {
-    if shared.chrome_control.stopped_by_person(
+    if let Some(cause) = shared.chrome_control.person_stop(
         session,
         browser,
         super::person_stop::turn(shared, session).as_deref(),
     ) {
-        return Err(super::person_stop::refusal(browser));
+        return Err(super::person_stop::stop_text(browser, cause));
     }
     Ok(())
 }

@@ -123,7 +123,11 @@ impl Core {
                 })
                 .await
                 .map_err(|_| invalid("file read was cancelled"))??;
-                ProjectInstructionsResult::Doc { name, doc }
+                ProjectInstructionsResult::Doc {
+                    name,
+                    doc,
+                    apply: None,
+                }
             }
             ProjectInstructionsRequest::LinkDraft { name, linked, .. } => {
                 if name == "AGENTS.md" {

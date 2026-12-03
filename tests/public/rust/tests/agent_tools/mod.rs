@@ -32,24 +32,52 @@ pub const BIN: &str = match (
 /// A lease range of 24 ports inside this test binary's own claimed block (`procmon::port`, the per-run port
 /// blocks: two worktrees never share one), below Linux's ephemeral range. Each call gets the
 /// next range of the block, so tests running in parallel in one binary never share ports either.
-/// The first 20 ranges keep offsets 500..=979. The whole `vw_browser` target needs 22 rigs:
-/// the last two use the free 476..=499 and 452..=475 gaps;
+/// The first 20 ranges keep offsets 500..=979. The whole `vw_browser` target needs 23 rigs:
+/// the last three use the free 476..=499, 452..=475 and 428..=451 gaps;
 /// offsets 981..=996 belong to other tests when this helper shares their binary.
 pub fn per_run_leases() -> LeaseConfig {
     static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    assert!(n < 22, "at most 22 lease ranges per test binary");
-    let offset = match n {
-        21 => 452,
-        20 => 476,
-        _ => 500 + n * 24,
-    };
+    let offset = lease_offset(n);
     let first = crate::procmon::port(offset);
     LeaseConfig {
         first,
         last: first + 23,
         per_session: 4,
     }
+}
+
+fn lease_offset(n: u16) -> u16 {
+    assert!(n < 23, "at most 23 lease ranges per test binary");
+    match n {
+        22 => 428,
+        21 => 452,
+        20 => 476,
+        _ => 500 + n * 24,
+    }
+}
+
+#[test]
+fn lease_ranges_stay_inside_the_claimed_block() {
+    let mut ports = std::collections::BTreeSet::new();
+    // Existing twenty ranges plus the three disjoint gaps below them; fixed browser ports start at 981.
+    for n in 0..23 {
+        let first = lease_offset(n);
+        assert_eq!(
+            first,
+            if n < 20 {
+                500 + n * 24
+            } else {
+                476 - (n - 20) * 24
+            }
+        );
+        for port in first..=first + 23 {
+            assert!((1..=979).contains(&port));
+            assert!(ports.insert(port), "lease ranges overlap at {port}");
+        }
+    }
+    assert_eq!(ports.len(), 23 * 24);
+    assert!(std::panic::catch_unwind(|| lease_offset(23)).is_err());
 }
 
 /// Folders shared by the cores of one test (a restart reuses them).

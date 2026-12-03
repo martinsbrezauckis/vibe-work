@@ -5,9 +5,16 @@
 //! including when the agent has automatic approval). `tools/call` is forwarded to the core with the session's
 //! credential ([`crate::wire::call`]); the
 //! core's JSON comes back as one text block plus `structuredContent` (a screenshot's image, under
-//! [`crate::wire::IMAGE_KEY`], as an MCP image block first), a refusal as a result whose text starts with
-//! "Not run:" and gives the reason; post-input failures preserve their sent-input wording. A refusal is an
-//! ordinary result, not `isError`, so the model reads its reason. The loop ends on stdin EOF: when
+//! [`crate::wire::IMAGE_KEY`], as an MCP image block first). A plain error is a failed MCP result (`isError`)
+//! whose ONLY content is the reason. Known pre-dispatch refusals retain "Not run:"; other errors do not imply
+//! that nothing happened. The text is the whole reply: pinned Vibe joins
+//! the text blocks of an error without a separator and shows the joined text to the person in the step's red
+//! alert, so the sentence must say by itself what happened and what to do, and nothing is appended to it. A reply
+//! the core builds as a structured body (a form's `ok:false`, a stopped batch, a Chrome `structuredContent.error`),
+//! a person's No (`_meta.vwAskOutcome`) and a partial result stay ordinary results: the window's own renderers and
+//! the model's script read their fields. Nothing is classified by its wording: only the core's own marker
+//! (`_meta.vwAskOutcome`) makes a person's No a value, so every other plain error, one that mentions a No or a Stop
+//! too, is a failed result and ends a script that does not catch it. The loop ends on stdin EOF: when
 //! `vibe-app-server` goes away its pipe closes, so this process never outlives its harness (it runs in its
 //! own session, outside the server's process group, `_mcp_transport.py` / MCP SDK `start_new_session`).
 //!
@@ -86,24 +93,15 @@ fn tool_result(outcome: Result<Value, String>) -> Value {
             }
             result
         }
-        // Vibe Work's rule for refusals: an ordinary (success) result whose text starts with "Not run:" and
-        // gives the reason, so the model reads why the call did not run ("port 28104 belongs to another
-        // session", "pid must be a process id from processes_list") and changes the call instead of repeating it.
+        // Do not infer that an unclassified error happened before dispatch. Keep explicit producer wording;
+        // otherwise use a neutral prefix. The reason is the whole reply: see the module note.
         Err(reason) => {
-            let text = if reason.starts_with("Not run")
-                || reason.starts_with("Not done")
-                || reason.starts_with(wire::UNKNOWN_OUTCOME)
-                || reason.starts_with("Stopped or failed after native mouse input was sent.")
-                || reason.starts_with("Stopped or failed after native input was sent.")
-                || reason.starts_with("The browser act ended but its receipt could not be saved:")
-                // A page script that ran and whose result the browser withheld: it did run.
-                || reason.starts_with("Result withheld:")
-            {
+            let text = if wire::keeps_its_start(&reason) {
                 reason
             } else {
-                format!("Not run: {reason}")
+                format!("Error: {reason}")
             };
-            json!({"content": [{"type": "text", "text": text}], "isError": false})
+            json!({"content": [{"type": "text", "text": text}], "isError": true})
         }
     }
 }
@@ -151,12 +149,12 @@ fn handle(
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             if let Err(reason) = crate::video::check_tool(name) {
-                return Some(reply(&id, &tool_result(Err(reason))));
+                return Some(reply(&id, &tool_result(Err(format!("Not run: {reason}")))));
             }
             if !package && tools::is_chrome(name) {
                 return Some(reply(
                     &id,
-                    &tool_result(Ok(json!(wire::CHROME_UNAVAILABLE))),
+                    &tool_result(Err(format!("Not run: {}", wire::CHROME_UNAVAILABLE))),
                 ));
             }
             if !tools::SESSION_TOOLS.contains(&name) {
@@ -282,6 +280,6 @@ mod tests {
         let answer = super::tool_result(Err(text.to_owned()));
         assert_eq!(answer["content"][0]["text"], text);
         let other = super::tool_result(Err("port busy".to_owned()));
-        assert_eq!(other["content"][0]["text"], "Not run: port busy");
+        assert_eq!(other["content"][0]["text"], "Error: port busy");
     }
 }

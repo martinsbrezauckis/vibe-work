@@ -119,7 +119,13 @@ export interface FakeClient extends CoreClient {
   exportSession: ReturnType<
     typeof vi.fn<(sessionId: string) => Promise<SessionExportView | null>>
   >;
+  /** the save dialog of a diagram picture (default: cancelled). */
+  savePicture: ReturnType<
+    typeof vi.fn<(png: string) => Promise<string | null>>
+  >;
   revealFolder: ReturnType<typeof vi.fn<(path: string) => Promise<void>>>;
+  /** The app's own config file, opened by the Open button of a repair notice (default: opened). */
+  openConfigFile: ReturnType<typeof vi.fn<() => Promise<"shown">>>;
   openLink: ReturnType<typeof vi.fn<(url: string) => Promise<void>>>;
   openMailLink: ReturnType<typeof vi.fn<(url: string) => Promise<void>>>;
   cliSharing: ReturnType<
@@ -306,8 +312,14 @@ export function fakeClient(kind: CoreClient["kind"] = "fake"): FakeClient {
     exportSession: vi.fn<
       (sessionId: string) => Promise<SessionExportView | null>
     >(() => Promise.resolve(null)),
+    savePicture: vi.fn<(png: string) => Promise<string | null>>(() =>
+      Promise.resolve(null),
+    ),
     revealFolder: vi.fn<(path: string) => Promise<void>>(() =>
       Promise.resolve(),
+    ),
+    openConfigFile: vi.fn<() => Promise<"shown">>(() =>
+      Promise.resolve("shown"),
     ),
     openLink: vi.fn<(url: string) => Promise<void>>(() => Promise.resolve()),
     openMailLink: vi.fn<(url: string) => Promise<void>>(() =>

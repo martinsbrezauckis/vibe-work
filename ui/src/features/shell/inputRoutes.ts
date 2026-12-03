@@ -34,6 +34,8 @@ function physicalCode(key: string): string {
 /** Vault copy controls belong to the person; descendants and focused-key input have the same rule.
  * Rust independently enforces the vault's user-only command boundary. */
 function refuseUserOnly(element: Element): void {
+  if (element.closest("[data-debug-exclude]"))
+    throw new UiControlError("denied", "This action is available only in the window.");
   if (element.closest("[data-user-only]"))
     throw new UiControlError(
       "denied",

@@ -33,14 +33,30 @@ impl ProcMon {
     /// # Errors
     /// [`LedgerError`] when the ledger file cannot be rewritten; the in-memory move has happened by then.
     pub fn session_handed_off(&self, old: &str, new: &str) -> Result<HandOffReport, LedgerError> {
+        self.session_handed_off_except(old, new, &std::collections::HashSet::new())
+    }
+
+    /// Moves session resources except the named process identities, which retain their owner.
+    ///
+    /// # Errors
+    /// [`LedgerError`] when the ledger cannot be rewritten; the in-memory move has happened by then.
+    pub fn session_handed_off_except(
+        &self,
+        old: &str,
+        new: &str,
+        retained: &std::collections::HashSet<crate::types::ProcessRef>,
+    ) -> Result<HandOffReport, LedgerError> {
         let mut report = HandOffReport {
-            registrations: self.inner.registry.hand_off(old, new),
+            registrations: self.inner.registry.hand_off_except(old, new, retained),
             ports: self.inner.leases.hand_off(old, new),
             ..HandOffReport::default()
         };
         {
             let mut adopted = self.inner.adopted.lock_or_recover();
-            for item in adopted.iter_mut().filter(|a| a.session_id == old) {
+            for item in adopted
+                .iter_mut()
+                .filter(|a| a.session_id == old && !retained.contains(&a.process))
+            {
                 new.clone_into(&mut item.session_id);
                 report.adopted += 1;
             }
@@ -59,7 +75,7 @@ impl ProcMon {
             let mut entries = ledger.entries();
             for entry in entries
                 .iter_mut()
-                .filter(|e| e.session_id.as_deref() == Some(old))
+                .filter(|e| e.session_id.as_deref() == Some(old) && !retained.contains(&e.process))
             {
                 entry.session_id = Some(new.to_owned());
                 report.ledger_entries += 1;

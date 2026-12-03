@@ -137,10 +137,9 @@ fn pip(python: &Path, mode: &str, pinned: Option<String>) {
     } else {
         "vibe-app-server"
     });
-    std::fs::copy(
-        std::env::var("FAKE_UV_SERVER").expect("FAKE_UV_SERVER"),
+    vw_public_tests::runtime_fixture::copy_server(
+        Path::new(&std::env::var("FAKE_UV_SERVER").expect("FAKE_UV_SERVER")),
         &server,
-    )
-    .expect("server copy");
+    );
     println!("Installed 101 packages in 3ms");
 }

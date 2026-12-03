@@ -1,18 +1,21 @@
 //! The catalog: what the Tools marketplace offers, as one JSON document (`catalog/index.json`, compiled in).
 //!
-//! Three kinds of entries:
+//! Four kinds of entries:
 //! - [`Kind::Pack`]: a skill pack = a Vibe plugin we assemble from a vendor's files at a full commit, each file pinned
 //!   by SHA-256, plus optionally an `mcp.json` for a server that needs no sign-in;
 //! - [`Kind::Server`]: a remote MCP server with its measured access class (Vibe signs in, or the vendor allows
 //!   approved apps only, or needs your own app, or a key);
 //! - [`Kind::Plugin`]: a local plugin that runs code: a runtime pinned per OS, npm packages pinned by SRI, an optional
-//!   post-install step, an `mcp.json` template and our own skill text.
+//!   post-install step, an `mcp.json` template and our own skill text;
+//! - [`Kind::Program`]: an MCP server in an app the person installs separately. Nothing of it is included or
+//!   downloaded: the entry only names the program, its one fixed argument list and the few fixed places the app
+//!   looks for it (never searched, never run).
 //!
 //! Depends on: serde. Called by: `install`, `store`, vw-core-api (the views).
 //! Invariants:
 //! - [`Catalog::validate`] is the only way a catalog is accepted: every hash is in its full form, every path is
 //!   relative without `..`, every address is `https://` (loopback `http://` only for a test index), ids are unique and
-//!   usable as Vibe plugin names. A catalog that fails is refused whole.
+//!   usable as Vibe plugin names, a program entry's places are fixed plain paths. A catalog that fails is refused whole.
 //! - Nothing in this module touches the network or the disk.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -95,6 +98,10 @@ pub struct Entry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub plugin: Option<PluginSpec>,
+    /// Kind `program`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub program: Option<ProgramSpec>,
 }
 
 /// The kind of an entry.
@@ -108,6 +115,8 @@ pub enum Kind {
     Server,
     /// A local plugin that runs code (installed as a Vibe plugin with its runtime).
     Plugin,
+    /// An MCP server in an app the person installs separately (added through the command-server flow).
+    Program,
 }
 
 /// What an entry works with.
@@ -402,6 +411,54 @@ pub struct PostInstall {
     /// Longest it may run.
     #[cfg_attr(feature = "ts", ts(type = "number"))]
     pub timeout_secs: u64,
+}
+
+/// An MCP server that is a program of an app the person installs separately.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProgramSpec {
+    /// The name the server is added under.
+    pub server_name: String,
+    /// File names the program may have (used to recognise a server the person added by hand).
+    pub program_names: Vec<String>,
+    /// The arguments the server is started with.
+    pub args: Vec<String>,
+    /// The systems the app supports (platform keys, see [`REQUIRED_TARGETS`]).
+    pub targets: Vec<String>,
+    /// Where the app looks for the program, per supported system, in order. A system without places is not looked at.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(type = "Record<string, Array<ProgramPlace>>"))]
+    pub places: BTreeMap<String, Vec<ProgramPlace>>,
+    /// Plain words shown under the Command field when the person types the program's path themselves: where the
+    /// app shows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub path_hint: Option<String>,
+}
+
+/// One fixed place of a program.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProgramPlace {
+    /// Which folder `path` starts from.
+    pub base: PlaceBase,
+    /// The path: relative to the folder for the Windows bases, absolute for `absolute`; `/` separates the parts.
+    pub path: String,
+}
+
+/// Where a place starts. The folder comes from the operating system, never from text in the catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub enum PlaceBase {
+    /// The person's local app-data folder (Windows).
+    LocalAppData,
+    /// The program-files folder (Windows).
+    ProgramFiles,
+    /// A full path (macOS and Linux).
+    Absolute,
 }
 
 /// Category ids in display order with their headings.

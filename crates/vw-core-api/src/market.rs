@@ -16,6 +16,7 @@
 //! - After an install or removal every open chat uses the core plugin refresh (re-pin, then rebind host hooks);
 //!   a failing reload is reported to the composer, never fatal. Reads never reopen a session.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use vw_platform::sync::LockRecover;
@@ -28,7 +29,7 @@ use vw_market::{Catalog, Fetcher, HttpFetcher, Kind, MarketError, Rules, Store};
 use crate::command::{CommandResult, Origin};
 use crate::core::{Core, Shared};
 use crate::error::{CoreError, ErrorCode};
-use crate::market_view::{InstallProgress, MarketRequest, MarketResult, MarketView};
+use crate::market_view::{InstallProgress, MarketRequest, MarketResult, MarketView, ProgramView};
 
 #[path = "market_install.rs"]
 mod install;
@@ -266,6 +267,7 @@ impl Core {
                 }
             }
             MarketRequest::Remove { id } => {
+                self.refuse_program_removal(&id)?;
                 if self.shared.market.running().as_deref() == Some(id.as_str()) {
                     return Err(running_error(&id));
                 }
@@ -313,6 +315,23 @@ impl Core {
             }
         };
         Ok(CommandResult::Marketplace { result })
+    }
+
+    /// An app's program (kind `program`) is never installed here: there is nothing to remove, and no dialog about a
+    /// plugin folder of the same name.
+    fn refuse_program_removal(&self, id: &str) -> Result<(), CoreError> {
+        let is_program = self
+            .shared
+            .market
+            .catalog
+            .as_ref()
+            .ok()
+            .and_then(|c| c.entry(id))
+            .is_some_and(|e| e.kind == Kind::Program);
+        if is_program {
+            return Err(from_market(&MarketError::NotInstalled(id.to_owned())));
+        }
+        Ok(())
     }
 
     pub(crate) fn store(&self) -> Store {
@@ -400,6 +419,7 @@ impl Core {
                 return view;
             }
         };
+        let programs = Self::program_views(&catalog).await;
         let mut view = crate::market_project::view(crate::market_project::Inputs {
             catalog: &catalog,
             store: &self.store(),
@@ -409,6 +429,7 @@ impl Core {
             installing: self.shared.market.progress(),
             discovered,
             discovery_error: discovery.err(),
+            programs,
         });
         // A catalog install Vibe's switch turns off keeps its folder; it shows off with Turn on.
         for entry in &mut view.entries {
@@ -428,6 +449,27 @@ impl Core {
         view
     }
 
+    /// Looks for the program of each `program` entry in its fixed places, in a blocking worker (file facts only; see
+    /// `market_program`). Empty when the catalog has none, or when the worker did not finish.
+    async fn program_views(catalog: &Arc<Catalog>) -> BTreeMap<String, ProgramView> {
+        if !catalog.entries.iter().any(|e| e.kind == Kind::Program) {
+            return BTreeMap::new();
+        }
+        let catalog = catalog.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::market_program::views(
+                &catalog,
+                vw_market::current_target(),
+                &crate::market_program::HostSite,
+            )
+        })
+        .await
+        .unwrap_or_else(|error| {
+            warn!(%error, "marketplace: the search for an app's program did not finish");
+            BTreeMap::new()
+        })
+    }
+
     async fn session_read(&self, method: &str, session_id: &str) -> Value {
         match self
             .shared
@@ -444,13 +486,14 @@ impl Core {
     }
 }
 
-/// True when the entry can be installed on this computer (packs always; plugins when a runtime exists for it).
+/// True when the entry can be installed on this computer (packs always; plugins when a runtime exists for it). A
+/// server or a program entry is never installed here.
 pub(crate) fn installable(entry: &vw_market::Entry) -> bool {
     match (&entry.kind, &entry.plugin) {
         (Kind::Pack, _) => true,
         (Kind::Plugin, Some(plugin)) => {
             vw_market::current_target().is_some_and(|t| plugin.runtime.targets.contains_key(t))
         }
-        _ => false,
+        (Kind::Plugin | Kind::Server | Kind::Program, _) => false,
     }
 }

@@ -167,13 +167,24 @@ pub(super) async fn prepare(
 }
 
 /// Runs one browser tool for `session_id`.
+#[cfg(test)]
 pub(crate) async fn call(
     shared: &Arc<Shared>,
     session_id: &str,
     tool: &str,
     args: Value,
 ) -> Result<Value, String> {
-    let mut answer = call_inner(shared, session_id, tool, args).await?;
+    call_with_rule(shared, session_id, tool, args, None).await
+}
+
+pub(crate) async fn call_with_rule(
+    shared: &Arc<Shared>,
+    session_id: &str,
+    tool: &str,
+    args: Value,
+    check: Option<vw_browser::delegation::PendingRuleCheck>,
+) -> Result<Value, String> {
+    let mut answer = call_inner(shared, session_id, tool, args, check).await?;
     shared.browser_ref_origins.note(
         session_id,
         None,
@@ -183,11 +194,21 @@ pub(crate) async fn call(
     Ok(answer)
 }
 
+pub(crate) async fn check_receipt_rule(
+    check: &vw_browser::delegation::PendingRuleCheck,
+) -> Result<(), String> {
+    let check = check.clone();
+    tokio::task::spawn_blocking(move || check())
+        .await
+        .map_err(|_| "Not run: cannot check this chat's tool rules.".to_owned())?
+}
+
 async fn call_inner(
     shared: &Arc<Shared>,
     session_id: &str,
     tool: &str,
     args: Value,
+    check: Option<vw_browser::delegation::PendingRuleCheck>,
 ) -> Result<Value, String> {
     validate_call(shared, session_id, tool, &args)?;
     let tab = match args.get("tab") {
@@ -197,6 +218,9 @@ async fn call_inner(
     };
     // A pause that started after this call's receipt: wait inside the tool's own deadline.
     crate::paused_tools_gate::wait(shared, session_id, crate::paused_tools::GATEWAY_WAIT).await?;
+    if let Some(check) = &check {
+        check_receipt_rule(check).await?;
+    }
     let driver = browser(shared).map_err(|e| e.message)?;
     if tool == names::BROWSER_ACT
         && matches!(
@@ -254,7 +278,7 @@ async fn call_inner(
     }
     match tool {
         names::BROWSER_READ => read_page(shared, session_id, &page, &args, driver).await,
-        names::BROWSER_ACT => act_on_page(shared, session_id, &page, driver, args).await,
+        names::BROWSER_ACT => act_on_page(shared, session_id, &page, driver, args, check).await,
         names::BROWSER_CAPTURE => capture_page(shared, session_id, &page, driver, args).await,
         _ => Err("unknown tool".to_owned()),
     }
@@ -325,13 +349,21 @@ async fn act_on_page(
     page: &str,
     driver: &vw_browser::Browser,
     args: Value,
+    check: Option<vw_browser::delegation::PendingRuleCheck>,
 ) -> Result<Value, String> {
     if args["action"] == "form" {
         let nav = CoreNav {
             shared: shared.clone(),
             strict: true,
         };
-        let mut receipt = driver.fill_form(page, &args, Actor::Agent, &nav).await?;
+        let mut receipt = match check {
+            Some(check) => {
+                driver
+                    .fill_form_with_rule_check(page, &args, Actor::Agent, &nav, check)
+                    .await?
+            }
+            None => driver.fill_form(page, &args, Actor::Agent, &nav).await?,
+        };
         attach_tab(shared, page, &mut receipt);
         return Ok(receipt);
     }
@@ -350,7 +382,14 @@ async fn act_on_page(
     };
     check_agent(shared, session_id)?;
     shared.browser_dialogs.check()?;
-    let result = driver.act(page, action, Actor::Agent, &nav).await;
+    let result = match check {
+        Some(check) => {
+            driver
+                .act_with_rule_check(page, action, Actor::Agent, &nav, check)
+                .await
+        }
+        None => driver.act(page, action, Actor::Agent, &nav).await,
+    };
     let mut receipt = match result {
         Err(error) if args["action"] == "navigate" && super::browser_waiting::busy(&error.text) => {
             return super::browser_waiting::receipt(shared, page);

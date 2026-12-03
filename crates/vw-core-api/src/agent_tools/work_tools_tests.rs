@@ -93,3 +93,63 @@ async fn selected_external_vibe_environment_can_be_an_image_edit_source() {
     assert!(!error.contains("selected Vibe installation"), "{error}");
     f.finish().await;
 }
+
+/// `image_generate` saves under `<chat folder>/images`. When that folder is the selected Vibe installation (or
+/// leads into it), the chat folder itself is outside the installation and passes the folder check, so the save
+/// folder gets the same write check as the other folders the core writes, before any request is sent or counted.
+/// The fixture has no key service: a request that got past the check would stop there with a different message.
+#[cfg(unix)]
+#[tokio::test]
+async fn image_generate_refuses_to_save_into_the_selected_vibe_installation() {
+    use std::sync::atomic::Ordering;
+    let f = crate::feature_test_core::Fixture::with_selected_vibe_at("chat/images").await;
+    let chat = f.root.join("chat");
+    let runtime = chat.join("images");
+    let held = |dir: &std::path::Path| {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = held(&runtime);
+    f.load("chat", &chat, &[], false);
+    let call = |id: &'static str| {
+        let shared = f.core.shared.clone();
+        async move {
+            super::call(
+                &shared,
+                id,
+                vw_agent_tools::wire::tools::IMAGE_GENERATE,
+                &serde_json::json!({"prompt":"fixture"}),
+            )
+            .await
+        }
+    };
+    let error = call("chat")
+        .await
+        .expect_err("the images folder is the installation");
+    assert!(
+        error.contains("the selected Vibe installation is private to Vibe Work"),
+        "{error}"
+    );
+    assert_eq!(
+        f.core.shared.work.made.load(Ordering::Relaxed),
+        0,
+        "no request counted"
+    );
+    assert_eq!(held(&runtime), before, "nothing saved in the installation");
+
+    // Control: another chat with an ordinary images folder is not refused for this reason; it goes on to the
+    // key service, which this fixture does not have.
+    let other = f.root.join("other");
+    std::fs::create_dir_all(other.join("images")).unwrap();
+    f.load("other", &other, &[], false);
+    let error = call("other")
+        .await
+        .expect_err("the fixture has no key service");
+    assert!(!error.contains("selected Vibe installation"), "{error}");
+    assert!(error.contains("no key service"), "{error}");
+    f.finish().await;
+}

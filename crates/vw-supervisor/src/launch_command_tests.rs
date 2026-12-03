@@ -31,6 +31,7 @@ impl Fixture {
         };
         std::fs::write(bin.join(python), "").unwrap();
         let mut config = SupervisorConfig::new(program, root.join("vibe-home"), root.join("work"));
+        config.required_vibe = Some("3.1.5".to_owned());
         config.extra_args = vec![
             "--additional-builtin-plugin-root".into(),
             root.join("resources/plugin").into_os_string(),
@@ -87,11 +88,29 @@ fn guard_capability_follows_the_actual_command_branch() {
     let python = adapter_python(&fixture.config.program).unwrap();
     std::fs::remove_file(python).unwrap();
     let error = server_argv(&fixture.config, &fixture.config.program).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("cannot run with Vibe Work's safety guards")
+    assert_eq!(
+        error.to_string(),
+        "This Vibe install cannot be used: Vibe Work needs Vibe 3.1.5 running in its own Python environment. Let Vibe Work install it, or choose a Vibe 3.1.5 installed that way."
     );
+}
+
+#[test]
+fn the_refusal_names_the_needed_version_and_never_shows_an_empty_one() {
+    assert_eq!(
+        crate::unproven_interpreter_sentence("3.1.5"),
+        "This Vibe install cannot be used: Vibe Work needs Vibe 3.1.5 running in its own Python environment. Let Vibe Work install it, or choose a Vibe 3.1.5 installed that way."
+    );
+    let without = "This Vibe install cannot be used: Vibe Work needs its supported Vibe version running in its own Python environment. Let Vibe Work install it, or choose one installed that way.";
+    assert_eq!(crate::unproven_interpreter_sentence(""), without);
+    assert_eq!(crate::unproven_interpreter_sentence("  "), without);
+    // A config built without the version (a fixture) gives the same words in the real refusal.
+    let mut fixture = Fixture::new("refusal-without-version");
+    fixture.config.required_vibe = None;
+    let python = adapter_python(&fixture.config.program).unwrap();
+    std::fs::remove_file(python).unwrap();
+    let error = server_argv(&fixture.config, &fixture.config.program).unwrap_err();
+    assert_eq!(error.to_string(), without);
+    assert_eq!(crate::start_failure_message(&error), without);
 }
 
 #[cfg(unix)]
@@ -113,11 +132,12 @@ async fn an_unproven_vibe_script_is_refused_before_its_process_starts() {
         std::fs::Permissions::from_mode(0o700),
     )
     .unwrap();
-    let config = SupervisorConfig::new(
+    let mut config = SupervisorConfig::new(
         fixture.config.program.clone(),
         fixture.root.join("home"),
         fixture.root.clone(),
     );
+    config.required_vibe = Some("3.1.5".to_owned());
 
     let Err(error) = crate::Supervisor::start(config, std::sync::Arc::new(crate::NoSecret)).await
     else {
@@ -126,7 +146,7 @@ async fn an_unproven_vibe_script_is_refused_before_its_process_starts() {
     assert!(!marker.exists(), "unproven script ran before refusal");
     assert_eq!(
         crate::start_failure_message(&error),
-        "This Vibe installation cannot run with Vibe Work's safety guards: choose Install Vibe for Vibe Work, or a Vibe installed in its own Python environment."
+        "This Vibe install cannot be used: Vibe Work needs Vibe 3.1.5 running in its own Python environment. Let Vibe Work install it, or choose a Vibe 3.1.5 installed that way."
     );
 }
 
@@ -158,7 +178,7 @@ async fn a_named_vibe_symlink_cannot_hide_an_unproven_target() {
         panic!("symlinked Vibe script started")
     };
     assert!(!marker.exists(), "symlink target ran without the adapter");
-    assert!(matches!(error, SupervisorError::UnprovenInterpreter));
+    assert!(matches!(error, SupervisorError::UnprovenInterpreter { .. }));
 }
 
 #[cfg(unix)]
@@ -189,10 +209,9 @@ fn an_env_shebang_without_a_sibling_is_refused() {
     std::fs::remove_file(fixture.config.program.parent().unwrap().join("python")).unwrap();
     std::fs::write(&fixture.config.program, "#!/usr/bin/env python3\n").unwrap();
     let error = server_argv(&fixture.config, &fixture.config.program).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("cannot run with Vibe Work's safety guards")
+    assert_eq!(
+        error.to_string(),
+        "This Vibe install cannot be used: Vibe Work needs Vibe 3.1.5 running in its own Python environment. Let Vibe Work install it, or choose a Vibe 3.1.5 installed that way."
     );
 }
 
@@ -250,7 +269,7 @@ fn a_required_guard_does_not_depend_on_the_server_filename() {
     std::fs::remove_file(python).unwrap();
     assert!(matches!(
         server_argv(&fixture.config, &renamed),
-        Err(SupervisorError::UnprovenInterpreter)
+        Err(SupervisorError::UnprovenInterpreter { .. })
     ));
 }
 
@@ -286,7 +305,7 @@ fn an_unrecognized_windows_server_launcher_is_refused() {
         fixture.root.clone(),
     );
     let error = server_argv(&config, &program).unwrap_err();
-    assert!(matches!(error, SupervisorError::UnprovenInterpreter));
+    assert!(matches!(error, SupervisorError::UnprovenInterpreter { .. }));
 }
 
 #[test]

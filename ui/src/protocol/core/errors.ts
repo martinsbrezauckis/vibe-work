@@ -35,8 +35,16 @@ summary: string | null,
  * For `serverError`: Vibe's own error code (`not_found`, `stale_turn`, ...); for `keyService`:
  * the key service's reason word.
  */
-serverCode: string | null, };
+serverCode: string | null,
+/**
+ * The file the person can open to repair what this error names. Set only by the core where it builds its own
+ * repair sentence ([`RepairTarget`] is a closed set of names, never a path), never from text Vibe, Mistral or a
+ * page sent.
+ */
+repair?: RepairTarget, };
 
 export type ErrorCode = "denied" | "invalidParams" | "confirmationRequired" | "confirmationRejected" | "confirmationDeclined" | "confirmationNotApplicable" | "callbackRefused" | "notFound" | "invalidCommand" | "serverUnavailable" | "timeout" | "serverError" | "internal" | "accessModeUnverified" | "sessionStuck" | "cancelled" | "keyService" | "stale" | "confirmDeletes" | "vibeInstall";
+
+export type RepairTarget = "appConfig";
 
 export type AlertKind = "bypassToolPermissions" | "resyncPaused" | "accessModeLowered" | "accessModeUnverified" | "turnsInterrupted" | "reopenFailed" | "modelChoiceNotRestored" | "temporaryCleanupFailed" | "temporaryCleanupRecovered" | "remoteFileCleanupFailed" | "libraryListPartial" | "pluginReloadFailed" | "networkSettingsRejected" | "toolsUnavailable" | "browserPairingFailed" | "localNetworkUnanswered";

@@ -12,7 +12,36 @@ impl Channels {
     /// Sends one gated request on the channel `route` picks (see the module doc). A session-opening request
     /// gets the session's MCP server first (the core adds it after the gate, which refuses a
     /// caller's own `mcpServers`), and its credential is bound to the session the answer names.
-    pub(crate) async fn request(&self, method: &str, mut params: Value) -> Result<Value, RpcError> {
+    pub(crate) async fn request(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        self.request_tagged(method, params)
+            .await
+            .map(|(value, _)| value)
+    }
+
+    /// The same routing and bookkeeping, with a check at outbound commitment for work requests.
+    pub(crate) async fn request_checked(
+        &self,
+        method: &str,
+        params: Value,
+        check: vw_rpc::CommitCheck<'_>,
+    ) -> Result<(Value, Option<u64>), RpcError> {
+        self.request_inner(method, params, Some(check)).await
+    }
+
+    pub(crate) async fn request_tagged(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<(Value, Option<u64>), RpcError> {
+        self.request_inner(method, params, None).await
+    }
+
+    async fn request_inner(
+        &self,
+        method: &str,
+        mut params: Value,
+        check: Option<vw_rpc::CommitCheck<'_>>,
+    ) -> Result<(Value, Option<u64>), RpcError> {
         if loads_plugins(method, &params) {
             self.sweep_plugins()
                 .await
@@ -22,9 +51,9 @@ impl Channels {
             .agent_tools
             .as_ref()
             .and_then(|tools| tools.inject(method, &mut params));
-        let result = self.request_routed(method, params).await;
+        let result = self.request_routed_inner(method, params, check).await;
         if let (Some(tools), Some(ticket)) = (&self.agent_tools, ticket) {
-            tools.settle(ticket, result.as_ref().ok());
+            tools.settle(ticket, result.as_ref().ok().map(|(value, _)| value));
         }
         result
     }
@@ -34,8 +63,36 @@ impl Channels {
         method: &str,
         params: Value,
     ) -> Result<Value, RpcError> {
-        match route(method, &params) {
-            Route::Lobby => self.lobby(method).await?.request(method, params).await,
+        self.request_routed_tagged(method, params)
+            .await
+            .map(|(value, _)| value)
+    }
+
+    async fn request_routed_tagged(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<(Value, Option<u64>), RpcError> {
+        self.request_routed_inner(method, params, None).await
+    }
+
+    async fn request_routed_inner(
+        &self,
+        method: &str,
+        params: Value,
+        check: Option<vw_rpc::CommitCheck<'_>>,
+    ) -> Result<(Value, Option<u64>), RpcError> {
+        let route = route(method, &params);
+        if check.is_some() && !matches!(route, Route::Session(_)) {
+            return Err(RpcError::Local {
+                method: method.to_owned(),
+                source: Box::new(std::io::Error::other(
+                    "checked request requires a session channel",
+                )),
+            });
+        }
+        match route {
+            Route::Lobby => self.lobby_request(method, params, None).await,
             Route::New => self.on_new_channel(method, params).await,
             Route::Resume(id) => self.resume(&id, params).await,
             Route::Delete(id) => {
@@ -46,35 +103,64 @@ impl Channels {
                     && !self.is_restoring(&id)
                     && let Some((conn, key)) = self.bound_with_key(&id)
                 {
+                    self.admit_generation(key.0, method)?;
                     let result = conn.request(method, params).await;
                     if result.is_ok() {
                         self.close_if(&id, key).await;
                     }
-                    result
+                    result.map(|value| (value, Some(key.0)))
                 } else {
                     self.close(&id).await;
-                    self.lobby(method).await?.request(method, params).await
+                    self.lobby_request(method, params, None).await
                 }
             }
             Route::Session(id) => {
                 if method == "turn/interrupt"
-                    && let Some(conn) = self.child_control(&id)
+                    && let Some((conn, key)) = self.child_control(&id)
                 {
-                    return conn.request(method, params).await;
+                    self.admit_generation(key.0, method)?;
+                    return conn
+                        .request(method, params)
+                        .await
+                        .map(|value| (value, Some(key.0)));
                 }
-                let Some(conn) = self.bound(&id) else {
+                let Some((conn, key)) = self.bound_with_key(&id) else {
+                    // A receipt-backed Stop must never fall through to the lobby when its original
+                    // channel disappears between the Core check and routing. Do not reopen it either.
+                    if method == "session/backgroundProcess/stop" {
+                        return Err(RpcError::Timeout {
+                            method: method.to_owned(),
+                            id: 0,
+                            after: Duration::ZERO,
+                        });
+                    }
                     // A subagent's card is answered on the channel it arrived on (its parent's).
-                    if let Some(conn) = (method == "callback/result")
+                    if let Some((conn, key)) = (method == "callback/result")
                         .then(|| params.pointer("/result/callbackId").and_then(Value::as_str))
                         .flatten()
                         .and_then(|callback| self.guest_channel(callback))
                     {
-                        return conn.request(method, params).await;
+                        self.admit_generation(key.0, method)?;
+                        return conn
+                            .request(method, params)
+                            .await
+                            .map(|value| (value, Some(key.0)));
                     }
-                    return self.lobby(method).await?.request(method, params).await;
+                    return self.lobby_request(method, params, check).await;
                 };
+                // After this registry's waits and before handing off to the connection (`channels_admit.rs`).
+                self.admit_write(method, &params).await?;
                 let hand_off = may_hand_off(method, &params);
-                let result = conn.request(method, params).await?;
+                self.admit_generation(key.0, method)?;
+                let result = match check {
+                    Some(check) => conn.request_checked(method, params, check).await?,
+                    None => conn.request(method, params).await?,
+                };
+                // A fork that does not attach names a new chat too: it is a copy of the source.
+                if let Some(new_id) = result_session(&result).filter(|new| !hand_off && *new != id)
+                {
+                    self.instruction_inherit(&id, new_id);
+                }
                 if let Some(new_id) = result_session(&result).filter(|new| hand_off && *new != id)
                     && let Err(error) = self.rebind(&id, new_id)
                 {
@@ -88,9 +174,33 @@ impl Channels {
                     }
                     return Err(local_error(method, error));
                 }
-                Ok(result)
+                Ok((result, Some(key.0)))
             }
         }
+    }
+
+    async fn lobby_request(
+        &self,
+        method: &str,
+        params: Value,
+        check: Option<vw_rpc::CommitCheck<'_>>,
+    ) -> Result<(Value, Option<u64>), RpcError> {
+        let (conn, generation) = self
+            .supervisor
+            .connection_tagged(self.wait)
+            .await
+            .map_err(|e| to_rpc(method, self.wait, e))?;
+        // A request in which the core finds no chat (none named, or a form it does not read, `routing::route`) or a
+        // chat with no channel falls back to the lobby. Vibe may refuse such a request today, but this check does
+        // not depend on that; `session/fork` already works there without a session (it builds its own).
+        // After the connection wait and before hand-off (`channels_admit.rs`), then the producer boundary.
+        self.admit_write(method, &params).await?;
+        self.admit_generation(generation, method)?;
+        let value = match check {
+            Some(check) => conn.request_checked(method, params, check).await?,
+            None => conn.request(method, params).await?,
+        };
+        Ok((value, Some(generation)))
     }
 
     pub(super) async fn lobby(&self, method: &str) -> Result<Connection, RpcError> {
@@ -111,7 +221,7 @@ impl Channels {
         let key = (opened.generation, channel_id);
         let sub = opened.conn.subscribe();
         // The pump outlives every request; a send error means the core is shutting down.
-        let _ = self.feeds.send(Feed { key, sub });
+        let _ = self.feeds.send(Feed::Channel { key, sub });
         debug!(
             channel_id,
             generation = key.0,
@@ -126,10 +236,14 @@ impl Channels {
         &self,
         method: &str,
         params: Value,
-    ) -> Result<Value, RpcError> {
+    ) -> Result<(Value, Option<u64>), RpcError> {
         // Captured before the open: Vibe reads the command-server config after this point.
         let applied = self.switch_generation();
+        // Read before the request: the copy Vibe builds reads the files after this number was given.
+        let last = self.instruction_last();
         let (conn, key) = self.open(method).await?;
+        // The open waited; check before hand-off, and close the channel it made if refused.
+        self.admit_opened(&conn, key.0, method, &params).await?;
         match conn.request(method, params).await {
             Ok(result) => {
                 match result_session(&result) {
@@ -157,11 +271,11 @@ impl Channels {
                             }
                         };
                         self.leases.retain(id, key, lease);
-                        self.bind_applied(id, conn, key, applied);
+                        self.bind_applied(id, conn, key, applied, last);
                     }
                     None => conn.close_input().await,
                 }
-                Ok(result)
+                Ok((result, Some(key.0)))
             }
             Err(error) => {
                 conn.close_input().await;

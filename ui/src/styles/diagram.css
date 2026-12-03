@@ -1,0 +1,80 @@
+/* The Diagram tab: one toolbar that wraps on a narrow panel, then the drawing area. The area is an overflow box and the
+   drawing sits in one sized box (its pixel size comes from React's style object), so the browser scrolls it natively. */
+.diagram-tab {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+}
+.diagram-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 12px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--line);
+}
+.diagram-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+.diagram-group-end {
+  margin-left: auto;
+  justify-content: flex-end;
+}
+.diagram-zoom {
+  min-width: 4ch;
+  text-align: center;
+  color: var(--text-2);
+  font: var(--weight-medium) var(--text-base)/var(--leading-ui) var(--font-ui);
+  font-variant-numeric: tabular-nums;
+}
+.diagram-tab > .key-line,
+.diagram-tab > .key-problem {
+  margin: 6px 8px 0;
+}
+.diagram-failed {
+  padding: 8px;
+  overflow: auto;
+  min-height: 0;
+}
+/* Centred while smaller than the area, never cut off at the start while larger (margin auto in a flex box). */
+.diagram-area {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 12px;
+  overflow: auto;
+  background: var(--panel);
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: pan-x pan-y;
+}
+.diagram-area[data-pan="ready"] {
+  cursor: grab;
+}
+.diagram-area[data-pan="dragging"] {
+  cursor: grabbing;
+}
+.diagram-box {
+  flex: none;
+  margin: auto;
+}
+/* The drawing fills its sized box at every zoom: the sizes live on the box, never on the drawing. */
+.diagram-box > [role="img"] {
+  width: 100%;
+  height: 100%;
+}
+.diagram-box svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  min-width: 0;
+  margin: 0;
+}

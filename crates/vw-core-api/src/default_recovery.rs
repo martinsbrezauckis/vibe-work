@@ -1,9 +1,9 @@
 //! One controlled Vibe restart after a vault unlock, so the person's saved new-chat default is confirmed at once.
 //!
-//! A Vibe process that started with the vault locked has no usable model catalog: it reports the saved `active_model`
-//! unpinned, and in the same process it only fetches the catalog again on its own retry schedule (measured with the
-//! pinned 3.1.5: about 30 s after the failed fetch, longer after repeated failures); a `config/read` with a catalog
-//! refresh or an attached `config/reload` does not fetch it. A new process fetches it at once. So after the person
+//! Stock Vibe can leave a saved `active_model` unpinned after an offline start: its explicit picker refresh
+//! does not fetch an absent catalog. The launcher retries that absent catalog on an explicit refresh, including
+//! the composer's next Send. This unlock-specific recovery also tries to confirm the default before that read.
+//! A new process fetches the catalog at once. So after the person
 //! unlocks, when the lobby still reports the saved default unpinned, Core closes command admission, checks busy,
 //! then reads each live chat's loop inventory before asking for one restart. A busy chat, saved loop or unanswered
 //! inventory defers the restart for a bounded quiet retry. The composer keeps its guard while the default is

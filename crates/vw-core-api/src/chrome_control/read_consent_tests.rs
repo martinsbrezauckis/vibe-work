@@ -118,7 +118,7 @@ async fn browser_uploads_wait_for_once_session_or_no_before_any_helper_effect() 
                     vw_ask::Choice::No
                 ]
             );
-            tool_calls::answer_by(
+            tool_calls::answer_by_async(
                 &core.shared,
                 Origin::Ui,
                 "s",
@@ -126,6 +126,7 @@ async fn browser_uploads_wait_for_once_session_or_no_before_any_helper_effect() 
                 &json!({"decision":{"type":decision}}),
                 vw_ask::AnsweredBy::Person,
             )
+            .await
             .unwrap();
             let result = task.await.unwrap();
             if decision == "deny" {

@@ -4,13 +4,13 @@
  * "Edit command".
  * Depends on: AppContext (folder picker), model/commandDraft. Called by: AddServerDialog, CommandServerPart.
  * Invariants: every control has its own name for keyboard and screen readers (`Argument 1`, `Variable 1 value`);
- * the saved-as-plain-text fact is stated beside the variables; a hidden value is shown as hidden, never filled in.
+ * the saved-as-plain-text fact is stated beside the variables; a hidden value is shown as hidden, never filled in;
+ * an optional hint under Command (where to find the program's path) is joined to the field with `aria-describedby`.
  */
 import { Button } from "../../components/Controls";
 import type { ReactElement } from "react";
 
 import { useApp } from "../shell/AppContext";
-import { toCallError } from "../../protocol/client/types";
 import { ACT_CHOOSE_FOLDER } from "../settings/actionLabels";
 import type { CommandDraft } from "./model/commandDraft";
 
@@ -18,9 +18,12 @@ import type { CommandDraft } from "./model/commandDraft";
 export function CommandSection({
   draft,
   onChange,
+  hint = null,
 }: {
   draft: CommandDraft;
   onChange: (update: (previous: CommandDraft) => CommandDraft) => void;
+  /** One plain sentence under Command, or `null` for none. */
+  hint?: string | null;
 }): ReactElement {
   const { core, toasts } = useApp();
   /** Applies a change to the latest draft (two quick clicks never overwrite each other). */
@@ -33,11 +36,11 @@ export function CommandSection({
       .then((folder) => {
         if (folder !== null) set(() => ({ cwd: folder }));
       })
-      .catch((thrown: unknown) => {
+      .catch(() => {
         toasts.push({
           kind: "error",
           bellKind: "failure",
-          text: `Folder could not be chosen: ${toCallError(thrown).error.message}`,
+          text: "The folder picker did not open. The folder field is unchanged. Try Choose folder again, or type the folder's path.",
         });
       });
   };
@@ -52,11 +55,17 @@ export function CommandSection({
           placeholder="npx, uvx, or a full path"
           spellCheck={false}
           autoComplete="off"
+          {...(hint === null ? {} : { "aria-describedby": "command-hint" })}
           onChange={(e) => {
             set(() => ({ command: e.target.value }));
           }}
         />
       </label>
+      {hint === null ? null : (
+        <p id="command-hint" className="cmuted" data-testid="connectors.command-hint">
+          {hint}
+        </p>
+      )}
       <fieldset className="cchoice">
         <legend>Arguments (one per row)</legend>
         {draft.args.map((arg, i) => (

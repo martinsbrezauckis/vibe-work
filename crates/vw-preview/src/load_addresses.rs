@@ -85,6 +85,17 @@ impl LoadAddresses {
 }
 
 impl crate::PreviewService {
+    /// A valid response from the guard's sole-owned request, separate from socket-open address evidence.
+    pub fn record_guard_response(&self, label: &str, host: &str, port: u16) {
+        let mut state = self.inner.lock();
+        if let Some(session) = state.session_of(label).map(str::to_owned) {
+            state
+                .entry(&session)
+                .load_failure
+                .guard_connected(host, port);
+        }
+    }
+
     /// Host-only receipt of addresses the egress proxy successfully connected with, never page-reported DNS.
     /// Stale mounts are ignored; only a later main-document commit can use this evidence.
     pub fn record_connected_addresses(

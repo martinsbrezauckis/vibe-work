@@ -138,6 +138,9 @@ pub(crate) fn for_server(
     sign_in: &str,
 ) -> (Option<String>, Option<&'static str>) {
     let raw = raw.filter(|r| !r.is_empty() && *r != NOT_ACTIVE);
+    if raw == Some("vw_command_file_unavailable") {
+        return (Some("No regular file could be found at the saved command path. Check that it exists, or remove and add the command server again.".to_owned()), None);
+    }
     if let Some(found) = raw.and_then(|r| explain(r, sign_in)) {
         return (Some(found.text), Some(found.kind));
     }
@@ -264,6 +267,20 @@ pub(crate) async fn merge_key_problems(shared: &Shared, servers: &mut [ServerVie
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_command_file_has_a_truthful_action() {
+        let (text, _) = for_server(
+            Some("vw_command_file_unavailable"),
+            Some("unavailable"),
+            "none",
+        );
+        let text = text.unwrap();
+        assert_eq!(
+            text,
+            "No regular file could be found at the saved command path. Check that it exists, or remove and add the command server again."
+        );
+    }
 
     #[test]
     fn each_cause_has_its_own_kind() {

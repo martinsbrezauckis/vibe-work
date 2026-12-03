@@ -32,13 +32,19 @@
 use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt as _;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::error::{ChangesError, clip};
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) static TEST_CHILD_PID: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
 
 /// `-c key=value` pairs on every call (command-line config wins over every config file). Programs git
 /// could run: fsmonitor, pager, external diff, ssh, credential helpers and askpass, any transport (we never
@@ -331,7 +337,7 @@ impl<'a> Call<'a> {
         let name = self.name();
         // Fail closed: no git without our private, empty hooks folder (`hooks`).
         let hooks = crate::hooks::current()?;
-        let mut command = build(
+        let command = build(
             self.cwd,
             self.index,
             &self.args,
@@ -340,13 +346,7 @@ impl<'a> Call<'a> {
             self.profile,
             self.repo_hooks,
         );
-        let mut child = command.spawn().map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                ChangesError::GitMissing(e.to_string())
-            } else {
-                ChangesError::io("start git in", self.cwd, e)
-            }
-        })?;
+        let mut child = start(command, self.cwd)?;
         let input = self.stdin.map(<[u8]>::to_vec);
         let writer = child.stdin.take().map(|mut pipe| {
             std::thread::spawn(move || {
@@ -378,8 +378,7 @@ impl<'a> Call<'a> {
                 || Instant::now() >= deadline
                 || self.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
             {
-                let _ = child.kill();
-                let _ = child.wait();
+                stop(&mut child);
                 if overflow.load(Ordering::Relaxed) && self.prefix {
                     if let Some(writer) = writer {
                         let _ = writer.join();
@@ -433,6 +432,32 @@ impl<'a> Call<'a> {
     }
 }
 
+fn start(mut command: Command, cwd: &Path) -> Result<Child, ChangesError> {
+    let child = command.spawn().map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            ChangesError::GitMissing(error.to_string())
+        } else {
+            ChangesError::io("start git in", cwd, error)
+        }
+    })?;
+    #[cfg(all(test, target_os = "linux"))]
+    TEST_CHILD_PID.store(child.id(), Ordering::Relaxed);
+    Ok(child)
+}
+
+fn stop(child: &mut Child) {
+    #[cfg(unix)]
+    if let Ok(pid) = i32::try_from(child.id()) {
+        // Git's filters and hooks inherit this private group. Stop them before waiting for Git.
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(pid),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Builds the process: hardened `-c` pairs, clean environment, our index.
 fn build(
     cwd: &Path,
@@ -444,6 +469,8 @@ fn build(
     repo_hooks: bool,
 ) -> Command {
     let mut command = vw_platform::process_command::hidden("git");
+    #[cfg(unix)]
+    command.process_group(0);
     // Every path git gets is in its plain form (see `for_git`); the working folder too, although
     // Windows already hands the child the plain form of a verbatim working folder (measured on Windows 11).
     command.current_dir(vw_platform::plain_path(cwd));

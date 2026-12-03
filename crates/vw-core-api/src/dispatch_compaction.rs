@@ -46,6 +46,11 @@ pub(crate) async fn failed(
     channel: Option<Compaction>,
     error: &GateError,
 ) -> CoreError {
+    // Refused by the last saved-instructions check before anything was sent: no compaction ran, so its channel stays
+    // open (it may carry running work) and the sentence is the one the person is shown for every other request.
+    if crate::instructions_refresh::is_refusal_at_send(error) {
+        return CoreError::from_gate(method, error);
+    }
     if method == "session/compact"
         && let (Some(id), Some(key)) = (params["sessionId"].as_str(), channel)
     {
@@ -69,7 +74,7 @@ pub(crate) async fn failed(
     if method == "session/compact" {
         failure.message = format!(
             "Context compaction failed: {}. Send another message to continue.",
-            failure.message
+            failure.message.trim_end_matches('.')
         );
     }
     failure
@@ -145,7 +150,7 @@ pub(crate) mod test_hook {
         (observed_rx, resume_tx)
     }
 
-    pub(super) async fn after_compaction_observed(canonical: &str) {
+    pub(crate) async fn after_compaction_observed(canonical: &str) {
         let pause = pauses().lock().unwrap().remove(canonical);
         if let Some((observed, resume)) = pause {
             let _ = observed.send(());

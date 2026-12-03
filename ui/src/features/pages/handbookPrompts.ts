@@ -6,7 +6,7 @@
 import createHandbook from "../../../../app/plugin/vw/skills/handbook/create-handbook.md?raw";
 import writePlan from "../../../../app/plugin/vw/skills/handbook/write-plan.md?raw";
 import { toCallError } from "../../protocol/client/types";
-import { runningTurnId } from "../composer/model/session";
+import { liveTurnId } from "../composer/model/session";
 import type { Composer } from "../../state/composer";
 import { computeLayout } from "../../state/panelLayout";
 import type { App } from "../shell/AppContext";
@@ -20,10 +20,7 @@ export const HANDBOOK_BUSY_TOOLTIP = "The agent is working; try when it is done"
 /** Reads the composer's running-turn predicate, including turns whose session status has not caught up. */
 export function handbookRequestBusy(composer: Composer, sessionId: string): boolean {
   const entry = composer.core?.store.get().sessions[sessionId];
-  return (
-    composer.store.get().sending[sessionId] === true ||
-    runningTurnId(entry?.state ?? null, entry?.session) !== null
-  );
+  return composer.store.get().sending[sessionId] === true || liveTurnId(entry) !== null;
 }
 
 /** Reads the bundled request, using the project's configured handbook folder. */

@@ -10,7 +10,7 @@ import type { Origin, JsonValue } from "./index";
 import type { SessionChange, SessionSnapshot } from "./sessions";
 import type { RateLimitsView, ServerStatus, DebugApiFlag } from "./status";
 import type { ChangesMode } from "./changes";
-import type { AlertKind } from "./errors";
+import type { RepairTarget, AlertKind } from "./errors";
 import type { ProtectedChangeView } from "./proposals";
 import type { TerminalEventView } from "./terminal";
 import type { DocumentView, DocumentRefusal, DocumentSource } from "./documents";
@@ -131,7 +131,11 @@ snapshot: SessionSnapshot, } | { "type": "change",
 /**
  * The change.
  */
-change: SessionChange, } | { "type": "lagged", } | { "type": "server",
+change: SessionChange,
+/**
+ * The generation of the channel that produced this change, when known.
+ */
+generation?: number, } | { "type": "lagged", } | { "type": "server",
 /**
  * New state.
  */
@@ -213,7 +217,23 @@ kind: AlertKind,
 /**
  * Text for the UI.
  */
-message: string, } | { "type": "sessionStuck",
+message: string, } | { "type": "repairAlert",
+/**
+ * Session concerned, when there is one.
+ */
+sessionId: string | null,
+/**
+ * What happened.
+ */
+kind: AlertKind,
+/**
+ * Text for the UI.
+ */
+message: string,
+/**
+ * The closed repair target chosen by the core.
+ */
+repair: RepairTarget, } | { "type": "sessionStuck",
 /**
  * Session.
  */

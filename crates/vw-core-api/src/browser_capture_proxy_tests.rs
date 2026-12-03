@@ -20,6 +20,8 @@ use vw_preview::{
 
 use super::{CoreFetch, pinned_direct_addresses};
 
+#[path = "browser_guard_failure_tests.rs"]
+mod failure_tests;
 #[path = "browser_capture_lease_tests.rs"]
 mod lease_tests;
 
@@ -552,7 +554,8 @@ async fn public_name_with_private_answer_is_refused_before_proxy() {
         .await
         .unwrap_err();
     assert!(
-        reason.starts_with("refused:") && reason.contains("private network address"),
+        reason
+            == "refused: The browser did not open this address because of a network access rule.",
         "{reason}"
     );
     assert!(
@@ -761,5 +764,28 @@ async fn pinned_lan_preview_media_remains_direct_when_proxy_is_dead() {
         .await
         .unwrap();
     assert_eq!(response.await.unwrap().unwrap().bytes, b"PNG");
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn committed_page_change_refuses_bound_capture_media_before_proxy() {
+    let (core, guard, fetch, engine) =
+        fixture("capture-committed-page", "https://93.184.216.34/", None).await;
+    let label = engine
+        .mounted
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .label
+        .clone();
+    assert!(engine.hooks.lock().unwrap().as_ref().unwrap().page_event(
+        &label,
+        PageEvent::NativeCommitted {
+            url: "https://93.184.216.34/next".parse().unwrap(),
+            document: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+        },
+    ));
+    expect_stale_media_refused(&guard, &fetch, "capture-page").await;
     core.shutdown().await;
 }

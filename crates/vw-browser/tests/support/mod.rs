@@ -57,6 +57,8 @@ pub struct PageEngine {
     /// Model native adapters that move the pointer before submitting a button sequence.
     pub move_before_click: AtomicBool,
     pub focus_required: AtomicBool,
+    /// Native inputs this engine refused because the window was not in front.
+    pub focus_refusals: AtomicU64,
     pub select_menu_open: AtomicBool,
     pub input_markers: Mutex<Vec<vw_preview::action_tracking::ActionMarker>>,
     pub reverse_frames: AtomicBool,
@@ -120,14 +122,18 @@ pub struct PageEngine {
 }
 
 impl PageEngine {
-    fn new(isolated: bool) -> Arc<Self> {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    pub(crate) fn new(isolated: bool) -> Arc<Self> {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let root = manifest.join("../..");
+        // This test helper is also used by the core's listener-to-capture regression.
+        let browser_crate = if manifest.ends_with("vw-browser") {
+            manifest
+        } else {
+            manifest.join("../vw-browser")
+        };
         let mut command = Command::new("node");
         command
-            .arg(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/support/page.mjs"
-            ))
+            .arg(browser_crate.join("tests/support/page.mjs"))
             .env("VW_BROWSER_UI_PACKAGE", root.join("ui/package.json"))
             .env("VW_BROWSER_ISOLATED", if isolated { "1" } else { "0" })
             .stdin(Stdio::piped())
@@ -160,6 +166,7 @@ impl PageEngine {
             native_clicks: AtomicU64::new(0),
             move_before_click: AtomicBool::new(false),
             focus_required: AtomicBool::new(false),
+            focus_refusals: AtomicU64::new(0),
             select_menu_open: AtomicBool::new(false),
             input_markers: Mutex::default(),
             reverse_frames: AtomicBool::new(false),
@@ -459,6 +466,7 @@ impl PreviewEngine for PageEngine {
         let id = id.clone();
         Box::pin(async move {
             if self.focus_required.load(Ordering::Relaxed) {
+                self.focus_refusals.fetch_add(1, Ordering::Relaxed);
                 return Err(EngineError::FocusRequired);
             }
             self.person.arm(&guard.person);

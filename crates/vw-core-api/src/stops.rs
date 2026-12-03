@@ -10,17 +10,27 @@ use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 use vw_platform::sync::LockRecover;
 
-use serde_json::{Value, json};
-use vw_ask::Outcome;
+use serde_json::Value;
 use vw_gate::{DenyReason, GateError};
 
 use crate::command::Command;
 use crate::core::Shared;
 use crate::error::{CoreError, ErrorCode};
 
+#[path = "stops_checked_send.rs"]
+mod checked_send;
+#[path = "stops_epoch.rs"]
+mod epoch;
 #[path = "stops_stale_interrupt.rs"]
 mod stale_interrupt;
+pub(crate) use checked_send::{admit, opened_after_stop, refused_as_stopped, sendable, still};
+#[cfg(test)]
+pub(crate) use checked_send::{retarget, sent};
+pub(crate) use epoch::{admit_generation, sent_from};
 pub(crate) use stale_interrupt::error as stale_interrupt_error;
+pub(crate) use stale_interrupt::{steer_error, steer_params_error};
+#[cfg(test)]
+pub(crate) use stale_interrupt::{test_ended_turn, test_live_turn};
 
 /// What the agent reads when an approval from before a Stop (or a turn that ended failed or interrupted) is used.
 pub(crate) const APPROVAL_ENDED: &str = "This approval ended when the chat was stopped or its turn ended. Do not run this action unless the user asks again.";
@@ -35,6 +45,10 @@ enum HeldAskAtStop {
 #[derive(Default)]
 struct Chat {
     generation: u64,
+    /// Producer folded into the logical ticket generation, monotonically.
+    admitted_generation: Option<u64>,
+    /// The producer that installed `turn`, when known.
+    turn_producer: Option<u64>,
     stopped_by_person: bool,
     /// A runtime event or card may belong to replayed work after Stop. Only a newly accepted
     /// person message clears this pre-tool hook fence.
@@ -91,22 +105,13 @@ fn note_turn(turns: &mut Vec<String>, turn: Option<&str>) {
 /// Lifts a settled Stop of chat `id` for it and its subagents when `turn` is none of the turns it ended. True when
 /// lifted. A subagent stopped on its own keeps its own Stop.
 fn lift(shared: &Shared, chats: &mut HashMap<String, Chat>, id: &str, turn: &str) -> bool {
-    let Some(chat) = chats.get(id) else {
-        return false;
-    };
-    if !(chat.stopped_by_person && chat.settled) || chat.stopped_turns.iter().any(|t| t == turn) {
+    if !chats.get(id).is_some_and(|chat| {
+        chat.stopped_by_person && chat.settled && !chat.stopped_turns.iter().any(|t| t == turn)
+    }) {
         return false;
     }
-    for member in crate::stop_tree::family(shared, id) {
-        let chat = chats.entry(member.clone()).or_default();
-        if member != id && chat.aimed {
-            continue;
-        }
-        chat.stopped_by_person = false;
-        chat.aimed = false;
-        chat.settled = false;
-    }
-    true
+    let family = crate::stop_tree::family(shared, id);
+    epoch::lift_family(chats, id, turn, family)
 }
 
 /// The Stop generation of every chat this core has seen stopped.
@@ -122,6 +127,8 @@ pub(crate) struct Stops {
 }
 
 impl Stops {
+    // Lock order: Stops -> SessionStore. Admission never takes Stops under the store lock;
+    // it only queues its Applied for the pump after unlocking.
     fn chats(&self) -> MutexGuard<'_, HashMap<String, Chat>> {
         self.chats.lock_or_recover()
     }
@@ -197,7 +204,11 @@ pub(crate) async fn until_ended(shared: &Shared, ended: impl Fn() -> bool) {
 /// The chat's current generation.
 pub(crate) fn generation(shared: &Shared, session: &str) -> u64 {
     let id = shared.channels.canonical(session);
-    shared.stops.chats().get(&id).map_or(0, |c| c.generation)
+    let mut chats = shared.stops.chats();
+    let current = shared.store.generation_guard();
+    let chat = chats.entry(id).or_default();
+    epoch::sync(chat, current.generation());
+    chat.generation
 }
 
 /// Holds Stop's chat lock until a carried native approval has been claimed by the Gate.
@@ -212,8 +223,11 @@ pub(crate) fn claim_generation_guard<'a>(
     checked: u64,
 ) -> Result<ClaimGenerationGuard<'a>, GateError> {
     let id = shared.channels.canonical(session);
-    let chats = shared.stops.chats();
-    if chats.get(&id).map_or(0, |chat| chat.generation) != checked {
+    let mut chats = shared.stops.chats();
+    let current = shared.store.generation_guard();
+    let chat = chats.entry(id).or_default();
+    epoch::sync(chat, current.generation());
+    if chat.generation != checked {
         return Err(GateError::Denied {
             method: "callback/result".into(),
             reason: DenyReason::Stopped,
@@ -268,8 +282,8 @@ pub(crate) fn aim(shared: &Shared, session: &str, turn: Option<&str>) {
     note_turn(&mut chat.stopped_turns, turn);
 }
 
-/// A turn a running Stop interrupts (the turn its interrupt names after [`retarget`], the root's active turn when
-/// the chat is stopped as a whole, a subagent's turn): its late cards close too.
+/// A turn a running Stop interrupts (the turn its interrupt names after [`checked_send::retarget`], the root's active
+/// turn when the chat is stopped as a whole, a subagent's turn): its late cards close too.
 pub(crate) fn ends_turn(shared: &Shared, session: &str, turn: &str) {
     let id = shared.channels.canonical(session);
     if let Some(chat) = shared.stops.chats().get_mut(&id)
@@ -282,14 +296,20 @@ pub(crate) fn ends_turn(shared: &Shared, session: &str, turn: &str) {
 /// Invalidate earlier decisions immediately and stop protected-change work.
 pub(crate) fn stopped(shared: &Shared, session: &str) {
     let id = shared.channels.canonical(session);
-    let active = stale_interrupt::active_turn(shared, &id);
     let held_ask = shared.asks.list().iter().any(|ask| {
         ask.session.as_deref() == Some(session) || ask.session.as_deref() == Some(id.as_str())
     });
     // Fence late helper replies before browser cleanup can wait on its own locks.
     {
         let mut chats = shared.stops.chats();
+        let admitted = shared.store.generation_guard();
+        let active = admitted.view(&id).and_then(|view| {
+            view.state["session"]["status"]["activeTurnId"]
+                .as_str()
+                .map(str::to_owned)
+        });
         let chat = chats.entry(id.clone()).or_default();
+        epoch::sync(chat, admitted.generation());
         chat.generation += 1;
         if !chat.stopped_by_person {
             chat.stopped_turns.clear();
@@ -303,9 +323,24 @@ pub(crate) fn stopped(shared: &Shared, session: &str) {
         }
         chat.aimed = false;
         chat.settled = false;
-        let latest = chat.turn.as_ref().map(|(turn, _, _)| turn.clone());
+        let superseded = chat.turn_producer.is_some_and(|producer| {
+            admitted
+                .generation()
+                .is_some_and(|current| producer < current)
+        });
+        let latest = (!superseded)
+            .then(|| chat.turn.as_ref().map(|(turn, _, _)| turn.clone()))
+            .flatten();
         let started = chat.started.as_ref().map(|(turn, _)| turn.clone());
-        let card = chat.card_turn.clone();
+        let active =
+            active.filter(|turn| !stale_interrupt::superseded(chat, admitted.generation(), turn));
+        let card = chat
+            .card_turn
+            .as_ref()
+            .filter(|card| {
+                !superseded || chat.turn.as_ref().is_none_or(|(turn, _, _)| turn != *card)
+            })
+            .cloned();
         for turn in [active, latest, started, card] {
             note_turn(&mut chat.stopped_turns, turn.as_deref());
         }
@@ -378,7 +413,11 @@ pub(crate) fn took<T>(result: &Result<T, CoreError>, stopping: &[String]) -> boo
         Err(error) => {
             stopping.len() <= 1
                 && error.server_code.as_deref() == Some("conflict")
-                && error.message.contains("No active turn")
+                && matches!(
+                    error.message.as_str(),
+                    "turn/interrupt failed: No active turn (conflict)"
+                        | "session/subagents/interrupt failed: No active turn (conflict)"
+                )
         }
     }
 }
@@ -439,7 +478,16 @@ pub(crate) fn hook_ticket(
 ) -> Result<(u64, u64), String> {
     let source = shared.channels.canonical(source);
     let owner = shared.channels.canonical(owner);
-    let chats = shared.stops.chats();
+    let mut chats = shared.stops.chats();
+    let current = shared.store.generation_guard();
+    epoch::sync(
+        chats.entry(source.clone()).or_default(),
+        current.generation(),
+    );
+    epoch::sync(
+        chats.entry(owner.clone()).or_default(),
+        current.generation(),
+    );
     let source_chat = chats.get(&source);
     let owner_chat = chats.get(&owner);
     if source_chat.is_some_and(|chat| chat.hook_stop_generation.is_some())
@@ -471,10 +519,10 @@ pub(crate) fn hook_ticket_still(
 /// that turn, else the chat's current generation.
 pub(crate) fn turn_generation(shared: &Shared, session: &str, turn: Option<&str>) -> u64 {
     let id = shared.channels.canonical(session);
-    let chats = shared.stops.chats();
-    let Some(chat) = chats.get(&id) else {
-        return 0;
-    };
+    let mut chats = shared.stops.chats();
+    let current = shared.store.generation_guard();
+    let chat = chats.entry(id).or_default();
+    epoch::sync(chat, current.generation());
     match &chat.turn {
         Some((latest, started, _)) if Some(latest.as_str()) == turn => *started,
         _ => chat.generation,
@@ -482,12 +530,27 @@ pub(crate) fn turn_generation(shared: &Shared, session: &str, turn: Option<&str>
 }
 
 /// Failed or interrupted turns invalidate old decisions once; hook disconnect closes their prompts.
+#[cfg(test)]
 pub(crate) fn observe(shared: &Shared, change: &vw_session::Change) {
+    observe_from(shared, change, None, None);
+}
+
+pub(crate) fn observe_from(
+    shared: &Shared,
+    change: &vw_session::Change,
+    producer: Option<u64>,
+    boundary: Option<u64>,
+) {
     match change {
         vw_session::Change::TurnUpserted { session_id, turn } => {
             let status = turn["status"].as_str();
             let turn_id = turn["id"].as_str();
             let id = shared.channels.canonical(session_id);
+            let family = if status == Some("in_progress") {
+                crate::stop_tree::family(shared, &id)
+            } else {
+                Vec::new()
+            };
             let mut rose = false;
             {
                 let mut chats = shared.stops.chats();
@@ -495,7 +558,21 @@ pub(crate) fn observe(shared: &Shared, change: &vw_session::Change) {
                     status,
                     Some("completed" | "failed" | "interrupted" | "cancelled")
                 );
+                let current = shared.store.generation_guard();
+                let admitted = current.generation();
+                let superseded =
+                    producer.is_some_and(|source| admitted.is_some_and(|now| source < now));
                 let chat = chats.entry(id.clone()).or_default();
+                epoch::sync(chat, admitted);
+                if superseded && (boundary.is_none() || status == Some("in_progress")) {
+                    return;
+                }
+                let newer_live = boundary.or(producer).is_some_and(|boundary| {
+                    chat.turn_producer.is_some_and(|origin| origin >= boundary)
+                        && chat.turn.as_ref().is_some_and(|(latest, _, done)| {
+                            !*done && Some(latest.as_str()) != turn_id
+                        })
+                });
                 if ended
                     && chat
                         .started
@@ -504,21 +581,37 @@ pub(crate) fn observe(shared: &Shared, change: &vw_session::Change) {
                 {
                     chat.started = None;
                 }
+                let previous = chat.turn.as_ref().map(|(id, _, _)| id.clone());
                 track_turn(chat, turn_id, status == Some("in_progress"), ended);
+                if status == Some("in_progress")
+                    && chat
+                        .turn
+                        .as_ref()
+                        .is_some_and(|(id, _, _)| Some(id.as_str()) == turn_id)
+                    && (previous.as_deref() != turn_id || chat.turn_producer.is_none())
+                {
+                    chat.turn_producer = producer;
+                }
                 if matches!(status, Some("failed" | "interrupted")) {
                     let counted = turn_id.is_some() && chat.ended.as_deref() == turn_id;
-                    if !counted {
-                        chat.generation += 1;
+                    if !counted && !newer_live {
+                        // The producer advance already invalidated old tickets. Counting a
+                        // boundary or superseded terminal event as another Stop would invalidate
+                        // tickets captured in the new generation before this effect arrived.
+                        if boundary.is_none() && !superseded {
+                            chat.generation += 1;
+                            rose = true;
+                        }
                         chat.ended = turn_id.map(str::to_owned);
-                        rose = true;
                     }
                 }
                 // Any turn of the chat other than the ones its settled Stop ended starts fresh.
                 if status == Some("in_progress")
                     && let Some(turn) = turn_id
                 {
-                    lift(shared, &mut chats, &id, turn);
+                    epoch::lift_family(&mut chats, &id, turn, family);
                 }
+                drop(current);
             }
             if rose {
                 shared.stops.ended.notify_waiters();
@@ -554,233 +647,6 @@ fn track_turn(chat: &mut Chat, turn_id: Option<&str>, running: bool, ended: bool
     }
 }
 
-/// A card for a call checked at generation `checked` was just registered as `ask_id`: a Stop that landed in between
-/// cancelled nothing (the ask did not exist yet), so the card closes now. True when it closed.
-pub(crate) fn opened_after_stop(
-    shared: &Shared,
-    session: &str,
-    checked: u64,
-    ask_id: &str,
-) -> bool {
-    generation(shared, session) != checked
-        && shared.asks.settle(
-            ask_id,
-            Outcome::Cancelled {
-                reason: "the turn was stopped".into(),
-            },
-        )
-}
-
-/// The checked forward's early test: `Ok` when no generation is expected (an ordinary send) or the chat named by
-/// `params` (`sessionId`) still has it; otherwise the refusal of a continuation the chat's Stop overtook (nothing is
-/// sent).
-pub(crate) fn still(
-    shared: &Shared,
-    expected: Option<u64>,
-    method: &str,
-    params: &Value,
-) -> Result<(), CoreError> {
-    let Some(expected) = expected else {
-        return Ok(());
-    };
-    if params["sessionId"]
-        .as_str()
-        .map(|id| generation(shared, id))
-        == Some(expected)
-    {
-        return Ok(());
-    }
-    Err(CoreError::from_gate(
-        method,
-        &GateError::Denied {
-            method: method.to_owned(),
-            reason: DenyReason::Stopped,
-        },
-    ))
-}
-
-/// The checked forward under the chat's send lock: the interrupt is pointed at a turn a checked send started
-/// ([`retarget`]), then a continuation the chat's Stop overtook is refused ([`still`]).
-pub(crate) fn admit(
-    shared: &Shared,
-    method: &str,
-    params: Value,
-    expected: Option<u64>,
-) -> Result<Value, CoreError> {
-    let params = retarget(shared, method, params);
-    if method == "turn/interrupt"
-        && let (Some(session), Some(turn)) = (
-            params["sessionId"].as_str(),
-            params["expectedTurnId"].as_str(),
-        )
-    {
-        ends_turn(shared, session, turn);
-    }
-    still(shared, expected, method, &params)?;
-    Ok(params)
-}
-
-/// [`still`] right before a gated send (`turn_start::call`, every attempt), as the gate's refusal.
-pub(crate) fn sendable(
-    shared: &Shared,
-    expected: Option<u64>,
-    method: &str,
-    params: &Value,
-) -> Result<(), GateError> {
-    still(shared, expected, method, params).map_err(|_| GateError::Denied {
-        method: method.to_owned(),
-        reason: DenyReason::Stopped,
-    })
-}
-
-/// Whether `error` is a checked send's refusal after a Stop (nothing was sent).
-pub(crate) fn refused_as_stopped(error: &CoreError) -> bool {
-    error.code == ErrorCode::Denied && error.server_code.as_deref() == Some("stopped")
-}
-
-/// After a gated send of `method`: a checked `turn/start` or `turn/retry` (`expected` set) that
-/// Vibe accepted started a turn a later Stop must reach; the person's own turn means the chat runs it.
-///
-/// The person's own message lifts their Stop also when it is queued (`session/turn/enqueue`: voice chat, and a
-/// message typed while voice chat is on), so the cards of the turn it starts are not closed as late cards of the
-/// stopped one. It lifts it here, when Vibe accepted it, before that turn can ask anything (a card's request can
-/// reach the core before the turn's own events). It lifts only a Stop counted before the message was sent (a Stop
-/// pressed while it was on its way is meant for the turn it starts), and only once the chat no longer shows the
-/// stopped turn running, so a late card of that turn still closes. Any other turn lifts a Stop once that Stop has
-/// settled ([`card`], [`observe`]). A subagent's own Stop stays with that subagent: the parent's message does not
-/// lift it.
-pub(crate) fn sent(
-    shared: &Shared,
-    expected: Option<u64>,
-    at_send: u64,
-    method: &str,
-    params: &Value,
-    result: &Value,
-) {
-    let Some(session) = params["sessionId"]
-        .as_str()
-        .filter(|_| matches!(method, "turn/start" | "turn/retry" | "session/turn/enqueue"))
-    else {
-        return;
-    };
-    let id = shared.channels.canonical(session);
-    // Read before the chats lock (the order `take_started` uses). Vibe refuses a new turn while one runs.
-    let running = !matches!(method, "turn/start" | "turn/retry")
-        && shared.store.view(&id).is_some_and(|view| {
-            matches!(
-                view.state["session"]["status"]["type"].as_str(),
-                Some("running" | "blocked")
-            )
-        });
-    let turn = result.pointer("/turn/id").and_then(Value::as_str);
-    // Vibe returns the original receipt for an already accepted idempotency key. A completed
-    // turn may have reached the pump before this receipt, so it must not become running again.
-    // Read the store before the chats lock, as take_started does.
-    let terminal_in_store = method == "turn/retry"
-        && turn.is_some_and(|turn| {
-            shared.store.view(&id).is_some_and(|view| {
-                view.state["turns"].as_array().is_some_and(|turns| {
-                    turns.iter().any(|entry| {
-                        entry["id"] == turn
-                            && matches!(
-                                entry["status"].as_str(),
-                                Some("completed" | "failed" | "interrupted" | "cancelled")
-                            )
-                    })
-                })
-            })
-        });
-    let mut chats = shared.stops.chats();
-    if method == "turn/retry"
-        && turn.is_some_and(|turn| {
-            terminal_in_store
-                || chats.get(&id).is_some_and(|chat| {
-                    chat.turn
-                        .as_ref()
-                        .is_some_and(|(known, _, done)| known == turn && *done)
-                })
-        })
-    {
-        return;
-    }
-    let stopped_turn_ended = !running
-        || chats
-            .get(&id)
-            .and_then(|chat| chat.turn.as_ref())
-            .is_some_and(|(_, _, done)| *done);
-    let stopped_before_send = chats
-        .get(&id)
-        .is_none_or(|chat| chat.stop_generation <= at_send);
-    if expected.is_none() && stopped_turn_ended && stopped_before_send {
-        for member in crate::stop_tree::family(shared, &id) {
-            let chat = chats.entry(member.clone()).or_default();
-            if member != id && chat.aimed {
-                continue;
-            }
-            chat.stopped_by_person = false;
-            chat.hook_stop_generation = None;
-            chat.aimed = false;
-            chat.settled = false;
-            chat.stopping = 0;
-        }
-    }
-    if !matches!(method, "turn/start" | "turn/retry") {
-        return;
-    }
-    if let Some(turn) = turn {
-        // The turn started under the generation its send was checked or sent in (`at_send`).
-        chats.entry(id.clone()).or_default().turn = Some((turn.to_owned(), at_send, false));
-    }
-    match (expected, turn) {
-        (Some(generation), Some(turn)) => {
-            chats.entry(id).or_default().started = Some((turn.to_owned(), generation));
-        }
-        (None, _) => {
-            if let Some(chat) = chats.get_mut(&id) {
-                chat.started = None;
-            }
-        }
-        (Some(_), None) => {}
-    }
-}
-
-/// The turn a checked app send started, when a Stop came after that send's check; taken (one Stop reaches it).
-/// A record whose turn the store already shows ended, or followed by a later turn, is dropped: its end can reach
-/// the pump before the start's caller records it.
-fn take_started(shared: &Shared, session: &str) -> Option<String> {
-    let id = shared.channels.canonical(session);
-    let turns = shared.store.view(&id).map(|v| v.state["turns"].clone());
-    let mut chats = shared.stops.chats();
-    let chat = chats.get_mut(&id)?;
-    let (turn, checked) = chat.started.clone()?;
-    let list = turns.as_ref().and_then(Value::as_array);
-    let position = list.and_then(|t| t.iter().position(|x| x["id"] == turn.as_str()));
-    let current = match (list, position) {
-        (Some(t), Some(i)) => i + 1 == t.len() && t[i]["status"] == "in_progress",
-        _ => true,
-    };
-    if !current || checked < chat.generation {
-        chat.started = None;
-    }
-    (current && checked < chat.generation).then_some(turn)
-}
-
-/// `turn/interrupt` under the chat's send lock: when a checked app send started a new turn and this Stop came after
-/// its check, the interrupt names that turn (the window may still name the turn that had just ended, which Vibe
-/// would refuse as stale while the new turn runs on).
-pub(crate) fn retarget(shared: &Shared, method: &str, mut params: Value) -> Value {
-    if method != "turn/interrupt" {
-        return params;
-    }
-    if let Some(turn) = params["sessionId"]
-        .as_str()
-        .and_then(|session| take_started(shared, session))
-    {
-        params["expectedTurnId"] = json!(turn);
-    }
-    params
-}
-
 #[cfg(test)]
 #[path = "stops_tests.rs"]
 mod tests;
@@ -792,3 +658,7 @@ mod wait_tests;
 #[cfg(test)]
 #[path = "stops_turn_tests.rs"]
 mod turn_tests;
+
+#[cfg(all(test, unix))]
+#[path = "stops_pending_resume_tests.rs"]
+mod pending_resume_tests;

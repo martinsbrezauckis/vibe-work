@@ -72,6 +72,12 @@ pub enum ChangesRequest {
         session_id: String,
         /// What to keep, with the blob/hunk id or fingerprint the user saw.
         target: Target,
+        /// The `reviewId` of the view the user saw. A review that was replaced since (the chat's folder changed,
+        /// the review was restarted) is out of date, even with the same files. Without it, the request is held
+        /// to the review current when it arrived.
+        #[serde(default)]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        review_id: Option<String>,
     },
     /// Put a hunk, a file or everything back the way it was when the review started (working tree only).
     Revert {
@@ -83,6 +89,10 @@ pub enum ChangesRequest {
         #[serde(default)]
         #[cfg_attr(feature = "ts", ts(optional))]
         delete_paths: Option<Vec<String>>,
+        /// The `reviewId` of the view the user saw (see `keep`).
+        #[serde(default)]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        review_id: Option<String>,
     },
     /// Folders without git: what undoing a turn would restore (Vibe's rewind data) and what it cannot.
     PreviewUndo {
@@ -238,6 +248,11 @@ pub struct ChangesView {
     /// How long the refresh took (ms).
     #[cfg_attr(feature = "ts", ts(type = "number"))]
     pub took_ms: u64,
+    /// Names this review for `keep` and `revert`: new whenever the review is replaced (another folder, a restart).
+    /// Only a review that can be kept or reverted has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub review_id: Option<String>,
 }
 
 /// One turn's file changes in a folder without git.

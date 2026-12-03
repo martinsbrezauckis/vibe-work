@@ -55,6 +55,9 @@ pub(super) async fn apply(shared: &Shared, id: &str) -> bool {
     for name in names {
         let method = "mcp_catalog/toggle";
         let params = json!({"sessionId": id, "name": name, "source": "server", "disabled": false});
+        // A toggle starts what the chat's config already holds and Vibe reads no project file for it, so the registry
+        // makes no check at its write (`channels_admit.rs`); this early one stops the switch before it enables a
+        // server of a project that now holds a command server, and tells the person why.
         if !crate::project_mcp::admit_refresh(shared, method, &params).await {
             return false;
         }

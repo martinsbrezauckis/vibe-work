@@ -114,7 +114,7 @@ pub enum InstructionsResult {
         /// Sessions that will use the current text from their next message: a session that ran a
         /// turn is closed and reopens; one that never ran a turn is reloaded.
         reopened: u32,
-        /// Busy sessions that will be closed when their turn ends.
+        /// Open chats that are not free yet and still hold earlier instructions; each switches when it is free.
         waiting: u32,
     },
 }

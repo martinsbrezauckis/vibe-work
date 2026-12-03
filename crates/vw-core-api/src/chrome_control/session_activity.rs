@@ -32,7 +32,8 @@ async fn resume(
         .owner
         .call("chrome_session", json!({"action":"resume","sessionId":id}))
         .await;
-    pending.finish(shared, chat, browser, &answer)?;
+    // The action itself is not sent yet: only the retained session was resumed.
+    pending.check_before_send(shared, chat, browser, &answer)?;
     let result = answer.value();
     if result["isError"] == true || result["structuredContent"]["error"].is_object() {
         return Ok(Some(answer));

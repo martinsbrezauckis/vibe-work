@@ -96,6 +96,19 @@ impl Cache {
     }
 }
 
+struct RefreshHold<F: FnMut(bool)>(F);
+impl<F: FnMut(bool)> RefreshHold<F> {
+    fn new(mut notify: F) -> Self {
+        notify(true);
+        Self(notify)
+    }
+}
+impl<F: FnMut(bool)> Drop for RefreshHold<F> {
+    fn drop(&mut self) {
+        (self.0)(false);
+    }
+}
+
 impl Policy {
     #[cfg(any(windows, test))]
     pub(super) fn route_revision(&self) -> u64 {
@@ -141,10 +154,20 @@ impl Policy {
 
     /// A bounded native worker calls this shortly before a cached absence expires.
     /// It never holds the policy lock during `WinHTTP`. New admission is closed while
-    /// probing; existing streams are revoked before publishing a changed or uncertain route.
+    /// probing; existing direct streams are held until publication, and revoked on a changed or uncertain route.
+    #[cfg(test)]
     pub(super) fn refresh(
         &self,
         automatic: impl FnOnce() -> Result<Vec<String>, Failure>,
+        revoke: impl FnMut(),
+    ) -> bool {
+        self.refresh_with_hold(automatic, |_| {}, revoke)
+    }
+
+    pub(super) fn refresh_with_hold(
+        &self,
+        automatic: impl FnOnce() -> Result<Vec<String>, Failure>,
+        hold: impl FnMut(bool),
         mut revoke: impl FnMut(),
     ) -> bool {
         let now = Instant::now();
@@ -163,6 +186,7 @@ impl Policy {
             cache.refreshing = true;
             cache.generation
         };
+        let _hold = RefreshHold::new(hold);
         let started = Instant::now();
         let result = automatic();
         // Refreshing a still-absent WPAD entry does not change any active route. Keep
@@ -270,3 +294,7 @@ mod tests;
 #[cfg(test)]
 #[path = "windows_policy_route_tests.rs"]
 mod route_tests;
+
+#[cfg(test)]
+#[path = "windows_policy_hold_tests.rs"]
+mod hold_tests;

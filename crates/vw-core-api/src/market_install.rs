@@ -25,6 +25,16 @@ pub(super) fn running_error(id: &str) -> CoreError {
     error
 }
 
+/// A remote server and an app's program are added (Connectors flow, command-server flow), never installed here.
+fn refuse_added_kind(entry: &vw_market::Entry) -> Result<(), CoreError> {
+    let reason = match entry.kind {
+        Kind::Server => "a remote server is added from the Connectors page, not installed",
+        Kind::Program => "an app's program is added as a command server, never installed here",
+        Kind::Pack | Kind::Plugin => return Ok(()),
+    };
+    Err(from_market(&MarketError::NotInstallable(reason.to_owned())))
+}
+
 impl Core {
     /// `install`: checks, the native dialog (or the window's click on a shown offer), then the owned task.
     pub(super) async fn start_install(
@@ -39,11 +49,7 @@ impl Core {
             .entry(&id)
             .ok_or_else(|| from_market(&MarketError::UnknownEntry(id.clone())))?
             .clone();
-        if entry.kind == Kind::Server {
-            return Err(from_market(&MarketError::NotInstallable(
-                "a remote server is added from the Connectors page, not installed".to_owned(),
-            )));
-        }
+        refuse_added_kind(&entry)?;
         if !installable(&entry) {
             return Err(from_market(&MarketError::NotInstallable(
                 "this computer's platform has no runtime for it in the catalog".to_owned(),
@@ -209,7 +215,7 @@ impl Core {
         let entry = catalog
             .entry(id)
             .ok_or_else(|| from_market(&MarketError::UnknownEntry(id.to_owned())))?;
-        if entry.kind == Kind::Server || !installable(entry) {
+        if matches!(entry.kind, Kind::Server | Kind::Program) || !installable(entry) {
             return Err(from_market(&MarketError::NotInstallable(
                 "there is nothing to install for it on this computer".to_owned(),
             )));

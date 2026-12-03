@@ -95,7 +95,7 @@ impl FailKind {
     pub fn for_start(error: &str) -> Self {
         if error.starts_with(vw_supervisor::GUARD_REFUSAL) {
             Self::Unsupported
-        } else if error == vw_supervisor::SupervisorError::UnprovenInterpreter.to_string() {
+        } else if error.starts_with(vw_supervisor::UNPROVEN_INTERPRETER) {
             Self::Unproven
         } else {
             Self::Start

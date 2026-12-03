@@ -123,6 +123,16 @@ fn call_capabilities(
     tier: Tier,
 ) -> Vec<&'static str> {
     let mut capabilities = super::mapping::capabilities(tier);
+    // A named vault preflight checks the sign-in target without a secret value.
+    // The separate writer supplies the value only after the person's grant.
+    if matches!(args["action"].as_str(), Some("auth.fill" | "auth.basic"))
+        && args["args"]["login"]
+            .as_str()
+            .is_some_and(|login| !login.trim().is_empty())
+        && args.get("_loginValue").is_none()
+    {
+        capabilities.push("auth.secrets");
+    }
     // Ticking an existing box is the same operation in every mode, including sensitive fields. A select's options can
     // be a protected value (a PIN or card list): below Full access the helper refuses page.select on a protected select
     // before any option lookup, so it gets no sensitive-field authority here.

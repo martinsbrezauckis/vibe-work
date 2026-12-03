@@ -19,6 +19,9 @@ use crate::error::{CoreError, ErrorCode};
 
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
+/// The most an external start waits for the model list while the saved default is unconfirmed.
+const CATALOG_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
 fn refused(message: &'static str) -> CoreError {
     CoreError::new(ErrorCode::InvalidParams, message)
 }
@@ -81,6 +84,43 @@ pub(crate) fn mark_saved_default(shared: &Shared, reply: &mut Value) {
     };
     reply["savedDefaultAlias"] = json!(alias.clone());
     reply["savedDefaultUnresolved"] = json!({"alias":alias});
+}
+
+/// An unnamed external start cannot create a pending chat on Vibe's fallback.
+/// The window creates first and applies its held pick before Send, so its existing guard stays in the composer.
+pub(crate) async fn admit_start(shared: &Shared, params: &Value) -> Result<(), CoreError> {
+    if saved_alias(shared).is_none() {
+        return Ok(());
+    }
+    let mut probe = json!({});
+    if let Some(cwd) = params.pointer("/agentConfig/cwd").and_then(Value::as_str) {
+        probe["cwd"] = json!(cwd);
+    }
+    let mut reply = shared
+        .gate
+        .call("config/read", probe.clone(), None)
+        .await
+        .map_err(|error| crate::config_validation::from_gate(shared, "config/read", &error))?;
+    mark_saved_default(shared, &mut reply.result);
+    if reply.result.get("savedDefaultUnresolved").is_none() {
+        return Ok(());
+    }
+    probe["refreshModelCatalog"] = json!(true);
+    // An unreachable model list can keep this read for many seconds. The start stops waiting for it and refuses:
+    // Vibe's own fetch goes on and, once it brings the list, the next start finds it.
+    if let Ok(read) =
+        tokio::time::timeout(CATALOG_WAIT, shared.gate.call("config/read", probe, None)).await
+    {
+        let mut reply = read
+            .map_err(|error| crate::config_validation::from_gate(shared, "config/read", &error))?;
+        mark_saved_default(shared, &mut reply.result);
+        if reply.result.get("savedDefaultUnresolved").is_none() {
+            return Ok(());
+        }
+    }
+    Err(CoreError::new(ErrorCode::InvalidParams,
+        "Vibe Work could not confirm your saved default model yet. Choose a model for this chat, or restart Vibe Work. Your message is still here.")
+        .with_method("session/start"))
 }
 
 fn write(path: &Path, alias: &str) -> Result<(), CoreError> {

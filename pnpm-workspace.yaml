@@ -5,5 +5,10 @@ packages:
 # resolved, a package whose publishing trust went down is refused, and only direct dependencies may come from
 # outside the registry. Installs from the committed lockfile are not affected.
 minimumReleaseAge: 10080
+# GHSA-ghv9-86vm-4v8m fix is younger than the one-week rule.
+# Registry integrity and content diff 7.0.6 to 7.1.2 checked 2026-12-02.
+# REMOVE AFTER 2026-12-06.
+minimumReleaseAgeExclude:
+  - cross-spawn@7.1.2
 trustPolicy: no-downgrade
 blockExoticSubdeps: true

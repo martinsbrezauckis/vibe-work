@@ -7,14 +7,13 @@
  * Invariants: manual card polling runs only while automatic list reads are off, a card is shown and the window
  * is visible (the core keeps its own floor). Links come from forge and CI data (a third
  * party): only `https:` ones open, in the system browser through the core's `openLink` (checked again in
- * Rust), with their host shown; anything else says "link not opened (not https)".
+ * Rust), with their host shown; anything else explains that the address must start with https://.
  * Card actions are branch-bound; other known PRs are shown in the read-only list.
  */
 import { Button, LinkButton } from "../../components/Controls";
 import { type ReactElement, useEffect, useRef, useState } from "react";
 
 import { useStore } from "../../state/createStore";
-import { toCallError } from "../../protocol/client/types";
 import { CARD_POLL_MS, type Git } from "../../state/git";
 import { useGithubReads } from "../../state/useGithubReads";
 import { githubReadsStatus } from "../settings/GithubReadsSettings";
@@ -72,12 +71,14 @@ export function PrCard({ git, sessionId }: { git: Git; sessionId: string }): Rea
   const open = (text: string | null | undefined) => {
     const link = httpsLink(text);
     if (link === null) {
-      setRefused("link not opened (not https)");
+      setRefused(
+        "Vibe Work opens only addresses that start with https://, so this link was not opened. Open it on GitHub yourself.",
+      );
       return;
     }
     setRefused(null);
-    void core?.client.openLink(link.url).catch((thrown: unknown) => {
-      setRefused(`link not opened: ${toCallError(thrown).error.message}`);
+    void core?.client.openLink(link.url).catch(() => {
+      setRefused("Could not open the link in your browser. Nothing was changed. Try again.");
     });
   };
   /** The host of an address for the label (empty when it is not https). */

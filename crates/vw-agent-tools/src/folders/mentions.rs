@@ -100,9 +100,11 @@ pub(super) fn with_windows_spellings(mut roots: Vec<String>) -> Vec<String> {
 }
 
 /// A Git Bash drive path (`/c/a`) as the Windows path it names; other text, and every path off Windows, unchanged.
-pub(super) fn native(text: &str) -> std::borrow::Cow<'_, str> {
-    #[cfg(windows)]
-    if let Some(native) = crate::msys_paths::native_drive(text) {
+pub(super) fn native(text: &str, native_windows: bool) -> std::borrow::Cow<'_, str> {
+    if cfg!(windows)
+        && !(native_windows && crate::msys_paths::is_bare_switch(text))
+        && let Some(native) = crate::msys_paths::native_drive(text)
+    {
         return std::borrow::Cow::Owned(native);
     }
     std::borrow::Cow::Borrowed(text)

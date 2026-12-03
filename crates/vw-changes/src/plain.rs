@@ -161,7 +161,10 @@ pub fn plan_init(folder: &Path) -> Result<InitPlan, ChangesError> {
             "this folder already has version history".into(),
         ));
     }
-    let gitignore = std::fs::read_to_string(folder.join(".gitignore")).unwrap_or_default();
+    let gitignore = crate::read_fixed::regular(&folder.join(".gitignore"))
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .unwrap_or_default();
     let generated: Vec<String> = GENERATED
         .iter()
         .filter(|name| {

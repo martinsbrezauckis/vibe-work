@@ -121,3 +121,65 @@ fn configuration_change_starts_a_fresh_discovery_identity() {
         "raw configuration invalidation already cut the old scope; first discovery in the new scope must not cut it again"
     );
 }
+
+#[test]
+fn per_destination_pac_direct_keeps_other_pac_routes_and_never_proves_global_absence() {
+    let policy = Policy::default();
+    assert_eq!(
+        policy.resolve(
+            Mode::Discover,
+            || Ok(vec!["http://proxy.test:80".into()]),
+            || panic!("PAC must decide")
+        ),
+        Ok(vec!["http://proxy.test:80".into()])
+    );
+    let revision = policy.route_revision();
+    assert_eq!(
+        policy.resolve(
+            Mode::Discover,
+            || Ok(direct_routes()),
+            || panic!("PAC must decide")
+        ),
+        Ok(direct_routes())
+    );
+    assert_eq!(
+        policy.route_revision(),
+        revision,
+        "one URL's DIRECT withdrew other PAC routes"
+    );
+    assert!(!policy.pool_eligible());
+    assert_eq!(
+        policy.resolve(
+            Mode::Discover,
+            || Err(Failure::Internal),
+            || Ok(direct_routes())
+        ),
+        Err(FAILED)
+    );
+}
+
+#[test]
+fn newly_discovered_pac_direct_still_withdraws_old_global_direct_routes() {
+    let policy = Policy::default();
+    assert_eq!(
+        policy.resolve(
+            Mode::Discover,
+            || Err(Failure::WinHttp(12180)),
+            || Ok(direct_routes())
+        ),
+        Ok(direct_routes())
+    );
+    assert!(policy.pool_eligible());
+    let revision = policy.route_revision();
+    policy.state.lock().unwrap().absent_until = Some(Instant::now());
+    assert_eq!(
+        policy.resolve(
+            Mode::Discover,
+            || Ok(direct_routes()),
+            || panic!("PAC must decide")
+        ),
+        Ok(direct_routes())
+    );
+    assert_ne!(policy.route_revision(), revision);
+    assert!(!policy.pool_eligible());
+}

@@ -246,14 +246,15 @@ pub(crate) async fn answer_by(
     use crate::{CommandResult, CoreError, CoreEvent, ErrorCode};
     person_answers(shared, &callback_id, by)?;
     if super::tool_calls::local(&callback_id) {
-        return super::tool_calls::answer_by(
+        return super::tool_calls::answer_by_async(
             shared,
             origin,
             &session_id,
             &callback_id,
             &output,
             by,
-        );
+        )
+        .await;
     }
     let ask_id = format!("callback:{callback_id}");
     ensure_unanswered(shared, &callback_id)?;
@@ -298,9 +299,11 @@ pub(crate) async fn answer_by(
     }
     let answer = output.clone();
     // Taken before the send: Vibe may close the callback before it answers, and the pump then forgets it.
-    let claimed = keep_grant
-        .then(|| shared.ask_grants.claim(&callback_id))
-        .flatten();
+    let claimed = if keep_grant {
+        super::tool_calls::claim_session_rule(shared, &callback_id).await
+    } else {
+        None
+    };
     // Vibe may dispatch the approved MCP tool before acknowledging callback/result.
     // The validated answer has reserved the card; publish its exact-call allowance before sending it.
     if let Some(ledger) = crate::one_ask::of(shared) {
@@ -329,18 +332,17 @@ pub(crate) async fn answer_by(
     })?;
     // Publish attribution before the receipt can make an audit row visible.
     shared.emit(CoreEvent::CallbackAnswered {
-        session_id,
+        session_id: session_id.clone(),
         callback_id,
         origin,
     });
+    // Vibe took the once-only approve; report Session only if a grant was actually kept.
+    let outcome = if keep_grant {
+        super::grant_answer::finish(shared, &session_id, claimed, by)
+    } else {
+        outcome
+    };
     delivery.confirmed(outcome);
-    // Vibe took the once-only approve: keep the session grant (nothing is kept when the send failed).
-    if let Some(pending) = claimed
-        && let Some(grant) = shared.ask_grants.keep(pending, by, shared.asks.now_ms())
-    {
-        tracing::info!(session = %grant.session, tool = %grant.tool, grant = %grant.id, "session grant kept");
-        shared.emit(super::grants::event(shared));
-    }
     Ok(CommandResult::Reply {
         result,
         client_user_message_id: None,

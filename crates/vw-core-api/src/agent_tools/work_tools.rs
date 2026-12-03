@@ -10,7 +10,8 @@
 //! - One image request at a time, app-wide (`image_lock`); every request sent is counted, including failed
 //!   requests, for the count Settings shows.
 //! - The edit source must be a file inside the session's folders; the result is written with `create_new` into
-//!   `<session folder>/images/` (never over an existing file, never through a symlinked `images`).
+//!   `<session folder>/images/` (never over an existing file, never through a symlinked `images`, never into the
+//!   selected Vibe installation: that refusal comes before the request is sent or counted).
 //! - Library text, titles and answers are file content: returned as data with a note that says so.
 
 use std::io::{Read as _, Write as _};
@@ -307,6 +308,9 @@ async fn image_generate(
         .ok_or("prompt is required")?
         .to_owned();
     let folders = super::session::folders(shared, session_id)?;
+    // The chat folder passes the folder check even when its `images/` entry is, or leads into, the selected Vibe
+    // installation, and the save below runs no native hook. Refuse before anything is read, counted or sent.
+    super::session::selected_runtime_write_check(shared, &folders[0].join("images"))?;
     let source = match args.get("edit").and_then(Value::as_str) {
         Some(path) if !path.trim().is_empty() => {
             let exclusions = ReadExclusions::for_chat(shared, &folders[0])?;

@@ -21,21 +21,45 @@ pub(super) async fn prepare(
             return (Err(crate::stops::APPROVAL_ENDED.into()), Duration::ZERO);
         }
         let mut step = step.clone();
-        let decision =
-            tool_calls::permission(shared, owner, source, call, names::BROWSER_ACT, &step).await;
-        let prepared = match decision {
-            Ok(()) => {
-                super::prepare(shared, owner, source, call, names::BROWSER_ACT, &mut step).await
-            }
+        let approved = match tool_calls::permission_with_rule(
+            shared,
+            owner,
+            source,
+            call,
+            names::BROWSER_ACT,
+            &step,
+        )
+        .await
+        {
+            Ok(approved) => approved,
             Err(reason) => return (Err(reason), Duration::ZERO),
         };
+        let check = tool_calls::receipt_browser_rule_check(
+            Arc::downgrade(shared),
+            owner.to_owned(),
+            approved,
+        );
+        let prepared =
+            super::prepare(shared, owner, source, call, names::BROWSER_ACT, &mut step).await;
         if crate::stops::generation(shared, owner) != generation {
             return (Err(crate::stops::APPROVAL_ENDED.into()), Duration::ZERO);
         }
         let started = tokio::time::Instant::now();
         let result = match prepared {
-            Ok(Some(action)) => action.await,
-            Ok(None) => super::browser_tools::call(shared, owner, names::BROWSER_ACT, step).await,
+            Ok(Some(action)) => match super::browser_tools::check_receipt_rule(&check).await {
+                Ok(()) => action.await,
+                Err(reason) => Err(reason),
+            },
+            Ok(None) => {
+                super::browser_tools::call_with_rule(
+                    shared,
+                    owner,
+                    names::BROWSER_ACT,
+                    step,
+                    Some(check),
+                )
+                .await
+            }
             Err(reason) => Err(reason),
         };
         (result, started.elapsed())

@@ -99,6 +99,7 @@ fn git_bash_video_paths_name_the_same_windows_file() {
         ("/c/Users/Example/clip.mp4", r"C:\Users\Example\clip.mp4"),
         ("/D/video clips/film.mp4", r"D:\video clips\film.mp4"),
         ("/z/é/clip.mp4", r"Z:\é\clip.mp4"),
+        ("/c/", r"C:\"),
         ("/c", r"C:\"),
         (r"C:\clips\file.mp4", r"C:\clips\file.mp4"),
         ("clip.mp4", "clip.mp4"),

@@ -16,6 +16,14 @@ pub(crate) fn native_drive(path: &str) -> Option<String> {
     ))
 }
 
+// Bare Windows slash options are not paths; valued options keep the argument guard.
+pub(crate) fn is_bare_switch(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.first() == Some(&b'/')
+        && bytes.get(1).is_some_and(u8::is_ascii_alphabetic)
+        && bytes.len() == 2
+}
+
 #[cfg(any(windows, test))]
 pub(crate) fn rewrite(tool: &str, input: &serde_json::Value) -> Option<serde_json::Value> {
     let leaf = tool.rsplit('.').next().unwrap_or(tool);
@@ -93,10 +101,11 @@ mod tests {
     fn drive_roots_case_and_unicode_tail() {
         for (input, expected) in [
             ("/c", "C:\\"),
+            ("/c/", "C:\\"),
             ("/C/", "C:\\"),
             (
-                "/z/Users/Ilze Kalniņa/file.pdf",
-                "Z:\\Users\\Ilze Kalniņa\\file.pdf",
+                "/z/Users/Tests Ūnikods ņ/file.pdf",
+                "Z:\\Users\\Tests Ūnikods ņ\\file.pdf",
             ),
             ("/d/a/../b", "D:\\a\\..\\b"),
         ] {
@@ -105,8 +114,46 @@ mod tests {
     }
 
     #[test]
+    fn every_drive_letter_distinguishes_switches_from_msys_paths() {
+        for letter in b'a'..=b'z' {
+            for letter in [letter, letter.to_ascii_uppercase()] {
+                let letter = char::from(letter);
+                let switch = format!("/{letter}");
+                assert!(is_bare_switch(&switch), "{switch}");
+                assert_eq!(
+                    native_drive(&switch),
+                    Some(format!("{}:\\", letter.to_ascii_uppercase())),
+                    "{switch}"
+                );
+                let valued = format!("/{letter}:text");
+                assert!(!is_bare_switch(&valued), "{valued}");
+                assert_eq!(native_drive(&valued), None, "{valued}");
+                let path = format!("/{letter}/Users/file.txt");
+                assert!(!is_bare_switch(&path), "{path}");
+                assert_eq!(
+                    native_drive(&path),
+                    Some(format!("{}:\\Users\\file.txt", letter.to_ascii_uppercase()))
+                );
+            }
+        }
+        for text in ["", "/", "//c", "/cc", "/1", "/é", "/cousin", "C:/a"] {
+            assert!(!is_bare_switch(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn valued_options_keep_the_argument_guard() {
+        for option in ["/c:text", "/c:../.vibe/config.toml", "/I:relative/path"] {
+            assert!(!is_bare_switch(option), "{option}");
+            assert_eq!(native_drive(option), None, "{option}");
+        }
+    }
+
+    #[test]
     fn non_drive_paths_are_not_translated() {
         for input in [
+            "/c:\"text\"",
+            "/d:value",
             "/tmp/a",
             "/usr/bin",
             "//server/share",

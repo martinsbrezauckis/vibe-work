@@ -1,5 +1,9 @@
 //! Windows MSYS hook regressions: the shipped CLI rewrites only after guarding the native destination.
 //! A disposable tree and a missing copy-check endpoint prove protected paths fail closed; Linux stays unchanged.
+#[cfg(windows)]
+#[path = "support/rule_roots.rs"]
+mod rule_roots;
+
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
@@ -7,10 +11,41 @@ mod tests {
     use std::path::Path;
     use std::process::{Command, Stdio};
 
+    fn optional_shell_output(command: &mut Command) -> Option<std::process::Output> {
+        match command.output() {
+            Ok(output) => Some(output),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!(
+                    "SKIP: optional shell is not installed: {:?}",
+                    command.get_program()
+                );
+                None
+            }
+            Err(error) => panic!("optional shell could not start: {error}"),
+        }
+    }
+
+    #[test]
+    fn missing_optional_shell_is_skipped() {
+        let root = tempfile::tempdir().unwrap();
+        let bash = root.path().join("absent/Git/bin/bash.exe");
+        assert!(optional_shell_output(&mut Command::new(bash)).is_none());
+    }
+
     fn hook(home: &Path, cwd: &Path, tool: &str, input: &Value) -> Option<Value> {
+        hook_at(home, cwd, tool, input, &home.join("absent-endpoint.json"))
+    }
+
+    fn hook_at(
+        home: &Path,
+        cwd: &Path,
+        tool: &str,
+        input: &Value,
+        endpoint: &Path,
+    ) -> Option<Value> {
         let mut child = Command::new(env!("CARGO_BIN_EXE_vw-agent-tools"))
             .args(["guard", "folder", "--endpoint-file"])
-            .arg(home.join("absent-endpoint.json"))
+            .arg(endpoint)
             .env("VIBE_HOME", home)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -38,12 +73,34 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         std::fs::create_dir_all(&cwd).unwrap();
         let rule = home.join("config.toml");
+        std::fs::write(&rule, "[tools.bash]\npermission='never'\n").unwrap();
         let result = hook(&home, &cwd, "write_file", &json!({"path":rule})).unwrap();
         assert_eq!(result["decision"], "deny", "{result}");
         assert!(
             result["reason"]
                 .as_str()
                 .is_some_and(|reason| reason.contains("tool rules")),
+            "{result}"
+        );
+    }
+
+    #[test]
+    fn failed_root_lookup_reserves_a_missing_rule_file_without_claiming_it_sets_rules() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("app-data/vibe-home");
+        let cwd = root.path().join("project");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let rule = home.join("config.toml");
+        let result = hook(&home, &cwd, "write_file", &json!({"path":rule})).unwrap();
+        assert_eq!(result["decision"], "deny", "{result}");
+        let reason = result["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("this is a reserved Vibe settings location"),
+            "{result}"
+        );
+        assert!(
+            !reason.contains("this file sets the user's tool rules"),
             "{result}"
         );
     }
@@ -190,5 +247,192 @@ mod tests {
         std::fs::create_dir_all(&cwd).unwrap();
         assert!(hook(&home, &cwd, "write_file", &json!({"path":"/c/Users/x"})).is_none());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn git_bash_drive_root_commands_are_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("app-data/vibe-home");
+        let cwd = root.path().join("project");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let data = home.parent().unwrap().to_string_lossy().replace('\\', "/");
+        let relative = data.trim_start_matches("//?/").split_once(":/").unwrap().1;
+        let core = super::rule_roots::TestCore::new(root.path(), &cwd);
+        let mut missing = Vec::new();
+        for tool in ["bash", "git_bash", "file_system.bash"] {
+            for command in [
+                "rm -rf /c".to_owned(),
+                "grep -r x /c".to_owned(),
+                "find /c -delete".to_owned(),
+                format!("cd /c && rm -rf '{relative}'"),
+            ] {
+                let Some(result) = hook_at(
+                    &home,
+                    &cwd,
+                    tool,
+                    &json!({"command": command}),
+                    core.endpoint(),
+                ) else {
+                    missing.push(format!("{tool}: {command}"));
+                    continue;
+                };
+                assert_eq!(result["decision"], "deny", "{tool}: {command}: {result}");
+                assert!(
+                    result["reason"].as_str().unwrap().contains("app data"),
+                    "{result}"
+                );
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "commands passed the guard: {missing:#?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_windows_shell_allows_cmd_switch_and_lists_fixture() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("app-data/vibe-home");
+        let cwd = root.path().join("project");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(cwd.join("src")).unwrap();
+        std::fs::write(cwd.join("src/example.rs"), "// fixture").unwrap();
+        let core = super::rule_roots::TestCore::new(root.path(), &cwd);
+        let command = r#"cmd /c "dir src\*.rs""#;
+        for tool in ["powershell", "powershell_stdin", "windows_shell"] {
+            for command in [command, "cmd /c dir"] {
+                let result = hook_at(
+                    &home,
+                    &cwd,
+                    tool,
+                    &json!({"command": command}),
+                    core.endpoint(),
+                );
+                assert!(result.is_none(), "{tool}: {result:?}");
+            }
+        }
+        for shell in ["powershell.exe", "pwsh.exe"] {
+            let Some(output) = optional_shell_output(
+                Command::new(shell)
+                    .args(["-NoProfile", "-NonInteractive", "-Command", command])
+                    .current_dir(&cwd),
+            ) else {
+                continue;
+            };
+            assert!(output.status.success(), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("example.rs"),
+                "{output:?}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn git_bash_double_slash_cmd_switch_lists_fixture() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("app-data/vibe-home");
+        let cwd = root.path().join("project");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(cwd.join("src")).unwrap();
+        std::fs::write(cwd.join("src/example.rs"), "// fixture").unwrap();
+        let core = super::rule_roots::TestCore::new(root.path(), &cwd);
+        let command = r#"cmd //c "dir src\*.rs""#;
+        let result = hook_at(
+            &home,
+            &cwd,
+            "bash",
+            &json!({"command": command}),
+            core.endpoint(),
+        );
+        assert!(result.is_none(), "{result:?}");
+        let Some(program_files) = std::env::var_os("ProgramFiles") else {
+            eprintln!("SKIP: Git Bash location is unavailable (ProgramFiles is missing)");
+            return;
+        };
+        let bash = std::path::PathBuf::from(program_files).join("Git/bin/bash.exe");
+        let Some(output) = optional_shell_output(
+            Command::new(bash)
+                .args(["--noprofile", "--norc", "-c", command])
+                .env_remove("MSYS2_ARG_CONV_EXCL")
+                .current_dir(&cwd),
+        ) else {
+            return;
+        };
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("example.rs"),
+            "{output:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_shell_msys_program_keeps_drive_root_guard() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("app-data/vibe-home");
+        let cwd = root.path().join("project");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let core = super::rule_roots::TestCore::new(root.path(), &cwd);
+        let grep = std::path::PathBuf::from(std::env::var_os("ProgramFiles").unwrap())
+            .join("Git/usr/bin/grep.exe");
+        let command = format!("& '{}' -r x /c", grep.display());
+        for tool in ["powershell", "powershell_stdin", "windows_shell"] {
+            let result = hook_at(
+                &home,
+                &cwd,
+                tool,
+                &json!({"command": command}),
+                core.endpoint(),
+            );
+            assert!(
+                result.is_some(),
+                "{tool}: MSYS program reached a drive root"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_cmd_inner_msys_program_keeps_drive_root_guard() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("app-data/vibe-home");
+        let cwd = root.path().join("project");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let core = super::rule_roots::TestCore::new(root.path(), &cwd);
+        let rm = std::path::PathBuf::from(std::env::var_os("ProgramFiles").unwrap())
+            .join("Git/usr/bin/rm.exe");
+        let mut passed = Vec::new();
+        for tool in ["powershell", "powershell_stdin", "windows_shell"] {
+            for command in [
+                "cmd /c rm -rf /c".to_owned(),
+                format!("cmd /c \"{}\" -rf /c", rm.display()),
+            ] {
+                let Some(result) = hook_at(
+                    &home,
+                    &cwd,
+                    tool,
+                    &json!({"command": command}),
+                    core.endpoint(),
+                ) else {
+                    passed.push(format!("{tool}: {command}"));
+                    continue;
+                };
+                assert_eq!(result["decision"], "deny", "{result}");
+                assert!(
+                    result["reason"].as_str().unwrap().contains("app data"),
+                    "{result}"
+                );
+            }
+        }
+        assert!(
+            passed.is_empty(),
+            "inner commands passed the guard: {passed:#?}"
+        );
     }
 }

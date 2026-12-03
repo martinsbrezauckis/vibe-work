@@ -8,7 +8,7 @@
 //! Invariant: `last_event_id` is the watermark of `state`; events are applied strictly in
 //! contiguous order, and nothing is applied while `resync_pending` is set.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use serde_json::{Value, json};
 
@@ -24,14 +24,20 @@ pub(crate) const EVENT_LOG_CAP: usize = 1024;
 pub(crate) struct SessionEntry {
     pub(crate) history_paging: crate::history::HistoryPaging,
     pub(crate) state: Value,
+    /// Generation of the most recent state operation, independent of turn origin.
+    pub(crate) generation: Option<u64>,
     pub(crate) last_event_id: u64,
     pub(crate) local_only: bool,
     pub(crate) resync_pending: bool,
     pub(crate) interrupted_turns: Vec<String>,
+    /// Producing generation of turns observed on a channel or in accepted replies.
+    pub(crate) turn_generations: BTreeMap<String, u64>,
     pub(crate) anomalies: Anomalies,
     pub(crate) runtime: Option<Value>,
     /// Recent event notifications in arrival order (applied or held back), newest last.
     pub(crate) log: VecDeque<Notification>,
+    /// Tagged arrivals, including duplicates that may belong to a new resume numbering.
+    pub(crate) resume_log: VecDeque<(u128, Notification)>,
     /// The last history entry an update arrived for before its add (`reducer::on_entry_updated`); one resync per
     /// entry, so an entry the reloaded state still lacks cannot start a resync per streamed update.
     pub(crate) resynced_for_entry: Option<String>,
@@ -57,12 +63,15 @@ impl SessionEntry {
             history_paging: crate::history::HistoryPaging::default(),
             last_event_id: watermark(&state),
             state,
+            generation: None,
             local_only,
             resync_pending: false,
             interrupted_turns: Vec::new(),
+            turn_generations: BTreeMap::new(),
             anomalies: Anomalies::default(),
             runtime: None,
             log: VecDeque::new(),
+            resume_log: VecDeque::new(),
             resynced_for_entry: None,
             hole_read: None,
             reread_later: false,
@@ -98,10 +107,12 @@ impl SessionEntry {
             history_version: self.history_paging.version,
             session_id: self.id().to_owned(),
             state,
+            generation: self.generation,
             last_event_id: self.last_event_id,
             local_only: self.local_only,
             resync_pending: self.resync_pending,
             interrupted_turns: self.interrupted_turns.clone(),
+            turn_generations: self.turn_generations.clone(),
             anomalies: self.anomalies.counts(),
         }
     }
@@ -114,20 +125,25 @@ impl SessionEntry {
         self.log.push_back(n);
     }
 
+    pub(crate) fn remember_resume_arrival(&mut self, serial: u128, notification: Notification) {
+        if self.resume_log.len() == EVENT_LOG_CAP {
+            self.resume_log.pop_front();
+        }
+        self.resume_log.push_back((serial, notification));
+    }
+
     /// Replaces the state wholesale (resync, resume, compaction in place) and clears the resync
     /// flag. Returns the logged events newer than the new watermark, sorted and de-duplicated,
     /// for the caller to replay. Mirrors `ClientProjection._replace_state`.
     ///
-    /// Event ids are compared within one numbering only. After `session/resume` the session's
-    /// events are numbered from the resumed state's `eventId`, so the new watermark can be LOWER
-    /// than the old one. The logged events then belong to an older numbering, and replaying them
-    /// would apply stale patches to the fresh state (and ask for a resync again and again), so a
-    /// watermark that goes backwards discards the log.
-    pub(crate) fn replace_state(&mut self, state: Value) -> Vec<Notification> {
+    /// Legacy untagged resumes may reset numbering, so a backwards watermark drops their log.
+    /// A tagged producer's log was cleared at admission and belongs to this same numbering; a
+    /// delayed snapshot must replay it even when its watermark is behind the live stream.
+    pub(crate) fn replace_state(&mut self, state: Value, tagged: bool) -> Vec<Notification> {
         self.reset_history(&state);
         let previous = self.last_event_id;
         self.last_event_id = watermark(&state);
-        if self.last_event_id < previous {
+        if !tagged && self.last_event_id < previous {
             self.log.clear();
         }
         self.state = state;

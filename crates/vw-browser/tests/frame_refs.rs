@@ -81,6 +81,57 @@ async fn cross_origin_and_nested_controls_are_ordinary_refs() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn masked_pin_in_a_sign_in_form_is_not_a_vault_login_target() {
+    let rig = Rig::new().await;
+    rig.engine
+        .eval(
+            "document.body.innerHTML = `<form method=post>
+      <label>User<input id=user autocomplete=username></label>
+      <label>Password<input id=password type=password></label>
+      <label>Card number<input id=card autocomplete=cc-number></label>
+      <label>PIN<input id=pin></label>
+      <label>Masked PIN<input id=masked-pin type=password></label>
+      <label>Security code<input id=security-code autocomplete=cc-csc></label>
+      </form>`",
+        )
+        .await;
+    let (model, _, _) = rig
+        .browser
+        .observe(SESSION, ReadOptions::default())
+        .await
+        .unwrap();
+    for (name, expected) in [
+        ("User", Some("username")),
+        ("Password", Some("password")),
+        ("Card number", None),
+        ("PIN", None),
+        ("Masked PIN", None),
+        ("Security code", None),
+    ] {
+        let field = model
+            .refs
+            .iter()
+            .find(|reference| reference.name == name)
+            .unwrap_or_else(|| panic!("missing {name} among {:?}", model.refs));
+        assert_eq!(field.login.as_deref(), expected, "{name}");
+        if expected.is_some() {
+            rig.browser
+                .fill_check(SESSION, &field.id, Actor::User)
+                .await
+                .unwrap_or_else(|error| panic!("{name}: {}", error.text));
+        } else {
+            assert!(
+                rig.browser
+                    .fill_check(SESSION, &field.id, Actor::User)
+                    .await
+                    .is_err(),
+                "{name} accepted a saved vault login"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn navigated_frame_cannot_receive_an_observed_login() {
     let rig = framed().await;
     let (model, _, _) = rig

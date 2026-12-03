@@ -141,7 +141,9 @@ export function createLoopActions(deps: LoopDeps) {
         });
         composer.note(
           sessionId,
-          wording(running ? TEXT.loopRunBusyNote : TEXT.loopRunIdleNote, { id: row.id }),
+          wording(running ? TEXT.loopRunBusyNote : TEXT.loopRunIdleNote, {
+            prompt: shortPrompt(row.prompt) || "(no text)",
+          }),
         );
         return true;
       } catch (thrown) {
@@ -186,7 +188,7 @@ export function createLoopActions(deps: LoopDeps) {
           const mode = deps.mode(sessionId);
           composer.note(
             sessionId,
-            `${wording(TEXT.loopChangedNote, { id: updated.id, prompt: shortPrompt(updated.prompt), every: everyText(updated), next: nextText(updated, now()) })} ${modeClause(mode.id, mode.label)}`,
+            `${wording(TEXT.loopChangedNote, { prompt: shortPrompt(updated.prompt) || "(no text)", every: everyText(updated), next: nextText(updated, now()) })} ${modeClause(mode.id, mode.label)}`,
           );
         }
         return null;
@@ -283,7 +285,7 @@ export function createLoopActions(deps: LoopDeps) {
               composer.setLoopsOpen(sessionId, false);
             composer.note(
               sessionId,
-              `Loop ${command.id} deleted${gone === null ? "" : `: "${shortPrompt(gone.prompt)}"`}.`,
+              `Loop deleted${gone === null ? "" : `: “${shortPrompt(gone.prompt) || "(no text)"}”`}.`,
             );
             return done();
           }

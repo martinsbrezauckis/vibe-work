@@ -12,9 +12,9 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::sync::watch;
 use vw_gate::Confirmer as _;
-use vw_netguard::{LocalRequest, PageContext, ScopeFuture};
+use vw_netguard::{GuardFailure, LocalRequest, PageContext, ScopeFuture};
 use vw_platform::sync::LockRecover;
-use vw_preview::{LocalVerdict, SiteAnswer};
+use vw_preview::{LoadFailure, LocalVerdict, NetworkFailure, SiteAnswer};
 
 /// The native dialog method of the Local Network Access question (its buttons are Allow and Block).
 pub const LOCAL_NETWORK_DIALOG_METHOD: &str = "vibe-work/localNetworkAccess";
@@ -154,6 +154,22 @@ fn question(
         always: None,
     }
 }
+
+/// What the guard's failure says about the page. Every kind is named, so a new one must be placed.
+pub(crate) fn load_failure(failure: &GuardFailure) -> LoadFailure {
+    match failure {
+        GuardFailure::ProxyUnreachable => LoadFailure::Network(NetworkFailure::Proxy),
+        GuardFailure::TimedOut => LoadFailure::Network(NetworkFailure::TimedOut),
+        GuardFailure::RouteFailed => LoadFailure::Network(NetworkFailure::Other),
+        GuardFailure::NameNotFound => LoadFailure::Network(NetworkFailure::NameNotFound),
+        // A shared store can broadcast this event to several mounts; the detailed refusal can name a different
+        // chat's origin. The guard still serves its own detailed response, but capture gets only this fixed fact.
+        GuardFailure::Refused(_) => LoadFailure::Refused(
+            "The browser did not open this address because of a network access rule.".to_owned(),
+        ),
+    }
+}
+
 impl PageContext for GuardContext {
     fn refused(&self, key: Option<&str>, host: &str, port: u16, reason: &str) {
         if let Some(key) = key
@@ -173,12 +189,29 @@ impl PageContext for GuardContext {
         }
     }
 
+    fn load_failed(&self, keys: &[String], host: &str, port: u16, failure: &GuardFailure) {
+        if let Some(shared) = self.shared.upgrade()
+            && let Some(hub) = &shared.preview
+        {
+            hub.service
+                .note_load_failure(keys, host, port, &load_failure(failure));
+        }
+    }
+
     fn connected(&self, key: &str, host: &str, port: u16, addresses: &[std::net::SocketAddr]) {
         if let Some(shared) = self.shared.upgrade()
             && let Some(hub) = &shared.preview
         {
             hub.service
                 .record_connected_addresses(key, host, port, addresses);
+        }
+    }
+
+    fn response_received(&self, key: &str, host: &str, port: u16) {
+        if let Some(shared) = self.shared.upgrade()
+            && let Some(hub) = &shared.preview
+        {
+            hub.service.record_guard_response(key, host, port);
         }
     }
 

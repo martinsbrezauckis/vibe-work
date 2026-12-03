@@ -91,6 +91,7 @@ pub(crate) enum Classified {
     Response {
         id: Value,
         outcome: Result<Value, Value>,
+        ambiguous: bool,
     },
     Request(ServerRequest),
     Notification(Notification),
@@ -125,11 +126,13 @@ pub(crate) fn classify(value: Value) -> Classified {
                 Classified::Response {
                     id,
                     outcome: Err(error),
+                    ambiguous: object.contains_key("result"),
                 }
             } else if let Some(result) = object.remove("result") {
                 Classified::Response {
                     id,
                     outcome: Ok(result),
+                    ambiguous: false,
                 }
             } else {
                 Classified::Invalid("response has neither result nor error".to_owned())

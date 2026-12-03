@@ -73,6 +73,41 @@ fn text<'a>(value: &'a Value, pointer: &str) -> Option<&'a str> {
     value.pointer(pointer).and_then(Value::as_str)
 }
 
+/// Where a session is now, and whether its agent may already have worked: read again, under a tracker's lock,
+/// when the Changes hub has to be sure (`Hub::ensure`).
+pub(crate) struct Place {
+    /// The session's folder.
+    pub(crate) folder: PathBuf,
+    /// A turn has started (or a user message is in the history): edits found in a folder may be the agent's.
+    pub(crate) worked: bool,
+}
+
+/// The [`Place`] a session's wire state names; `None` without a folder.
+pub(crate) fn place(state: &Value) -> Option<Place> {
+    let folder = PathBuf::from(text(state, "/session/cwd")?);
+    let turns = state
+        .get("turns")
+        .and_then(Value::as_array)
+        .is_some_and(|turns| !turns.is_empty());
+    let running = matches!(
+        text(state, "/session/status/type"),
+        Some("running" | "blocked")
+    );
+    // Vibe's legacy rewind clears the turn list but keeps the history (see `facts`).
+    let spoken = state
+        .get("history")
+        .and_then(Value::as_array)
+        .is_some_and(|entries| {
+            entries.iter().any(|entry| {
+                text(entry, "/type") == Some("message") && text(entry, "/role") == Some("user")
+            })
+        });
+    Some(Place {
+        folder,
+        worked: turns || running || spoken,
+    })
+}
+
 /// Reads the facts from a session's wire state.
 pub(crate) fn facts(state: &Value) -> Facts {
     let cwd = text(state, "/session/cwd").map(PathBuf::from);

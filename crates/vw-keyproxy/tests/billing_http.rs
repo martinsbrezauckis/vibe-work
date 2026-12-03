@@ -208,12 +208,12 @@ async fn five_thousand_requests_without_a_token_preserve_a_bound_receipt() {
     let kind = "vibe_work_upstream_unreachable";
     let bound = vw_keyproxy::issue_receipt(kind, Some("real-chat")).unwrap();
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
-    let mut latest = String::new();
+    let (mut latest_model, mut latest_mcp) = (String::new(), String::new());
     for index in 0..5_000 {
-        let path = match index % 3 {
-            0 => "/v1/billing/budget",
-            1 => "/vw-mcp/",
-            _ => "/vw-mcp/valid?x=1",
+        let (path, expected) = match index % 3 {
+            0 => ("/v1/billing/budget", "vibe_work_proxy_token"),
+            1 => ("/vw-mcp/", "vibe_work_mcp_token"),
+            _ => ("/vw-mcp/valid?x=1", "vibe_work_mcp_token"),
         };
         let response = client
             .get(format!("{}{path}", rig.proxy.base_url()))
@@ -222,17 +222,27 @@ async fn five_thousand_requests_without_a_token_preserve_a_bound_receipt() {
             .unwrap();
         assert_eq!(response.status(), 401);
         let body: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
-        assert_eq!(body["error"]["type"], "vibe_work_proxy_token");
-        latest = body["error"]["vibe_work_receipt"]
+        assert_eq!(body["error"]["type"], expected);
+        let receipt = body["error"]["vibe_work_receipt"]
             .as_str()
             .unwrap()
             .to_owned();
+        if expected == "vibe_work_proxy_token" {
+            latest_model = receipt;
+        } else {
+            latest_mcp = receipt;
+        }
     }
     assert!(vw_keyproxy::consume_receipt(&bound, "real-chat", kind));
     assert!(vw_keyproxy::consume_receipt(
-        &latest,
+        &latest_model,
         "vibe-chat",
         "vibe_work_proxy_token"
+    ));
+    assert!(vw_keyproxy::consume_receipt(
+        &latest_mcp,
+        "vibe-chat",
+        "vibe_work_mcp_token"
     ));
     rig.proxy.shutdown().await;
     rig.upstream.abort();
@@ -428,7 +438,14 @@ async fn billing_discovery_never_waits_for_a_locked_key() {
             .await
             .unwrap();
         assert_eq!(response.status(), 503);
-        assert!(response.text().await.unwrap().contains("Unlock it"));
+        let body: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+        assert_eq!(body["error"]["type"], "vibe_work_key_unavailable");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("could not use a key for this request")
+        );
     }
     assert_eq!(rig.proxy.stats().waited.load(Ordering::SeqCst), 0);
     assert!(rig.seen.lock().unwrap().is_empty());

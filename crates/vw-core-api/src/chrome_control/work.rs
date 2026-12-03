@@ -3,6 +3,7 @@ use std::collections::{HashMap, VecDeque};
 use vw_platform::sync::LockRecover;
 
 use super::agent_browser::Browser;
+use super::person_stop::{self, Cause, Stopped};
 
 use serde_json::Value;
 use tokio::time::Instant;
@@ -53,6 +54,7 @@ struct Session {
     /// Ended because the chat's access mode was lowered (the agent's refusal and the chat notice say so).
     lowered: bool,
     closed_by_agent: bool,
+    firefox_control_lost: bool,
 }
 /// Stop intent is independent of the helper's last display state. A poll can predate acknowledgement.
 #[derive(Default, PartialEq, Eq)]
@@ -163,6 +165,7 @@ impl Work {
             stop: Stop::None,
             lowered: false,
             closed_by_agent: false,
+            firefox_control_lost: false,
         });
         while self.0.len() > 128 {
             self.0.pop_front();
@@ -238,11 +241,7 @@ impl Work {
     /// A helper Stop fences that browser immediately, before acknowledgement.
     /// Remember it on `stopping`: waiting for `stopped` loses the active state on the intervening poll.
     /// A status read that started before the session opened or its stop was asked says nothing about it.
-    pub(super) fn stopped_unasked(
-        &self,
-        rows: &[Value],
-        started: Instant,
-    ) -> Vec<super::person_stop::Stopped> {
+    pub(super) fn stopped_unasked(&self, rows: &[Value], started: Instant) -> Vec<Stopped> {
         self.0
             .iter()
             .filter(|session| {
@@ -252,21 +251,28 @@ impl Work {
                         session.row.state.as_str(),
                         "active" | "connecting" | "idle" | "releasing"
                     )
-                    && rows.iter().any(|row| {
-                        row["sessionId"] == session.id
-                            && matches!(row["state"].as_str(), Some("stopping" | "stopped"))
-                            && !super::person_stop::helper_fence(row)
-                    })
             })
-            .map(|session| super::person_stop::Stopped {
-                chat: session.row.session_id.clone(),
-                browser: Browser::from_profile(&session.profile),
-                turn: session.turn.clone(),
-                connection_ended: rows.iter().any(|row| {
-                    row["sessionId"] == session.id && super::person_stop::connection_ended(row)
-                }),
+            .filter_map(|session| {
+                let row = rows.iter().find(|row| {
+                    row["sessionId"] == session.id
+                        && matches!(row["state"].as_str(), Some("stopping" | "stopped"))
+                        && !person_stop::helper_fence(row)
+                })?;
+                Some(Stopped {
+                    chat: session.row.session_id.clone(),
+                    browser: Browser::from_profile(&session.profile),
+                    turn: session.turn.clone(),
+                    cause: person_stop::cause(row, &session.profile),
+                })
             })
             .collect()
+    }
+
+    /// The observed reason for this chat's exact ended session survives the interrupted turn.
+    pub(super) fn firefox_control_lost(&self, helper: &str, chat: &str) -> bool {
+        self.0.iter().any(|session| {
+            session.id == helper && session.row.session_id == chat && session.firefox_control_lost
+        })
     }
     /// Every helper session as (helper id, owning chat, shown state), for the agent control frame.
     pub(super) fn sessions(&self) -> Vec<(String, String, String)> {
@@ -370,10 +376,8 @@ impl Work {
             if session.opened > started {
                 continue;
             }
-            let state = rows
-                .iter()
-                .find(|row| row["sessionId"] == session.id)
-                .and_then(|row| row["state"].as_str());
+            let row = rows.iter().find(|row| row["sessionId"] == session.id);
+            let state = row.and_then(|row| row["state"].as_str());
             if state.is_none() && session.row.state == "stopped" {
                 continue;
             }
@@ -387,6 +391,9 @@ impl Work {
             }
             if matches!(state, Some("stopping" | "stopped")) {
                 session.stop = Stop::Ended;
+                session.firefox_control_lost |= row.is_some_and(|row| {
+                    person_stop::cause(row, &session.profile) == Cause::FirefoxControlLost
+                });
             }
             session.row.state = display_state(state.unwrap_or("disconnected")).into();
         }

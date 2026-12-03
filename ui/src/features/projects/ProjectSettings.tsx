@@ -89,6 +89,9 @@ function Instructions({ controller, folder }: { controller: ProjectInstructions;
         </div>
       )}
       {state.loading && <p role="status">Reading instruction files…</p>}
+      {state.name === null && state.view.notice !== null && (
+        <p role="status">{state.view.notice}</p>
+      )}
       {state.error !== null && (
         <p className="key-problem" role="alert">
           {state.error}

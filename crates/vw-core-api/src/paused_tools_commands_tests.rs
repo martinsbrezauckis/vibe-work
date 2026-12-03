@@ -177,12 +177,60 @@ async fn every_person_message_route_resumes_the_paused_browser() {
     for origin in [Origin::Ui, Origin::DebugApi] {
         for (label, command) in person_messages() {
             let core = paused_core("pause-message-routes").await;
-            // The offline core has no Vibe: the send itself fails after the message was counted.
-            let _ = core.execute(origin, command).await;
-            assert!(
-                !core.shared.paused_tools.is_paused("a", BROWSER),
-                "{label} from {origin:?} resumes"
+            // A steer without a live channel is stale and must not unpause the browser.
+            let stale_steer = matches!(label, "typed SteerTurn" | "composer steer");
+            let result = core.execute(origin, command).await;
+            if stale_steer {
+                let error = result.expect_err("a detached steer must be refused");
+                assert_eq!(error.server_code.as_deref(), Some("stale_turn"));
+                assert!(core.shared.paused_tools.is_paused("a", BROWSER));
+                assert!(!core.shared.channels.has_channel("a"));
+            } else {
+                assert!(
+                    !core.shared.paused_tools.is_paused("a", BROWSER),
+                    "{label} from {origin:?} resumes"
+                );
+            }
+            core.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_live_steer_resumes_the_paused_browser() {
+    for origin in [Origin::Ui, Origin::DebugApi] {
+        for (label, command) in person_messages()
+            .into_iter()
+            .filter(|(label, _)| matches!(*label, "typed SteerTurn" | "composer steer"))
+        {
+            let core = paused_core("pause-live-steer").await;
+            let mut running = core.shared.store.view("a").unwrap().state;
+            running["session"]["cwd"] = json!(core.shared.default_cwd);
+            let calls = Arc::default();
+            let peer = crate::refresh_notice_tests::attach_mock_channel(
+                &core,
+                "a",
+                41,
+                Arc::clone(&calls),
             );
+            // The mock helper loads an idle session; restore the live turn before issuing a steer.
+            let _ = core
+                .shared
+                .store
+                .load(running, vw_session::LoadKind::Replace)
+                .unwrap();
+            core.execute(origin, command)
+                .await
+                .unwrap_or_else(|error| panic!("{label} was refused: {error:?}"));
+            assert!(!core.shared.paused_tools.is_paused("a", BROWSER));
+            assert!(
+                calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(_, method)| method == "turn/steer")
+            );
+            drop(peer);
             core.shutdown().await;
         }
     }

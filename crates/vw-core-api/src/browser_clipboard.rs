@@ -58,3 +58,7 @@ pub(crate) async fn run(shared: &Shared, args: &Value) -> Result<Value, String> 
 #[cfg(test)]
 #[path = "browser_clipboard_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "browser_clipboard_picture_tests.rs"]
+mod picture_tests;

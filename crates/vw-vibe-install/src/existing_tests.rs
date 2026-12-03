@@ -44,7 +44,7 @@ async fn a_version_matching_server_without_an_interpreter_is_not_selectable() {
     assert_eq!(
         found[0].warning.as_deref(),
         Some(
-            "This Vibe installation cannot run with Vibe Work's safety guards: choose Install Vibe for Vibe Work, or a Vibe installed in its own Python environment."
+            "This Vibe install cannot be used: Vibe Work needs Vibe 3.1.5 running in its own Python environment. Let Vibe Work install it, or choose a Vibe 3.1.5 installed that way."
         )
     );
     std::fs::remove_dir_all(dir).unwrap();

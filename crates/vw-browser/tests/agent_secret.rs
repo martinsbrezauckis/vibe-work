@@ -73,3 +73,58 @@ async fn password_and_visible_text_key_stay_private_and_capturable() {
         }
     }
 }
+
+// PREDICT (rule before the shared fold): a PIN written next to Chinese, Japanese or Korean text, mixed-case names, a
+// joined `cardcvv`, a password-type box under a cc-* autocomplete with a neutral name, and a PIN label after a long test id
+// are all capturable, because each caller folded or bounded its text differently.
+#[tokio::test]
+async fn pins_and_codes_named_in_other_scripts_cases_or_tokens_cannot_be_saved_by_ref() {
+    let long = "x".repeat(1000);
+    let mut fields: Vec<String> = [
+        "<label>PIN码<input value='4471'></label>",
+        "<label>PINコード<input value='4471'></label>",
+        "<label>PIN번호<input value='4471'></label>",
+        "<label>请输入PIN<input value='4471'></label>",
+        "<label>CVV码<input type=password value='991'></label>",
+        "<input type=password name=CvV value='991'>",
+        "<input type=password name=PiN value='4471'>",
+        "<input name=cardcvv value='991'>",
+        "<input type=password name=cardcvv value='991'>",
+        "<input type=password autocomplete=cc-csc name=f9 value='991'>",
+        "<input autocomplete=cc-number name=f9 value='4111111111119917'>",
+    ]
+    .iter()
+    .map(ToString::to_string)
+    .collect();
+    fields.push(format!(
+        "<label>PIN<input type=password data-testid='{long}' value='4471'></label>"
+    ));
+    let mut failures = Vec::new();
+    for field in &fields {
+        let rig = Rig::new().await;
+        rig.engine
+            .eval(&format!("document.body.innerHTML = {field:?}"))
+            .await;
+        let (read, _) = rig
+            .browser
+            .read(SESSION, ReadOptions::default(), false, Actor::Agent)
+            .await
+            .unwrap();
+        let reference = read["untrustedPageContent"]["refs"][0]["ref"]
+            .as_str()
+            .expect("field ref");
+        if rig
+            .browser
+            .capture_agent_secret(SESSION, reference)
+            .await
+            .is_ok()
+        {
+            failures.push(field.chars().take(80).collect::<String>());
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "capturable protected fields:\n{}",
+        failures.join("\n")
+    );
+}

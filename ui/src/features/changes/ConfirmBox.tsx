@@ -19,13 +19,13 @@ import { validIdentity } from "../../state/gitIdentity";
 
 const SHOWN = 20;
 
-function Paths({ paths }: { paths: readonly string[] }): ReactElement {
+function Paths({ paths, all = false }: { paths: readonly string[]; all?: boolean }): ReactElement {
   return (
-    <ul className="mono">
-      {paths.slice(0, SHOWN).map((p) => (
+    <ul className="mono" style={all ? { maxHeight: "12rem", overflowY: "auto" } : undefined}>
+      {(all ? paths : paths.slice(0, SHOWN)).map((p) => (
         <li key={p}>{p}</li>
       ))}
-      {paths.length > SHOWN && <li>and {String(paths.length - SHOWN)} more</li>}
+      {!all && paths.length > SHOWN && <li>and {String(paths.length - SHOWN)} more</li>}
     </ul>
   );
 }
@@ -54,6 +54,27 @@ function content(confirm: Confirm): { title: string; action: string; body: React
         ),
       };
     case "revertFile":
+      if (confirm.file.status === "renamed" && confirm.file.oldPath !== null)
+        return {
+          title: `Revert move of ${confirm.file.path}?`,
+          action: "Revert move",
+          body: (
+            <>
+              <p>
+                {confirm.file.caseOnly
+                  ? "The name will change back to:"
+                  : "The file will be restored as:"}
+              </p>
+              <Paths paths={[confirm.file.oldPath]} all />
+              {confirm.deletes.length > 0 && (
+                <>
+                  <p>This file will be deleted:</p>
+                  <Paths paths={confirm.deletes} all />
+                </>
+              )}
+            </>
+          ),
+        };
       if (confirm.deletes.length === 0)
         return {
           title: `Revert ${confirm.file.path}?`,
@@ -66,10 +87,10 @@ function content(confirm: Confirm): { title: string; action: string; body: React
         body: (
           <>
             <p>
-              This file did not exist when the chat started. Reverting it deletes it from the
+              This path did not exist when the chat started. Reverting it deletes the file from the
               folder:
             </p>
-            <Paths paths={confirm.deletes} />
+            <Paths paths={confirm.deletes} all />
           </>
         ),
       };
@@ -87,11 +108,39 @@ function content(confirm: Confirm): { title: string; action: string; body: React
         action: confirm.deletes.length > 0 ? "Revert all and delete" : "Revert all",
         body: (
           <>
-            <p>Every file goes back to how it was when the chat started.</p>
+            <p>
+              {confirm.kept.length + confirm.ignored.length + confirm.tracked.length > 0
+                ? "The other files go back to how they were when the chat started."
+                : "Every file goes back to how it was when the chat started."}
+            </p>
+            {confirm.restores.length > 0 && (
+              <>
+                <p>These files will be restored to their earlier version:</p>
+                <Paths paths={confirm.restores} all />
+              </>
+            )}
             {confirm.deletes.length > 0 && (
               <>
-                <p>These files were created in the chat and will be deleted:</p>
-                <Paths paths={confirm.deletes} />
+                <p>These files will be deleted:</p>
+                <Paths paths={confirm.deletes} all />
+              </>
+            )}
+            {confirm.kept.length > 0 && (
+              <>
+                <p>These files stay, because they may have been here before the chat:</p>
+                <Paths paths={confirm.kept} />
+              </>
+            )}
+            {confirm.ignored.length > 0 && (
+              <>
+                <p>These files stay because git ignores them:</p>
+                <Paths paths={confirm.ignored} />
+              </>
+            )}
+            {confirm.tracked.length > 0 && (
+              <>
+                <p>These files stay because git tracks them:</p>
+                <Paths paths={confirm.tracked} />
               </>
             )}
           </>

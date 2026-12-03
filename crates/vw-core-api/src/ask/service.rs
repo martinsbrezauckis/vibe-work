@@ -9,6 +9,7 @@ use vw_platform::sync::LockRecover;
 
 #[path = "delivery.rs"]
 mod delivery;
+pub(super) use delivery::Delivery;
 
 /// Clock shared by every ask; tests may advance it to verify waiting cards.
 pub trait AskClock: Send + Sync {

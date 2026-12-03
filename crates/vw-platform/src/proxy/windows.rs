@@ -215,8 +215,8 @@ pub(super) fn resolve(url: &str) -> Result<Vec<String>, &'static str> {
     }
 }
 
-pub(super) fn refresh_discovery_if_due(revoke: impl FnMut()) -> bool {
-    POLICY.get_or_init(Policy::default).refresh(
+pub(super) fn refresh_discovery_if_due(hold: impl FnMut(bool), revoke: impl FnMut()) -> bool {
+    POLICY.get_or_init(Policy::default).refresh_with_hold(
         || {
             // SAFETY: IE owns the returned strings through this bounded WinHTTP probe.
             unsafe {
@@ -239,6 +239,7 @@ pub(super) fn refresh_discovery_if_due(revoke: impl FnMut()) -> bool {
                 result
             }
         },
+        hold,
         revoke,
     )
 }

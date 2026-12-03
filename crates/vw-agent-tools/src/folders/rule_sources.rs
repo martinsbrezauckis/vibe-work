@@ -293,6 +293,70 @@ pub fn protected(home: &Path, roots: &[PathBuf], named: &Path, real: &Path) -> i
     Ok(false)
 }
 
+/// The broad protection walk also reserves candidates outside the chat's roots. A positive
+/// explanation needs a real file matching a config or cache on those roots, including links.
+fn verified_config(home: &Path, roots: &[PathBuf], real: &Path) -> io::Result<bool> {
+    let Some((target, _)) = identity(real)? else {
+        return Ok(false);
+    };
+    let dirs = directories(home, roots);
+    for (named_path, source_real) in guard_sources(home, roots)? {
+        let config = named(named_path.file_name(), "config.toml")
+            && named_path
+                .parent()
+                .is_some_and(|parent| dirs.iter().any(|dir| rule_path_eq(parent, dir)));
+        let cache = rule_path_eq(&named_path, &home.join("managed_config_cache.json"));
+        if !(config || cache) {
+            continue;
+        }
+        if same_link(target, &source_real)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn tool_rules_reason(joined: &Path, own: &str) -> String {
+    format!(
+        "Not run: this file sets the user's tool rules ({}); only the user changes those rules. {own}",
+        super::shown::shown(joined)
+    )
+}
+
+fn reserved_settings_reason(joined: &Path, own: &str) -> String {
+    format!(
+        "Not run: this is a reserved Vibe settings location ({}). {own}",
+        super::shown::shown(joined)
+    )
+}
+
+fn named(path: Option<&std::ffi::OsStr>, wanted: &str) -> bool {
+    path.is_some_and(|name| {
+        if cfg!(any(windows, target_os = "macos")) {
+            name.eq_ignore_ascii_case(wanted)
+        } else {
+            name == wanted
+        }
+    })
+}
+
+/// Names that could be rule sources. A name alone does not establish that the file supplies this chat's rules.
+pub(super) fn names_rule_source(home: &Path, path: &Path) -> bool {
+    let folder = path.parent();
+    let in_rule_folder = |dir: Option<&Path>| {
+        dir.is_some_and(|dir| named(dir.file_name(), ".vibe") || rule_path_eq(dir, home))
+    };
+    let direct = (named(path.file_name(), "config.toml") && in_rule_folder(folder))
+        || (named(path.file_name(), "managed_config_cache.json")
+            && folder.is_some_and(|dir| rule_path_eq(dir, home)));
+    let profile = folder
+        .is_some_and(|dir| named(dir.file_name(), "agents") && in_rule_folder(dir.parent()))
+        && path
+            .extension()
+            .is_some_and(|ext| ext.to_string_lossy().eq_ignore_ascii_case("toml"));
+    direct || profile
+}
+
 /// The refusal for an ordinary write that names one of the person's tool-rule files, or `None`.
 pub(super) fn refusal(
     layout: &super::Layout,
@@ -304,14 +368,24 @@ pub(super) fn refusal(
     if !matches!(access, super::Access::Write | super::Access::Unknown) {
         return None;
     }
+    // A source-like name can be a fixture or an unlisted root. It is still refused, but its name alone
+    // cannot establish that it supplies the user's rules.
+    let by_name =
+        names_rule_source(&layout.vibe_home, joined) || names_rule_source(&layout.vibe_home, real);
     match protected(&layout.vibe_home, &layout.rule_roots, joined, real) {
-        Ok(true) => Some(format!(
-            "Not run: this file sets the user's tool rules ({}); only the user changes those rules. {own}",
-            super::shown::shown(joined)
-        )),
-        Ok(false) => None,
+        Ok(true) => {
+            if verified_config(&layout.vibe_home, &layout.rule_roots, real).unwrap_or(false) {
+                Some(tool_rules_reason(joined, own))
+            } else {
+                Some(reserved_settings_reason(joined, own))
+            }
+        }
+        Ok(false) => by_name.then(|| reserved_settings_reason(joined, own)),
         Err(error) => {
             eprintln!("tool-rule source identity {}: {error}", joined.display());
+            if by_name {
+                return Some(reserved_settings_reason(joined, own));
+            }
             if let Some(refusal) = super::skill_write_refusal(
                 access,
                 &super::normalize_prefix(&super::normalize_separators(joined)),
@@ -361,6 +435,52 @@ mod case_tests {
         ));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn distinct_case_alias_is_not_verified_as_the_config_file() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().join("home");
+        let root = temp.path().join("project");
+        let folder = root.join(".vibe");
+        std::fs::create_dir_all(&home)?;
+        std::fs::create_dir_all(&folder)?;
+        let config = folder.join("config.toml");
+        let alias = folder.join("CONFIG.TOML");
+        std::fs::write(&config, "[tools.bash]\npermission='never'\n")?;
+        std::fs::write(&alias, "different file")?;
+        let config = resolve(&config)?;
+        let alias = resolve(&alias)?;
+        let (target, _) = identity(&alias)?.expect("alias is a file");
+        assert!(!same_link(target, &config)?, "the files must be distinct");
+        let roots = [root.clone()];
+        assert!(verified_config(&home, &roots, &config)?);
+        assert!(!verified_config(&home, &roots, &alias)?);
+        let protected = protected(&home, &roots, &alias, &alias)?;
+        assert_eq!(protected, rule_path_eq(&alias, &config));
+        let layout = super::super::Layout::new(&home, &root)?;
+        let permits = |_: &Path, _: bool| Ok(());
+        let refusal = layout.check(&alias, &root, super::super::Access::Write, &permits);
+        if protected {
+            let reason = refusal.expect("the folded guard must still deny");
+            assert!(
+                reason.contains("this is a reserved Vibe settings location"),
+                "{reason}"
+            );
+            assert!(
+                !reason.contains("this file sets the user's tool rules"),
+                "{reason}"
+            );
+        } else {
+            let reason = refusal.expect("the separate skill guard still denies this location");
+            assert!(reason.contains("this is a skill folder"), "{reason}");
+            assert!(
+                !reason.contains("this file sets the user's tool rules"),
+                "{reason}"
+            );
+        }
+        Ok(())
+    }
+
     fn missing_project_rule_case_aliases(expected: bool) -> io::Result<()> {
         let temp = tempfile::tempdir()?;
         let home = temp.path().join("home");
@@ -387,13 +507,38 @@ mod case_tests {
             );
             for access in [super::super::Access::Write, super::super::Access::Unknown] {
                 let result = layout.check(&named, &root, access, &permits);
-                assert_eq!(
-                    result
-                        .as_deref()
-                        .is_some_and(|text| text.contains("tool rules")),
-                    expected,
-                    "{relative}: {result:?}"
-                );
+                if expected {
+                    let reason = result.expect("protected missing alias must be denied");
+                    assert!(
+                        reason.contains("this is a reserved Vibe settings location"),
+                        "{relative}: {reason}"
+                    );
+                    assert!(
+                        !reason.contains("this file sets the user's tool rules"),
+                        "{relative}: {reason}"
+                    );
+                } else if relative.starts_with(".vibe/") {
+                    let reason =
+                        result.expect("the separate skill guard still denies this location");
+                    assert!(
+                        reason.contains("this is a skill folder"),
+                        "{relative}: {reason}"
+                    );
+                    assert!(
+                        !reason.contains("this file sets the user's tool rules"),
+                        "{relative}: {reason}"
+                    );
+                } else {
+                    let reason = result.expect("the app-data guard still denies this location");
+                    assert!(
+                        reason.contains("Vibe Work's own app data"),
+                        "{relative}: {reason}"
+                    );
+                    assert!(
+                        !reason.contains("this file sets the user's tool rules"),
+                        "{relative}: {reason}"
+                    );
+                }
             }
         }
         for named in [

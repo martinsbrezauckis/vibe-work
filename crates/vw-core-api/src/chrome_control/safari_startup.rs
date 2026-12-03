@@ -160,7 +160,8 @@ mod tests {
             assert!(!matches!(
                 event,
                 crate::CoreEvent::Change {
-                    change: crate::event::SessionChange::Notice { .. }
+                    change: crate::event::SessionChange::Notice { .. },
+                    ..
                 }
             ));
         }

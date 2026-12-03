@@ -1,8 +1,10 @@
 /**
  * One marketplace card: generic icon, name, publisher and version, one line, status in words, and the main action
  * (Install… / Update / Add). A click on the card opens its details; Install… opens them with the install offer
- *, whose Install button in the detail installs exactly what it shows.
- * Depends on: CategoryIcon, InstallOffer (focus), model, hooks. Called by: MarketplacePage.
+ *, whose Install button in the detail installs exactly what it shows. An app's program (kind `program`) shows where
+ * it was found before Add, and its one button comes from `programModel` (Add, Get, Use another path…, Developer
+ * settings).
+ * Depends on: CategoryIcon, InstallOffer (focus), model, programModel, ProgramParts, hooks. Called by: MarketplacePage.
  * Invariants: no vendor logos; the status words come from `model` (catalog facts and Vibe's state).
  */
 import { Badge, Button } from "../../components/Controls";
@@ -11,12 +13,20 @@ import { type ReactElement, useRef } from "react";
 import type { MarketEntryView } from "../../protocol/core";
 import { CategoryIcon, type GlyphName } from "../connectors/CategoryIcon";
 import { useOfferFocus } from "../connectors/InstallOffer";
-import { useMarket, useMarketActions, useMarketOffers, useServers } from "./hooks";
+import {
+  useMarket,
+  useMarketActions,
+  useMarketOffers,
+  useProgramContext,
+  useServers,
+} from "./hooks";
 import { addedServer, statusOf } from "./model";
+import { ProgramCardButton, ProgramFound } from "./ProgramParts";
+import { programInfo } from "./programModel";
 
 /** Marketplace category -> one of the generic glyphs. */
 export function glyphOf(e: MarketEntryView): GlyphName {
-  if (e.entry.kind === "server") return "server";
+  if (e.entry.kind === "server" || e.entry.kind === "program") return "server";
   if (e.entry.kind === "plugin") return "plug";
   const map: Record<string, GlyphName> = {
     code: "code",
@@ -34,6 +44,8 @@ export function mainAction(
   e: MarketEntryView,
   servers: ReturnType<typeof useServers>,
 ): "install" | "update" | "add" | "addKey" | null {
+  // An app's program has its own buttons (`programModel`).
+  if (e.entry.kind === "program") return null;
   if (e.entry.kind === "server") {
     if (addedServer(e, servers) !== null) return null;
     // a server that needs an API key is added with the user's key (the add dialog, key part ticked).
@@ -64,7 +76,9 @@ export function MarketCard({
   const actions = useMarketActions();
   const installing = useMarket((s) => s.installing);
   const servers = useServers();
-  const status = statusOf(e, installing, servers);
+  const ctx = useProgramContext();
+  const info = programInfo(e, ctx);
+  const status = statusOf(e, installing, servers, ctx);
   const action = mainAction(e, servers);
   const busy = installing !== null;
   const focus = useMarketOffers((o) => o.focus);
@@ -79,6 +93,10 @@ export function MarketCard({
       className={`ctile mcard ${selected ? "sel" : ""}`}
       data-entry={e.entry.id}
       data-kind={e.entry.kind}
+      // A long status and a long button (Developer settings, Use another path…) stack in the card's footer.
+      {...(info?.main === "developer" || info?.main === "otherPath"
+        ? { "data-footer": "stacked" }
+        : {})}
     >
       <button
         data-testid="marketplace.market-card-select"
@@ -95,6 +113,7 @@ export function MarketCard({
           <span className="ctile-line">{e.entry.summary}</span>
         </span>
       </button>
+      {info === null ? null : <ProgramFound info={info} />}
       <div className="ctile-foot">
         <Badge presentation="market-status" state={status.tone} data-status={status.text}>
           {status.text}
@@ -102,6 +121,7 @@ export function MarketCard({
         <span className="ctile-via" title={via}>
           {via}
         </span>
+        {info === null ? null : <ProgramCardButton e={e} info={info} ctx={ctx} />}
         {action === null ? null : (
           <Button
             data-testid="marketplace.market-card-add-server"

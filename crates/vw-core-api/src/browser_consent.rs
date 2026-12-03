@@ -69,42 +69,48 @@ fn describe_scope(scope: &str) -> String {
     format!("{label} ({})", vw_gate::dialog_quote(scope))
 }
 
-struct NativeConsent(Weak<Shared>);
+/// Returns each question's own result directly; a different question on the same page cannot replace it.
+struct NativeConsent {
+    shared: Weak<Shared>,
+}
 
-impl ConsentConfirmer for NativeConsent {
-    fn refusal_text(&self, session_id: &str) -> Option<String> {
-        let shared = self.0.upgrade()?;
-        let owner = shared
-            .preview
-            .as_ref()
-            .and_then(|hub| hub.service.owner_session_id(session_id))
-            .unwrap_or_else(|| session_id.into());
-        let record =
-            shared.asks.records().into_iter().rev().find(|r| {
-                r.ask.kind == METHOD && r.ask.session.as_deref() == Some(owner.as_str())
-            })?;
-        Some(vw_ask::agent_text(&record.outcome, &record.ask.title))
+impl NativeConsent {
+    fn new(shared: Weak<Shared>) -> Self {
+        Self { shared }
     }
 
+    /// The sentence for a question that could not be shown to the user.
+    fn not_shown() -> String {
+        vw_ask::agent_text(
+            &vw_ask::Outcome::Cancelled {
+                reason: "no question could be shown to the user for this provider permission"
+                    .into(),
+            },
+            "",
+        )
+    }
+}
+
+impl ConsentConfirmer for NativeConsent {
     fn confirm(&self, request: ConsentRequest) -> ConsentFuture<'_> {
         Box::pin(async move {
-            let Some(shared) = self.0.upgrade() else {
-                return false;
+            let Some(shared) = self.shared.upgrade() else {
+                return Err(Some(Self::not_shown()));
             };
             let Some(owner) = shared
                 .preview
                 .as_ref()
                 .and_then(|hub| hub.service.owner_session_id(&request.session_id))
             else {
-                return false;
+                return Err(Some(Self::not_shown()));
             };
             if shared.store.view(&owner).is_none() {
-                return false;
+                return Err(Some(Self::not_shown()));
             }
             let requester = match request.actor {
                 Actor::Agent => Requester::Agent,
                 Actor::DebugApi => Requester::DebugApi,
-                Actor::User => return false,
+                Actor::User => return Err(Some(Self::not_shown())),
             };
             let service = if request.title.trim().is_empty() && request.client.trim().is_empty() {
                 "Unknown service".to_owned()
@@ -148,11 +154,14 @@ impl ConsentConfirmer for NativeConsent {
                 always: None,
             };
             if requester == Requester::Agent {
+                // The wait's own sentence is about this question (its No, a closed prompt, the open-prompt limit).
                 crate::ask::guards::wait(&shared, confirmation, "this provider permission")
                     .await
-                    .is_ok()
+                    .map_err(Some)
+            } else if shared.confirmer.confirm(&confirmation).await.approved() {
+                Ok(())
             } else {
-                shared.confirmer.confirm(&confirmation).await.approved()
+                Err(None)
             }
         })
     }
@@ -162,6 +171,6 @@ impl ConsentConfirmer for NativeConsent {
 pub(crate) fn install(shared: &Arc<Shared>) {
     if let Some(hub) = &shared.preview {
         hub.browser
-            .set_consent_confirmer(Arc::new(NativeConsent(Arc::downgrade(shared))));
+            .set_consent_confirmer(Arc::new(NativeConsent::new(Arc::downgrade(shared))));
     }
 }

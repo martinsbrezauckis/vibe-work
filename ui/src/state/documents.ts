@@ -4,7 +4,7 @@
  * (the window reads the files' bytes and sends them with `addDropped`; Tauri's own drop handling is off); the
  * webview receives a project path only after `documents/save` has written original bytes. Every file
  * becomes a context chip. OCR starts on attach and every successful reader supplies model text. New chat holds attachments until its final folder exists.
- * Depends on: coreStore, composer (context chips, images, send guard), shellStore (selected session),
+ * Depends on: coreStore, composer (context chips, images), shellStore (selected session),
  * toastStore, composer image model, protocol types. Called by: createApp, the document views, the
  * `ui/documents` route.
  * Invariants: sending waits for the attachment read; failures carry their plain reason, never guessed text.
@@ -354,10 +354,7 @@ export function createDocuments(deps: {
     },
   });
 
-  /** Sending waits in prepareContext for reads already started on attach. */
-  const blocking = (): string | null => null;
-  composer.setSendGuard(blocking);
-
+  // Sending waits in prepareContext for reads already started on attach.
   composer.setPrepareContext(async (sessionId, context) => {
     const prepared: ContextItem[] = [];
     for (const chip of context) {
@@ -477,7 +474,7 @@ export function createDocuments(deps: {
     }
   });
 
-  return { store, blocking, actions: actions("ui"), debugApi: actions("debug-api") } as const;
+  return { store, actions: actions("ui"), debugApi: actions("debug-api") } as const;
 }
 
 /** The documents controller. */

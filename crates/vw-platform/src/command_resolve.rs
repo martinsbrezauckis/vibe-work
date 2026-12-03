@@ -301,7 +301,17 @@ pub fn resolve(
             ),
         };
         let full = normalise(os, &full);
-        let tries: Vec<String> = names(os, &full, probe);
+        // Explicit Windows program paths name the file to be confirmed, not a base name for PATHEXT.
+        // In particular an omitted .EXE must never turn cutd.exe into cutd.exe.cmd.
+        let tries: Vec<String> = if os == OsKind::Windows
+            && matches!(
+                extension(os, &full).as_deref(),
+                Some(".exe" | ".com" | ".cmd" | ".bat")
+            ) {
+            vec![full]
+        } else {
+            names(os, &full, probe)
+        };
         return first_runnable(os, &tries, probe).map_err(|why| why.unwrap_or_else(not_found));
     }
     let mut miss = None;
@@ -385,11 +395,13 @@ impl Probe for HostProbe {
 
     fn kind(&self, path: &str) -> Option<EntryKind> {
         let meta = std::fs::metadata(Path::new(path)).ok()?;
-        Some(if meta.is_dir() {
-            EntryKind::Dir
+        if meta.is_file() {
+            Some(EntryKind::File)
+        } else if meta.is_dir() {
+            Some(EntryKind::Dir)
         } else {
-            EntryKind::File
-        })
+            None
+        }
     }
 
     #[cfg(unix)]

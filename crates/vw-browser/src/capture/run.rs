@@ -178,9 +178,17 @@ impl Browser {
             work.await
         };
         if let Err(error) = &mut result
-            && let Some(message) = failed_load::message(&bound, session_id, &error.text).await
+            && failed_load::page_unreadable(&error.text)
         {
-            error.text = message;
+            // The page the engine could not show: the app's own record of why its guard answered it comes first,
+            // then the engine's error text. Every other answer (stopped, withheld, protected, refused) stays as it is.
+            if let Some(failure) = bound.service().load_failure(session_id) {
+                *error = failed_load::guard_error(failure);
+            } else if let Some(message) =
+                failed_load::message(&bound, session_id, &error.text).await
+            {
+                error.text = message;
+            }
         }
         // A selected proxy failure may be recorded per asset by media or omitted by single_html.
         // It must still refuse the capture before the action log claims success.
@@ -249,6 +257,12 @@ impl Browser {
             .await
             .map_err(refused)?;
         self.admit(session_id, request).await?;
+        // The guard may answer with an error page that loads like any document. Its own record is matched to the
+        // admitted address, not to a specific request, and never to page words. Withheld or protected captures above
+        // keep their own answers.
+        if let Some(failure) = self.service().load_failure(session_id) {
+            return Err(failed_load::guard_error(failure));
+        }
         let (folder_stamp, captured_at) = stamp(SystemTime::now());
         let host = url::Url::parse(&head.url)
             .ok()

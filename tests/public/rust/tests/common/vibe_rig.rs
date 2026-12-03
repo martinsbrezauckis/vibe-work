@@ -229,7 +229,10 @@ pub fn pinned_installer(dir: &Path, installed: bool) -> VibeInstaller {
     let layout = vw_vibe_install::layout::Layout::new(root.clone(), &version).unwrap();
     if installed {
         std::fs::create_dir_all(layout.server().parent().unwrap()).unwrap();
-        std::fs::copy(super::shared_real_vibe::server_bin(), layout.server()).unwrap();
+        vw_public_tests::runtime_fixture::copy_server(
+            &super::shared_real_vibe::server_bin(),
+            &layout.server(),
+        );
         let record = vw_vibe_install::layout::Installed {
             version,
             server: layout.server(),

@@ -1,5 +1,5 @@
 //! Shared Files/agent listing and bounded reads. Git supplies tracked/unignored names; a confined
-//! fallback walk respects nested gitignores. Handles refuse links and Windows reparse points.
+//! fallback walk respects nested `.gitignore` and `.ignore` rules. Handles refuse links and Windows reparse points.
 use crate::search_files::{MAX_FILE, MAX_FILES, SKIP_DIRS, plain_relative};
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, File, Metadata, OpenOptions};
@@ -137,14 +137,29 @@ pub(crate) fn candidates(
                 (Vec::new(), false)
             };
         }
+        let Ok(root_dir) = root(folder) else {
+            return (Vec::new(), false);
+        };
         let mut names = Vec::new();
+        let mut dot_ignores = DotIgnoreCache::new(root_dir);
         for bytes in out.stdout.split(|b| *b == 0).filter(|s| !s.is_empty()) {
             if names.len() >= MAX_FILES as usize || Instant::now() >= deadline {
+                names.sort();
+                names.dedup();
                 return (names, true);
             }
             let rel = String::from_utf8_lossy(bytes).into_owned();
-            if visible(&rel) && allowed(&folder.join(&rel)) {
-                names.push(rel);
+            if !visible(&rel) || !allowed(&folder.join(&rel)) {
+                continue;
+            }
+            match dot_ignores.is_ignored(folder, &rel, deadline, allowed) {
+                Ok(true) => {}
+                Ok(false) => names.push(rel),
+                Err(()) => {
+                    names.sort();
+                    names.dedup();
+                    return (names, true);
+                }
             }
         }
         names.sort();
@@ -159,12 +174,119 @@ fn visible(rel: &str) -> bool {
             .split('/')
             .any(|p| p.starts_with('.') || SKIP_DIRS.contains(&p))
 }
+fn read_ignore_file(
+    folder: &Path,
+    dir: &Dir,
+    relative: &Path,
+    file_name: &str,
+    deadline: Instant,
+    allowed: &dyn Fn(&Path) -> bool,
+) -> Result<Option<Arc<Gitignore>>, ()> {
+    let ignore_name = relative.join(file_name);
+    let has_ignore = match dir.symlink_metadata(file_name) {
+        Ok(meta) => meta.is_file() && !linked(&meta),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(_) => return Err(()),
+    };
+    if !has_ignore {
+        return Ok(None);
+    }
+    // Dropping unread rules could expose ignored files. An exhausted policy budget stops the scan.
+    if !allowed(&folder.join(&ignore_name)) {
+        return Err(());
+    }
+    let Some(bytes) = read(folder, &ignore_name.to_string_lossy()) else {
+        return Err(());
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Err(());
+    };
+    let mut builder = GitignoreBuilder::new(folder.join(relative));
+    for (index, line) in text.lines().enumerate() {
+        if index >= 4096 || Instant::now() >= deadline {
+            return Err(());
+        }
+        let _ = builder.add_line(None, line);
+    }
+    builder.build().map(Arc::new).map(Some).map_err(|_| ())
+}
+fn ignored_by(rules: &[Arc<Gitignore>], path: &Path, is_dir: bool) -> Option<bool> {
+    rules
+        .iter()
+        .rev()
+        .map(|rule| rule.matched(path, is_dir))
+        .find(|matched| !matched.is_none())
+        .map(|matched| matched.is_ignore())
+}
+#[derive(Clone, Default)]
+struct DirIgnores {
+    gitignore: Vec<Arc<Gitignore>>,
+    ignore: Vec<Arc<Gitignore>>,
+}
+impl DirIgnores {
+    fn is_ignored(&self, path: &Path, is_dir: bool) -> bool {
+        // `.ignore` overrides `.gitignore`, matching the native grep safety walk configuration.
+        ignored_by(&self.ignore, path, is_dir)
+            .or_else(|| ignored_by(&self.gitignore, path, is_dir))
+            .unwrap_or(false)
+    }
+}
+struct DotIgnoreCache {
+    root_dir: Dir,
+    by_dir: std::collections::BTreeMap<PathBuf, Option<Arc<Gitignore>>>,
+}
+impl DotIgnoreCache {
+    fn new(root_dir: Dir) -> Self {
+        Self {
+            root_dir,
+            by_dir: std::collections::BTreeMap::new(),
+        }
+    }
+    fn is_ignored(
+        &mut self,
+        folder: &Path,
+        rel: &str,
+        deadline: Instant,
+        allowed: &dyn Fn(&Path) -> bool,
+    ) -> Result<bool, ()> {
+        let mut chain = Vec::new();
+        let mut prefix = PathBuf::new();
+        let components: Vec<_> = Path::new(rel)
+            .parent()
+            .into_iter()
+            .flat_map(Path::components)
+            .filter_map(|c| match c {
+                Component::Normal(name) => Some(name.to_owned()),
+                _ => None,
+            })
+            .collect();
+        for step in std::iter::once(None).chain(components.into_iter().map(Some)) {
+            if let Some(name) = step {
+                prefix.push(name);
+                if ignored_by(&chain, &folder.join(&prefix), true) == Some(true) {
+                    return Ok(true);
+                }
+            }
+            if !self.by_dir.contains_key(&prefix) {
+                let Ok(dir) = directory(&self.root_dir, &prefix) else {
+                    return Ok(true);
+                };
+                let loaded = read_ignore_file(folder, &dir, &prefix, ".ignore", deadline, allowed)?;
+                self.by_dir.insert(prefix.clone(), loaded);
+            }
+            if let Some(Some(rule)) = self.by_dir.get(&prefix) {
+                chain.push(Arc::clone(rule));
+            }
+        }
+        Ok(ignored_by(&chain, &folder.join(rel), false).unwrap_or(false))
+    }
+}
 fn walk(folder: &Path, deadline: Instant, allowed: &dyn Fn(&Path) -> bool) -> (Vec<String>, bool) {
     let Ok(root) = root(folder) else {
         return (Vec::new(), false);
     };
     let mut names = Vec::new();
-    let mut stack = vec![(PathBuf::new(), Vec::<Arc<Gitignore>>::new())];
+    let mut stack = vec![(PathBuf::new(), DirIgnores::default())];
     let mut entries = 0;
     while let Some((relative, mut ignores)) = stack.pop() {
         if Instant::now() >= deadline {
@@ -173,34 +295,19 @@ fn walk(folder: &Path, deadline: Instant, allowed: &dyn Fn(&Path) -> bool) -> (V
         let Ok(dir) = directory(&root, &relative) else {
             continue;
         };
-        let ignore_name = relative.join(".gitignore");
-        let has_ignore = match dir.symlink_metadata(".gitignore") {
-            Ok(meta) => meta.is_file() && !linked(&meta),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-            Err(_) => return (names, true),
-        };
-        if has_ignore {
-            // Dropping unread rules could expose ignored files. An exhausted policy budget stops the scan.
-            if !allowed(&folder.join(&ignore_name)) {
+        for (file_name, target) in [
+            (".gitignore", &mut ignores.gitignore),
+            (".ignore", &mut ignores.ignore),
+        ] {
+            let Ok(loaded) =
+                read_ignore_file(folder, &dir, &relative, file_name, deadline, allowed)
+            else {
+                names.sort();
                 return (names, true);
+            };
+            if let Some(rule) = loaded {
+                target.push(rule);
             }
-            let Some(bytes) = read(folder, &ignore_name.to_string_lossy()) else {
-                return (names, true);
-            };
-            let Ok(text) = std::str::from_utf8(&bytes) else {
-                return (names, true);
-            };
-            let mut builder = GitignoreBuilder::new(folder.join(&relative));
-            for (index, line) in text.lines().enumerate() {
-                if index >= 4096 || Instant::now() >= deadline {
-                    return (names, true);
-                }
-                let _ = builder.add_line(None, line);
-            }
-            let Ok(ignore) = builder.build() else {
-                return (names, true);
-            };
-            ignores.push(Arc::new(ignore));
         }
         let Ok(children) = dir.entries() else {
             continue;
@@ -222,14 +329,7 @@ fn walk(folder: &Path, deadline: Instant, allowed: &dyn Fn(&Path) -> bool) -> (V
             if linked(&meta) {
                 continue;
             }
-            let path = folder.join(&rel);
-            if ignores
-                .iter()
-                .rev()
-                .map(|i| i.matched(&path, meta.is_dir()))
-                .find(|m| !m.is_none())
-                .is_some_and(|m| m.is_ignore())
-            {
+            if ignores.is_ignored(&folder.join(&rel), meta.is_dir()) {
                 continue;
             }
             if meta.is_dir() {

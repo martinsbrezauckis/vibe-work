@@ -2,7 +2,8 @@
 //! Uses the gate and session store; any call is retried only on a conflict naming that exact finished turn.
 //! Authorized failed deletes are completed by `session_delete`, without resending a destructive request.
 //! Also the one place every forwarded call passes: it records a chat's work as started before sending it, and
-//! a checked app continuation's Stop test runs here, right before each attempt is sent (`stops.rs`).
+//! a checked app continuation's Stop test runs here, right before each attempt is sent (`stops.rs`), followed by
+//! the last test of the saved instructions (`instructions_refresh::refuse_at_send`).
 
 use std::time::Duration;
 
@@ -37,12 +38,45 @@ pub(crate) async fn call(
             }
             return Err(stopped);
         }
+        // Same moment, same rule for the saved instructions: a save since the check before work sends nothing.
+        if let Some(refused) = crate::instructions_refresh::refuse_at_send(shared, method, params) {
+            // Only a first attempt never left the core and must not count as started (a never-used chat that was
+            // closed as started would be lost); a retry follows an answer from Vibe that ran nothing.
+            if !retry {
+                admission.not_sent();
+            }
+            return Err(refused);
+        }
         let at_send = params["sessionId"]
             .as_str()
             .map_or(0, |id| crate::stops::generation(shared, id));
-        let result = shared.gate.call(method, params.clone(), token).await;
+        let result = if let Some(check) =
+            crate::instructions_refresh::commit_check(shared, method, params)
+        {
+            shared
+                .gate
+                .call_checked(method, params.clone(), token, check)
+                .await
+        } else {
+            shared.gate.call(method, params.clone(), token).await
+        };
         if let Ok(reply) = &result {
-            crate::stops::sent(shared, stop, at_send, method, params, &reply.result);
+            if matches!(method, "loops/create" | "session/context/inject")
+                && let Some(id) = params["sessionId"].as_str()
+            {
+                shared
+                    .plugin_refresh
+                    .promoted(&shared.channels.canonical(id));
+            }
+            crate::stops::sent_from(
+                shared,
+                stop,
+                at_send,
+                method,
+                params,
+                &reply.result,
+                reply.generation,
+            );
         }
         let closing = token.is_none()
             && result.as_ref().err().is_some_and(|error| {
@@ -53,7 +87,13 @@ pub(crate) async fn call(
             });
         if !closing || Instant::now() >= deadline {
             if let Err(error) = &result {
-                admission.refused_by(error);
+                if !retry && crate::instructions_refresh::is_refusal_at_send(error) {
+                    admission.not_sent();
+                    return result;
+                }
+                if !retry {
+                    admission.refused_by(error);
+                }
             }
             return result;
         }

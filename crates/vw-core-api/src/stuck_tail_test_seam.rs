@@ -1,4 +1,7 @@
 //! Holds a completed resume before `RetryReopen` finishes its success tail.
+//!
+//! There is one process-wide pause slot, and tests run in parallel: a test that arms it takes `serial()` first, so
+//! only one such test runs at a time and none finds the slot taken or loses its pause to another test.
 
 use std::sync::Mutex;
 
@@ -21,9 +24,33 @@ enum Phase {
 }
 
 static PAUSE: Mutex<Option<Pause>> = Mutex::new(None);
+#[cfg(unix)]
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Held for a whole completion-tail test. Dropping it also empties the slot, so a test that fails before it
+/// releases its pause cannot leave one armed for the next test.
+#[cfg(unix)]
+pub(crate) struct Serial {
+    _turn: tokio::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(unix)]
+pub(crate) async fn serial() -> Serial {
+    Serial {
+        _turn: ONE_AT_A_TIME.lock().await,
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Serial {
+    fn drop(&mut self) {
+        PAUSE.lock_or_recover().take();
+    }
+}
 
 #[cfg(unix)]
 fn arm(
+    _serial: &Serial,
     core: usize,
     id: &str,
     phase: Phase,
@@ -44,21 +71,30 @@ fn arm(
 }
 
 #[cfg(unix)]
-pub(crate) fn arm_native(core: usize, id: &str) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
-    arm(core, id, Phase::NativeReply, false)
+pub(crate) fn arm_native(
+    serial: &Serial,
+    core: usize,
+    id: &str,
+) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    arm(serial, core, id, Phase::NativeReply, false)
 }
 
 #[cfg(unix)]
 pub(crate) fn arm_native_failure(
+    serial: &Serial,
     core: usize,
     id: &str,
 ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
-    arm(core, id, Phase::NativeReply, true)
+    arm(serial, core, id, Phase::NativeReply, true)
 }
 
 #[cfg(unix)]
-pub(crate) fn arm_completed(core: usize, id: &str) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
-    arm(core, id, Phase::Completed, false)
+pub(crate) fn arm_completed(
+    serial: &Serial,
+    core: usize,
+    id: &str,
+) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    arm(serial, core, id, Phase::Completed, false)
 }
 
 pub(crate) async fn pause_native(core: usize, id: &str) -> bool {

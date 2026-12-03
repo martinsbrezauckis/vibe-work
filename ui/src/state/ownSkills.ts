@@ -145,7 +145,7 @@ function savedNotice(
 ): string {
   if (result.loadNote !== undefined) return result.loadNote;
   if (result.loaded === false)
-    return "Saved, but Vibe did not load it. Another skill may use the name.";
+    return "Saved, but Vibe did not load it. Another skill may use the same name. Delete the other skill, or create this one again under a different name.";
   if (projectRoot !== null && trust === "untrusted")
     return "Saved. Vibe will not use project skills until the folder is trusted.";
   if (projectRoot !== null && trust === null)

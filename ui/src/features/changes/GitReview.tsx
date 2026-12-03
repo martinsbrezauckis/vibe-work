@@ -14,7 +14,15 @@ import { changedFileMenu } from "./changesMenus";
 import { useStore } from "../../state/createStore";
 import type { ChangesView } from "../../protocol/core";
 import { FileReview } from "./FileReview";
-import { completionText, fileNote, shownFile, shownInFull, statText, fileTurnText } from "./model";
+import {
+  completionText,
+  fileNote,
+  shownFile,
+  shownInFull,
+  statText,
+  fileTurnText,
+  revertReason,
+} from "./model";
 import type { Changes } from "./store";
 
 /** The review of a git session. */
@@ -146,6 +154,7 @@ export function GitReview(props: {
                 >
                   <span>{f.path}</span>
                   <span className="smeta">{statText(f)}</span>
+                  {f.keptOnRevert && <span className="fst">{revertReason(f)}</span>}
                   <span className="fst">
                     {fileNote(f)}
                     {turn !== null ? ` · ${turn}` : ""}

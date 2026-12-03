@@ -7,16 +7,22 @@
 //! command through `changes_ops`), `core` (start, drop).
 //! Invariants:
 //! - Git work runs on `spawn_blocking`, never on the async runtime, holding only that session's tracker.
-//! - The baseline exists before Vibe receives the session's first `turn/start`, `turn/retry`, `session/turn/enqueue` or
-//!   `session/shellCommand` (`before_work` runs inside `forward`, before the gate call). A baseline that
+//! - The baseline exists before Vibe receives the session's first `turn/start`, `turn/retry`, `session/turn/enqueue`,
+//!   `session/turn/queue/resume`, `session/shellCommand` or `loops/run` (`before_work` runs inside `forward`, before the
+//!   gate call). A baseline that
 //!   takes longer than `CoreConfig::changes_baseline_limit` is discarded (taken late, it could contain the agent's first edits)
 //!   and the review is reported unavailable.
 //! - A failure here never blocks a turn: it is logged and shown in the tab.
 
+#[path = "changes_pending.rs"]
+pub(crate) mod changes_pending;
 #[path = "changes_refresh.rs"]
 mod changes_refresh;
+#[path = "changes_transition.rs"]
+mod changes_transition;
 use changes_refresh::run;
 pub(crate) use changes_refresh::{build_view, refresh_and_emit};
+use changes_transition::Candidate;
 use vw_platform::sync::LockRecover;
 
 use std::collections::HashMap;
@@ -29,6 +35,7 @@ use tokio::task::JoinHandle;
 use tracing::warn;
 use vw_changes::{Baseline, Debounce, Diff, SessionDir, TurnLabel, Watcher};
 
+use crate::changes_facts::{Place, path_key, place};
 use crate::changes_slots::{ChangesTestHooks, Claim, Slots};
 use crate::changes_view::{ChangesMode, ChangesView};
 use crate::core::Shared;
@@ -39,11 +46,19 @@ use crate::subscription::CoreSubscription;
 /// turn is sent without one.
 pub(crate) const BASELINE_LIMIT: Duration = Duration::from_secs(15);
 
-/// Methods that start work in a session folder: the baseline must exist before Vibe gets them.
+/// Requests that start or authorize work in a session folder: the baseline must exist before Vibe gets them.
+/// Run now makes the saved loop due for the next idle tick; queue resume or releasing an edit can schedule a drain.
 pub(crate) fn starts_work(method: &str) -> bool {
     matches!(
         method,
-        "turn/start" | "turn/retry" | "session/turn/enqueue" | "session/shellCommand"
+        "turn/start"
+            | "turn/retry"
+            | "session/turn/enqueue"
+            | "session/turn/queue/resume"
+            | "session/turn/queue/edit/save"
+            | "session/turn/queue/edit/cancel"
+            | "session/shellCommand"
+            | "loops/run"
     )
 }
 
@@ -53,6 +68,7 @@ mod retry_work_tests {
     fn a_retry_gets_the_same_prework_baseline_as_send() {
         assert!(super::starts_work("turn/start"));
         assert!(super::starts_work("turn/retry"));
+        assert!(super::starts_work("loops/run"));
         assert!(!super::starts_work("session/read"));
     }
 }
@@ -66,6 +82,8 @@ pub(crate) enum Review {
     },
     /// A git folder whose review cannot run.
     Unavailable(String),
+    /// Storage could not record unknown; stays lost in memory but displays the existing unavailable view.
+    StorageLost(String),
     /// The session's baseline was lost or tampered with: changes are shown against `HEAD` (read only) until
     /// the user starts reviewing again (`restart`). Never replaced silently.
     Lost {
@@ -91,6 +109,9 @@ pub(crate) struct Tracker {
     /// Whether `review` was looked up (a stored baseline loaded, git asked): an unopened tracker was just
     /// created and is opened by the first `ensure` that holds its lock.
     pub(crate) opened: bool,
+    /// The id of the installed review, new whenever the review is replaced (`Hub::install`). Keep and Revert
+    /// act only on the review whose id their caller met.
+    pub(crate) review_id: Option<String>,
     /// Nearest Git entry at the last discovery, including a parent repository.
     git_entry: Option<PathBuf>,
 }
@@ -113,6 +134,7 @@ impl Tracker {
             observed: HashMap::new(),
             last: None,
             opened: false,
+            review_id: None,
             git_entry: nearest_git_entry(folder),
         }
     }
@@ -196,14 +218,19 @@ impl Hub {
 
     /// Blocking: the tracker of `session_id` for `folder`, created when missing and opened once (a stored
     /// baseline is loaded). With `claim` (the caller may write the session's baseline folder) a missing
-    /// baseline is taken. A moved folder (a Vibe worktree) gets a baseline of its `HEAD` when the folder can
-    /// be claimed. A result whose generation ended meanwhile is dropped; a dropped baseline the caller wrote
-    /// takes the session's baseline folder with it (`changes_slots`).
+    /// baseline is taken. A result whose generation ended meanwhile is dropped; a dropped baseline the caller
+    /// wrote takes the session's baseline folder with it (`changes_slots`).
+    ///
+    /// A folder that differs from the tracker's is a move, and it is acted on only for the session's folder
+    /// *now*: `here` reads it again under the tracker's lock, so a caller that read the session before it moved
+    /// again aligns with the current folder and never moves the review back. A move gets a review of the files as
+    /// they are (`open_moved`), never one assumed to start at `HEAD`.
     pub(crate) fn ensure(
         &self,
         session_id: &str,
         folder: &Path,
         claim: Option<&Claim>,
+        here: &dyn Fn() -> Option<Place>,
     ) -> Arc<Mutex<Tracker>> {
         // A reader that lost a race with a newer generation looks again (bounded: generations change only on
         // expiry, deletion and restart).
@@ -215,15 +242,33 @@ impl Hub {
                 return tracker;
             }
             let mut guard = tracker.lock_or_recover();
+            let now = if guard.opened && guard.folder != folder {
+                let Some(now) = here() else {
+                    // The session is gone: nothing here is current.
+                    drop(guard);
+                    return tracker;
+                };
+                Some(now)
+            } else {
+                None
+            };
+            let folder = now.as_ref().map_or(folder, |now| now.folder.as_path());
             let moved = guard.opened && guard.folder != folder;
             let git_entry = nearest_git_entry(folder);
-            let initialized = guard.opened
+            let initialized = !moved
+                && guard.opened
                 && git_entry.is_some()
                 && guard.git_entry != git_entry
-                && !matches!(guard.review, Some(Review::Lost { .. }));
+                && !matches!(
+                    guard.review,
+                    Some(Review::Lost { .. } | Review::StorageLost(_))
+                );
             let rediscover = moved || initialized;
             let take = claim.is_some()
-                && !matches!(guard.review, Some(Review::Git { .. } | Review::Lost { .. }));
+                && !matches!(
+                    guard.review,
+                    Some(Review::Git { .. } | Review::Lost { .. } | Review::StorageLost(_))
+                );
             if guard.opened && !rediscover && !take {
                 drop(guard);
                 return tracker;
@@ -240,24 +285,36 @@ impl Hub {
                 return tracker;
             }
             let writer = claim.is_some() || own_claim.is_some();
-            let review = if rediscover {
-                // The session moved on its first turn in a Vibe worktree: review the new folder from
-                // its HEAD (a fresh checkout), never against the old folder's baseline.
-                // A newly initialized repository also starts at HEAD so existing edits remain visible.
-                self.open_review(session_id, folder, true, true, claim)
+            let candidate = if rediscover {
+                let worked = initialized || now.as_ref().is_some_and(|now| now.worked);
+                let prior_lost = matches!(
+                    guard.review,
+                    Some(Review::Lost { .. } | Review::StorageLost(_))
+                );
+                self.prepare_move(session_id, folder, claim, worked, prior_lost)
             } else {
-                self.open_review(session_id, folder, claim.is_some(), false, claim)
+                Candidate::opened(self.open_review(
+                    session_id,
+                    folder,
+                    claim.is_some(),
+                    false,
+                    claim,
+                ))
             };
             if writer && let Some(hooks) = &self.hooks {
                 hooks.before_install(session_id);
             }
-            let installed = self.install(session_id, generation, &tracker, writer, || {
+            // Recheck after the take and any hold, before installing under the generation lock.
+            let candidate = self.vet_candidate(session_id, folder, candidate, rediscover, here);
+            let installed = self.install(session_id, generation, &tracker, writer, |id| {
+                let review = self.finish_candidate(session_id, candidate);
                 if rediscover {
                     guard.observed.clear();
                     guard.last = None;
                 }
                 guard.folder = folder.to_path_buf();
                 guard.review = review;
+                guard.review_id = id;
                 guard.opened = true;
                 guard.git_entry = git_entry;
             });
@@ -272,7 +329,9 @@ impl Hub {
                     session_id,
                     "changes: a baseline that ended too late was discarded"
                 );
-                self.remove_data(session_id);
+                if let Some(dir) = &self.dir {
+                    changes_pending::remove_if_safe(dir, session_id);
+                }
                 return self.get_or_insert(session_id, folder).0;
             }
         }
@@ -303,6 +362,9 @@ impl Hub {
             Ok(d) => d,
             Err(error) => return Some(Review::Unavailable(error.to_string())),
         };
+        if !from_head && !matches!(changes_pending::pending(&session_dir), Ok(false)) {
+            return Some(lost_review(repo, &session_dir, MOVED_REASON.into()));
+        }
         let loaded = if from_head {
             vw_changes::Loaded::None
         } else {
@@ -330,16 +392,152 @@ impl Hub {
                 }
             }
         };
+        Some(self.start(session_id, baseline, claim))
+    }
+
+    /// The review of a baseline that was written (or loaded): its file watcher starts.
+    fn start(&self, session_id: &str, baseline: Baseline, claim: Option<&Claim>) -> Review {
         if let Some(claim) = claim {
             claim
                 .written
                 .store(true, std::sync::atomic::Ordering::SeqCst);
         }
         let watcher = self.start_watcher(session_id, &baseline);
-        Some(Review::Git {
+        Review::Git {
             baseline: Box::new(baseline),
             watcher,
+        }
+    }
+
+    /// Blocking: the review of a session whose folder changed to `folder`, and whether it holds a baseline taken
+    /// from the files as they were found. The files in the new folder are not known to be the chat's, so:
+    /// - the folder is exactly its last commit (no change, no added or deleted file, no note about files not
+    ///   read), checked again after the starting point was saved: `HEAD`, which is the files as they are;
+    /// - otherwise, before the agent worked: the baseline is the files as they are (what is there is the
+    ///   person's, never the chat's change);
+    /// - otherwise (the agent may already have edited): the starting point is unknown, shown like a lost one,
+    ///   read only, until the person starts reviewing from now (`restart`).
+    ///
+    /// Never an unproven `HEAD`: a doubt, a failure or a slow repository ends in the second or third case, or
+    /// in "unavailable", never in `HEAD`.
+    fn open_moved(
+        &self,
+        session_id: &str,
+        folder: &Path,
+        claim: Option<&Claim>,
+        worked: bool,
+    ) -> (Option<Review>, bool) {
+        let Some(dir) = &self.dir else {
+            return (
+                Some(Review::Unavailable(
+                    "the app has no data folder for reviews".into(),
+                )),
+                false,
+            );
+        };
+        let unavailable = |error: String| (Some(Review::Unavailable(error)), false);
+        let repo = match vw_changes::discover(folder) {
+            Ok(Some(repo)) => repo,
+            Ok(None) => return (None, false),
+            Err(error) => return unavailable(error.to_string()),
+        };
+        let session_dir = match SessionDir::open(dir, session_id) {
+            Ok(d) => d,
+            Err(error) => return unavailable(error.to_string()),
+        };
+        // A display diff deliberately applies Git's line-ending rules. Compare a separately scanned raw
+        // tree too; an empty displayed diff alone cannot prove that the person's bytes equal HEAD.
+        let nothing_changed = |baseline: &Baseline| -> Result<bool, vw_changes::ChangesError> {
+            let diff = vw_changes::refresh(baseline)?;
+            if !diff.files.is_empty() || !diff.notes.is_empty() {
+                return Ok(false);
+            }
+            let bytes = Baseline::take(repo.clone(), session_dir.child("byte-probe")?)?;
+            let equal = !bytes.repo().tracked_only
+                && bytes.large().is_empty()
+                && bytes.state().tree == baseline.state().tree;
+            drop(bytes);
+            let _ = std::fs::remove_dir_all(session_dir.path().join("byte-probe"));
+            Ok(equal)
+        };
+        let asked = match vw_changes::against_head(repo.clone(), &session_dir) {
+            Ok(asked) => asked,
+            Err(error) => return unavailable(error.to_string()),
+        };
+        let clean = match nothing_changed(&asked) {
+            Ok(clean) => clean,
+            Err(error) => return unavailable(error.to_string()),
+        };
+        if let Some(hooks) = &self.hooks {
+            hooks.after_probe(session_id);
+        }
+        if !clean && worked {
+            return (Some(moved_unknown(Box::new(asked))), false);
+        }
+        let _ = std::fs::remove_dir_all(session_dir.path().join("against-head"));
+        let made = if clean {
+            Baseline::from_head(repo.clone(), session_dir.clone())
+        } else {
+            Baseline::take(repo.clone(), session_dir.clone())
+        };
+        let baseline = match made {
+            Ok(baseline) => baseline,
+            Err(error) => {
+                warn!(session_id, %error, "changes: baseline not taken");
+                return unavailable(error.to_string());
+            }
+        };
+        if clean {
+            // Saved at HEAD: whatever appeared since the check (the person's or the agent's) is not a start.
+            if let Some(hooks) = &self.hooks {
+                hooks.after_save(session_id);
+            }
+            if !matches!(nothing_changed(&baseline), Ok(true)) {
+                drop(baseline);
+                if worked {
+                    return (self.unknown(session_id, folder), false);
+                }
+                let taken = Baseline::take(repo, session_dir);
+                return match taken {
+                    Ok(baseline) => (Some(self.start(session_id, baseline, claim)), true),
+                    Err(error) => unavailable(error.to_string()),
+                };
+            }
+        }
+        (Some(self.start(session_id, baseline, claim)), !clean)
+    }
+
+    /// Blocking: the read-only unknown starting point of a moved chat, shown against the last commit. Whatever
+    /// persistent marker prevents a restart from loading a baseline taken from files that may hold the
+    /// agent's edits.
+    fn unknown(&self, session_id: &str, folder: &Path) -> Option<Review> {
+        let dir = self.dir.as_ref()?;
+        let repo = match vw_changes::discover(folder) {
+            Ok(Some(repo)) => repo,
+            Ok(None) => return None,
+            Err(error) => return Some(Review::Unavailable(error.to_string())),
+        };
+        let session_dir = match SessionDir::open(dir, session_id) {
+            Ok(d) => d,
+            Err(error) => return Some(Review::Unavailable(error.to_string())),
+        };
+        Some(match vw_changes::against_head(repo, &session_dir) {
+            Ok(probe) => moved_unknown(Box::new(probe)),
+            Err(error) => Review::Unavailable(error.to_string()),
         })
+    }
+
+    /// Blocking: replaces a baseline of the files as found (taken while the agent may have begun to work, so it
+    /// may hold its first edits) with the read-only unknown starting point.
+    fn not_trusted(
+        &self,
+        session_id: &str,
+        folder: &Path,
+        review: Option<Review>,
+    ) -> Option<Review> {
+        // Its watcher stops; the pending marker keeps its data from becoming writable after a restart.
+        drop(review);
+        self.unknown(session_id, folder)
     }
 
     /// Blocking: takes a new baseline for `session_id` now (the user's explicit "start reviewing from now"),
@@ -350,13 +548,20 @@ impl Hub {
         session_id: &str,
         folder: &Path,
         _claim: &Claim,
+        here: &dyn Fn() -> Option<Place>,
     ) -> Arc<Mutex<Tracker>> {
         self.renew(session_id);
         let (tracker, generation) = self.get_or_insert(session_id, folder);
         let mut guard = tracker.lock_or_recover();
         let fresh = self.dir.as_ref().and_then(|dir| {
             let repo = vw_changes::discover(folder).ok().flatten()?;
-            let session_dir = SessionDir::open(dir, session_id).ok()?;
+            let session_dir = match SessionDir::open(dir, session_id) {
+                Ok(session_dir) => session_dir,
+                Err(error) => return Some(Review::StorageLost(error.to_string())),
+            };
+            if let Err(error) = changes_pending::mark(&session_dir) {
+                return Some(Review::StorageLost(error.to_string()));
+            }
             Some(match Baseline::take(repo, session_dir) {
                 Ok(baseline) => {
                     let watcher = self.start_watcher(session_id, &baseline);
@@ -371,10 +576,28 @@ impl Hub {
         let Some(review) = fresh else {
             // Not a git folder (or no data folder): nothing to restart; the normal lookup.
             drop(guard);
-            return self.ensure(session_id, folder, None);
+            return self.ensure(session_id, folder, None, here);
         };
-        let installed = self.install(session_id, generation, &tracker, true, || {
+        let installed = self.install(session_id, generation, &tracker, true, |id| {
+            let current = here().is_some_and(|place| path_key(&place.folder) == path_key(folder));
+            let review = if matches!(review, Review::Git { .. }) && current {
+                let cleared = self
+                    .dir
+                    .as_ref()
+                    .and_then(|dir| SessionDir::open(dir, session_id).ok())
+                    .is_some_and(|dir| changes_pending::clear(&dir).is_ok());
+                if cleared {
+                    review
+                } else {
+                    Review::StorageLost("the starting point could not be saved safely".into())
+                }
+            } else if !current {
+                Review::StorageLost("the chat moved while the review was starting".into())
+            } else {
+                review
+            };
             guard.review = Some(review);
+            guard.review_id = id;
             guard.folder = folder.to_path_buf();
             guard.opened = true;
             guard.git_entry = nearest_git_entry(folder);
@@ -383,8 +606,10 @@ impl Hub {
         });
         drop(guard);
         if !installed {
-            // The session was deleted while the baseline was taken.
-            self.remove_data(session_id);
+            // A late result must not erase the marker that protects its unfinished baseline.
+            if let Some(dir) = &self.dir {
+                changes_pending::remove_if_safe(dir, session_id);
+            }
         }
         tracker
     }
@@ -439,6 +664,19 @@ impl Hub {
     }
 }
 
+/// Why a moved chat's starting point is not known, as the banner says it (`LostBanner`): the folder it works in
+/// already had changes that nothing can attribute to the chat.
+const MOVED_REASON: &str = "this folder already had changes that may not be this chat's";
+
+/// The review of a moved chat whose new folder holds edits nobody can attribute: read only, against the last
+/// commit, until the person starts reviewing from now.
+fn moved_unknown(against_head: Box<Baseline>) -> Review {
+    Review::Lost {
+        reason: MOVED_REASON.into(),
+        against_head: Some(against_head),
+    }
+}
+
 /// The read-only "against the last commit" review of a session whose baseline was lost.
 fn lost_review(repo: vw_changes::Repo, session_dir: &SessionDir, reason: String) -> Review {
     let against_head = match vw_changes::against_head(repo, session_dir) {
@@ -462,6 +700,13 @@ mod shutdown_tests;
 #[path = "changes_deadline_tests.rs"]
 mod deadline_tests;
 
+impl Shared {
+    /// Where the session is now and whether its agent may have worked (`Hub::ensure`'s second look).
+    pub(crate) fn place_of(&self, session_id: &str) -> Option<Place> {
+        place(&self.store.view(session_id)?.state)
+    }
+}
+
 /// Sends `changesUpdated` for `view` when `changed`. Every refresh reports its own change, whoever asked
 /// for it (a client's read must not swallow the event other clients wait for).
 pub(crate) fn emit_if_changed(shared: &Shared, changed: bool, view: &ChangesView) {
@@ -484,3 +729,19 @@ pub(crate) fn emit_if_changed(shared: &Shared, changed: bool, view: &ChangesView
 #[cfg(test)]
 #[path = "changes_attribution_tests.rs"]
 mod attribution_tests;
+
+#[cfg(test)]
+#[path = "changes_round2_tests.rs"]
+mod round2_tests;
+
+#[cfg(test)]
+#[path = "changes_move_rig.rs"]
+mod move_rig;
+
+#[cfg(test)]
+#[path = "changes_move_tests.rs"]
+mod move_tests;
+
+#[cfg(test)]
+#[path = "changes_move_cases_tests.rs"]
+mod move_cases_tests;

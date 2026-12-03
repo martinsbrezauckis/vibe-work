@@ -14,6 +14,8 @@ const FALLBACK: Readonly<Record<string, string>> = {
   request_too_long: "The request is too long.",
   images_replaced: "This model cannot see images.",
 };
+// Core-authored fixed warning wording has no free-text backend prose to truncate, while still staying plain.
+const CORE_CODES: ReadonlySet<string> = new Set(["browser_stopped"]);
 
 function obj(value: JsonValue | undefined): Obj | null {
   return typeof value === "object" && value !== null && !Array.isArray(value) ? value : null;
@@ -29,7 +31,11 @@ function local(value: JsonValue): boolean {
 }
 
 /** Fold one scoped warning into the session without authoring a Vibe history entry on the server. */
-export function withRuntimeWarning(entry: SessionEntry, params: JsonValue): SessionEntry {
+export function withRuntimeWarning(
+  entry: SessionEntry,
+  params: JsonValue,
+  generation: number | undefined,
+): SessionEntry {
   if (entry.state === null) return entry;
   const warning = obj(obj(params)?.["warning"]);
   const raw = line(warning?.["message"]);
@@ -38,7 +44,10 @@ export function withRuntimeWarning(entry: SessionEntry, params: JsonValue): Sess
   if (/^the model catalogue at .+ has no entry for .+; using the next source\.?$/i.test(raw))
     return entry;
   if (isConfigProblem(entry.runtime, raw) || settledModelWarning(entry.runtime, raw)) return entry;
-  const plain = raw !== "" && raw.length <= 180 && !/Traceback:|https?:\/\/|`|\/mcp\b/.test(raw);
+  const plain =
+    raw !== "" &&
+    ((generation === undefined && CORE_CODES.has(code)) || raw.length <= 180) &&
+    !/Traceback:|https?:\/\/|`|\/mcp\b/.test(raw);
   const message = plain ? raw : (FALLBACK[code] ?? "Vibe reported a warning.");
   const history = list(entry.state["history"]);
   const status = obj(entry.session["status"]);

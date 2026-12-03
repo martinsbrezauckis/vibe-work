@@ -468,7 +468,7 @@ impl PreviewService {
             return LocalVerdict::Allow;
         }
         let (labels, mut members): (Vec<String>, Vec<Member>) =
-            self.local_members(keys).into_iter().unzip();
+            self.local_members(keys, request.nested).into_iter().unzip();
         let decide = |members: &[Member]| {
             let (verdict, navigation) = {
                 let answers = self
@@ -617,7 +617,7 @@ impl PreviewService {
     }
 
     /// The members of a store, from the live mounts `keys` (labels of closed mounts are left out).
-    fn local_members(&self, keys: &[String]) -> Vec<(String, Member)> {
+    fn local_members(&self, keys: &[String], nested: bool) -> Vec<(String, Member)> {
         let internal = self.inner.internal_ports();
         let state = self.inner.lock();
         keys.iter()
@@ -627,6 +627,10 @@ impl PreviewService {
                 let site = entry.url.as_ref().and_then(site_of);
                 let pinned_app =
                     state.tabs.contains_key(session) && !state.page_owners.contains_key(session);
+                // The guard's refusal document never owns the refused site's local-origin rights.
+                let failure = entry.load_failure.current();
+                let refused = matches!(&failure, Some(crate::LoadFailure::Refused(_)))
+                    || (nested && matches!(&failure, Some(crate::LoadFailure::Loading)));
                 Some((
                     label.clone(),
                     if pinned_app {
@@ -634,17 +638,18 @@ impl PreviewService {
                             site,
                             allowed: state.chat_ports(session, internal.as_deref()),
                         }
-                    } else if entry.mount_class() == crate::policy::PageClass::Web
+                    } else if refused
+                        || entry.mount_class() == crate::policy::PageClass::Web
                         || self.test_public_page(entry.url.as_ref())
                     {
                         Member::Public {
-                            site,
+                            site: if refused { None } else { site },
                             session: state.owner_of(session),
-                            loaded: !entry.loading(),
+                            loaded: !refused && !entry.loading(),
                             navigating: entry
                                 .navigation_target
                                 .as_ref()
-                                .filter(|(_, _, at)| at.elapsed() < NAVIGATION_WINDOW)
+                                .filter(|(_, _, at)| !refused && at.elapsed() < NAVIGATION_WINDOW)
                                 .map(|(host, port, _)| (host.clone(), *port)),
                         }
                     } else {

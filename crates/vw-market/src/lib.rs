@@ -30,8 +30,8 @@ pub use archive::{
 pub use assemble::bundled;
 pub use catalog::{
     Access, ArchiveFormat, Catalog, Edit, Entry, FileSpec, Kind, McpServerSpec, Member, NpmPackage,
-    Pack, Pairing, PluginSpec, PostInstall, RepoSource, Rules, Runtime, RuntimeTarget, Server,
-    current_target,
+    Pack, Pairing, PlaceBase, PluginSpec, PostInstall, ProgramPlace, ProgramSpec, RepoSource,
+    Rules, Runtime, RuntimeTarget, Server, current_target,
 };
 pub use digest::{matches_sri_sha512, parse_sri_sha512, sha256_hex};
 pub use error::MarketError;

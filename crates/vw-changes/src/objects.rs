@@ -140,11 +140,14 @@ pub(crate) fn hash_files(
     let mut batch = Vec::new();
     let mut batch_at = Vec::new();
     for (i, path) in paths.iter().enumerate() {
+        #[cfg(test)]
+        crate::read_fixed::after_check(path);
         // Absolute paths as raw bytes: they never start with `"` (which `--stdin-paths` would unquote), and
         // a name with a line break (which would split the list) is read and stored from bytes instead.
         let raw = crate::paths::os_bytes(path.as_os_str());
         if raw.contains(&b'\n') || raw.contains(&b'\r') || !path.is_absolute() {
-            let bytes = std::fs::read(path).map_err(|e| ChangesError::io("read", path, e))?;
+            let bytes = crate::read_fixed::variable(path, None)
+                .map_err(|e| ChangesError::io("read", path, e))?;
             ids[i] = hash_bytes(repo, index, &bytes)?;
         } else {
             batch.extend_from_slice(&raw);

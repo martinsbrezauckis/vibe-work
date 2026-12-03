@@ -112,8 +112,8 @@ pub use harden::{Hardening, harden_process, is_not_dumpable};
 pub use in_front::{allow_foreground_handover, own_app_in_front};
 pub use notify::{DesktopNotifier, NotificationRequest, Notifier, NotifyError};
 pub use open_file::{
-    OpenClass, OpenFileError, file_open_class, looks_like_program, open_class, open_file,
-    reveal_file,
+    CheckedReveal, OpenClass, OpenFileError, file_open_class, looks_like_program, open_class,
+    open_file, reveal_checked_file, reveal_file,
 };
 pub use open_url::{
     LinkOpener, MAX_MAIL_LENGTH, MAX_URL_LENGTH, OpenUrlError, mail_url, open_mail_url,
@@ -128,8 +128,8 @@ pub use private_file::{
     replace_private_durable, set_aside, write_private_new,
 };
 pub use process::{
-    ProcessFacts, TerminateError, group_has_live_member, parse_procargs, process_argv,
-    process_facts, terminate_verified,
+    ProcessFacts, TerminateError, TerminateOutcome, group_has_live_member, parse_procargs,
+    process_argv, process_facts, terminate_verified, terminate_verified_outcome,
 };
 pub use remove_tree::remove_owned_tree;
 pub use reveal::{Opener, RevealError, reveal_folder, reveal_target, windows_local_drive_path};

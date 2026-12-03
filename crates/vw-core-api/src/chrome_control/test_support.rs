@@ -34,6 +34,54 @@ pub(crate) fn answering(
     chrome.owner.answering(answer)
 }
 
+/// The helper's live status for the fixture session "t": its selected profile is connected and its extension reports
+/// `capabilities`.
+pub(crate) fn session_status(shared: &Shared, capabilities: &[&str]) -> Value {
+    let profile = shared
+        .chrome_control
+        .work
+        .lock()
+        .unwrap()
+        .profile_of("t")
+        .unwrap_or("chrome:p")
+        .to_owned();
+    json!({"structuredContent":{"revision":1,"pendingProfiles":[],
+        "sessions":[{"sessionId":"t","profileId":profile}],
+        "profiles":[{"profileId":profile,"connected":true,"extensionCapabilities":capabilities}]}})
+}
+
+/// The extension capabilities a test's helper status reports for the fixture session.
+pub(crate) type Capabilities = Arc<Mutex<Vec<&'static str>>>;
+
+/// Like `answering`, with a live helper status that shows the fixture session's extension reporting whatever
+/// `capabilities` holds at the time of the call.
+pub(crate) fn answering_with_extension(
+    shared: &Arc<Shared>,
+    capabilities: Capabilities,
+    answer: impl Fn(&str, &Value) -> Value + Send + 'static,
+) -> Arc<Mutex<Vec<(String, Value)>>> {
+    let weak = Arc::downgrade(shared);
+    answering(shared, move |tool, args| {
+        match weak.upgrade().filter(|_| tool == "chrome_status") {
+            Some(shared) => session_status(&shared, &capabilities.lock().unwrap()),
+            None => answer(tool, args),
+        }
+    })
+}
+
+/// `answering_with_extension` for the current extension: it reports the sign-in target capability, so a Chrome or Edge
+/// sign-in below Full access reaches `answer`.
+pub(crate) fn answering_checked(
+    shared: &Arc<Shared>,
+    answer: impl Fn(&str, &Value) -> Value + Send + 'static,
+) -> Arc<Mutex<Vec<(String, Value)>>> {
+    answering_with_extension(
+        shared,
+        Arc::new(Mutex::new(vec!["login.targets.v1"])),
+        answer,
+    )
+}
+
 #[cfg(windows)]
 #[test]
 fn an_existing_fake_helper_is_not_rewritten_while_windows_has_it_open() {

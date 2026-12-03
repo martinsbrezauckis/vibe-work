@@ -89,7 +89,7 @@ pub(crate) async fn relay_catalog(
         error(
             StatusCode::BAD_GATEWAY,
             "vibe_work_upstream_unreachable",
-            "Mistral's answer could not be passed on.",
+            crate::server::sentences::UPSTREAM_UNREACHABLE,
         )
     };
     let Ok(body) = response.bytes().await else {

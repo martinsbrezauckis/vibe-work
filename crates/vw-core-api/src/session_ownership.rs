@@ -19,7 +19,7 @@ async fn read(shared: &Shared, id: &str) -> Result<Value, CoreError> {
         )
         .await
         .map(|reply| reply.result["state"].clone())
-        .map_err(|error| CoreError::from_gate("session/read", &error))
+        .map_err(|error| crate::config_validation::from_gate(shared, "session/read", &error))
 }
 fn child_ids(state: &Value) -> BTreeSet<String> {
     state["childSessions"]

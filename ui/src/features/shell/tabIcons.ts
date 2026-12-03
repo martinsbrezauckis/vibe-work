@@ -6,7 +6,7 @@
 import type { IconName } from "../../components/Icon";
 import type { TabKind } from "../../state/shellState";
 
-/** Tab kind → icon: the handbook (open book), the plan checklist (a checked list), the browser (globe), Files (a stack of files), changes (file with +/-), terminal, a file. */
+/** Tab kind → icon: the handbook (open book), the plan checklist (a checked list), the browser (globe), Files (a stack of files), changes (file with +/-), terminal, a file, a diagram (two boxes joined by a line). */
 export const TAB_ICON: Readonly<Record<TabKind, IconName>> = {
   project: "book-open",
   plan: "list-todo",
@@ -15,4 +15,5 @@ export const TAB_ICON: Readonly<Record<TabKind, IconName>> = {
   changes: "file-diff",
   terminal: "square-terminal",
   file: "file",
+  diagram: "workflow",
 };

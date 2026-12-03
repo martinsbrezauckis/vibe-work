@@ -18,6 +18,7 @@ import type { CommandResult, JsonValue } from "../protocol/core";
 import { toCallError } from "../protocol/client/types";
 import type { ComposerStore } from "./composerStore";
 import type { CoreController } from "./coreStore";
+import { repairOf } from "./notifications";
 import type { Shell } from "./shellStore";
 import type { Toasts } from "./toastStore";
 
@@ -121,10 +122,15 @@ export function createRewindActions(deps: {
         if (target !== dialog.sessionId) shell.actions.selectSession(target);
         return true;
       } catch (thrown) {
-        const message = error(thrown);
+        const cause = toCallError(thrown).error;
         const current = composer.store.get().rewind;
-        if (current !== null) composer.setRewind({ ...current, busy: false, error: message });
-        toasts.push({ kind: "error", bellKind: "failure", text: `Could not rewind: ${message}` });
+        if (current !== null) composer.setRewind({ ...current, busy: false, error: cause.message });
+        toasts.push({
+          kind: "error",
+          bellKind: "failure",
+          text: `Could not rewind: ${cause.message}`,
+          ...repairOf(cause),
+        });
         return false;
       }
     },
@@ -145,10 +151,12 @@ export function createRewindActions(deps: {
         void core.refresh();
         return id;
       } catch (thrown) {
+        const cause = toCallError(thrown).error;
         toasts.push({
           kind: "error",
           bellKind: "failure",
-          text: `Could not branch: ${error(thrown)}`,
+          text: `Could not branch: ${cause.message}`,
+          ...repairOf(cause),
         });
         return null;
       }

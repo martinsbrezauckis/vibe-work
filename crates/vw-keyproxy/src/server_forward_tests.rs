@@ -406,6 +406,305 @@ async fn unknown_or_oversized_encoded_error_is_plain_upstream_error() {
 }
 
 #[tokio::test]
+async fn route_cut_after_response_headers_reports_route_change() {
+    use crate::key::{KeyCell, KeyNeed, KeyState};
+    use crate::limits::LimitsGate;
+    use crate::token::TokenSlot;
+    use std::sync::Arc;
+    use vw_netguard::ModelRouteLease;
+
+    let answer = response(200, "application/json", Coding::Identity, b"{}".to_vec()).await;
+    let (changed, receiver) = tokio::sync::watch::channel(false);
+    let lease = SendLease {
+        route: ModelRouteLease {
+            epoch: 1,
+            direct: true,
+            changed: receiver,
+        },
+        slot_guard: Some(Arc::new(tokio::sync::Mutex::new(())).lock_owned().await),
+    };
+    changed.send_replace(true);
+    let config = super::super::ProxyConfig::default();
+    let client = vw_mistral::ClientSlot::new().unwrap();
+    let shared = Shared {
+        limits: LimitsGate::new(Arc::clone(&config.on_rate_limits)),
+        config,
+        aliases: crate::connectors::Aliases::default(),
+        connectable: crate::credentials::Connectable::default(),
+        tokens: Arc::new(TokenSlot::default()),
+        key: KeyCell::new(KeyState::Missing(KeyNeed::Unlock)),
+        model_sender: super::super::model_route::ModelSender::new(client.clone(), None, None),
+        client,
+        stats: Arc::new(super::super::ProxyStats::default()),
+        stopping: tokio::sync::watch::channel(false).1,
+    };
+    let route = crate::routes::match_route(&Method::POST, "/v1/chat/completions").unwrap();
+    let result = relay_response(
+        &shared,
+        route,
+        answer,
+        Some(lease),
+        None,
+        false,
+        false,
+        true,
+        Some("chat-a"),
+    )
+    .await;
+    assert_eq!(result.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body = axum::body::to_bytes(result.into_body(), 4096)
+        .await
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["error"]["type"], "vibe_work_route_changed");
+    let receipt = value["error"]["vibe_work_receipt"].as_str().unwrap();
+    assert!(crate::receipt::consume_receipt(
+        receipt,
+        "chat-a",
+        "vibe_work_route_changed"
+    ));
+}
+
+fn body_test_shared() -> Shared {
+    use crate::key::{KeyCell, KeyNeed, KeyState};
+    use crate::limits::LimitsGate;
+    use crate::token::TokenSlot;
+    use std::sync::Arc;
+    let config = super::super::ProxyConfig::default();
+    let client = vw_mistral::ClientSlot::new().unwrap();
+    Shared {
+        limits: LimitsGate::new(Arc::clone(&config.on_rate_limits)),
+        config,
+        aliases: crate::connectors::Aliases::default(),
+        connectable: crate::credentials::Connectable::default(),
+        tokens: Arc::new(TokenSlot::default()),
+        key: KeyCell::new(KeyState::Missing(KeyNeed::Unlock)),
+        model_sender: super::super::model_route::ModelSender::new(client.clone(), None, None),
+        client,
+        stats: Arc::new(super::super::ProxyStats::default()),
+        stopping: tokio::sync::watch::channel(false).1,
+    }
+}
+
+async fn refusal_details(response: Response) -> (StatusCode, serde_json::Value) {
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&body).unwrap())
+}
+
+#[tokio::test]
+async fn a_broken_incoming_body_is_not_reported_as_too_large() {
+    let shared = body_test_shared();
+    let route = crate::routes::match_route(&Method::POST, "/v1/chat/completions").unwrap();
+    let (parts, ()) = Request::builder()
+        .method(Method::POST)
+        .body(())
+        .unwrap()
+        .into_parts();
+    let input = futures_util::stream::once(async {
+        Err::<axum::body::Bytes, _>(std::io::Error::other("synthetic input failure"))
+    });
+    let Err(answer) = prepared_body(
+        &shared,
+        route,
+        &parts,
+        Body::from_stream(input),
+        tokio::time::Instant::now(),
+    )
+    .await
+    else {
+        panic!("broken input must be refused");
+    };
+    let (status, body) = refusal_details(*answer).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(body["error"]["type"], "vibe_work_chat_input_interrupted");
+    assert_eq!(
+        body["error"]["message"],
+        "Vibe Work could not read this request. Your saved messages are kept. Try again."
+    );
+}
+
+#[tokio::test]
+async fn an_incoming_body_really_over_the_cap_is_still_too_large() {
+    let shared = body_test_shared();
+    let route = crate::routes::match_route(&Method::POST, "/v1/chat/completions").unwrap();
+    let (parts, ()) = Request::builder()
+        .method(Method::POST)
+        .body(())
+        .unwrap()
+        .into_parts();
+    let body = Body::from(vec![b'x'; MAX_CHAT_BODY + 1]);
+    let Err(answer) =
+        prepared_body(&shared, route, &parts, body, tokio::time::Instant::now()).await
+    else {
+        panic!("oversized input must be refused");
+    };
+    let (status, value) = refusal_details(*answer).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(value["error"]["type"], "vibe_work_chat_too_large");
+}
+
+#[tokio::test]
+async fn an_incoming_body_timeout_names_the_local_read() {
+    let mut shared = body_test_shared();
+    shared.config.compaction_deadline = std::time::Duration::from_millis(20);
+    let route = crate::routes::match_route(&Method::POST, "/v1/chat/completions").unwrap();
+    let (parts, ()) = Request::builder()
+        .method(Method::POST)
+        .body(())
+        .unwrap()
+        .into_parts();
+    let input = futures_util::stream::pending::<Result<axum::body::Bytes, std::io::Error>>();
+    let Err(answer) = prepared_body(
+        &shared,
+        route,
+        &parts,
+        Body::from_stream(input),
+        tokio::time::Instant::now(),
+    )
+    .await
+    else {
+        panic!("stalled input must be refused");
+    };
+    let (status, body) = refusal_details(*answer).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["error"]["type"], "vibe_work_local_request_timeout");
+    assert_eq!(
+        body["error"]["message"],
+        "Vibe Work took too long to read this request. Your saved messages are kept. Try again."
+    );
+}
+
+#[tokio::test]
+async fn an_interrupted_catalog_reply_uses_the_shared_unreachable_sentence() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://{}/v1/connectors/bootstrap",
+        listener.local_addr().unwrap()
+    );
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut data = [0_u8; 1024];
+        assert!(socket.read(&mut data).await.unwrap() > 0);
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 30\r\n\r\n{}").await.unwrap();
+    });
+    let answer = vw_mistral::tls_builder()
+        .build()
+        .unwrap()
+        .get(url)
+        .send()
+        .await
+        .unwrap();
+    let shared = body_test_shared();
+    let route = crate::routes::match_route(&Method::GET, "/v1/connectors/bootstrap").unwrap();
+    let result = relay_response(
+        &shared, route, answer, None, None, false, false, false, None,
+    )
+    .await;
+    let (status, body) = refusal_details(result).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(body["error"]["type"], "vibe_work_upstream_unreachable");
+    assert_eq!(
+        body["error"]["message"],
+        super::super::sentences::UPSTREAM_UNREACHABLE
+    );
+    let receipt = body["error"]["vibe_work_receipt"].as_str().unwrap();
+    assert!(crate::receipt::consume_receipt(
+        receipt,
+        "test-chat",
+        "vibe_work_upstream_unreachable"
+    ));
+    assert!(!crate::receipt::consume_receipt(
+        receipt,
+        "test-chat",
+        "vibe_work_upstream_unreachable"
+    ));
+}
+
+#[tokio::test]
+async fn a_short_compaction_reply_is_not_reported_as_a_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut data = [0_u8; 1024];
+        assert!(socket.read(&mut data).await.unwrap() > 0);
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 30\r\n\r\n{}").await.unwrap();
+    });
+    let answer = vw_mistral::tls_builder()
+        .build()
+        .unwrap()
+        .post(url)
+        .send()
+        .await
+        .unwrap();
+    let shared = body_test_shared();
+    let route = crate::routes::match_route(&Method::POST, "/v1/chat/completions").unwrap();
+    let result = relay_response(
+        &shared,
+        route,
+        answer,
+        None,
+        Some(tokio::time::Instant::now() + std::time::Duration::from_secs(5)),
+        true,
+        false,
+        false,
+        Some("chat-a"),
+    )
+    .await;
+    let (status, body) = refusal_details(result).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["error"]["type"], "vibe_work_response_interrupted");
+    assert_eq!(
+        body["error"]["message"],
+        "Vibe Work could not read the complete reply. Your saved messages are kept. Try again."
+    );
+}
+
+#[tokio::test]
+async fn a_short_error_body_is_not_a_compaction_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut data = [0_u8; 1024];
+        assert!(socket.read(&mut data).await.unwrap() > 0);
+        socket.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: 30\r\n\r\n{}").await.unwrap();
+    });
+    let answer = vw_mistral::tls_builder()
+        .build()
+        .unwrap()
+        .post(url)
+        .send()
+        .await
+        .unwrap();
+    let response = relay_upstream_error(
+        axum::http::Response::builder().status(StatusCode::BAD_GATEWAY),
+        answer,
+        None,
+        Some(tokio::time::Instant::now() + std::time::Duration::from_secs(5)),
+        std::time::Duration::from_secs(1),
+        Some("chat-a"),
+    )
+    .await;
+    let (status, body) = refusal_details(response).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["error"]["type"], "vibe_work_response_interrupted");
+    assert_eq!(
+        body["error"]["message"],
+        "Vibe Work could not read the complete reply. Your saved messages are kept. Try again."
+    );
+}
+
+#[tokio::test]
 async fn compressed_unfinished_event_over_limit_fails_with_typed_protocol_error() {
     let mut body = b"data: ".to_vec();
     body.extend(std::iter::repeat_n(b'x', (8 << 20) + 1));

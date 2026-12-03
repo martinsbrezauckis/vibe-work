@@ -22,6 +22,39 @@ use crate::error::ChangesError;
 /// Version of `state.json`.
 pub const STATE_VERSION: u32 = 1;
 
+/// Filesystem identities for the checkout and its git directory at the start of a review.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutIdentity {
+    /// Canonical git directory, including the per-worktree directory of a linked worktree.
+    pub git_dir: PathBuf,
+    /// The checkout root's volume and object numbers.
+    pub root_id: (u64, u64),
+    /// The git directory's volume and object numbers.
+    pub git_dir_id: (u64, u64),
+    /// The common object directory's volume and object numbers.
+    pub objects_id: (u64, u64),
+    /// When the checkout, its git directory and its object directory were created (ns since the epoch). A
+    /// re-clone at the same path can be handed the same numbers back, but not the same creation times.
+    /// Absent in states from before this was recorded: those stay conservative.
+    #[serde(default)]
+    pub created_ns: Option<[u64; 3]>,
+}
+
+impl CheckoutIdentity {
+    /// True when `now` is the checkout this was recorded for.
+    #[must_use]
+    pub fn is_same_checkout(&self, now: &Self) -> bool {
+        self.git_dir == now.git_dir
+            && self.root_id == now.root_id
+            && self.git_dir_id == now.git_dir_id
+            && self.objects_id == now.objects_id
+            && self
+                .created_ns
+                .is_none_or(|created| Some(created) == now.created_ns)
+    }
+}
+
 /// The persisted baseline facts of one session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -32,6 +65,9 @@ pub struct BaselineState {
     pub repo_root: PathBuf,
     /// The reviewed subtree (`Repo::scope`).
     pub scope: String,
+    /// The checkout that supplied this baseline; absent for older saved states.
+    #[serde(default)]
+    pub checkout_identity: Option<CheckoutIdentity>,
     /// Untracked files are not part of the review (`Repo::tracked_only`).
     pub tracked_only: bool,
     /// The baseline tree id.

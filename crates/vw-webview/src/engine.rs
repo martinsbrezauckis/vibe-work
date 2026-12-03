@@ -319,10 +319,39 @@ impl PreviewEngine for TauriEngine {
     ) -> EngineFuture<'_, Option<Vec<vw_preview::FrameAnswer>>> {
         let webview = self.webview(id);
         let script = self.isolated_script(id, &script);
+        #[cfg(target_os = "macos")]
+        let (label, main_read) = (id.label.clone(), frame.is_none());
         Box::pin(async move {
-            crate::agent_frames::evaluate(&webview?, frame, script)
-                .await
-                .map(Some)
+            let webview = webview?;
+            #[cfg(target_os = "macos")]
+            let hooks = main_read.then(|| self.hooks()).transpose()?;
+            #[cfg(target_os = "macos")]
+            let answers = {
+                let eval_webview = webview.clone();
+                let reconcile_label = label.clone();
+                evaluate_main_and_reconcile(
+                    hooks,
+                    &label,
+                    async move {
+                        crate::agent_frames::evaluate(&eval_webview, frame, script).await
+                    },
+                    move |hooks, generation, answers| async move {
+                        native_document::reconcile_read(
+                            &webview,
+                            &hooks,
+                            &reconcile_label,
+                            generation,
+                            &answers,
+                        )
+                        .await?;
+                        Ok(answers)
+                    },
+                )
+                .await?
+            };
+            #[cfg(not(target_os = "macos"))]
+            let answers = crate::agent_frames::evaluate(&webview, frame, script).await?;
+            Ok(Some(answers))
         })
     }
     fn evaluate_frames_as_input(
@@ -667,4 +696,32 @@ async fn page_origin_for_mount(
         bounds,
         crate::page_origin::css_origin(window).await?,
     ))
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(super) async fn evaluate_main_and_reconcile<E, R, F>(
+    hooks: Option<std::sync::Arc<dyn vw_preview::PreviewHooks>>,
+    label: &str,
+    evaluate: E,
+    reconcile: R,
+) -> Result<Vec<vw_preview::FrameAnswer>, EngineError>
+where
+    E: std::future::Future<Output = Result<Vec<vw_preview::FrameAnswer>, EngineError>>,
+    R: FnOnce(
+        std::sync::Arc<dyn vw_preview::PreviewHooks>,
+        Option<u64>,
+        Vec<vw_preview::FrameAnswer>,
+    ) -> F,
+    F: std::future::Future<Output = Result<Vec<vw_preview::FrameAnswer>, EngineError>>,
+{
+    let generation = hooks
+        .as_ref()
+        .filter(|hooks| hooks.native_document_events())
+        .and_then(|hooks| hooks.navigation_generation(label));
+    let answers = evaluate.await?;
+    if let Some(hooks) = hooks {
+        reconcile(hooks, generation, answers).await
+    } else {
+        Ok(answers)
+    }
 }

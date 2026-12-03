@@ -85,7 +85,7 @@ export function CliSharingSettings() {
       </div>
       {loadError !== null && (
         <p className="key-problem" role="alert">
-          CLI sharing could not be read: {loadError}.{" "}
+          CLI sharing could not be read: {loadError}. The saved setting is unchanged.{" "}
           <LinkButton
             data-testid="settings.cli-sharing-retry"
             onClick={() => {

@@ -88,6 +88,7 @@ export function changedFileMenu(
         acts && {
           id: "revert",
           label: "Revert",
+          disabled: file.keptOnRevert,
           danger: true,
           run: run(() => changes.revertFile(sessionId, file)),
         },
@@ -164,6 +165,7 @@ export function hunkMenu(
         acts && {
           id: "revert",
           label: "Revert this change",
+          disabled: file.keptOnRevert,
           danger: true,
           // Asks first (the tab's confirmation), like the block's Revert button.
           run: () => {

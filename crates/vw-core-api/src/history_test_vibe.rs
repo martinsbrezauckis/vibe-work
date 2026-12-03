@@ -11,6 +11,7 @@ pub(crate) struct FakeVibe {
     pub entries: Vec<Value>,
     pub calls: Mutex<Vec<Value>>,
     pub failures: AtomicUsize,
+    pub stop_running: AtomicBool,
     pub overlap: AtomicBool,
     pub repeated_cursor: AtomicBool,
     pub hold: AtomicBool,
@@ -42,6 +43,7 @@ impl FakeVibe {
             }).collect(),
             calls: Mutex::new(Vec::new()),
             failures: AtomicUsize::new(0),
+            stop_running: AtomicBool::new(false),
             overlap: AtomicBool::new(false),
             repeated_cursor: AtomicBool::new(false),
             hold: AtomicBool::new(false),
@@ -62,6 +64,29 @@ impl FakeVibe {
 
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         match method {
+            "session/backgroundProcess/stop" => {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(json!({"method": method, "params": params}));
+                if self
+                    .failures
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok()
+                {
+                    return Err(RpcError::Timeout {
+                        method: method.into(),
+                        id: 1,
+                        after: Duration::from_millis(10),
+                    });
+                }
+                let status = if self.stop_running.load(Ordering::SeqCst) {
+                    "running"
+                } else {
+                    "stopped"
+                };
+                Ok(json!({"processId": params["processId"], "status": status}))
+            }
             "session/read" | "session/resume" => {
                 Ok(json!({"state":self.state(params["sessionId"].as_str().unwrap())}))
             }

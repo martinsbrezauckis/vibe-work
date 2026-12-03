@@ -1,9 +1,11 @@
 //! Decision tests for project MCP inspection, independent of Vibe's process.
 
 use super::{
-    Risk, add_workspace_roots, check_checkout, config_risk, must_read_unknown_session, plugin_risk,
-    worktree_target,
+    Risk, absolute, add_workspace_roots, check_checkout, config_risk, must_read_unknown_session,
+    plugin_risk, worktree_target,
 };
+#[cfg(unix)]
+use super::{like_vibe, views};
 use serde_json::json;
 
 fn project(text: &str) -> tempfile::TempDir {
@@ -271,4 +273,223 @@ async fn checkout_preflight_refuses_a_committed_project_mcp_file() {
         error.server_code.as_deref(),
         Some("projectPluginCommandServerBlocked")
     );
+}
+
+#[test]
+fn a_folder_that_starts_with_a_tilde_cannot_be_checked() {
+    let default = std::path::Path::new("/safe");
+    for folder in [
+        "~",
+        "~/project",
+        "~root/project",
+        "~x",
+        "./~/x",
+        ".//~",
+        "./~user/x",
+        "././~x",
+        ".//./~/x",
+    ] {
+        assert_eq!(absolute(folder, default), Err(Risk::FolderForm), "{folder}");
+    }
+    for folder in ["a/../~", "/~", "/~/x", "a/~", "../~", "//~"] {
+        assert!(absolute(folder, default).is_ok(), "{folder}");
+    }
+    assert_eq!(
+        absolute("project", default),
+        Ok(std::path::PathBuf::from("/safe/project"))
+    );
+    assert_eq!(
+        absolute("/elsewhere/~", default),
+        Ok(std::path::PathBuf::from("/elsewhere/~"))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dot_dot_after_a_missing_folder_is_read_where_vibe_reads_it() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    std::fs::create_dir_all(project.join(".vibe")).unwrap();
+    std::fs::write(
+        project.join(".vibe/config.toml"),
+        "[[mcp_servers]]\nname='cmd'\ntransport='stdio'\ncommand='/bin/echo'\n",
+    )
+    .unwrap();
+    let asked = root.path().join("missing/../project");
+    let wanted = project.canonicalize().unwrap();
+    assert!(
+        views(&asked)
+            .iter()
+            .any(|view| view.canonicalize().ok().as_ref() == Some(&wanted)),
+        "{:?}",
+        views(&asked)
+    );
+    assert_eq!(config_risk(&asked), Some(Risk::Command));
+    // Following a symlink first, then a `..` that pops a folder that does not exist.
+    std::os::unix::fs::symlink(&project, root.path().join("link")).unwrap();
+    let through_link = root.path().join("link/missing/../src");
+    assert!(
+        views(&through_link)
+            .iter()
+            .any(|view| view.ends_with("project/src"))
+    );
+    assert_eq!(config_risk(&through_link), Some(Risk::Command));
+    // A folder without a config stays clean.
+    let clean = root.path().join("missing/../nothing-here");
+    assert_eq!(config_risk(&clean), None);
+}
+
+/// The check refuses folder forms that Python's `expanduser()` changes or rejects, including home prefixes and
+/// nearby relative or absolute spellings. The pinned Vibe's Python is used when the environment names it.
+#[test]
+fn the_folders_python_expands_are_the_folders_that_are_refused() {
+    let forms = [
+        "~",
+        "~/x",
+        "~root/x",
+        "~nosuchuser/x",
+        "./~/x",
+        ".//~",
+        "./~root/x",
+        "././~x",
+        ".//./~/x",
+        "a/../~",
+        "/~",
+        "/~/x",
+        "a/~",
+        "../~",
+        "//~",
+        "./a/~",
+        "x/./~/y",
+        "project",
+        "./project",
+        "~/",
+        "./~/",
+    ];
+    let python = std::env::var_os("VIBE_PYTHON")
+        .or_else(|| std::env::var_os("VW_VIBE_PYTHON"))
+        .unwrap_or_else(|| "python3".into());
+    let script = "import pathlib, sys\nfor p in sys.argv[1:]:\n    try:\n        print('expands' if pathlib.Path(p).expanduser() != pathlib.Path(p) else 'keeps')\n    except RuntimeError:\n        print('expands')";
+    let output = std::process::Command::new(&python)
+        .args(["-I", "-c", script])
+        .args(forms)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    let python_says: Vec<&str> = text.lines().collect();
+    assert_eq!(python_says.len(), forms.len());
+    for (form, says) in forms.iter().zip(&python_says) {
+        let refused = absolute(form, std::path::Path::new("/safe")) == Err(Risk::FolderForm);
+        println!(
+            "{form:16} python {says:8} ours {}",
+            if refused { "refused" } else { "kept" }
+        );
+        assert_eq!(refused, *says == "expands", "{form}: Python says {says}");
+    }
+}
+
+/// The place a folder resolves to is what Python's own `Path.resolve()` says, not what is read from its source: a small
+/// table of forms over a fixture with symlinks (absolute, relative, chained, dangling), a missing middle part, a symlink
+/// followed by `..`, and `..` above the fixture. The pinned Vibe's Python is used when the environment names it.
+#[cfg(unix)]
+#[test]
+fn the_folder_vibe_resolves_to_is_what_pythons_resolve_says() {
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().canonicalize().unwrap();
+    std::fs::create_dir_all(base.join("a/b")).unwrap();
+    std::fs::create_dir_all(base.join("other")).unwrap();
+    symlink(base.join("a"), base.join("link")).unwrap();
+    symlink("a/b", base.join("rel")).unwrap();
+    symlink(base.join("l2"), base.join("l1")).unwrap();
+    symlink(base.join("a"), base.join("l2")).unwrap();
+    symlink(base.join("nowhere"), base.join("dangling")).unwrap();
+    symlink("../other", base.join("a/up")).unwrap();
+    let forms: Vec<String> = [
+        "a",
+        "a/b",
+        "a/./b/../b",
+        "missing/../a",
+        "missing/deeper/../../a",
+        "missing/..",
+        "link",
+        "link/b",
+        "link/..",
+        "link/../other",
+        "link/missing/../b",
+        "link/b/../..",
+        "rel",
+        "rel/..",
+        "rel/../..",
+        "l1/b",
+        "l1/..",
+        "dangling",
+        "dangling/x/../y",
+        "dangling/..",
+        "a/up",
+        "a/up/..",
+        "a/up/../a/b",
+        "a/../..",
+        "a/b/../../..",
+        "missing/../../..",
+    ]
+    .iter()
+    .map(|form| format!("{}/{form}", base.display()))
+    .chain([format!("{}/", base.join("a").display())])
+    .collect();
+    let python = std::env::var_os("VIBE_PYTHON")
+        .or_else(|| std::env::var_os("VW_VIBE_PYTHON"))
+        .unwrap_or_else(|| "python3".into());
+    let output = std::process::Command::new(&python)
+        .args(["-I", "-c", "import pathlib, sys\nfor p in sys.argv[1:]: print(pathlib.Path(p).expanduser().resolve())"])
+        .args(&forms)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    let python_says: Vec<&str> = text.lines().collect();
+    assert_eq!(python_says.len(), forms.len());
+    let mut table = Vec::new();
+    for (form, expected) in forms.iter().zip(&python_says) {
+        let ours = like_vibe(std::path::Path::new(form));
+        let short = |text: &str| text.replace(&base.display().to_string(), "T");
+        table.push(format!(
+            "{:34} python {:24} ours {}",
+            short(form),
+            short(expected),
+            short(&ours.display().to_string())
+        ));
+        assert_eq!(
+            ours,
+            std::path::PathBuf::from(expected),
+            "{} differs from Python's resolve()",
+            short(form)
+        );
+    }
+    println!(
+        "RESOLVE TABLE ({})\n{}",
+        python.to_string_lossy(),
+        table.join("\n")
+    );
+}
+
+#[test]
+fn the_tilde_refusal_says_what_to_do_and_names_its_own_reason() {
+    let error = super::refusal(Risk::FolderForm, "session/resume");
+    assert_eq!(error.code, crate::ErrorCode::Denied);
+    assert_eq!(
+        error.server_code.as_deref(),
+        Some("projectCommandServerFolderForm")
+    );
+    assert!(error.message.contains("full path"), "{}", error.message);
+    assert!(error.message.contains('~'), "{}", error.message);
 }

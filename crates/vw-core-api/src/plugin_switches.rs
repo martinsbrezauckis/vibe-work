@@ -71,6 +71,9 @@ impl Core {
         if let Some(project) = project {
             params["projectRoot"] = json!(project);
         }
+        // Vibe only reads the project's plugin definitions for this request and starts nothing, so the registry makes
+        // no check at its write (`channels_admit.rs`); this one keeps the project's files from being read at all while
+        // they hold a command server.
         crate::project_mcp::admit(&self.shared, "plugins/local/setEnabled", &params).await?;
         self.shared
             .channels

@@ -26,6 +26,10 @@ use crate::os;
 use crate::signal;
 use crate::types::{ProcessRef, Snapshot};
 
+#[cfg(all(test, unix))]
+#[path = "stop_signal_tests.rs"]
+mod signal_tests;
+
 /// Stop timing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StopConfig {
@@ -198,6 +202,34 @@ pub fn stop(
     inputs: &Inputs,
     config: &StopConfig,
 ) -> Result<StopOutcome, StopError> {
+    stop_inner(target, authority, inputs, config, None, || {})
+}
+
+/// Receipt-based stops require the exact registration in this admission snapshot, not just ancestry.
+pub(crate) fn stop_registered(
+    target: ProcessRef,
+    session: &str,
+    inputs: &Inputs,
+    config: &StopConfig,
+) -> Result<StopOutcome, StopError> {
+    stop_inner(
+        target,
+        &Authority::Session(session.to_owned()),
+        inputs,
+        config,
+        Some(session),
+        || {},
+    )
+}
+
+fn stop_inner(
+    target: ProcessRef,
+    authority: &Authority,
+    inputs: &Inputs,
+    config: &StopConfig,
+    exact_session: Option<&str>,
+    before_signal: impl FnOnce(),
+) -> Result<StopOutcome, StopError> {
     let started = Instant::now();
     if !(2..=i32::MAX.unsigned_abs()).contains(&target.pid) {
         return Err(StopRefusal::InvalidPid {
@@ -222,14 +254,36 @@ pub fn stop(
         return Err(StopRefusal::ThisApp { pid }.into());
     }
     let mut attribution = Attribution::new(&snapshot, inputs);
-    authorize(pid, &attribution.process(pid), authority)?;
+    let attributed = attribution.process(pid);
+    if let Some(session) = exact_session
+        && !inputs
+            .own
+            .iter()
+            .any(|entry| entry.process == target && entry.session_id.as_deref() == Some(session))
+    {
+        return Err(StopRefusal::NotProven {
+            pid,
+            owner: attributed.owner,
+        }
+        .into());
+    }
+    authorize(pid, &attributed, authority)?;
     let plan = plan_members(&snapshot, target, info.pgid, authority, &mut attribution)?;
     let ports: Vec<u16> = plan
         .members
         .iter()
         .flat_map(|m| snapshot.ports_of(m.pid))
         .collect();
-    let (escalated, remaining) = signal::run(&plan, config)?;
+    before_signal();
+    let (delivered, escalated, remaining) = signal::run(&plan, config)?;
+    if !delivered {
+        // Nothing was delivered, so Core must not send an upstream Stop (already_gone), but members that
+        // still run are reported as remaining, never as stopped.
+        let mut outcome = gone_outcome(target, started);
+        outcome.gone = remaining.is_empty();
+        outcome.remaining = remaining;
+        return Ok(outcome);
+    }
     Ok(StopOutcome {
         target,
         already_gone: false,
@@ -298,6 +352,17 @@ pub(crate) struct Plan {
         expect(dead_code, reason = "only the Windows signal path reports names")
     )]
     pub(crate) names: std::collections::HashMap<u32, String>,
+}
+
+impl Plan {
+    /// Members that still run as the same process (used when nothing was signalled).
+    pub(crate) fn alive_members(&self) -> Vec<u32> {
+        self.members
+            .iter()
+            .filter(|member| os::is_alive(**member))
+            .map(|member| member.pid)
+            .collect()
+    }
 }
 
 /// Unix: the target's group (refusing the app's own group and groups with foreign members). Windows: the

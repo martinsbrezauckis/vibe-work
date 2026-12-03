@@ -40,6 +40,10 @@ impl PreviewService {
     /// Refreshes an icon once per loaded native document. A missing or inaccessible icon uses the UI fallback.
     /// Icon loads use the native page's existing network policy; no host fetch, cookies or IPC are exposed.
     pub async fn refresh_favicon(&self, page_key: &str) {
+        // A guard document is the app's refusal/error page, not a document of the refused server.
+        if self.load_failure(page_key).is_some() {
+            return;
+        }
         let initial = {
             let state = self.inner.lock();
             let Some(entry) = state.entries.get(page_key) else {
@@ -65,11 +69,15 @@ impl PreviewService {
             "__VW_FAVICON_NAME__",
             &serde_json::json!(mount.page).to_string(),
         );
+        let service = self.clone();
+        let key = page_key.to_owned();
+        let allowed: std::sync::Arc<dyn Fn() -> bool + Send + Sync> =
+            std::sync::Arc::new(move || service.load_failure(&key).is_none());
         let mut icon = None;
         for _ in 0..6 {
             let Ok(Ok(raw)) = tokio::time::timeout(
                 Duration::from_millis(300),
-                self.evaluate_on_mount(&id, script.clone()),
+                self.evaluate_on_mount_checked(&id, script.clone(), Some(allowed.clone())),
             )
             .await
             else {

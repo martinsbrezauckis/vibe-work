@@ -8,6 +8,10 @@ use serde::Deserialize;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+/// Put in front of the hits when the search stopped at its time or size limit (or an ignore file was too long to
+/// read in full): the result may miss matches, and only a narrower search can fix that.
+pub(crate) const LIMIT_NOTE: &str = "Search was incomplete: it stopped at its time or size limit, so matches may be missing. Search again with a more specific query or a glob for one folder.";
+
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Request {
@@ -119,11 +123,11 @@ pub(crate) fn run(
     if total > kept {
         output.push(format!("{} more hits not shown", total - kept));
     }
-    if truncated || Instant::now() >= deadline {
-        output.push("Search limit reached.".into());
-    }
     if output.is_empty() {
         output.push("No hits.".into());
+    }
+    if truncated || Instant::now() >= deadline {
+        output.insert(0, LIMIT_NOTE.into());
     }
     Ok(output.join("\n"))
 }

@@ -4,12 +4,21 @@
 use std::sync::Arc;
 
 use crate::delegation::{
-    DelegatedAct, DelegationAuthority, DelegationAuthorizer, DelegationReceipt,
+    DelegatedAct, DelegationAuthority, DelegationAuthorizer, DelegationReceipt, PendingRuleCheck,
 };
 use crate::driver::Browser;
 use crate::sessions::{Actor, Outcome, now_ms};
 
 impl Browser {
+    pub(crate) fn pending_rule_check(&self, page: &str) -> Option<PendingRuleCheck> {
+        // No authorizer installed is a browser without a Core (tests); an unreadable slot is not: it fails closed.
+        let Ok(slot) = self.delegation_authorizer.read() else {
+            return Some(crate::delegation::rule_check_unavailable());
+        };
+        slot.as_ref()
+            .and_then(|authorizer| authorizer.pending_rule_check(page))
+    }
+
     /// Retains a completed user-tab close in durable delegation history and the running session.
     ///
     /// # Errors

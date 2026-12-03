@@ -104,6 +104,33 @@
 .md-diagram-drawing > [role="img"] > svg {
   min-width: calc(var(--diagram-m) * var(--diagram-e));
 }
+/* The bar's buttons (Fit, Full size, Open larger, Copy) sit together at its right and wrap on a narrow column. */
+.md-diagram .md-code-bar {
+  flex-wrap: wrap;
+  gap: 2px 8px;
+}
+.md-diagram-tools {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+  margin-left: auto;
+}
+/* Fit: the whole drawing in the column, inside today's height limit (the area's limit less its 12 px padding). The
+   default preserveAspectRatio keeps its shape when the height limit applies. Full size: one unit is one pixel and the
+   area scrolls. Neither keeps the floor of the automatic size. */
+.md-diagram[data-size="fit"] .md-diagram-drawing > [role="img"] > svg {
+  min-width: 0;
+  max-width: 100%;
+  height: auto;
+  max-height: calc(max(480px, 70vh) - 24px);
+}
+.md-diagram[data-size="full"] .md-diagram-drawing > [role="img"] > svg {
+  min-width: 0;
+  max-width: none;
+  height: auto;
+}
 .md-math {
   color: var(--text);
 }

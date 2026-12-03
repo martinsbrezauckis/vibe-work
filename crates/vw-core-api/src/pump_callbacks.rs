@@ -304,6 +304,10 @@ async fn carry_answer_after_admission<A>(
 }
 
 #[cfg(test)]
+#[path = "pump_callbacks_own_tool_tests.rs"]
+mod own_tool_tests;
+
+#[cfg(test)]
 #[path = "pump_callbacks_stop_tests.rs"]
 mod stop_tests;
 

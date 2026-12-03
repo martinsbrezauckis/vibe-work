@@ -228,6 +228,19 @@ pub fn for_request(route: &str, body: &Value, facts: Option<&dyn GrantFacts>) ->
                 )]
             })
             .unwrap_or_default(),
+        // A diagram picture written to the destination the request names (the window uses the save dialog). The
+        // grant pins the command and that exact destination; the picture bytes are the page's own.
+        ("diagram", "savePicture") => text(body, "destination")
+            .map(|destination| {
+                vec![Grant::new(
+                    "diagram.savePicture",
+                    vec![
+                        ("/type", json!("savePicture")),
+                        ("/destination", json!(destination)),
+                    ],
+                )]
+            })
+            .unwrap_or_default(),
         // Full access: the native confirmation of the switch is answered as the Debug API's. A new chat holds the
         // mode until its first send, so `send` carries the same grant (the new session's id is not known yet).
         ("composer", "access") if text(body, "mode") == Some("auto-approve") => vec![access(body)],

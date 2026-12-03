@@ -93,6 +93,7 @@ use lifecycle::{refresh_helper_held, start_owner_for};
 pub(crate) use lifecycle::{start_owner, startup, stop_owner};
 mod local_documents;
 mod login;
+mod login_targets;
 mod mapping;
 mod network;
 #[cfg(test)]
@@ -280,7 +281,6 @@ pub(crate) use agent_close::prepare as prepare_close;
 pub(crate) use agent_output::filter as filter_agent_answer;
 pub(crate) use approval::project as project_approvals;
 pub(crate) use batch::{prepare as prepare_batch, steps as batch_steps};
-#[cfg(test)]
 pub(crate) use builtin::required as builtin_required;
 /// The built-in browser's action policy (sending, edits, approval tiers, packages).
 pub(crate) use builtin::{

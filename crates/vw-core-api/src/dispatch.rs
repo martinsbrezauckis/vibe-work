@@ -146,6 +146,10 @@ impl Core {
         if let Some(error) = crate::stops::stale_interrupt_error(&self.shared, &command) {
             return Err(error);
         }
+        // A steer for a turn that is not the chat's running one is refused before anything is opened or sent.
+        if let Some(error) = crate::stops::steer_error(&self.shared, &command) {
+            return Err(error);
+        }
         #[cfg(test)]
         if let Command::RetryReopen { session_id } = &command
             && retry_wait_test_seam::take(session_id)
@@ -249,7 +253,10 @@ impl Core {
     /// it then says why in the supervisor's words, with the reason word `notInstalled` (the transport only knows
     /// "no ready server").
     fn not_installed_reason(&self, mut error: CoreError) -> CoreError {
+        // A specific local refusal (for example a chat that could not apply new settings) is not a transport
+        // failure, even if the supervisor also reports that no server is installed.
         if error.code == ErrorCode::ServerUnavailable
+            && error.server_code.is_none()
             && let vw_supervisor::SupervisorState::NotInstalled { reason } =
                 &*self.shared.supervisor.state().borrow()
         {
@@ -263,14 +270,31 @@ impl Core {
     /// sent. `execute` calls it for every failed command; adapters call it for failures of their
     /// own (a registered UI route). Method names are clipped already (`CoreError`).
     pub fn note_failure(&self, origin: Origin, command: &str, error: &CoreError) {
-        warn!(
-            origin = origin.as_str(),
-            command,
-            method = ?error.method,
-            code = error.code.as_str(),
-            reason = ?clip(&error.message, 300),
-            "core: command failed"
-        );
+        if matches!(
+            error.method.as_deref(),
+            Some("turn/interrupt" | "session/subagents/interrupt")
+        ) {
+            use serde::Deserialize;
+            let server_code = error.server_code.as_deref().map(|code| {
+                if matches!(code, "sessionHeld" | "notInstalled" | "stopped") {
+                    return code;
+                }
+                let parsed = vw_protocol::ProtocolErrorCode::deserialize(
+                    serde::de::value::StrDeserializer::<serde::de::value::Error>::new(code),
+                );
+                match parsed {
+                    Ok(vw_protocol::ProtocolErrorCode::Unrecognized(_)) | Err(_) => "unknown",
+                    Ok(_) => code,
+                }
+            });
+            warn!(origin = origin.as_str(), command, method = ?error.method,
+                code = error.code.as_str(), server_code = ?server_code,
+                reason = ?clip(&error.message, 300), "core: command failed");
+        } else {
+            warn!(origin = origin.as_str(), command, method = ?error.method,
+                code = error.code.as_str(), reason = ?clip(&error.message, 300),
+                "core: command failed");
+        }
         if error.is_refusal_event() {
             self.shared.emit(CoreEvent::Refused {
                 origin,
@@ -543,6 +567,10 @@ impl Core {
                     .await
                     .map_err(|_| CoreError::new(ErrorCode::Internal, "clipboard is unavailable"))?;
                 Ok(CommandResult::Done {})
+            }
+            Command::CopyPicture { png } => self.copy_picture(&png).await,
+            Command::SavePicture { png, destination } => {
+                self.save_picture(origin, &png, &destination).await
             }
             Command::ReadAnomalies { session_id } => self.anomalies(session_id),
             Command::Keys { request } => crate::key_replace::execute(&self.shared, request).await,

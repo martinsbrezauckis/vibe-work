@@ -335,11 +335,73 @@ pub(super) fn process_stop(
     stop(shared, tools, session_id, target)
 }
 
+/// The stop answer. When something is still running the reply says so in a plain sentence, so it cannot be read
+/// as a finished stop: the named process itself, or only others of its process group (the list is the group, so
+/// not every one of them was started by the named process). `alsoStopped` never lists a process that still runs.
+/// For the stop a restart needs first (`restart`), the sentence also says that nothing new was started.
+fn stop_reply(target: ProcessRef, outcome: &vw_procmon::StopOutcome, restart: bool) -> Value {
+    let mut reply = json!({
+        "pid": target.pid,
+        "stopped": outcome.gone,
+        "alsoStopped": outcome
+            .members
+            .iter()
+            .filter(|p| **p != target.pid && !outcome.remaining.contains(p))
+            .collect::<Vec<_>>(),
+        // These are pre-stop listeners, not evidence that the ports are now free.
+        "freedPorts": [],
+        "stillRunning": outcome.remaining,
+    });
+    let nothing_new = if restart {
+        " Nothing new was started."
+    } else {
+        ""
+    };
+    if outcome.remaining.contains(&target.pid) {
+        reply["Outcome"] = json!(format!(
+            "Process {} did not stop and is still running.{nothing_new} Call processes_list to check it, then try process_stop again or tell the user.",
+            target.pid
+        ));
+    } else if !outcome.gone && !outcome.remaining.is_empty() {
+        let pids = outcome
+            .remaining
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let (count, who) = match outcome.remaining.len() {
+            1 => (
+                "1 other process".to_owned(),
+                format!("is still running (pid {pids})"),
+            ),
+            n => (
+                format!("{n} other processes"),
+                format!("are still running (pids {pids})"),
+            ),
+        };
+        reply["Outcome"] = json!(format!(
+            "Process {} is no longer running, but {count} in its group {who}.{nothing_new} Call processes_list to check, then stop with process_stop or tell the user.",
+            target.pid
+        ));
+    }
+    reply
+}
+
 pub(super) fn stop(
     shared: &Shared,
     tools: &AgentTools,
     session_id: &str,
     target: ProcessRef,
+) -> Result<Value, String> {
+    stop_for(shared, tools, session_id, target, false)
+}
+
+fn stop_for(
+    shared: &Shared,
+    tools: &AgentTools,
+    session_id: &str,
+    target: ProcessRef,
+    restart: bool,
 ) -> Result<Value, String> {
     let sessions = crate::processes::contexts(&shared.store);
     match shared.procmon.stop(session_id, target, &sessions) {
@@ -347,13 +409,22 @@ pub(super) fn stop(
             if outcome.gone {
                 finish_launch(tools, target, "stopped");
             }
-            Ok(json!({
-                "pid": target.pid,
-                "stopped": outcome.gone,
-                "alsoStopped": outcome.members.iter().filter(|p| **p != target.pid).collect::<Vec<_>>(),
-                "freedPorts": outcome.ports,
-                "stillRunning": outcome.remaining,
-            }))
+            let mut reply = stop_reply(target, &outcome, restart);
+            // A fresh scan is required: the pre-stop list can include listeners that survived or were rebound.
+            // If the scan fails, leave the list empty rather than claim an unverified release.
+            if let Ok(after) = shared.procmon.scan() {
+                reply["freedPorts"] = json!(
+                    outcome
+                        .ports
+                        .iter()
+                        .filter(|port| !after
+                            .listeners
+                            .iter()
+                            .any(|listener| listener.port == **port))
+                        .collect::<Vec<_>>()
+                );
+            }
+            Ok(reply)
         }
         Err(StopError::Refused(refusal)) => Err(crate::guard_refusals::record(
             shared,
@@ -362,7 +433,9 @@ pub(super) fn stop(
             crate::guard_refusals::step(shared, session_id, None),
             &refusal_text(shared, &refusal),
         )),
-        Err(other) => Err(format!("the stop failed: {other}")),
+        Err(other) => Err(format!(
+            "Outcome unknown: the stop failed: {other}. Signals may have been sent; call processes_list before trying again."
+        )),
     }
 }
 
@@ -394,6 +467,14 @@ pub(crate) fn restart_launch(
     Ok(launch)
 }
 
+/// A restart whose stop did not finish starts nothing. The stop itself did run (signals went to the group, and some
+/// of its members may have ended), so the reply is the stop's own result with its sentence and `restarted: false`,
+/// not a refusal that says nothing was done.
+fn not_restarted(mut stopped: Value) -> Value {
+    stopped["restarted"] = json!(false);
+    stopped
+}
+
 pub(super) fn process_restart(
     shared: &Shared,
     tools: &AgentTools,
@@ -419,15 +500,12 @@ pub(super) fn process_restart(
                 .map_err(|e| e.to_string())
         })
         .transpose()?;
-    let stopped = stop(shared, tools, session_id, target)?;
+    let stopped = stop_for(shared, tools, session_id, target, true)?;
     if stopped["stopped"] != true {
-        return Err(format!(
-            "restart could not stop pid {pid}; processes still running: {}; call processes_list",
-            stopped["stillRunning"]
-        ));
+        return Ok(not_restarted(stopped));
     }
     let cwd = launch.cwd.to_string_lossy().into_owned();
-    let mut started = process_start(
+    let mut started = match process_start(
         shared,
         tools,
         &StartRequest {
@@ -438,7 +516,29 @@ pub(super) fn process_restart(
         },
         Some(spawned),
         reservation,
-    )?;
+    )
+    .and_then(|started| {
+        // The shell can start successfully and still have ended by the readiness observation.
+        match started["status"]
+            .as_str()
+            .and_then(|status| status.strip_prefix("exited "))
+        {
+            Some(exit) => Err(format!(
+                "The new command has already ended {exit}. Programs it started in the background may still be running."
+            )),
+            None => Ok(started),
+        }
+    }) {
+        Ok(started) => started,
+        Err(error) => {
+            let mut stopped = not_restarted(stopped);
+            stopped["restartError"] = json!(error);
+            stopped["nextStep"] = json!(
+                "The old process stopped but the new start failed. Check processes_list before trying again."
+            );
+            return Ok(stopped);
+        }
+    };
     started["restartedFrom"] = json!(pid);
     Ok(started)
 }

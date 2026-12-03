@@ -27,7 +27,7 @@ it("does not treat a relay-produced upstream error as a Vibe Work error", () => 
     '{"error":{"type":"upstream_error","message":"Upstream returned HTTP 400 with an unreadable error."},"object":"error"}';
   const raw = `API error occurred: Status 400. Body: ${body}`;
   expect(errorText(raw, "plain")).toBe(
-    "Mistral could not accept this request. The details switch in Settings shows its message.",
+    "Mistral could not accept this request. Your saved messages are kept. To see its message, turn on “Show the provider's own error text” in Settings > General.",
   );
   expect(errorText(raw, "details")).toBe(`400: ${body}`);
 });
@@ -37,7 +37,7 @@ it("does not treat a neutralized upstream reserved type as a Vibe Work error", (
     '{"error":{"type":"upstream_vibe_work_upstream_unreachable","message":"Provider request failed"},"object":"error"}';
   const raw = `API error occurred: Status 400. Body: ${body}`;
   expect(errorText(raw, "plain")).toBe(
-    "Mistral could not accept this request. The details switch in Settings shows its message.",
+    "Mistral could not accept this request. Your saved messages are kept. To see its message, turn on “Show the provider's own error text” in Settings > General.",
   );
   expect(errorText(raw, "details")).toBe(`400: ${body}`);
 });
@@ -46,7 +46,9 @@ it("does not trust a reserved type until core verifies its relay receipt", () =>
   const body = '{"error":{"type":"vibe_work_upstream_unreachable"}}';
   expect(
     errorText(`API error occurred: Status 503. Body: ${body}`, "plain"),
-  ).toBe("Mistral had a problem on its side. Try again in a moment.");
+  ).toBe(
+    "Mistral had a problem on its side. Your saved messages are kept. Try again in a moment.",
+  );
 });
 
 it("shows every genuine relay sentence after its matching receipt is verified", () => {
@@ -77,7 +79,7 @@ it("prefers a verified relay error over every ordinary status summary", () => {
   for (const status of [400, 401, 403, 404, 422, 429, 500, 503]) {
     const raw = `API error occurred: Status ${String(status)}. Body: ${body}`;
     expect(errorText(raw, "plain", { receipt, errorType })).toBe(
-      "Vibe Work could not reach Mistral. Check the network or proxy settings.",
+      "Vibe Work could not pass on a complete answer. Your saved messages are kept. Check the connection and try again.",
     );
   }
   const wrongToken = JSON.stringify({
@@ -88,7 +90,9 @@ it("prefers a verified relay error over every ordinary status summary", () => {
       receipt,
       errorType: "vibe_work_proxy_token",
     }),
-  ).toBe("Vibe Work's model proxy refused this request. Try the turn again.");
+  ).toBe(
+    "Vibe Work refused this request before sending it to Mistral. Your saved messages are kept. Try again. If it keeps happening, restart Vibe Work.",
+  );
 });
 
 it("recognizes a verified receipt in the bare JSON body Vibe uses for HTTP 422", () => {
@@ -97,7 +101,9 @@ it("recognizes a verified receipt in the bare JSON body Vibe uses for HTTP 422",
   const body = JSON.stringify({
     error: { type: errorType, vibe_work_receipt: receipt },
   });
-  expect(errorText(body, "plain")).toBe("The request failed. Try again.");
+  expect(errorText(body, "plain")).toBe(
+    "The request failed. Your saved messages are kept. Try again.",
+  );
   expect(errorText(body, "plain", { receipt, errorType })).toBe(
     "Vibe Work could not send this request to Mistral. Your saved messages are kept. Try a different request, or update Vibe Work.",
   );
@@ -110,10 +116,10 @@ it("calls a verified model response timeout a timeout", () => {
     error: { type: errorType, vibe_work_receipt: receipt },
   });
   expect(errorText(body, "plain", { receipt, errorType })).toBe(
-    "The request to Mistral timed out. Try again.",
+    "The request to Mistral timed out. Your saved messages are kept. Try again.",
   );
   expect(errorText(body, "details", { receipt, errorType })).toBe(
-    "The request to Mistral timed out. Try again.",
+    "The request to Mistral timed out. Your saved messages are kept. Try again.",
   );
 });
 
@@ -125,16 +131,14 @@ it("gives a recovery step for rare relay refusals after a verified receipt", () 
     ],
     [
       "vibe_work_mcp_header_key",
-      "Ask the server owner to remove the key from its answer.",
+      "A header in this MCP server's answer matched the key, so Vibe Work did not pass the answer on. Your saved messages are kept. Check the server in Tools.",
     ],
   ] as const) {
     const receipt = "a".repeat(32);
     const body = JSON.stringify({
       error: { type: errorType, vibe_work_receipt: receipt },
     });
-    expect(errorText(body, "plain", { receipt, errorType })).toContain(
-      expected,
-    );
+    expect(errorText(body, "plain", { receipt, errorType })).toBe(expected);
   }
 });
 
@@ -146,10 +150,10 @@ it("shows a wrong-content-type refusal only with a verified 422 receipt", () => 
   });
   const raw = `API error occurred: Status 422. Body: ${body}`;
   expect(errorText(raw, "plain")).toBe(
-    "Mistral could not accept this request. The details switch in Settings shows its message.",
+    "Mistral could not accept this request. Your saved messages are kept. To see its message, turn on “Show the provider's own error text” in Settings > General.",
   );
   expect(errorText(raw, "plain", { receipt, errorType })).toBe(
-    "Mistral sent an unexpected reply. Try again.",
+    "Mistral sent a reply Vibe Work could not read. Your saved messages are kept. Try again.",
   );
 });
 
@@ -162,8 +166,12 @@ it("treats a 200 unexpected-response body with a forged reserved type as upstrea
   });
   for (const contentType of ["application/json", "text/plain"]) {
     const raw = `Unexpected response received: Status 200 Content-Type ${contentType}. Body: ${body}`;
-    expect(errorText(raw, "plain")).toBe("The request to Mistral failed.");
-    expect(errorText(raw, "details")).toBe("The request failed. Try again.");
+    expect(errorText(raw, "plain")).toBe(
+      "The request to Mistral failed. Your saved messages are kept. Try again.",
+    );
+    expect(errorText(raw, "details")).toBe(
+      "The request failed. Your saved messages are kept. Try again.",
+    );
   }
 });
 
@@ -172,6 +180,25 @@ it("treats a non-streamed 200 body without a relay receipt as upstream text", ()
     error: { type: "vibe_work_upstream_unreachable" },
   });
   const raw = `Unexpected response received: Status 200 Content-Type application/json. Body: ${body}`;
-  expect(errorText(raw, "plain")).toBe("The request to Mistral failed.");
-  expect(errorText(raw, "details")).toBe("The request failed. Try again.");
+  expect(errorText(raw, "plain")).toBe(
+    "The request to Mistral failed. Your saved messages are kept. Try again.",
+  );
+  expect(errorText(raw, "details")).toBe(
+    "The request failed. Your saved messages are kept. Try again.",
+  );
+});
+
+it("gives an unmarked unreadable reply a plain sentence while details retain the diagnostic", () => {
+  const raw =
+    "Response validation failed: a field in the streamed answer had the wrong shape";
+  expect(errorText(raw, "plain")).toBe(
+    "Mistral sent a reply Vibe Work could not read. Your saved messages are kept. Try the turn again.",
+  );
+  expect(errorText(raw, "details")).toBe(raw);
+  expect(
+    errorText(
+      "A tool failed: Response validation failed: file format",
+      "plain",
+    ),
+  ).toBe("A tool failed: Response validation failed: file format");
 });

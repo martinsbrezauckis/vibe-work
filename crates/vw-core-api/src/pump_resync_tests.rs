@@ -27,6 +27,8 @@ async fn exhausted(name: &str) -> crate::Core {
         core.shared
             .loads
             .send(Applied {
+                boundary_generation: None,
+                producer_generation: None,
                 changes: vec![],
                 actions: vec![Action::NeedsResync {
                     session_id: "paused".into(),

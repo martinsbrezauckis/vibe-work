@@ -39,6 +39,33 @@ impl Browser {
         by: Actor,
         nav: &dyn Navigate,
     ) -> Result<Value, String> {
+        self.fill_form_inner(session, args, by, nav, None).await
+    }
+
+    /// Runs every field with the authenticated action's rule checker.
+    ///
+    /// # Errors
+    /// Invalid arguments or initial stale refs fail before any field is changed.
+    pub async fn fill_form_with_rule_check(
+        &self,
+        session: &str,
+        args: &Value,
+        by: Actor,
+        nav: &dyn Navigate,
+        check: crate::delegation::PendingRuleCheck,
+    ) -> Result<Value, String> {
+        self.fill_form_inner(session, args, by, nav, Some(check))
+            .await
+    }
+
+    async fn fill_form_inner(
+        &self,
+        session: &str,
+        args: &Value,
+        by: Actor,
+        nav: &dyn Navigate,
+        check: Option<crate::delegation::PendingRuleCheck>,
+    ) -> Result<Value, String> {
         let actions = parse_form(args)?;
         for action in &actions {
             self.check_ref(session, action)
@@ -50,7 +77,14 @@ impl Browser {
             let reference = action.reference().unwrap_or_default().to_owned();
             // Owned: `Action::name` borrows the action, which moves into `act` below.
             let name = action.name().to_owned();
-            match self.act(session, action, by, nav).await {
+            let answer = match check.as_ref() {
+                Some(check) => {
+                    self.act_with_rule_check(session, action, by, nav, check.clone())
+                        .await
+                }
+                None => self.act(session, action, by, nav).await,
+            };
+            match answer {
                 Ok(receipt) if receipt["ok"] == true => {
                     fields.push(json!({"ref":reference,"action":name,
                     "result":receipt["result"],"target":receipt["untrustedPageContent"]["target"]}));

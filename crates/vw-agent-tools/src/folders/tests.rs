@@ -3,6 +3,8 @@
 
 use super::*;
 
+#[path = "rule_reason_tests.rs"]
+mod rule_reason;
 #[path = "selected_runtime_tests.rs"]
 mod runtime;
 
@@ -112,11 +114,11 @@ fn every_project_skill_root_refuses_agent_mutations_but_allows_reads() -> std::i
                 let reason = layout
                     .check(&path, &project, access, &permits)
                     .expect("skill write refused");
-                // The bare `.vibe` folder also holds the person's tool rules; that narrower guard answers first.
+                // The bare `.vibe` folder is reserved; it is not itself a rule file.
                 let rules_folder = path == project.join(".vibe");
                 assert!(
                     reason.contains(if rules_folder {
-                        "tool rules"
+                        "this is a reserved Vibe settings location"
                     } else {
                         "propose_protected_change"
                     }),
@@ -151,7 +153,7 @@ fn skill_roots_are_refused_through_native_imported_and_shell_paths() -> std::io:
     let imported = serde_json::json!({"destination": project.join(".agents/skills/new/SKILL.md")});
     assert!(check_tool_input(&layout, &imported, Access::Unknown, &permits).is_some());
     let shell = "cat > .agents/skills/new/SKILL.md";
-    assert!(check_command(&layout, shell, Some(temp.path()), &permits).is_some());
+    assert!(check_command("bash", &layout, shell, Some(temp.path()), &permits).is_some());
     assert!(check_tool_input(&layout, &input, Access::Read, &permits).is_none());
     Ok(())
 }
@@ -192,7 +194,7 @@ fn ordinary_writes_cannot_change_person_rule_sources_or_their_links() -> std::io
     std::fs::create_dir_all(config_dir.join("agents"))?;
     let config = config_dir.join("config.toml");
     let profile = config_dir.join("agents/custom.toml");
-    // The hook's cwd can be the first workspace root while Vibe also loads a second root.
+    // Before the hook learns a second workspace root, its rule-like path is reserved but unverified.
     let second_project = temp.path().join("second-project");
     let second_config = second_project.join(".vibe/config.toml");
     std::fs::create_dir_all(second_config.parent().expect("config parent"))?;
@@ -207,10 +209,15 @@ fn ordinary_writes_cannot_change_person_rule_sources_or_their_links() -> std::io
         assert_eq!(layout.check(path, &project, Access::Read, &permits), None);
         for access in [Access::Write, Access::Unknown] {
             let refusal = layout.check(path, &project, access, &permits);
+            let expected = if path == &profile || path == &second_config {
+                "this is a reserved Vibe settings location"
+            } else {
+                "this file sets the user's tool rules"
+            };
             assert!(
                 refusal
                     .as_deref()
-                    .is_some_and(|text| text.contains("tool rules")),
+                    .is_some_and(|text| text.contains(expected)),
                 "{path:?} {access:?}: {refusal:?}"
             );
         }
@@ -281,18 +288,23 @@ fn linked_rule_sources_and_targets_in_every_workspace_root_refuse_writes() -> st
         .chain(pairs.iter().flat_map(|(named, target)| [named, target]))
     {
         assert_eq!(layout.check(path, &first, Access::Read, &permits), None);
+        let expected = if direct.contains(path) {
+            "this is a reserved Vibe settings location"
+        } else {
+            "this file sets the user's tool rules"
+        };
         let refusal = layout.check(path, &first, Access::Write, &permits);
         if !refusal
             .as_deref()
-            .is_some_and(|text| text.contains("tool rules"))
+            .is_some_and(|text| text.contains(expected))
         {
             admitted.push(format!("file {path:?}: {refusal:?}"));
         }
         let command = format!("cat > {}", path.display());
-        let refusal = check_command(&layout, &command, None, &permits);
+        let refusal = check_command("bash", &layout, &command, None, &permits);
         if !refusal
             .as_deref()
-            .is_some_and(|text| text.contains("tool rules"))
+            .is_some_and(|text| text.contains(expected))
         {
             admitted.push(format!("shell {path:?}: {refusal:?}"));
         }
@@ -324,10 +336,15 @@ fn app_settings_containing_developer_permissions_stays_outside_agent_tools() -> 
 
 #[test]
 fn unknown_shell_access_to_rule_source_explains_person_boundary() -> std::io::Result<()> {
-    let cwd = std::env::current_dir()?;
-    let layout = Layout::new(&cwd.join("vibe-home"), &cwd)?;
+    let temp = tempfile::tempdir()?;
+    let cwd = temp.path().join("project");
+    let home = temp.path().join("vibe-home");
+    std::fs::create_dir_all(&cwd)?;
+    std::fs::create_dir_all(&home)?;
+    let file = home.join("config.toml");
+    std::fs::write(&file, "[tools.bash]\npermission='never'\n")?;
+    let layout = Layout::new(&home, &cwd)?;
     let permits = |_: &Path, _: bool| Ok(());
-    let file = layout.vibe_home.join("config.toml");
     assert!(layout.check(&file, &cwd, Access::Read, &permits).is_none());
     let refusal = layout
         .check(&file, &cwd, Access::Unknown, &permits)
@@ -370,7 +387,7 @@ fn a_selected_existing_vibe_environment_refuses_every_use_but_reading() -> std::
     assert!(check_tool_input(&layout, &input, Access::Write, &permits).is_some());
     let shell = format!("cat $(find {} -name token.txt)", selected.display());
     assert!(
-        check_command(&layout, &shell, None, &permits).is_some(),
+        check_command("bash", &layout, &shell, None, &permits).is_some(),
         "the shell can name the selected environment through a substitution"
     );
     #[cfg(unix)]
@@ -424,6 +441,7 @@ fn windows_leading_assignment_is_not_a_folder_path() -> std::io::Result<()> {
                 &crate::killparse_shell::windows_segments(command),
                 None,
                 &permits,
+                false,
             ),
             None,
             "assignment was treated as a folder path: {command}"
@@ -441,6 +459,7 @@ fn windows_leading_assignment_is_not_a_folder_path() -> std::io::Result<()> {
                 &crate::killparse_shell::windows_segments(&format!("{assignment} echo ok")),
                 None,
                 &permits,
+                false,
             ),
             None,
         );
@@ -451,6 +470,7 @@ fn windows_leading_assignment_is_not_a_folder_path() -> std::io::Result<()> {
             &crate::killparse_shell::windows_segments("echo R=folder/guarded/file"),
             None,
             &permits,
+            false,
         )
         .is_some(),
         "a later path-shaped argument must still be checked"
@@ -663,6 +683,7 @@ fn the_vault_beside_the_app_data_is_refused_in_every_app_data_layout() -> std::i
         }
         assert!(
             check_command(
+                "bash",
                 &layout,
                 &format!("cat '{}'", keys.join("keyfile.json").display()),
                 None,

@@ -21,6 +21,7 @@
 compile_error!("the consent fixture alias is available only in private debug e2e builds");
 
 mod act;
+mod act_effect;
 mod act_notes;
 mod action_loop;
 pub mod annotate;
@@ -93,8 +94,8 @@ pub use act::{
 pub use action_loop::POST_INPUT_FAILED;
 pub use choices::ChoiceCursor;
 pub use driver::{
-    ActError, Browser, HEADLINE_KEY, NETWORK_GUARD_ACTIVE, NOTHING_OPEN, NavFuture, Navigate,
-    STOPPED,
+    ActError, Browser, CANCELED_UNCONFIRMED, HEADLINE_KEY, NETWORK_GUARD_ACTIVE, NOTHING_OPEN,
+    NavFuture, Navigate, STOPPED, STOPPED_UNCONFIRMED,
 };
 pub use login_fill::{FillRefusal, FillTarget, LoginRole};
 pub use output::filter_agent_output;
@@ -113,6 +114,7 @@ mod color_scheme;
 mod viewport;
 
 mod page_scripts;
+pub use page_scripts::PAGE_SCRIPT_FAILED;
 pub mod protected_origins;
 mod script_reach;
 

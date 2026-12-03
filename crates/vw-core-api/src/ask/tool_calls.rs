@@ -12,11 +12,17 @@ const PREFIX: &str = "vw-tool-";
 pub(crate) const REVOKED_BROWSER_GRANT: &str = "Not run: this chat's browser permission was revoked while the batch was running. Ask the user to allow this browser action again before retrying.";
 mod announced;
 mod browser_requests;
-mod explicit_rules;
+pub(super) mod explicit_rules;
 mod mcp_names;
 mod person_policy;
+mod turn_sources;
+#[cfg(test)]
+mod turn_sources_tests;
+pub(crate) use person_policy::observe_sources as observe_person_rule_sources;
 pub(crate) use person_policy::{person_rule_in_hook, project_never};
 mod profile_choice;
+mod queued_rules;
+pub(crate) use queued_rules::{pending_browser_rule_check, receipt_browser_rule_check};
 #[cfg(test)]
 mod read_rules;
 pub(crate) mod receipts;
@@ -37,6 +43,8 @@ pub(crate) struct Calls {
     records: Mutex<VecDeque<Call>>,
     /// Parsed person tool rules for each chat context. A config write/reload clears this cache.
     rules: Mutex<explicit_rules::Cache>,
+    // Kept for this core run, including closed/deleted chats; a stale reattach entry only costs a reload.
+    turn_sources: Mutex<std::collections::BTreeMap<String, turn_sources::Snapshot>>,
     /// The profile the person picked on a browser profile card, by card id, until the held call takes it.
     picked: Mutex<std::collections::BTreeMap<String, String>>,
     /// The turn in which the person said No on a chat's browser profile card, by chat: that turn shows no other
@@ -53,6 +61,25 @@ fn calls(shared: &Shared) -> Option<&Calls> {
 fn lock(calls: &Calls) -> std::sync::MutexGuard<'_, VecDeque<Call>> {
     calls.records.lock_or_recover()
 }
+
+pub(super) async fn claim_session_rule(
+    shared: &Arc<Shared>,
+    id: &str,
+) -> Option<super::grants::Pending> {
+    let mut pending = shared.ask_grants.claim(id)?;
+    capture_claimed_rule(shared, &mut pending).await;
+    Some(pending)
+}
+
+/// Capture the rule when the person chooses a session grant on a native card.
+pub(super) async fn capture_claimed_rule(
+    shared: &Arc<Shared>,
+    pending: &mut super::grants::Pending,
+) {
+    let rule = person_policy::grant_rule(shared, pending, None).await;
+    pending.set_person_rule(rule);
+}
+
 pub(crate) fn local(id: &str) -> bool {
     id.starts_with(PREFIX)
 }
@@ -155,6 +182,7 @@ pub(crate) fn invalidate_person_rules(shared: &Shared) {
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn permission(
     shared: &Arc<Shared>,
     owner: &str,
@@ -163,9 +191,23 @@ pub(crate) async fn permission(
     tool: &str,
     args: &Value,
 ) -> Result<(), String> {
+    permission_with_rule(shared, owner, source, call, tool, args)
+        .await
+        .map(|_| ())
+}
+
+/// Returns whether this exact invocation was approved under the person's explicit Ask rule.
+pub(crate) async fn permission_with_rule(
+    shared: &Arc<Shared>,
+    owner: &str,
+    source: &str,
+    call: &str,
+    tool: &str,
+    args: &Value,
+) -> Result<bool, String> {
     // An unavailable tool returns its reason through the call, without offering an approval card.
     if tool == "video_frames" && !vw_agent_tools::video::ENABLED {
-        return Ok(());
+        return Ok(false);
     }
     if matches!(
         tool,
@@ -189,7 +231,7 @@ pub(crate) async fn permission(
         person_policy::permission(shared, owner, source, call, tool, args).await?;
     // The authenticated hook settles the ordinary policy separately for every browser batch step.
     if tool == names::BROWSER_ACT && args.get("steps").is_some() {
-        return Ok(());
+        return Ok(explicit_approved);
     }
     let browser_tier = (tool == names::BROWSER_ACT)
         .then(|| crate::chrome_control::builtin_approval_tier(mode.as_deref(), args))
@@ -202,7 +244,7 @@ pub(crate) async fn permission(
             .as_ref()
             .is_some_and(|tools| tools.on_demand.consented(owner))
     {
-        return Ok(());
+        return Ok(explicit_approved);
     }
     // Several connected profiles and no default: the person picks this chat's profile before the open runs. The
     // pick waits here, in the authenticated hook, like every person card, so no tool timeout cuts it short.
@@ -212,7 +254,7 @@ pub(crate) async fn permission(
     if (asks_inside(tool, args) && !browser_write && !headless)
         || mode.as_deref() == Some("auto-approve")
     {
-        return Ok(());
+        return Ok(explicit_approved);
     }
     if (accepts_edits(tool, args)
         || (tool == names::BROWSER_ACT && crate::chrome_control::builtin_accepts_edits(args)))
@@ -220,13 +262,13 @@ pub(crate) async fn permission(
         && !browser_write
         && !headless
     {
-        return Ok(());
+        return Ok(explicit_approved);
     }
     if explicit_approved {
         if headless && let Some(tools) = &shared.agent_tools {
             tools.on_demand.allow(owner);
         }
-        return Ok(());
+        return Ok(explicit_approved);
     }
     let mut detail = json!({"kind":"approval", "effect":{"kind":"tool", "toolName":format!("mcp_vw.{tool}"), "input":args}, "requiredPermissions":[]});
     if let Some(tier) = browser_tier {
@@ -252,7 +294,7 @@ pub(crate) async fn permission(
     if headless && let Some(tools) = &shared.agent_tools {
         tools.on_demand.allow(owner);
     }
-    Ok(())
+    Ok(explicit_approved)
 }
 
 pub(crate) async fn approve(
@@ -423,7 +465,48 @@ pub(crate) async fn answer_transport(
     }
 }
 
-/// The existing card answer route, scoped to the app-owned card and its actual session.
+/// Answer an app card after reserving the winning choice and sampling its rule.
+pub(crate) async fn answer_by_async(
+    shared: &Arc<Shared>,
+    origin: Origin,
+    session: &str,
+    id: &str,
+    output: &Value,
+    by: AnsweredBy,
+) -> Result<CommandResult, CoreError> {
+    if vault_save::is_card(shared, session, id) {
+        return vault_save::answer(shared, origin, session, id, output, by);
+    }
+    let prepared = prepare_answer(shared, origin, session, id, output, by)?;
+    let mut pending = (prepared.scope == Some(Scope::Session))
+        .then(|| shared.ask_grants.claim(id))
+        .flatten();
+    if let Some(pending) = &mut pending {
+        let source = prepared.entry["vwSourceSession"].as_str();
+        let rule = person_policy::grant_rule(shared, pending, source).await;
+        pending.set_person_rule(rule);
+        #[cfg(test)]
+        if session == "receipt-race" {
+            rule_grant_tests::RECEIPT_READY.notify_one();
+            rule_grant_tests::RECEIPT_CONTINUE.notified().await;
+        }
+        #[cfg(test)]
+        if session == "lifetime-app" {
+            lifetime_tests::READY.notify_one();
+            lifetime_tests::CONTINUE.notified().await;
+        }
+        #[cfg(test)]
+        if session == "renew" && renew_tests::PAUSE.swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            renew_tests::READY.notify_one();
+            renew_tests::CONTINUE.notified().await;
+        }
+    }
+    finish_answer(shared, origin, session, id, by, prepared, pending)
+}
+
+// Existing direct-answer fixtures exercise the same reservation and settlement without a rule read.
+#[cfg(test)]
 pub(crate) fn answer_by(
     shared: &Arc<Shared>,
     origin: Origin,
@@ -435,6 +518,29 @@ pub(crate) fn answer_by(
     if vault_save::is_card(shared, session, id) {
         return vault_save::answer(shared, origin, session, id, output, by);
     }
+    let prepared = prepare_answer(shared, origin, session, id, output, by)?;
+    let pending = (prepared.scope == Some(Scope::Session))
+        .then(|| shared.ask_grants.claim(id))
+        .flatten();
+    finish_answer(shared, origin, session, id, by, prepared, pending)
+}
+
+struct PreparedAnswer {
+    entry: Value,
+    picked: Option<String>,
+    scope: Option<Scope>,
+    outcome: Outcome,
+    delivery: super::service::Delivery,
+}
+
+fn prepare_answer(
+    shared: &Arc<Shared>,
+    origin: Origin,
+    session: &str,
+    id: &str,
+    output: &Value,
+    by: AnsweredBy,
+) -> Result<PreparedAnswer, CoreError> {
     let refused = || {
         CoreError::new(
             ErrorCode::CallbackRefused,
@@ -496,6 +602,37 @@ pub(crate) fn answer_by(
         )
     };
     let delivery = shared.asks.reserve(&ask_id, by).ok_or_else(refused)?;
+    Ok(PreparedAnswer {
+        entry,
+        picked,
+        scope,
+        outcome,
+        delivery,
+    })
+}
+
+fn finish_answer(
+    shared: &Arc<Shared>,
+    origin: Origin,
+    session: &str,
+    id: &str,
+    by: AnsweredBy,
+    prepared: PreparedAnswer,
+    pending: Option<super::grants::Pending>,
+) -> Result<CommandResult, CoreError> {
+    let PreparedAnswer {
+        picked,
+        scope,
+        outcome,
+        delivery,
+        ..
+    } = prepared;
+    let calls = calls(shared).ok_or_else(|| {
+        CoreError::new(
+            ErrorCode::CallbackRefused,
+            "This permission is no longer open.",
+        )
+    })?;
     // Kept only once this answer holds the card, so a refused second answer cannot replace the pick.
     if let Some(profile) = picked {
         if let Some(call) = lock(calls)
@@ -516,16 +653,12 @@ pub(crate) fn answer_by(
         callback_id: id.into(),
         origin,
     });
+    let outcome = if scope == Some(Scope::Session) {
+        super::grant_answer::finish(shared, session, pending, by)
+    } else {
+        outcome
+    };
     delivery.confirmed(outcome);
-    if scope == Some(Scope::Session)
-        && let Some(pending) = shared.ask_grants.claim(id)
-        && shared
-            .ask_grants
-            .keep(pending, by, shared.asks.now_ms())
-            .is_some()
-    {
-        shared.emit(super::grants::event(shared));
-    }
     shared.ask_grants.forget_callback(id);
     changed(shared, session);
     Ok(CommandResult::Reply {
@@ -611,6 +744,30 @@ fn make_room(shared: &Shared, records: &mut VecDeque<Call>) -> Result<(), String
     }
     Ok(())
 }
+#[cfg(test)]
+#[path = "tool_calls_browser_rule_tests.rs"]
+mod browser_rule_tests;
+
+#[cfg(test)]
+#[path = "tool_calls_renew_tests.rs"]
+mod renew_tests;
+
+#[cfg(test)]
+#[path = "tool_calls_context_tests.rs"]
+mod context_tests;
+
+#[cfg(test)]
+#[path = "tool_calls_race_tests.rs"]
+mod race_tests;
+
+#[cfg(test)]
+#[path = "tool_calls_rule_grant_tests.rs"]
+mod rule_grant_tests;
+
+#[cfg(test)]
+#[path = "tool_calls_lifetime_tests.rs"]
+mod lifetime_tests;
+
 #[cfg(test)]
 #[path = "tool_calls_transport_tests.rs"]
 mod transport_tests;

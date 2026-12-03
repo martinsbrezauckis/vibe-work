@@ -52,6 +52,8 @@ pub(super) fn market_decls(cfg: &Config) -> Vec<String> {
         crate::PluginServerView::decl(cfg),
         crate::CategoryView::decl(cfg),
         crate::MarketEntryView::decl(cfg),
+        crate::ProgramView::decl(cfg),
+        crate::ProgramFind::decl(cfg),
         crate::InstalledView::decl(cfg),
         crate::SessionPluginView::decl(cfg),
         crate::ComponentView::decl(cfg),
@@ -75,6 +77,9 @@ pub(super) fn market_decls(cfg: &Config) -> Vec<String> {
         vw_market::ArchiveFormat::decl(cfg),
         vw_market::NpmPackage::decl(cfg),
         vw_market::PostInstall::decl(cfg),
+        vw_market::ProgramSpec::decl(cfg),
+        vw_market::ProgramPlace::decl(cfg),
+        vw_market::PlaceBase::decl(cfg),
     ]
 }
 
@@ -286,6 +291,7 @@ pub(super) fn instructions_decls(cfg: &Config) -> Vec<String> {
         InstructionsDoc::decl(cfg),
         InstructionsScope::decl(cfg),
         ProjectInstructionFile::decl(cfg),
+        crate::ProjectInstructionApply::decl(cfg),
         crate::ImportRequest::decl(cfg),
         crate::ImportResult::decl(cfg),
         crate::ImportPick::decl(cfg),
@@ -382,6 +388,7 @@ pub(super) fn errors_decls(cfg: &Config) -> Vec<String> {
     vec![
         CoreError::decl(cfg),
         ErrorCode::decl(cfg),
+        crate::RepairTarget::decl(cfg),
         AlertKind::decl(cfg),
     ]
 }

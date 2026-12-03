@@ -14,6 +14,8 @@ use crate::{Command, Core, Origin};
 
 #[path = "switch_addrefresh_tests.rs"]
 mod addrefresh;
+#[path = "queue_edit_admission_tests.rs"]
+mod queue_edit_admission;
 #[path = "switch_test_sync.rs"]
 mod sync;
 
@@ -223,6 +225,133 @@ async fn off_sends_a_running_chat_nothing_and_lets_its_turn_finish() {
     assert!(core.shared.channels.switch_stale("busy"));
     assert!(core.shared.channels.switch_stale("idle"));
     core.shutdown().await;
+}
+
+#[tokio::test]
+async fn run_now_window_refuses_old_permissions_when_idle_reload_fails() {
+    Box::pin(refuse_loop_after_failed_reload("window", Origin::Ui)).await;
+}
+
+#[tokio::test]
+async fn run_now_debug_refuses_old_permissions_when_idle_reload_fails() {
+    Box::pin(refuse_loop_after_failed_reload("debug", Origin::DebugApi)).await;
+}
+
+async fn refuse_loop_after_failed_reload(name: &str, origin: Origin) {
+    refuse_work_after_failed_reload(
+        name,
+        origin,
+        "loops/run",
+        json!({"sessionId": "chat", "loopId": "loop-1"}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn queue_resume_window_refuses_old_permissions_when_idle_reload_fails() {
+    Box::pin(refuse_work_after_failed_reload(
+        "queue-window",
+        Origin::Ui,
+        "session/turn/queue/resume",
+        json!({"sessionId": "chat"}),
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn queue_resume_debug_refuses_old_permissions_when_idle_reload_fails() {
+    Box::pin(refuse_work_after_failed_reload(
+        "queue-debug",
+        Origin::DebugApi,
+        "session/turn/queue/resume",
+        json!({"sessionId": "chat"}),
+    ))
+    .await;
+}
+
+async fn refuse_work_after_failed_reload(name: &str, origin: Origin, method: &str, params: Value) {
+    let core = start_with_keys(&format!("devlazy-loop-{name}"), None, true, ENABLED_ROW).await;
+    let calls: Calls = Arc::default();
+    let held = core.shared.plugin_refresh.lock("chat").await;
+    chat(&core, "chat", 1, false, false, &calls, reload_fails);
+    switch(&core, false).await;
+    assert!(config_disabled(&core));
+    assert!(core.shared.channels.switch_stale("chat"));
+    drop(held);
+    until(|| count(&calls, Some("chat"), "config/reload") > 0).await;
+    let held = core.shared.plugin_refresh.lock("chat").await;
+    assert!(core.shared.channels.switch_stale("chat"));
+    drop(held);
+    let result = core
+        .execute(
+            origin,
+            Command::Call {
+                method: method.to_owned(),
+                params,
+                confirmation_token: None,
+            },
+        )
+        .await;
+    assert_eq!(
+        count(&calls, Some("chat"), method),
+        0,
+        "{name}: work reached the old runtime: {result:?}"
+    );
+    let error = result.expect_err("failed reload must refuse work");
+    assert_eq!(
+        error.server_code.as_deref(),
+        Some("developerSwitchNotApplied")
+    );
+    assert_eq!(
+        error.message,
+        vw_vocabulary::texts::DEVELOPER_SWITCH_NOT_APPLIED
+    );
+    assert!(count(&calls, Some("chat"), "config/reload") > 0);
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn run_now_keeps_an_attached_idle_or_working_chat_usable() {
+    for mode in ["accept-edits", "auto-approve"] {
+        for running in [false, true] {
+            let core = start_with_keys(
+                &format!("loop-attached-{mode}-{running}"),
+                None,
+                true,
+                ENABLED_ROW,
+            )
+            .await;
+            let calls: Calls = Arc::default();
+            chat(&core, "chat", 1, running, true, &calls, ok);
+            core.shared
+                .access
+                .observe_runtime("chat", &json!({"activeApprovalPolicy":{"name":mode}}));
+            let params = json!({"sessionId":"chat", "loopId":"loop-1"});
+            for origin in [Origin::Ui, Origin::DebugApi] {
+                core.execute(
+                    origin,
+                    Command::Call {
+                        method: "loops/run".into(),
+                        params: params.clone(),
+                        confirmation_token: None,
+                    },
+                )
+                .await
+                .unwrap();
+            }
+            {
+                let sent = calls.lock().unwrap();
+                let runs: Vec<_> = sent
+                    .iter()
+                    .filter(|(_, method, _)| method == "loops/run")
+                    .collect();
+                assert_eq!(runs.len(), 2, "{mode} running={running}");
+                assert!(runs.iter().all(|(_, _, actual)| *actual == params));
+                assert!(!sent.iter().any(|(_, method, _)| method == "turn/start"));
+            }
+            core.shutdown().await;
+        }
+    }
 }
 
 #[tokio::test]

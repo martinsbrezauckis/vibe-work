@@ -6,6 +6,7 @@
  * busy state (never a dead click); chunk-load errors clear busy state and offer Retry without
  * blocking the composer.
  */
+import { TEXT } from "../vocabulary";
 import type { Ask, CoreEvent, JsonValue } from "../protocol/core";
 import type { Player } from "../features/voice/audioPlayer";
 import type { PrepareCapture } from "../features/voice/pcmCapture";
@@ -501,7 +502,7 @@ export function createVoice(deps: {
       answer(streamId: string) {
         return (
           impl?.voiceChat.prompt.answer(streamId) ??
-          Promise.resolve({ again: null, note: "Answer on the card." })
+          Promise.resolve({ again: null, note: TEXT.promptQuestionAnswer })
         );
       },
     },

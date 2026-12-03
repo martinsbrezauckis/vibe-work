@@ -21,6 +21,7 @@ import type { Command, JsonValue } from "../protocol/core";
 import { toCallError } from "../protocol/client/types";
 import { announce } from "./announcer";
 import type { CoreController } from "./coreStore";
+import { repairOf } from "./notifications";
 import { reportMissingChat } from "./sessionOpenError";
 import { createStore } from "./createStore";
 import type { Toasts } from "./toastStore";
@@ -349,6 +350,7 @@ export function createTranscript(deps: {
             kind: "error",
             bellKind: "failure",
             text: toCallError(thrown).error.message,
+            ...repairOf(toCallError(thrown).error),
           });
       } finally {
         store.set((s) => ({ ...s, loading: without(s.loading, sessionId) }));

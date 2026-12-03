@@ -53,13 +53,13 @@ fn an_asked_stop_marks_only_the_owned_helper_session() {
                 chat: "a".into(),
                 browser: Browser::from_profile("edge:p"),
                 turn: None,
-                connection_ended: false,
+                cause: Cause::Person,
             }),
             Some(super::super::person_stop::Stopped {
                 chat: "b".into(),
                 browser: Browser::from_profile("chrome:p"),
                 turn: None,
-                connection_ended: false,
+                cause: Cause::Person,
             }),
         ]
         .into_iter()
@@ -85,7 +85,7 @@ fn only_a_connection_loss_reason_drops_the_person_attribution() {
             Instant::now(),
         );
         assert_eq!(stopped.len(), 1, "{reason}");
-        assert_eq!(stopped[0].connection_ended, ended, "{reason}");
+        assert_eq!(stopped[0].cause != Cause::Person, ended, "{reason}");
         let words = super::super::person_stop::notice(&stopped[0]);
         assert_eq!(words.ends_with(" by you"), !ended, "{reason}: {words}");
     }
@@ -137,7 +137,7 @@ fn polls_cannot_undo_an_asked_stop_but_an_explicit_refusal_can() {
                 chat: "chat".into(),
                 browser: Browser::from_profile("chrome:p"),
                 turn: None,
-                connection_ended: false,
+                cause: Cause::Person,
             }]
         );
     }

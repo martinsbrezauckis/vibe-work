@@ -1,9 +1,9 @@
 /**
  * What survives a restart: the theme, the dragged panel widths and display preferences in
- * `localStorage`. Storage can
+ * `localStorage`, with an ordinary-preference copy in the app's settings file. Storage can
  * be missing, full or blocked (private windows, WebView policies), so every access is wrapped and
  * the app renders correctly without it.
- * Depends on: shellState types. Called by: shellStore.
+ * Depends on: shellState types and the native preference bridge supplied by main. Called by: UI stores.
  * Invariants: reads validate what they get (a stale or tampered value falls back to the default);
  * writes never throw.
  */
@@ -17,6 +17,133 @@ const THINKING_KEY = "vw.showThinkingExpanded";
 const MARKS_KEY = "vw.markVibeLines";
 const SAVE_FIRST_KEY = "vw.saveBeforeSend";
 const OPEN_AS_KEY = "vw.openHtmlMarkdownAs";
+
+/** Ordinary values may survive sensitive browser-profile deletion; chat and vault keys never do. */
+export const PREFERENCE_KEYS = [
+  THEME_KEY,
+  WIDTHS_KEY,
+  USAGE_KEY,
+  FILES_KEY,
+  THINKING_KEY,
+  MARKS_KEY,
+  SAVE_FIRST_KEY,
+  OPEN_AS_KEY,
+  "vw.accessibility",
+  "vw.notifyLevel",
+  "vw.voice",
+  "vw.defaultReasoning",
+  "vw.errorDetail",
+] as const;
+type PreferenceBridge = (update?: Record<string, string>) => Promise<Record<string, string>>;
+let preferenceBridge: PreferenceBridge | undefined;
+let preferences: Record<string, string> = {};
+let pendingPreferences: Promise<void> = Promise.resolve();
+let preferenceVersion = 0;
+let savingPreferences = false;
+
+/** Loads ordinary preferences before UI stores start, falling back after at most two seconds. */
+export async function initializePreferences(bridge: PreferenceBridge): Promise<void> {
+  preferenceBridge = undefined;
+  let active = true;
+  const isActive = (): boolean => active;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<void>((resolve) => {
+    timer = setTimeout(() => {
+      active = false;
+      console.warn("Saved preferences took too long to load; using browser settings for this run.");
+      resolve();
+    }, 2000);
+  });
+  const load = async (): Promise<void> => {
+    await pendingPreferences;
+    if (!isActive()) return;
+    const saved = await bridge();
+    if (!isActive()) return;
+    const merged: Record<string, string> = {};
+    for (const key of PREFERENCE_KEYS) {
+      let value = saved[key];
+      try {
+        const local = localStorage.getItem(key);
+        if (local !== null) value = local;
+      } catch {
+        // Web storage may be blocked; retain the native value for this attempt.
+      }
+      if (value !== undefined) merged[key] = value;
+    }
+    const changed =
+      Object.keys(saved).length !== Object.keys(merged).length ||
+      PREFERENCE_KEYS.some((key) => saved[key] !== merged[key]);
+    if (changed) await bridge({ ...merged });
+    if (!isActive()) return;
+    preferences = merged;
+    // Hydrate only after the native operation succeeds within the limit. A late completion cannot change the UI.
+    for (const key of PREFERENCE_KEYS) {
+      const value = merged[key];
+      if (value === undefined) continue;
+      try {
+        if (localStorage.getItem(key) === null) localStorage.setItem(key, value);
+      } catch {
+        // The app still renders with its existing browser-storage behavior.
+      }
+    }
+    preferenceBridge = bridge;
+  };
+  try {
+    await Promise.race([load(), limit]);
+  } finally {
+    active = false;
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+function queuePreferences(): void {
+  preferenceVersion++;
+  const bridge = preferenceBridge;
+  if (bridge === undefined || savingPreferences) return;
+  savingPreferences = true;
+  // Coalesce synchronous settings changes and serialize saves; panel dragging must not flood native I/O.
+  pendingPreferences = pendingPreferences.then(async () => {
+    let version: number;
+    do {
+      version = preferenceVersion;
+      try {
+        await bridge({ ...preferences });
+      } catch {
+        // Like localStorage, unavailable persistence leaves the current window usable.
+      }
+    } while (version !== preferenceVersion);
+    savingPreferences = false;
+  });
+}
+
+/** Saves one ordinary preference in the current browser and the app's existing settings file. */
+export function savePreference(key: string, value: string): void {
+  if (!PREFERENCE_KEYS.some((allowed) => allowed === key)) return;
+  preferences[key] = value;
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // The native copy can still be written.
+  }
+  queuePreferences();
+}
+
+/** Removes an ordinary preference from both stores (for a switch that returns to its default). */
+export function removePreference(key: string): void {
+  if (!PREFERENCE_KEYS.some((allowed) => allowed === key)) return;
+  preferences = Object.fromEntries(Object.entries(preferences).filter(([name]) => name !== key));
+  try {
+    localStorage.removeItem(key);
+  } catch {
+    // The native copy can still be written.
+  }
+  queuePreferences();
+}
+
+/** Waits for pending native preference writes, including before a deliberate quit. */
+export function flushPreferences(): Promise<void> {
+  return pendingPreferences;
+}
 
 /** The stored values, validated. */
 export interface Persisted {
@@ -97,14 +224,14 @@ export function savePersisted(
   > & { themePreference?: Theme | "system" },
 ): void {
   try {
-    localStorage.setItem(FILES_KEY, state.openFilesIn);
-    localStorage.setItem(THEME_KEY, state.themePreference ?? state.theme);
-    localStorage.setItem(WIDTHS_KEY, JSON.stringify(state.widths));
-    localStorage.setItem(USAGE_KEY, state.showUsage ? "on" : "off");
-    localStorage.setItem(THINKING_KEY, state.showThinkingExpanded ? "on" : "off");
-    localStorage.setItem(MARKS_KEY, state.markVibeLines ? "on" : "off");
-    localStorage.setItem(SAVE_FIRST_KEY, state.saveBeforeSend ? "on" : "off");
-    localStorage.setItem(OPEN_AS_KEY, state.openHtmlMarkdownAs);
+    savePreference(FILES_KEY, state.openFilesIn);
+    savePreference(THEME_KEY, state.themePreference ?? state.theme);
+    savePreference(WIDTHS_KEY, JSON.stringify(state.widths));
+    savePreference(USAGE_KEY, state.showUsage ? "on" : "off");
+    savePreference(THINKING_KEY, state.showThinkingExpanded ? "on" : "off");
+    savePreference(MARKS_KEY, state.markVibeLines ? "on" : "off");
+    savePreference(SAVE_FIRST_KEY, state.saveBeforeSend ? "on" : "off");
+    savePreference(OPEN_AS_KEY, state.openHtmlMarkdownAs);
   } catch {
     // Not persisted; the app keeps working.
   }

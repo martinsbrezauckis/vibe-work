@@ -3,7 +3,7 @@
   width: min(560px, calc(100vw - 48px));
   display: flex;
   flex-direction: column;
-  max-height: calc(100vh - 48px);
+  max-height: calc(100vh - 24px);
   overflow: hidden;
 }
 .feedback-dialog section {

@@ -92,6 +92,16 @@ pub(crate) fn attach_mock_channel(
     channel_id: u64,
     recorded_methods: Arc<Mutex<Vec<(String, String)>>>,
 ) -> tokio::task::JoinHandle<()> {
+    attach_mock_channel_from(core, session_id, 0, channel_id, recorded_methods)
+}
+
+pub(crate) fn attach_mock_channel_from(
+    core: &Core,
+    session_id: &str,
+    generation: u64,
+    channel_id: u64,
+    recorded_methods: Arc<Mutex<Vec<(String, String)>>>,
+) -> tokio::task::JoinHandle<()> {
     let _ = core.shared.store.load(
         json!({
             "session": {
@@ -110,7 +120,7 @@ pub(crate) fn attach_mock_channel(
         vw_rpc::ConnectionBuilder::new(vw_rpc::ConnectionConfig::default()).start(read, write);
     core.shared
         .channels
-        .bind_test_peer(session_id, conn, (0, channel_id));
+        .bind_test_peer(session_id, conn, (generation, channel_id));
     let sid = session_id.to_owned();
     tokio::spawn(async move {
         let (read, mut write) = tokio::io::split(server);

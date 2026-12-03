@@ -329,7 +329,7 @@ async fn concurrent_guards_keep_lookup_failure_on_its_own_test() {
 }
 
 #[tokio::test]
-async fn concurrent_reconfiguration_keeps_one_upstream_snapshot_per_request() {
+async fn concurrent_reconfiguration_closes_the_pending_old_route() {
     let proxy_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let native = Arc::new(Native {
@@ -360,59 +360,24 @@ async fn concurrent_reconfiguration_keeps_one_upstream_snapshot_per_request() {
     let second = request(&guard, "lan.test:443").await;
     assert!(second.starts_with("HTTP/1.1 403"), "{second}");
 
-    #[cfg(any(windows, target_os = "macos"))]
-    {
-        // A native Settings > Network change advances the route epoch and cuts the
-        // already accepted request before its pending DNS result can use proxy A.
-        let closed = tokio::time::timeout(Duration::from_secs(3), first_request)
+    // A real Settings change closes the accepted request on every platform before
+    // its pending DNS result can use the previous automatic route.
+    let closed = tokio::time::timeout(Duration::from_secs(3), first_request)
+        .await
+        .expect("old route must close promptly")
+        .unwrap()
+        .unwrap_err();
+    assert_ne!(closed.kind(), std::io::ErrorKind::TimedOut);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), proxy_a.accept())
             .await
-            .expect("old route must close promptly")
-            .unwrap()
-            .unwrap_err();
-        assert_ne!(closed.kind(), std::io::ErrorKind::TimedOut);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), proxy_a.accept())
-                .await
-                .is_err()
-        );
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), proxy_b.accept())
-                .await
-                .is_err()
-        );
-        assert_eq!(native.calls.load(Ordering::SeqCst), 0);
-        dns.release.notify_one();
-    }
-
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        dns.release.notify_one();
-
-        let (mut stream, _) = tokio::time::timeout(Duration::from_secs(3), proxy_a.accept())
+            .is_err()
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), proxy_b.accept())
             .await
-            .unwrap()
-            .unwrap();
-        let mut bytes = Vec::new();
-        while !bytes.ends_with(b"\r\n\r\n") {
-            bytes.push(stream.read_u8().await.unwrap());
-        }
-        assert!(String::from_utf8_lossy(&bytes).starts_with("CONNECT 10.20.30.40:443 HTTP/1.1"));
-        stream
-            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            .await
-            .unwrap();
-        assert!(
-            first_request
-                .await
-                .unwrap()
-                .unwrap()
-                .starts_with("HTTP/1.1 200")
-        );
-        assert_eq!(native.calls.load(Ordering::SeqCst), 1);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), proxy_b.accept())
-                .await
-                .is_err()
-        );
-    }
+            .is_err()
+    );
+    assert_eq!(native.calls.load(Ordering::SeqCst), 0);
+    dns.release.notify_one();
 }

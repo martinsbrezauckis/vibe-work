@@ -20,6 +20,9 @@ const NEEDS_CHANNEL: &[&str] = &[
     "runtime/read",
     "loops/list",
     "loops/create",
+    // "Run now" starts a turn of the chat's runtime: a chat that was switched to its saved instructions first has no
+    // channel when the request is sent, and Vibe answers it only on a channel that holds the chat.
+    "loops/run",
     "loops/delete",
     "loops/clear",
     "skills/list",
@@ -47,6 +50,7 @@ const NEEDS_CHANNEL: &[&str] = &[
     "session/turn/queue/remove",
     "session/turn/queue/replace",
     "session/turn/queue/resume",
+    "session/turn/queue/edit/cancel",
     "session/shellCommand",
     "session/agent/update",
     "session/approvalPolicy/update",
@@ -178,6 +182,22 @@ mod tests {
         );
         assert_eq!(route("session/list", &json!({"limit": 5})), Route::Lobby);
         assert_eq!(route("config/read", &json!({})), Route::Lobby);
+    }
+
+    #[test]
+    fn run_now_attaches_the_named_chat() {
+        let params = json!({"sessionId": "s", "loopId": "loop-1"});
+        assert_eq!(super::needs_channel("loops/run", &params), Some("s"));
+        assert_eq!(super::attaches_session("loops/run", &params), Some("s"));
+    }
+
+    #[test]
+    fn cancelling_a_queue_edit_attaches_the_named_chat() {
+        let params = json!({"sessionId": "s"});
+        assert_eq!(
+            super::attaches_session("session/turn/queue/edit/cancel", &params),
+            Some("s")
+        );
     }
 
     #[test]

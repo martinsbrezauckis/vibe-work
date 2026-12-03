@@ -28,6 +28,9 @@ pub struct SupervisorConfig {
     /// A protocol fixture may leave this false to use its explicit direct test-server route. A named Vibe server
     /// still requires the adapter either way.
     pub require_guarded_vibe: bool,
+    /// The Vibe version the app needs, named in the refusal of an install that cannot run with the app's guards.
+    /// The hosts set it from the install pin; a fixture without one gets a refusal that names no version.
+    pub required_vibe: Option<String>,
     /// Optional launcher argv placed before the program (e.g. a bubblewrap sandbox in tests).
     pub launcher: Vec<OsString>,
     /// Extra server arguments.
@@ -86,6 +89,7 @@ impl SupervisorConfig {
         Self {
             program,
             require_guarded_vibe: false,
+            required_vibe: None,
             launcher: Vec::new(),
             extra_args: Vec::new(),
             vibe_home,
@@ -180,14 +184,36 @@ pub enum SupervisorState {
     },
 }
 
+/// The first words of [`unproven_interpreter_sentence`], with or without a version; a start failure that begins with
+/// them is the refusal of an install without a proven Python environment (`vw_vibe_install::FailKind::for_start`).
+pub const UNPROVEN_INTERPRETER: &str = "This Vibe install cannot be used: Vibe Work needs ";
+
+/// The one sentence for a Vibe install that cannot run with the app's guards: the setup list, the status bar and a
+/// failed start all show it, with the Vibe version the app needs. A version is never shown empty: without one the
+/// sentence names the supported version instead.
+#[must_use]
+pub fn unproven_interpreter_sentence(pinned: &str) -> String {
+    let pinned = pinned.trim();
+    if pinned.is_empty() {
+        return format!(
+            "{UNPROVEN_INTERPRETER}its supported Vibe version running in its own Python environment. Let Vibe Work install it, or choose one installed that way."
+        );
+    }
+    format!(
+        "{UNPROVEN_INTERPRETER}Vibe {pinned} running in its own Python environment. Let Vibe Work install it, or choose a Vibe {pinned} installed that way."
+    )
+}
+
 /// Supervisor failure.
 #[derive(Debug, thiserror::Error)]
 pub enum SupervisorError {
-    /// A named Vibe server has no interpreter that can run the safety adapter.
-    #[error(
-        "This Vibe installation cannot run with Vibe Work's safety guards: choose Install Vibe for Vibe Work, or a Vibe installed in its own Python environment."
-    )]
-    UnprovenInterpreter,
+    /// A named Vibe server has no interpreter that can run the safety adapter. `pinned` is the Vibe version the app
+    /// needs ([`SupervisorConfig::required_vibe`]); the sentence names it.
+    #[error("{}", unproven_interpreter_sentence(.pinned))]
+    UnprovenInterpreter {
+        /// The Vibe version the app needs.
+        pinned: String,
+    },
     /// A core-owned prelaunch check refused to start the server.
     #[error("server startup check failed: {0}")]
     BeforeLaunch(String),

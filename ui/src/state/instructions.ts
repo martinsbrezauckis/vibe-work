@@ -9,7 +9,9 @@
  *   changed after it was loaded).
  * - After a successful save the open sessions are told to take the new text (`apply`): Vibe builds a
  *   session's instructions once, so a used session reopens before its next message after current
- *   work has finished (proved against the pinned runtime's actual model requests).
+ *   work has finished (proved against the pinned runtime's actual model requests). The core numbers the save itself,
+ *   so a failed `apply` does not leave a chat on the earlier text: every message is checked again, and the notice
+ *   says so (`savedInstructionsNotSwitched`).
  * - The CLI copy is "load into the editor, then review and save", so it uses the same safe path and
  *   never writes anywhere on its own.
  * - Failures are shown as plain text; none is swallowed.
@@ -19,8 +21,9 @@
  *   (one keystroke must not launder it, like the composer's) and ends when the draft is the document
  *   again: discard, a load that replaces the draft, a successful save, or typing it back.
  */
-import type { InstructionsDoc } from "../protocol/core";
+import type { CommandResult, InstructionsDoc } from "../protocol/core";
 import { toCallError } from "../protocol/client/types";
+import { TEXT, wording } from "../vocabulary";
 import type { CoreController } from "./coreStore";
 import { type Store, createStore } from "./createStore";
 import { type DiffLine, lineDiff } from "./lineDiff";
@@ -190,8 +193,8 @@ function createInstructions(core: CoreController): Instructions {
           busy: "idle",
           notice:
             applied === null
-              ? "Saved. New chats receive the new text. Open chats could not be refreshed; close and reopen them to include it."
-              : savedNotice(),
+              ? TEXT.savedInstructionsNotSwitched
+              : savedNotice(waitingChats(applied)),
         });
       } catch (thrown) {
         const error = toCallError(thrown).error;
@@ -243,9 +246,19 @@ function createInstructions(core: CoreController): Instructions {
   return instructions;
 }
 
-/** The status shown after a successful save. */
-export function savedNotice(): string {
-  return "Saved.";
+/** How many open chats `apply` left on their earlier instructions (they switch when they can). */
+function waitingChats(applied: CommandResult): number {
+  return applied.type === "instructions" && applied.result.type === "applied"
+    ? applied.result.waiting
+    : 0;
+}
+
+/** The status shown after a successful save, with the number of open chats that are not free yet. */
+export function savedNotice(waiting = 0): string {
+  if (waiting <= 0) return "Saved.";
+  return waiting === 1
+    ? TEXT.savedInstructionsWaitingOne
+    : wording(TEXT.savedInstructionsWaitingMany, { n: String(waiting) });
 }
 
 /** One controller per core (the settings screens and the UI-control route share it). */

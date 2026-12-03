@@ -94,6 +94,11 @@ pub trait PageContext: Send + Sync {
         let _ = (key, host, port, addresses);
     }
 
+    /// A valid forward response head (or an established tunnel), for the same sole owner.
+    fn response_received(&self, key: &str, host: &str, port: u16) {
+        let _ = (key, host, port);
+    }
+
     /// A final request refusal, after policy and owner checks; never includes URL paths or bodies.
     fn refused(&self, key: Option<&str>, host: &str, port: u16, reason: &str) {
         let _ = (key, host, port, reason);
@@ -103,6 +108,13 @@ pub trait PageContext: Send + Sync {
     /// mounts whose page could have sent it. Called next to [`Self::refused`] with no key; never URL paths or bodies.
     fn refused_unattributed(&self, keys: &[String], host: &str, port: u16, reason: &str) {
         let _ = (keys, host, port, reason);
+    }
+
+    /// The guard could not serve a request to `host:port` and answered with its own error page, for `failure`.
+    /// Called once per failed request, before the answer, for the mounts (webview labels) whose page could have
+    /// sent it. No URL path, body or page text. Default: ignored.
+    fn load_failed(&self, keys: &[String], host: &str, port: u16, failure: &crate::GuardFailure) {
+        let _ = (keys, host, port, failure);
     }
 
     /// `Ok` when the webview mounted as `key` (its label) may reach `127.0.0.1:<port>` now (its page class and the
@@ -329,6 +341,13 @@ impl Inner {
 /// The most members a store listener asks about per request (the core keeps far fewer alive; more grant nothing).
 const MEMBER_LIMIT: usize = 64;
 
+#[path = "guard_configuration.rs"]
+mod configuration;
+
+#[path = "guard_failure.rs"]
+mod failure;
+pub use failure::GuardFailure;
+
 #[path = "guard_scope.rs"]
 mod scope;
 pub(crate) use scope::ListenerScope;
@@ -412,24 +431,6 @@ impl NetGuard {
         Ok(guard)
     }
 
-    /// Sets the user's proxy for public requests (Settings > Network; the system's proxy is used until this is
-    /// called). A host-owned automatic relay also uses it for checked local system routes. Takes effect for the
-    /// next connection. On native host-owned relays, reconfiguration cuts older connections.
-    pub fn set_upstream(&self, upstream: crate::Upstream) {
-        let mut current = self
-            .inner
-            .upstream
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
-        *current = Arc::new(upstream);
-        #[cfg(feature = "proxy-transports")]
-        if self.inner.system_client_mode && cfg!(any(windows, target_os = "macos")) {
-            // Keep readers behind the write lock until older route leases are revoked.
-            self.inner.revoke_route();
-        }
-        drop(current);
-    }
-
     /// Whether this is a host-owned service listener whose automatic routes may use checked local addresses.
     #[cfg(feature = "proxy-transports")]
     #[must_use]
@@ -446,19 +447,6 @@ impl NetGuard {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .last_route()
-    }
-
-    /// Enables forwarding. A change also closes existing connections, including authenticated tunnels.
-    /// Used by the vault's proxy forwarder; disabled connections never reach an upstream.
-    pub fn set_enabled(&self, enabled: bool) {
-        self.inner.enabled.send_replace(enabled);
-        #[cfg(feature = "proxy-transports")]
-        {
-            self.inner.system_changed.send_replace(enabled);
-            if self.inner.system_client_mode {
-                self.inner.bump_route_epoch();
-            }
-        }
     }
 
     /// Turns browser diagnostic responses off for a general proxy forwarder.
@@ -798,3 +786,11 @@ impl NetGuard {
         })
     }
 }
+
+#[cfg(all(test, feature = "proxy-transports"))]
+#[path = "guard_configuration_tests.rs"]
+mod configuration_tests;
+
+#[cfg(all(test, feature = "proxy-transports"))]
+#[path = "guard_routing_change_tests.rs"]
+mod routing_change_tests;

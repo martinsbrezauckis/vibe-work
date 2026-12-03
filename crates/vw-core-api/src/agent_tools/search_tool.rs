@@ -11,7 +11,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use vw_agent_tools::folders::{Access, Layout, resolve};
 
+/// A plain fact at the end of the reply: protected app data lies inside the searched folder and is never searched.
+/// It says nothing is wrong with the search and offers no retry; limits and unreadable parts are noted in front
+/// of the hits instead (`search_agent`).
 const SKIPPED_PROTECTED: &str = "Search skipped the vault or Vibe Work's app data.";
+const REFUSED_PROTECTED: &str = "Not run: this chat's folder is the vault or Vibe Work's app data. Ask the user to choose another chat folder, then search again.";
 
 pub(super) async fn call(
     shared: &Arc<Shared>,
@@ -41,7 +45,7 @@ pub(super) async fn call(
         };
         // A protected folder is never inspected for project configuration either.
         if forbidden(&roots[0]) {
-            return Ok(Value::String(format!("No hits.\n{SKIPPED_PROTECTED}")));
+            return Err(REFUSED_PROTECTED.to_owned());
         }
         let policy_roots: Vec<_> = roots
             .iter()
@@ -283,8 +287,8 @@ mod tests {
         assert_eq!(
             call(&f.core.shared, "vault", serde_json::json!({"glob":"**/*"}))
                 .await
-                .unwrap(),
-            format!("No hits.\n{SKIPPED_PROTECTED}")
+                .unwrap_err(),
+            REFUSED_PROTECTED
         );
         f.finish().await;
     }
@@ -331,18 +335,15 @@ mod protected_note_tests {
             )
             .await
             .unwrap();
-            assert_eq!(
-                no_hits,
-                "No hits.\nSearch skipped the vault or Vibe Work's app data."
-            );
+            assert_eq!(no_hits, format!("No hits.\n{SKIPPED_PROTECTED}"));
         }
         let data = f.root.join("app-data");
         f.load("protected", &data, &[], false);
         assert_eq!(
             call(&f.core.shared, "protected", json!({"glob":"**/*"}))
                 .await
-                .unwrap(),
-            "No hits.\nSearch skipped the vault or Vibe Work's app data."
+                .unwrap_err(),
+            REFUSED_PROTECTED
         );
         std::fs::hard_link(
             f.root.join("app-data/private-name.txt"),
@@ -352,10 +353,7 @@ mod protected_note_tests {
         let aliases = call(&f.core.shared, "clean", json!({"query":"hidden needle"}))
             .await
             .unwrap();
-        assert_eq!(
-            aliases,
-            "No hits.\nSearch skipped the vault or Vibe Work's app data."
-        );
+        assert_eq!(aliases, format!("No hits.\n{SKIPPED_PROTECTED}"));
         std::fs::remove_file(project.join("alias.txt")).unwrap();
         std::fs::write(f.root.join(".gitignore"), "app-data/\n").unwrap();
         assert_eq!(
@@ -366,7 +364,7 @@ mod protected_note_tests {
             )
             .await
             .unwrap(),
-            "No hits.\nSearch skipped the vault or Vibe Work's app data."
+            format!("No hits.\n{SKIPPED_PROTECTED}")
         );
         for request in [
             json!({}),
@@ -374,6 +372,127 @@ mod protected_note_tests {
             json!({"glob":"**/*","unknown":true}),
         ] {
             assert!(call(&f.core.shared, "clean", request).await.is_err());
+        }
+        f.finish().await;
+    }
+
+    fn write_files(root: &Path, files: &[(&str, &str)]) {
+        for (rel, body) in files {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+    }
+
+    fn run_git(dir: &Path, args: &[&str]) {
+        let ok = vw_platform::process_command::hidden("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+
+    #[tokio::test]
+    async fn search_tool_honours_gitignore_only_dot_ignore_only_and_both() {
+        let f = crate::feature_test_core::Fixture::new().await;
+        vw_changes::prepare_root(&f.root.join("changes")).unwrap();
+        let git_only = f.root.join("git-only");
+        write_files(
+            &git_only,
+            &[
+                (".gitignore", "ignored.log\n"),
+                ("ignored.log", "needle"),
+                ("ok.txt", "needle"),
+            ],
+        );
+        let ignore_only = f.root.join("ignore-only");
+        write_files(
+            &ignore_only,
+            &[
+                (".ignore", "ignored.tmp\nsecret/\n"),
+                ("ignored.tmp", "needle"),
+                ("secret/hidden.txt", "needle"),
+                ("ok.txt", "needle"),
+            ],
+        );
+        let both = f.root.join("both");
+        write_files(
+            &both,
+            &[
+                (".gitignore", "git.log\n"),
+                (".ignore", "local.tmp\n!keep.log\n"),
+                ("sub/.ignore", "nested.txt\n"),
+                ("git.log", "needle"),
+                ("local.tmp", "needle"),
+                ("keep.log", "needle"),
+                ("sub/nested.txt", "needle"),
+                ("sub/ok.txt", "needle"),
+            ],
+        );
+        let git_repo = f.root.join("git-repo");
+        write_files(
+            &git_repo,
+            &[
+                (".gitignore", "git.log\n"),
+                (".ignore", "ignored/\ntracked.tmp\n"),
+                ("sub/.ignore", "local.txt\n"),
+                ("git.log", "needle"),
+                ("ignored/a.txt", "needle"),
+                ("tracked.tmp", "needle"),
+                ("sub/local.txt", "needle"),
+                ("ok.txt", "needle"),
+            ],
+        );
+        run_git(&git_repo, &["init", "-q"]);
+        run_git(&git_repo, &["add", "tracked.tmp", "ok.txt"]);
+
+        for (id, dir, expected) in [
+            ("git-only", &git_only, "ok.txt:1: needle"),
+            ("ignore-only", &ignore_only, "ok.txt:1: needle"),
+            ("both", &both, "keep.log:1: needle\nsub/ok.txt:1: needle"),
+            ("git-repo", &git_repo, "ok.txt:1: needle"),
+        ] {
+            f.load(id, dir, &[], false);
+            assert_eq!(
+                call(&f.core.shared, id, json!({"query":"needle"}))
+                    .await
+                    .unwrap(),
+                expected,
+                "{id}"
+            );
+        }
+        f.finish().await;
+    }
+
+    #[tokio::test]
+    async fn dot_ignore_over_app_data_keeps_skipped_note_in_each_mode() {
+        let f = crate::feature_test_core::Fixture::new().await;
+        std::fs::write(f.root.join("ok.txt"), "needle").unwrap();
+        std::fs::write(f.root.join("app-data/private-note.txt"), "needle").unwrap();
+        std::fs::write(f.root.join(".ignore"), "app-data/\n").unwrap();
+        f.load("broad", &f.root, &[], false);
+        for mode in ["ask", "accept-edits", "auto-approve"] {
+            f.core
+                .shared
+                .access
+                .observe_runtime("broad", &json!({"activeAgent":{"name":mode}}));
+            let broad = call(&f.core.shared, "broad", json!({"query":"needle"}))
+                .await
+                .unwrap();
+            let text = broad.as_str().unwrap();
+            assert!(text.contains("ok.txt:1: needle"), "{mode}: {text}");
+            assert!(text.contains(SKIPPED_PROTECTED), "{mode}: {text}");
+            // A plain fact at the end: not an incomplete search, no advice to try again.
+            assert!(text.ends_with(SKIPPED_PROTECTED), "{mode}: {text}");
+            assert!(!text.contains("incomplete"), "{mode}: {text}");
+            assert!(!text.contains("private-note"), "{mode}: {text}");
         }
         f.finish().await;
     }

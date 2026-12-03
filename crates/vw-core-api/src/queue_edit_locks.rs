@@ -142,21 +142,46 @@ pub(crate) async fn release_at_shutdown(shared: &Arc<Shared>) {
         let _exclusive = shared.queue_edits.barrier.write().await;
         let active = std::mem::take(&mut *shared.queue_edits.active.lock_or_recover());
         for edit in active.into_values() {
-            if !edit.confirmed {
-                tracing::warn!(session_id = %edit.session, edit_id = %edit.edit,
-                    "queue edit start was uncertain at shutdown; lock cleanup unresolved");
-                continue;
-            }
             let params =
                 json!({"sessionId":&edit.session,"queueItemId":&edit.item,"editId":&edit.edit});
-            // Cancel preserves the original and lets Vibe drain an unpaused queue.
-            if let Err(error) = shared
+            // Shutdown cannot admit a new turn. Abandon keeps the item, pauses the queue and also
+            // prevents an uncertain, still-in-flight start from recreating the edit. Mark before the
+            // call: the pump can observe Vibe's pause before the reply.
+            let Some(ticket) = shared.queue_returns.preserve_abandoned(&edit.session) else {
+                tracing::warn!(session_id = %edit.session, "queue return is already in progress");
+                continue;
+            };
+            let key = shared.channels.key_of(&edit.session);
+            let mut guard = crate::queue_return::PendingGuard::new(shared, Some(ticket), None);
+            let reply = shared
                 .gate
-                .call("session/turn/queue/edit/cancel", params, None)
-                .await
-            {
-                tracing::warn!(session_id = %edit.session, edit_id = %edit.edit, %error,
-                    "queue edit cancel failed during shutdown");
+                .call("session/turn/queue/edit/abandon", params, None)
+                .await;
+            shared.queue_returns.abandon_replied(ticket, reply.is_ok());
+            guard.abandon_done();
+            match reply {
+                Ok(_) if key.is_some() && shared.channels.key_of(&edit.session) == key => {
+                    let read = shared
+                        .channels
+                        .request("session/turn/queue/read", json!({"sessionId":edit.session}))
+                        .await;
+                    if shared.channels.key_of(&edit.session) == key {
+                        match read {
+                            Ok(value) if value["queue"]["paused"] == true => {
+                                shared.queue_returns.abandon_paused(&edit.session, ticket);
+                            }
+                            Ok(value) if value["queue"]["paused"] == false => shared
+                                .queue_returns
+                                .abandon_not_paused(&edit.session, ticket),
+                            _ => {}
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(session_id = %edit.session, edit_id = %edit.edit, %error,
+                    "queue edit abandon failed during shutdown");
+                }
+                _ => {}
             }
         }
     };

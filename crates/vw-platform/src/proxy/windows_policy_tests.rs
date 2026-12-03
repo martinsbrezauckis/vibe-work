@@ -51,6 +51,37 @@ fn automatic_settings_and_outcomes_select_routes() {
 }
 
 #[test]
+fn overlapping_manual_requests_for_same_url_both_keep_the_proxy() {
+    use std::sync::mpsc;
+    let policy = Arc::new(Policy::default());
+    let (started, ready) = mpsc::channel();
+    let (release, proceed) = mpsc::channel();
+    let first_policy = Arc::clone(&policy);
+    let first = std::thread::spawn(move || {
+        first_policy.resolve(
+            Mode::Manual,
+            || panic!("manual must not evaluate PAC"),
+            || {
+                started.send(()).unwrap();
+                proceed.recv_timeout(Duration::from_secs(2)).unwrap();
+                manual(true)
+            },
+        )
+    });
+    ready.recv_timeout(Duration::from_secs(2)).unwrap();
+    // The second request is for the same URL and completes first.
+    let second = policy.resolve(
+        Mode::Manual,
+        || panic!("manual must not evaluate PAC"),
+        || manual(true),
+    );
+    release.send(()).unwrap();
+    let first = first.join().unwrap();
+    assert_eq!(first, manual(true));
+    assert_eq!(second, manual(true));
+}
+
+#[test]
 fn negative_discovery_skips_repeat_lookup_but_reads_current_manual_routes() {
     let policy = Policy::default();
     let calls = Cell::new(0);

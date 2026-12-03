@@ -42,4 +42,53 @@ impl Transport for SupervisedTransport {
             channels.request(&method, params).await
         }
     }
+
+    async fn request_checked<'a>(
+        &'a self,
+        method: &'a str,
+        params: Value,
+        check: vw_rpc::CommitCheck<'a>,
+    ) -> Result<(Value, Option<u64>), RpcError> {
+        #[cfg(test)]
+        {
+            let fake = self.channels.test_transport.lock().unwrap().clone();
+            if let Some(fake) = fake {
+                let mut committed = false;
+                check(&mut || committed = true)?;
+                if !committed {
+                    return Err(RpcError::Local {
+                        method: method.to_owned(),
+                        source: Box::new(std::io::Error::other("request was not committed")),
+                    });
+                }
+                return fake
+                    .request(method, params)
+                    .await
+                    .map(|value| (value, None));
+            }
+        }
+        self.channels.request_checked(method, params, check).await
+    }
+
+    fn request_tagged(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> impl Future<Output = Result<(Value, Option<u64>), RpcError>> + Send {
+        let channels = self.channels.clone();
+        let method = method.to_owned();
+        async move {
+            #[cfg(test)]
+            {
+                let fake = channels.test_transport.lock().unwrap().clone();
+                if let Some(fake) = fake {
+                    return fake
+                        .request(&method, params)
+                        .await
+                        .map(|value| (value, None));
+                }
+            }
+            channels.request_tagged(&method, params).await
+        }
+    }
 }

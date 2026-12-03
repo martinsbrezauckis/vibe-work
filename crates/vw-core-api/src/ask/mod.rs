@@ -4,6 +4,7 @@ mod browser_package;
 mod browser_package_tests;
 pub(crate) mod cards;
 pub(crate) mod commands;
+mod grant_answer;
 pub(crate) mod grants;
 pub(crate) mod guards;
 pub(crate) mod service;

@@ -69,19 +69,44 @@ pub(crate) fn detail(error: &vw_protocol::ProtocolError) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("; "))
 }
 
-/// Adds the source and repair instruction to an open, native follow-up read or composer Send failure.
-pub(crate) fn from_gate(shared: &Shared, method: &str, error: &GateError) -> CoreError {
-    let mut failure = CoreError::from_gate(method, error);
-    if !matches!(
+fn supports_repair(method: &str) -> bool {
+    matches!(
         method,
         "session/start"
             | "session/resume"
+            | "session/continue"
+            | "session/fork"
+            | "session/rewind"
             | "session/lease/subscribe"
             | "session/read"
             | "config/read"
+            | "config/reload"
+            | "config/model/write"
             | "runtime/read"
             | "turn/start"
-    ) {
+            | "turn/retry"
+            | "turn/steer"
+            | "session/turn/enqueue"
+            | "session/turn/queue/replace"
+            | "session/turn/queue/resume"
+            | "session/shellCommand"
+            | "session/compact"
+            | "session/context/inject"
+            | "session/history/clear"
+            | "session/agent/update"
+            | "session/approvalPolicy/update"
+            | "session/list"
+            | "session/markAsSeen"
+            | "config/fields/read"
+            | "account/read"
+            | "identity/read"
+    )
+}
+
+/// Adds the source and repair instruction to an open, native follow-up read or composer Send failure.
+pub(crate) fn from_gate(shared: &Shared, method: &str, error: &GateError) -> CoreError {
+    let mut failure = CoreError::from_gate(method, error);
+    if !supports_repair(method) {
         return failure;
     }
     let GateError::Transport(RpcError::Remote { error, .. }) = error else {
@@ -108,17 +133,15 @@ pub(crate) fn from_gate(shared: &Shared, method: &str, error: &GateError) -> Cor
         if permission
             .is_some_and(|value| !matches!(value.as_str(), Some("always" | "never" | "ask")))
         {
-            failure.message = format!(
-                "tools.{tool}.permission: {PERMISSION_VALUES}. Open {} to fix the rule.",
-                path.display()
-            );
+            failure.message = repair_message(&[Rejected::Permission(tool.to_owned())], &path);
+            failure.repair = Some(crate::RepairTarget::AppConfig);
         }
         return failure;
     }
     let Some(issues) = structured else {
         return failure;
     };
-    let mut diagnoses = Vec::new();
+    let mut rejected = Vec::new();
     let mut found_source = false;
     for issue in issues {
         let Some(field) = location(issue) else {
@@ -127,7 +150,7 @@ pub(crate) fn from_gate(shared: &Shared, method: &str, error: &GateError) -> Cor
         let Some(message) = issue["message"].as_str() else {
             continue;
         };
-        let before = diagnoses.len();
+        let before = rejected.len();
         // Vibe validates each tool separately: its issue path loses the tool's prefix.
         // Only name a permission rule here when it actually violates Vibe's reported enum.
         if field == "permission"
@@ -138,24 +161,70 @@ pub(crate) fn from_gate(shared: &Shared, method: &str, error: &GateError) -> Cor
                 if let Some(permission) = settings.get("permission")
                     && !matches!(permission.as_str(), Some("always" | "never" | "ask"))
                 {
-                    diagnoses.push(format!("tools.{tool}.permission: {message}"));
+                    rejected.push(Rejected::Permission(tool.clone()));
                 }
             }
         }
-        if diagnoses.len() == before {
-            diagnoses.push(format!("{field}: {message}"));
+        if rejected.len() == before {
+            rejected.push(Rejected::Other {
+                field,
+                message: message.to_owned(),
+            });
         } else {
             found_source = true;
         }
     }
     if found_source {
-        failure.message = format!(
-            "{}. Open {} to fix the rule.",
-            crate::error::clip(&diagnoses.join("; "), 600),
-            path.display()
-        );
+        failure.message = repair_message(&rejected, &path);
+        failure.repair = Some(crate::RepairTarget::AppConfig);
     }
     failure
+}
+
+/// A reported issue; only the permission variant has a verified source in the app's file.
+enum Rejected {
+    Permission(String),
+    Other { field: String, message: String },
+}
+
+/// Adds one repair instruction for verified rules and keeps other diagnoses separate.
+fn repair_message(rejected: &[Rejected], path: &std::path::Path) -> String {
+    let mut problems = Vec::new();
+    let mut other = Vec::new();
+    for rule in rejected {
+        match rule {
+            Rejected::Permission(tool) => problems.push(format!(
+                "The rule for tools.{tool}.permission in Vibe's settings file is not valid: it must be always, never or ask."
+            )),
+            Rejected::Other { field, message } => {
+                let message = message.trim_end_matches('.');
+                other.push(if field.is_empty() {
+                    message.to_owned()
+                } else {
+                    format!("{field}: {message}")
+                });
+            }
+        }
+    }
+    // A path that is not valid text cannot be shown; the file is still the app's own, so it is named by its role.
+    let file = path.to_str().map_or_else(
+        || "Vibe's settings file (config.toml)".to_owned(),
+        str::to_owned,
+    );
+    let problems = crate::error::clip(&problems.join(" "), 600);
+    let mut repair = format!(
+        "{problems} The rule was not changed. Open {file} to fix the rule, then try again."
+    );
+    if !other.is_empty() {
+        let remaining = 600_usize.saturating_sub(problems.len());
+        let detail = crate::error::clip(&other.join("; "), remaining);
+        if !detail.is_empty() {
+            repair.push(' ');
+            repair.push_str(&detail);
+            repair.push('.');
+        }
+    }
+    repair
 }
 
 #[cfg(test)]
@@ -190,7 +259,7 @@ mod tests {
         .await;
         let path = core.shared.instructions.own_home.join("config.toml");
         let expected = format!(
-            "tools.bash.permission: Input should be 'always', 'never' or 'ask'. Open {} to fix the rule.",
+            "The rule for tools.bash.permission in Vibe's settings file is not valid: it must be always, never or ask. The rule was not changed. Open {} to fix the rule, then try again.",
             path.display()
         );
         for mode in ["accept-edits", "auto-approve"] {
@@ -240,7 +309,7 @@ mod tests {
         assert_eq!(
             actual.message,
             format!(
-                "tools.bash.permission: Input should be 'always', 'never' or 'ask'. Open {} to fix the rule.",
+                "The rule for tools.bash.permission in Vibe's settings file is not valid: it must be always, never or ask. The rule was not changed. Open {} to fix the rule, then try again.",
                 path.display()
             )
         );
@@ -269,7 +338,7 @@ mod tests {
         assert_eq!(
             actual.message,
             format!(
-                "tools.bash.permission: Input should be 'always', 'never' or 'ask'. Open {} to fix the rule.",
+                "The rule for tools.bash.permission in Vibe's settings file is not valid: it must be always, never or ask. The rule was not changed. Open {} to fix the rule, then try again.",
                 path.display()
             )
         );
@@ -343,7 +412,7 @@ for line in sys.stdin:
         );
         assert!(core.shared.store.view("detached-chat").is_some());
         let expected = format!(
-            "tools.bash.permission: Input should be 'always', 'never' or 'ask'. Open {} to fix the rule.",
+            "The rule for tools.bash.permission in Vibe's settings file is not valid: it must be always, never or ask. The rule was not changed. Open {} to fix the rule, then try again.",
             home.join("config.toml").display()
         );
         for (method, params) in [
@@ -411,6 +480,99 @@ for line in sys.stdin:
         core.shutdown().await;
     }
 
+    #[tokio::test]
+    async fn verified_prose_and_structured_paths_alone_carry_the_repair_marker() {
+        let core = crate::offline_core::start_with("config-rule-repair-marker", |_, root| {
+            let home = root.join("vibe-home");
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::write(
+                home.join("config.toml"),
+                "[tools.bash]\npermission = \"sometimes\"\n",
+            )
+            .unwrap();
+        })
+        .await;
+        let prose = broken_rule_error("config/read");
+        let structured = vw_gate::GateError::Transport(vw_rpc::RpcError::Remote {
+            method: "config/read".into(),
+            error: serde_json::from_value(json!({
+                "code": "invalid_params", "message": "Invalid params",
+                "data": {"issues": [{"path": ["permission"], "message": "Input should be 'always', 'never' or 'ask'"}]}
+            })).unwrap(),
+        });
+        for error in [&prose, &structured] {
+            let result = from_gate(&core.shared, "config/read", error);
+            assert_eq!(result.repair, Some(crate::RepairTarget::AppConfig));
+            assert!(
+                result
+                    .message
+                    .contains("The rule for tools.bash.permission")
+            );
+        }
+        std::fs::write(
+            core.shared.instructions.own_home.join("config.toml"),
+            "[tools.bash]\npermission = \"ask\"\n",
+        )
+        .unwrap();
+        for error in [&prose, &structured] {
+            assert_eq!(from_gate(&core.shared, "config/read", error).repair, None);
+        }
+        core.shutdown().await;
+    }
+
+    /// Only the verified rule is attributed to the app's file; other issues stay Vibe's diagnosis.
+    #[tokio::test]
+    async fn a_permission_rule_and_another_rejected_rule_share_one_repair_sentence() {
+        let core = crate::offline_core::start_with("config-rule-two-rules", |_, root| {
+            let home = root.join("vibe-home");
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::write(
+                home.join("config.toml"),
+                "[tools.bash]\npermission = \"sometimes\"\n",
+            )
+            .unwrap();
+        })
+        .await;
+        let path = core.shared.instructions.own_home.join("config.toml");
+        let error = vw_gate::GateError::Transport(vw_rpc::RpcError::Remote {
+            method: "session/list".into(),
+            error: serde_json::from_value(json!({
+                "code": "invalid_params",
+                "message": "Invalid params",
+                "data": {"issues": [
+                    {"path": ["permission"], "message": "Input should be 'always', 'never' or 'ask'"},
+                    {"path": ["models", 0, "name"], "message": "Field required."}
+                ]}
+            }))
+            .unwrap(),
+        });
+        assert_eq!(
+            from_gate(&core.shared, "session/list", &error).message,
+            format!(
+                "The rule for tools.bash.permission in Vibe's settings file is not valid: it must be always, never or ask. The rule was not changed. Open {} to fix the rule, then try again. models.0.name: Field required.",
+                path.display()
+            )
+        );
+        core.shutdown().await;
+    }
+
+    /// The generic file name is for one case only: the app's own file holds the rule, but its path is not text.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_is_not_text_names_the_file_by_its_role() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let rejected = [super::Rejected::Permission("bash".to_owned())];
+        let odd = std::path::Path::new(std::ffi::OsStr::from_bytes(b"/home/\xff/vibe/config.toml"));
+        assert_eq!(
+            super::repair_message(&rejected, odd),
+            "The rule for tools.bash.permission in Vibe's settings file is not valid: it must be always, never or ask. The rule was not changed. Open Vibe's settings file (config.toml) to fix the rule, then try again."
+        );
+        assert_eq!(
+            super::repair_message(&rejected, std::path::Path::new("/home/u/vibe/config.toml")),
+            "The rule for tools.bash.permission in Vibe's settings file is not valid: it must be always, never or ask. The rule was not changed. Open /home/u/vibe/config.toml to fix the rule, then try again."
+        );
+    }
+
     #[test]
     fn vibe_315_config_permission_error_names_the_rule() {
         let error = serde_json::from_value(json!({
@@ -467,3 +629,7 @@ for line in sys.stdin:
         assert_eq!(detail(&missing_data), None);
     }
 }
+
+#[cfg(test)]
+#[path = "config_validation_send_tests.rs"]
+mod send_tests;

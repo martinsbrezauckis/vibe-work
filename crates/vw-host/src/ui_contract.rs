@@ -76,7 +76,8 @@ fn contract(route: &str, action: Option<&str>) -> Contract {
             Some("read"),
         )
         | (
-            "menu" | "worktrees" | "projects" | "changes" | "explorer" | "skills" | "terminal",
+            "menu" | "worktrees" | "projects" | "changes" | "explorer" | "skills" | "terminal"
+            | "diagram",
             Some("state"),
         ) => Contract::Read(&[]),
         ("composer" | "documents" | "transcript" | "voice", Some("read"))

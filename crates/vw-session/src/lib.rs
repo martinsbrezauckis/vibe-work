@@ -16,6 +16,7 @@ mod activity;
 mod anomaly;
 mod change;
 mod fanout;
+mod generation;
 mod history;
 mod lifecycle;
 mod patch;
@@ -27,10 +28,11 @@ pub use activity::Activity;
 pub use anomaly::{Anomalies, AnomalyCounts, AnomalyKind, AnomalyRecord};
 pub use change::{Action, Applied, Change, Notification, SessionView};
 pub use fanout::{Delivery, Subscription, Waker};
+pub use generation::ResumeFence;
 pub use history::{HISTORY_LIMIT, HistoryRequest};
 pub use lifecycle::{LoadError, LoadKind, SessionRow};
 pub use patch::{PatchError, apply_patch};
-pub use store::SessionStore;
+pub use store::{GenerationGuard, SessionStore};
 
 /// One-line statement of what this crate is responsible for, exposed so tests and diagnostics
 /// can assert which crate they are looking at.

@@ -23,12 +23,16 @@ export function RunBar({
   status,
   waiting = false,
   inputWaiting = false,
+  unread = false,
+  staleTurn = false,
   onStop,
   onShowPrompt,
 }: {
   status: string;
   waiting?: boolean;
   inputWaiting?: boolean;
+  unread?: boolean;
+  staleTurn?: boolean;
   onStop: () => void;
   /** While a prompt waits, the status is a button that goes to it (the next one on each press). */
   onShowPrompt?: () => void;
@@ -48,11 +52,15 @@ export function RunBar({
         ) : (
           status || "Working."
         )}
-        {inputWaiting
-          ? " Enter or Tab sends your message now."
-          : waiting
-            ? ""
-            : " Enter steers, Tab queues the next prompt."}
+        {unread
+          ? ""
+          : staleTurn
+            ? " Enter or Tab starts a new turn."
+            : inputWaiting
+              ? " Enter or Tab sends your message now."
+              : waiting
+                ? ""
+                : " Enter steers, Tab queues the next prompt."}
       </span>
       <Button
         data-testid="composer.composer-parts-mini"
@@ -78,6 +86,9 @@ export function QueueList({
   onSave,
   onCancel,
   onRemove,
+  paused = false,
+  resuming = false,
+  onResume,
   opening = null,
   held = null,
   saving = false,
@@ -91,6 +102,9 @@ export function QueueList({
   onSave: () => void;
   onCancel: () => void;
   onRemove: (id: string) => void;
+  paused?: boolean;
+  resuming?: boolean;
+  onResume?: () => void;
   opening?: string | null;
   held?: string | null;
   saving?: boolean;
@@ -109,6 +123,18 @@ export function QueueList({
           data-state={editing?.queueItemId === item.id ? "editing" : undefined}
         >
           <span className="queue-n">{String(i + 1)}</span>
+          {paused ? <span className="queue-paused">Paused</span> : null}
+          {paused && i === 0 && onResume !== undefined ? (
+            <Button
+              data-testid="composer.queue-resume"
+              type="button"
+              appearance="compact"
+              disabled={resuming || editing !== null || opening !== null || held !== null}
+              onClick={onResume}
+            >
+              Resume
+            </Button>
+          ) : null}
           {editing?.queueItemId === item.id ? (
             <>
               <span role="img" aria-label={TEXT.queueEditLock} title={TEXT.queueEditLock}>

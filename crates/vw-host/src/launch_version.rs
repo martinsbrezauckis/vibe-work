@@ -17,12 +17,12 @@ pub(crate) fn runtime(repo: &Path) -> Result<PathBuf, LaunchError> {
 }
 
 pub(crate) fn check(server: &Path, run: &Path) -> Result<(), LaunchError> {
+    let expected = pinned()?;
     if vw_supervisor::adapter_python(server).is_none() {
         return Err(LaunchError::Version(
-            vw_supervisor::SupervisorError::UnprovenInterpreter.to_string(),
+            vw_supervisor::unproven_interpreter_sentence(&expected),
         ));
     }
-    let expected = pinned()?;
     let server = server.to_owned();
     let home = run.join("version-probe");
     let args = std::env::var("VW_DEV_SERVER_ARGS")
@@ -100,7 +100,7 @@ mod tests {
             "development check executed an unguardable server"
         );
         assert!(
-            error.contains("cannot run with Vibe Work's safety guards"),
+            error.starts_with(vw_supervisor::UNPROVEN_INTERPRETER),
             "{error}"
         );
         std::fs::remove_dir_all(dir).unwrap();

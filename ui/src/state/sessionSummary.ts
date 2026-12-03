@@ -68,6 +68,8 @@ export interface SessionEntry {
   /** The full `PublicSessionState` once a snapshot arrived; `null` for listing-only rows. */
   state: Record<string, JsonValue | undefined> | null;
   localOnly: boolean;
+  /** Generation of the most recent tagged state observation. */
+  generation?: number;
   /** The core's resolved access mode, available even before the session has a runtime. */
   accessMode?: string;
   /** Ownership derived by the core from the parent's childSessions, never from ancestry alone. */
@@ -83,6 +85,14 @@ export interface SessionEntry {
   runtime?: JsonValue;
   /** The running turn's model-request retry (`turnRetry.ts`); absent when there is none. */
   retry?: TurnRetry;
+  /**
+   * Known cut-off turn IDs, retained even when the chat shows idle or a newer turn: an older read can arrive later.
+   */
+  deadTurns?: readonly string[];
+  /** Producer generations known from channel events or accepted turn replies. */
+  turnGenerations?: Readonly<Record<string, number>>;
+  /** Effective mark only while the shown running turn is one of the known cut-off turns. */
+  staleTurn?: string;
 }
 
 function str(value: JsonValue | undefined): string | null {

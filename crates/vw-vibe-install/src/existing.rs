@@ -32,11 +32,12 @@ pub fn version_warning(found: &str, pinned: &str) -> String {
     format!("This install is Vibe {found}; Vibe Work needs Vibe {pinned}.")
 }
 
-/// The same guard requirement used at launch, for choices shown during setup and later starts.
-pub(crate) fn interpreter_warning(server: &Path) -> Option<String> {
+/// The same guard requirement used at launch, for choices shown during setup and later starts. `pinned` is the Vibe
+/// version the app needs; the sentence names it.
+pub(crate) fn interpreter_warning(server: &Path, pinned: &str) -> Option<String> {
     vw_supervisor::adapter_python(server)
         .is_none()
-        .then(|| vw_supervisor::SupervisorError::UnprovenInterpreter.to_string())
+        .then(|| vw_supervisor::unproven_interpreter_sentence(pinned))
 }
 
 /// True when the canonical candidate `path` lies in Vibe Work's own install folder `own`, which is skipped (it is
@@ -77,7 +78,7 @@ pub async fn find(
     let mut out = Vec::new();
     for (index, path) in seen.into_iter().enumerate() {
         let home = probe_dir.join(format!("probe-{index}"));
-        let guard_warning = interpreter_warning(&path);
+        let guard_warning = interpreter_warning(&path, pinned);
         let version = if guard_warning.is_none() {
             probe(&path, &home, parent_env).await
         } else {

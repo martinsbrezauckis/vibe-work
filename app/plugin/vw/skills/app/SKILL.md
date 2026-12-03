@@ -20,6 +20,12 @@ Accept edits and Full access are offered; saved Ask chats reopen in Accept edits
 Accept edits skips cards for `preview_list`, `preview_console`, `search`, `processes_list`, `port_lease`, `panel_read`, `handbook_answers`, `browser_read`, `browser_capture`, `handbook_check` without `repair` and `preview_screenshot` without `width`. Preview resize/open and stylesheet repair ask. `browser_act` and Your Chrome: click, type, choose, navigate without cards; Accept edits keeps upload cards. Form sends run without confirmation in Accept edits and Full access.
 Ordinary agent write paths to skill folders or tool-rule files are refused; computed shell paths remain a limit. `propose_protected_change` sends skill changes for the user's review; only the user changes tool rules. The selected Vibe installation is private to Vibe Work. The Debug API controls app actions as the user, except secrets.
 
+## Calls that did not finish
+A call comes back as a thrown error in `run_typescript` (`e.message` is the reason) or as a value. Read its text and fields, and tell the user why:
+1. A reason may say the call was refused before it ran. Only then is it safe to say nothing was done; solve the reason before trying again. A `Not run` or `Not done` prefix alone is not proof.
+2. Otherwise it ran or may have run, including an unclassified `Error:`, `Outcome unknown:`, `Stopped or failed after native input was sent.`, `Result withheld:` or `Page JavaScript failed:`; or a value with `error`, `ok: false` (a queued act with `pending: true` may still run), `stopped: false` or a `status` of `failed`, `unknown`, `refused`, `stopped`, `partial` or `not_run`. Do not repeat it: check the current state first.
+A Stop from the user ends the work: do not go on; wait for the user. The value `Not run: the user declined this.` is a No from the user, or a question that could not be shown to them; nothing was done either way, so do not ask again. A search hit whose file name looks like a refusal is a hit, not a refusal.
+
 ## Chats and window
 - Queue edits hold the message; leaving cancels the edit and keeps the original.
 - Send in an empty folder starts a Temporary chat. Quit deletes it; startup retries failures. Busy folder removal retries briefly, then on Quit/startup once no Temporary chats remain. Outside changes remain.

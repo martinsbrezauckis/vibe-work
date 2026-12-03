@@ -60,6 +60,11 @@ export interface AddPrefill {
   name: string;
   /** Start with "This server needs an API key" ticked. */
   key: boolean;
+  /**
+   * Start on "Command on this computer": the arguments to fill in (the program stays empty and has the focus) and
+   * a hint under the Command field, or `null` for none. Opens in this mode only while Developer permissions is on.
+   */
+  command?: { args: readonly string[]; hint: string | null };
 }
 
 /** The key part of an `addKeyServer` request: an existing vault secret or a new one, and the header. */
@@ -96,6 +101,11 @@ const INITIAL: ConnectorsState = {
   prompts: [],
   note: null,
 };
+
+/** A core sentence as the page shows it (the core's sentences start lower-case, they also go to logs). */
+function sentenceOf(message: string): string {
+  return message.charAt(0).toUpperCase() + message.slice(1);
+}
 
 /** The session a Mistral sign-in goes through: the shown one, else the most recently active one. */
 export function contextSession(core: CoreController, shell: Shell): string | null {
@@ -156,8 +166,7 @@ export function createConnectors(deps: {
     }
     // Declining the native dialog is the user's own answer: no error line.
     // The core's sentences start lower-case (they also go to logs); the page shows them as sentences.
-    const sentence = error.message.charAt(0).toUpperCase() + error.message.slice(1);
-    if (error.code !== "confirmationDeclined") patch({ note: sentence });
+    if (error.code !== "confirmationDeclined") patch({ note: sentenceOf(error.message) });
     return error.message;
   };
 
@@ -318,9 +327,13 @@ export function createConnectors(deps: {
       },
       /**
        * Adds a command-started server under Developer permissions: the core checks, resolves the program and
-       * confirms natively. Returns the saved name, or null (the reason is the page's note).
+       * confirms natively. Returns the saved name, or null (the reason is the page's note, and `onRefused` gets it
+       * too, except when the person declined the dialog).
        */
-      async addCommandServer(input: CommandInput): Promise<string | null> {
+      async addCommandServer(
+        input: CommandInput,
+        onRefused?: (sentence: string) => void,
+      ): Promise<string | null> {
         try {
           const result = await request(origin, {
             op: "addCommandServer",
@@ -337,6 +350,8 @@ export function createConnectors(deps: {
           return result.name;
         } catch (thrown) {
           fail(thrown);
+          const error = toCallError(thrown).error;
+          if (error.code !== "confirmationDeclined") onRefused?.(sentenceOf(error.message));
           return null;
         }
       },

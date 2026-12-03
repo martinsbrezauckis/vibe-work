@@ -113,6 +113,7 @@ export function ModelMenu({
         emptyLabel="No models are configured."
         options={models.map((model) => ({
           value: model.alias,
+          disabled: model.waiting === true,
           label: modelTerm(model.alias, model.label).name,
           tooltip: modelTerm(model.alias, model.label).tooltip,
           description: `${model.contextLabel}${model.supportsImages ? " · sees images" : ""}`,

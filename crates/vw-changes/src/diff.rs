@@ -107,12 +107,17 @@ fn compute_once(baseline: &Baseline, trust: bool) -> Result<(Diff, Entries), Cha
                 removed: 0,
                 old_mode: None,
                 new_mode: None,
-                blob: None,
+                // No blob exists for a file this large: its size and modified time stand in, so an action
+                // and the fingerprint notice any change to it.
+                blob: Some(format!("large:{}:{}", large.size, large.modified_ms)),
                 size: Some(large.size),
                 hunks: Vec::new(),
                 hunk_count: 0,
                 turn: None,
                 case_only: false,
+                kept_on_revert: false,
+                ignored_now: Some(false),
+                tracked_now: Some(false),
                 raw_path: large.raw.clone(),
                 raw_old_path: None,
                 base_id: None,
@@ -121,15 +126,158 @@ fn compute_once(baseline: &Baseline, trust: bool) -> Result<(Diff, Entries), Cha
             });
         }
     }
+    let mut notes = scan.notes;
+    protect_new_files(baseline, &mut files, scan.unsafe_new, &mut notes);
     let fingerprint = fingerprint(&files);
     Ok((
         Diff {
             files,
             fingerprint,
-            notes: scan.notes,
+            notes,
         },
         scan.entries,
     ))
+}
+
+/// Pre-chat entries the baseline holds no bytes for, found again under a new name.
+fn moved_entries(
+    baseline: &Baseline,
+    record: &crate::ignored_start::Record,
+    any_candidates: bool,
+) -> crate::origin::Moved {
+    let root = &baseline.repo().root;
+    let mut moved = crate::origin::Moved::default();
+    if !any_candidates {
+        return moved;
+    }
+    if let crate::ignored_start::Record::Present(start) = record {
+        start.moved(root, &mut moved);
+    }
+    for large in baseline.large() {
+        let raw = if large.raw.is_empty() {
+            large.path.as_bytes().to_vec()
+        } else {
+            large.raw.clone()
+        };
+        let entry = crate::origin::Seen {
+            path: raw,
+            id: large.id.unwrap_or((0, 0)),
+            size: large.size,
+            modified_ms: large.modified_ms,
+            dir: false,
+        };
+        moved.add(root, &entry, large.id.is_some());
+    }
+    moved
+}
+
+/// How far before the review's start a file's modified time must lie to count as older than the chat.
+const START_SLACK_MS: u64 = 2_000;
+
+fn protect_new_files(
+    baseline: &Baseline,
+    files: &mut [FileChange],
+    unsafe_new: bool,
+    notes: &mut Vec<String>,
+) {
+    let record = if baseline
+        .state()
+        .checkout_identity
+        .as_ref()
+        .is_none_or(|identity| identity.created_ns.is_none())
+    {
+        crate::ignored_start::Record::Older
+    } else {
+        crate::ignored_start::load(baseline.dir())
+    };
+    match &record {
+        crate::ignored_start::Record::Older => notes.push(vw_vocabulary::texts::CHANGES_OLDER_CHAT_KEEPS_NEW_FILES.into()),
+        crate::ignored_start::Record::Unavailable => notes.push("The ignored files at the start of the chat could not be recorded or read, so Revert keeps files that look new.".into()),
+        crate::ignored_start::Record::Present(_) => {}
+    }
+    // Keeping files is the safe side: names that cannot be told apart by case are compared folded.
+    let insensitive = crate::worktree::case_insensitive_or_unknown(&baseline.repo().root);
+    let candidates: Vec<&[u8]> = files
+        .iter()
+        .filter(|f| matches!(f.status, FileStatus::Added | FileStatus::Renamed) && !f.case_only)
+        .map(|f| f.raw_path.as_slice())
+        .collect();
+    let current_ignored = crate::ignored_start::ignored_now(baseline.repo(), &candidates);
+    if current_ignored.is_err() {
+        notes.push(
+            "Git's current ignore rules could not be checked, so Revert keeps files that look new."
+                .into(),
+        );
+    }
+    let current_tracked = if candidates.is_empty() {
+        Ok(std::collections::HashSet::new())
+    } else {
+        crate::ignored_start::tracked_now(baseline.repo())
+    };
+    if current_tracked.is_err() {
+        notes.push(
+            "Git's current index could not be checked, so Revert keeps files that look new.".into(),
+        );
+    }
+    let root = &baseline.repo().root;
+    let moved = moved_entries(baseline, &record, !candidates.is_empty());
+    // A file last written well before the review started was not written by the chat (a move keeps the
+    // modified time): it may have been here before. The slack covers coarse clocks and time stamps.
+    let started = baseline.state().taken_at_ms.saturating_sub(START_SLACK_MS);
+    let tracked_folded: std::collections::HashSet<String> = match &current_tracked {
+        Ok(paths) if insensitive => paths
+            .iter()
+            .map(|p| String::from_utf8_lossy(p).to_lowercase())
+            .collect(),
+        _ => std::collections::HashSet::new(),
+    };
+    for file in files {
+        if matches!(file.status, FileStatus::Added | FileStatus::Renamed) && !file.case_only {
+            file.ignored_now = current_ignored
+                .as_ref()
+                .ok()
+                .map(|paths| paths.contains(&file.raw_path));
+            file.tracked_now = current_tracked.as_ref().ok().map(|paths| {
+                paths.contains(&file.raw_path)
+                    || (insensitive
+                        && tracked_folded
+                            .contains(&String::from_utf8_lossy(&file.raw_path).to_lowercase()))
+            });
+            file.kept_on_revert = file.ignored_now == Some(true)
+                || file.tracked_now == Some(true)
+                || current_ignored.is_err()
+                || current_tracked.is_err()
+                || unsafe_new
+                || moved.holds(root, &file.raw_path)
+                || (!verifiable_rename(file)
+                    && crate::origin::written_before(root, &file.raw_path, started))
+                || baseline.large().iter().any(|large| {
+                    large.path == file.path
+                        || (!large.raw.is_empty() && large.raw == file.raw_path)
+                        || (insensitive && large.path.to_lowercase() == file.path.to_lowercase())
+                })
+                || match &record {
+                    crate::ignored_start::Record::Present(start) => {
+                        start.contains(&file.raw_path, insensitive)
+                            || start.blob_matches(file.blob.as_deref())
+                    }
+                    _ => true,
+                };
+        }
+    }
+}
+
+/// A renamed file whose revert can lose nothing even when the file is older than the review: the baseline
+/// holds its exact bytes (a rename is paired by identical content), the old name is written back first, and
+/// the new name is deleted only after a re-read through the anchored parent finds those very bytes
+/// (`review::verify_content` re-reads Text and Binary rows in full: such a row never exceeds
+/// [`MAX_COMPARE_BYTES`]). Too large rows are not re-read there, so they stay under the modified-time rule
+/// like a file the baseline does not have.
+fn verifiable_rename(file: &FileChange) -> bool {
+    file.status == FileStatus::Renamed
+        && matches!(file.content, ContentKind::Text | ContentKind::Binary)
+        && file.base_id.is_some()
+        && file.base_id == file.blob
 }
 
 /// The changed paths as diff records, renames paired by identical content (a moved file with edits shows as
@@ -396,6 +544,9 @@ fn file_of(
         hunk_count: 0,
         turn: None,
         case_only: false,
+        kept_on_revert: false,
+        ignored_now: Some(false),
+        tracked_now: Some(false),
         raw_path: entry.path.clone(),
         raw_old_path: (entry.status == 'R').then(|| entry.old_path.clone()),
         base_id: (!zero(&entry.old_id)).then(|| entry.old_id.clone()),
@@ -479,12 +630,15 @@ fn fingerprint(files: &[FileChange]) -> String {
         .iter()
         .map(|f| {
             format!(
-                "{}\0{:?}\0{:?}\0{}\0{}",
+                "{}\0{:?}\0{:?}\0{}\0{}\0{}\0{:?}\0{:?}",
                 f.path,
                 f.status,
                 f.content,
                 f.blob.as_deref().unwrap_or(""),
-                f.size.unwrap_or(0)
+                f.size.unwrap_or(0),
+                f.kept_on_revert,
+                f.ignored_now,
+                f.tracked_now
             )
             .into_bytes()
         })

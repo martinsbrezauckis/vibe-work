@@ -315,21 +315,15 @@ impl Core {
             return Err(self.fail_closed(restore, agent));
         }
         restore.verified = true;
-        sessions::observe(&self.shared, method, &params, &reply.result).await?;
-        let mut runtime = Box::pin(crate::model_choices::restore(
+        sessions::observe_from(
             &self.shared,
-            &id,
-            reply.result["runtime"].clone(),
-            restore.model.clone(),
-        ))
-        .await;
-        crate::model_choices::certify(&self.shared, &id, &mut runtime);
-        // Publish the verified runtime even when Vibe only returns it in the switch's reply.
-        let applied = self.shared.store.apply(vw_session::Notification::new(
-            "runtime/updated",
-            json!({"sessionId": id, "runtime": runtime}),
-        ));
-        let _ = self.shared.loads.send(applied).await;
+            method,
+            &params,
+            &reply.result,
+            reply.generation,
+        )
+        .await?;
+        self.publish_restored_runtime(&id, &reply, &restore).await;
         // No full-access alert here: reopening puts back the mode the session had; the alert belongs to
         // the user's own switch up (`full_access_alert.rs`).
         drop(restore);
@@ -351,6 +345,36 @@ impl Core {
             });
         }
         Ok(())
+    }
+
+    /// Publishes the verified runtime even when Vibe returned it only in the switch reply.
+    async fn publish_restored_runtime(
+        &self,
+        id: &str,
+        reply: &vw_gate::Reply,
+        restore: &Restoring,
+    ) {
+        let mut runtime = Box::pin(crate::model_choices::restore(
+            &self.shared,
+            id,
+            reply.result["runtime"].clone(),
+            restore.model.clone(),
+        ))
+        .await;
+        crate::model_choices::certify(&self.shared, id, &mut runtime);
+        let notification = vw_session::Notification::new(
+            "runtime/updated",
+            json!({"sessionId": id, "runtime": runtime}),
+        );
+        let applied = match reply.generation {
+            Some(generation) => self.shared.store.apply_from(generation, notification),
+            None => self.shared.store.apply(notification),
+        };
+        if applied.boundary_generation.is_some() {
+            self.shared.channels.deliver_boundary(applied);
+        } else {
+            let _ = self.shared.loads.send(applied).await;
+        }
     }
 
     /// Closes the session's channel while it is still "being restored" (so nothing can use it), tells
@@ -397,6 +421,9 @@ fn reports_agent(result: &Value, wanted: &str) -> bool {
 #[cfg(all(test, unix))]
 #[path = "restore_cancel_tests.rs"]
 mod cancel_tests;
+#[cfg(all(test, unix))]
+#[path = "restore_retry_cancel_tests.rs"]
+mod retry_cancel_tests;
 
 #[cfg(test)]
 mod tests {

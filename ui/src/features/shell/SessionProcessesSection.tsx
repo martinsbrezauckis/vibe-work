@@ -2,8 +2,8 @@
  * The open session's part of the Processes dialog: its dev servers and long commands, each with
  * its command, kind, ports, Output (live while shown; a Terminal tab server's output is in that tab) and Stop.
  * Depends on: AppContext, state/createStore, state/sessionProcesses. Called by: LeftRunning (the Processes dialog).
- * Invariants: renders only; output is text in a `<pre>` (never HTML); Stop never asks again (the click is the
- * decision, the window's own trusted surface).
+ * Invariants: renders only; output is text in a `<pre>` (never HTML). Stopping an earlier chat's process
+ * asks for confirmation in Core; other Stop clicks remain the window's decision.
  */
 import { TEXT } from "../../vocabulary";
 import type { ReactElement } from "react";
@@ -15,6 +15,7 @@ import { type SessionProcesses, processTitle } from "../../state/sessionProcesse
 
 const KIND_TEXT: Record<string, string> = {
   vibe: "Vibe's background process: it ends when Vibe or this chat's connection ends.",
+  vibeEarlier: "Vibe's background process from an earlier chat. Stopping it requires confirmation.",
   started:
     "Started for the agent by Vibe Work: it keeps running until you stop it, also after you quit.",
   // Quitting ends the Terminal tab and what runs in it, but a program detached from the terminal
@@ -28,6 +29,7 @@ const KIND_WORDS: Record<string, string> = {
   started: "started for the agent",
   terminal: "started in the Terminal tab",
   vibe: "Vibe background process",
+  vibeEarlier: "Vibe background process",
 };
 
 function Row({
@@ -43,6 +45,7 @@ function Row({
 }): ReactElement {
   const title = processTitle(item);
   const running = item.status === "running";
+  const unconfirmed = item.status === "unconfirmed";
   return (
     <li data-item-id={item.id} data-session-process={item.id} data-kind={item.kind}>
       <div className="proc-row">
@@ -52,12 +55,14 @@ function Row({
           </span>
           <span className="d" title={KIND_TEXT[item.kind] ?? ""}>
             {KIND_WORDS[item.kind] ?? KIND_WORDS["vibe"]}
-            {` · ${item.status}`}
+            {` · ${unconfirmed ? TEXT.processNotConfirmed : item.status}`}
             {item.ports.length > 0 &&
               ` · port${item.ports.length === 1 ? "" : "s"} ${item.ports.join(", ")}`}
             {item.pid !== null && ` · pid ${String(item.pid)}`}
+            {item.kind === "vibeEarlier" && " · from the earlier chat"}
             {item.earlier && " · from last time"}
           </span>
+          {unconfirmed && <span className="d">{TEXT.processNotConfirmedReason}</span>}
         </span>
         {item.kind !== "terminal" && (
           <Button
@@ -76,7 +81,8 @@ function Row({
           variant="danger"
           shape="outlined"
           disabled={stopping || !running}
-          aria-label={`Stop ${title}`}
+          title={unconfirmed ? TEXT.processNotConfirmedReason : undefined}
+          aria-label={stopping ? undefined : `Stop ${title}`}
           onClick={() => {
             void procs.stop(item.id);
           }}

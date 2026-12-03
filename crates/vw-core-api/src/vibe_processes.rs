@@ -3,7 +3,7 @@
 //! Called by Core startup and the session panel. Turn cancellation and missing Vibe snapshots never
 //! erase receipts. No project files or inferred command/cwd matches can register a process.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -24,14 +24,20 @@ mod listener_tests;
 #[path = "vibe_processes_registration_tests.rs"]
 mod registration_tests;
 
+#[cfg(all(test, unix))]
+#[path = "vibe_processes_handoff_tests.rs"]
+mod handoff_tests;
+
 #[derive(Clone)]
 pub(crate) struct Tracked {
+    /// The original chat, as reported by Vibe; ownership never follows a clear.
     pub(crate) session: String,
     pub(crate) id: String,
     pub(crate) command: String,
     pub(crate) process: ProcessRef,
 }
 
+/// Keyed by Vibe's own (session, process) ids.
 type Records = Arc<Mutex<HashMap<(String, String), Tracked>>>;
 
 /// Owned by Core, including its authenticated listener and monitor registrations.
@@ -39,6 +45,17 @@ pub(crate) struct VibeProcesses {
     /// The local listener's port (a port of Vibe Work itself).
     port: u16,
     records: Records,
+    /// Immediate predecessor edges, read transitively; the edge never grants process authority.
+    lineage: Mutex<HashMap<String, HashSet<String>>>,
+    #[cfg(test)]
+    pub(crate) panel_snapshots: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    stop_barrier: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
     registry: OwnProcessRegistry,
     task: JoinHandle<()>,
 }
@@ -116,6 +133,11 @@ impl VibeProcesses {
         Ok(Self {
             port,
             records,
+            lineage: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            panel_snapshots: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            stop_barrier: Mutex::new(None),
             registry,
             task,
         })
@@ -132,6 +154,16 @@ impl VibeProcesses {
 
     /// Live receipts, pruned only by OS identity. A missing upstream listing is not an exit.
     pub(crate) fn live(&self, session: &str) -> Vec<Tracked> {
+        self.live_for(&[session.to_owned()])
+    }
+
+    /// Live receipts of all named owners from one record snapshot (one panel poll).
+    pub(crate) fn live_for(&self, sessions: &[String]) -> Vec<Tracked> {
+        #[cfg(test)]
+        if sessions.iter().all(|s| !s.is_empty()) {
+            self.panel_snapshots
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         let snapshot: Vec<_> = self
             .records
             .lock()
@@ -142,7 +174,7 @@ impl VibeProcesses {
         let mut live = Vec::new();
         for item in snapshot {
             if vw_procmon::is_alive(item.process) {
-                if item.session == session {
+                if sessions.contains(&item.session) {
                     live.push(item);
                 }
             } else {
@@ -158,6 +190,61 @@ impl VibeProcesses {
             }
         }
         live
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn pause_stop_for_test(&self) {
+        let barrier = self
+            .stop_barrier
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some((entered, resume)) = barrier {
+            let _ = entered.send(());
+            let _ = resume.await;
+        }
+    }
+
+    /// Record a read-only predecessor relationship. Edges may arrive out of order.
+    pub(crate) fn link_predecessor(&self, old: &str, new: &str) {
+        if old != new {
+            self.lineage
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(new.to_owned())
+                .or_default()
+                .insert(old.to_owned());
+        }
+    }
+
+    /// Original owners visible from this chat; cycles cannot add the chat itself.
+    pub(crate) fn predecessors(&self, session: &str) -> HashSet<String> {
+        let lineage = self.lineage.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut seen = HashSet::new();
+        let mut pending = vec![session.to_owned()];
+        while let Some(current) = pending.pop() {
+            if let Some(parents) = lineage.get(&current) {
+                for parent in parents {
+                    if parent != session && seen.insert(parent.clone()) {
+                        pending.push(parent.clone());
+                    }
+                }
+            }
+        }
+        seen
+    }
+
+    /// Move other process registrations while receipt publication is locked. A racing receipt either exists
+    /// in `retained` or registers under its original owner after the sweep.
+    pub(crate) fn hand_off_other_processes(
+        &self,
+        monitor: &vw_procmon::ProcMon,
+        old: &str,
+        new: &str,
+    ) -> Result<vw_procmon::HandOffReport, vw_procmon::LedgerError> {
+        let records = self.records.lock().unwrap_or_else(PoisonError::into_inner);
+        let retained = records.values().map(|tracked| tracked.process).collect();
+        monitor.session_handed_off_except(old, new, &retained)
     }
 }
 

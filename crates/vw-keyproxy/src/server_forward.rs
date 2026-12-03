@@ -34,7 +34,6 @@ use zeroize::Zeroizing;
 pub(super) fn model_post(route: &RouteSpec, streamed_chat: bool) -> bool {
     route.template == "/v1/chat/completions" && streamed_chat
 }
-
 /// Route revocation is deterministic for this request. A 422 keeps the pinned Vibe runtime
 /// from retrying the same POST while preserving the existing typed relay error family.
 #[cfg(test)]
@@ -46,33 +45,37 @@ pub(super) fn route_unreachable_for_session(session: Option<&str>) -> Response {
     error_for_session(
         StatusCode::UNPROCESSABLE_ENTITY,
         "vibe_work_upstream_unreachable",
-        "Vibe Work could not reach Mistral. Check the network or proxy settings.",
+        super::sentences::UPSTREAM_UNREACHABLE,
         session,
     )
 }
-
+fn route_changed_after_response(session: Option<&str>) -> Response {
+    error_for_session(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "vibe_work_route_changed",
+        super::sentences::ROUTE_CHANGED,
+        session,
+    )
+}
 fn upstream_stream_protocol_error(session: Option<&str>) -> Response {
     error_for_session(
         StatusCode::UNPROCESSABLE_ENTITY,
         "vibe_work_upstream_protocol",
-        "Mistral's stream used an unsupported encoding. Try again later.",
+        super::sentences::UPSTREAM_PROTOCOL,
         session,
     )
 }
-
 fn rejected_network_settings(session: Option<&str>) -> Response {
     error_for_session(
         StatusCode::UNPROCESSABLE_ENTITY,
         "vibe_work_network_settings_rejected",
-        vw_mistral::network::REJECTED_SETTINGS_REASON,
+        super::sentences::NETWORK_SETTINGS_REJECTED,
         session,
     )
 }
-
 pub(crate) fn error(status: StatusCode, kind: &str, message: &str) -> Response {
     error_for_session(status, kind, message, None)
 }
-
 pub(crate) fn error_for_session(
     status: StatusCode,
     kind: &str,
@@ -95,6 +98,7 @@ pub(crate) fn error_for_session(
 enum ErrorReadFailure {
     TooLarge,
     Route,
+    TimedOut,
     Failed,
 }
 
@@ -116,11 +120,11 @@ async fn read_upstream_error(
         let next = if let Some(deadline) = deadline {
             tokio::time::timeout_at(deadline, stream.next())
                 .await
-                .map_err(|_| ErrorReadFailure::Failed)?
+                .map_err(|_| ErrorReadFailure::TimedOut)?
         } else {
             tokio::time::timeout(idle_limit, stream.next())
                 .await
-                .map_err(|_| ErrorReadFailure::Failed)?
+                .map_err(|_| ErrorReadFailure::TimedOut)?
         };
         let Some(chunk) = next else {
             return Ok(body);
@@ -152,15 +156,19 @@ pub(super) async fn relay_upstream_error(
     let body = match read_upstream_error(response, lease, deadline, idle_limit).await {
         Ok(bytes) => upstream_error::canonicalize(&bytes, status, &headers),
         Err(ErrorReadFailure::TooLarge) => upstream_error::fallback(status),
-        Err(ErrorReadFailure::Route) => return route_unreachable_for_session(session),
-        Err(ErrorReadFailure::Failed) => {
-            if deadline.is_some() {
-                return compaction_timeout(session);
-            }
+        Err(ErrorReadFailure::Route) => return route_changed_after_response(session),
+        Err(ErrorReadFailure::TimedOut) if deadline.is_some() => {
+            return compaction_timeout(session);
+        }
+        Err(ErrorReadFailure::TimedOut | ErrorReadFailure::Failed) => {
             return error_for_session(
-                StatusCode::BAD_GATEWAY,
-                "vibe_work_upstream_unreachable",
-                "Mistral's answer could not be passed on.",
+                if deadline.is_some() {
+                    StatusCode::UNPROCESSABLE_ENTITY
+                } else {
+                    StatusCode::BAD_GATEWAY
+                },
+                "vibe_work_response_interrupted",
+                super::sentences::RESPONSE_INTERRUPTED,
                 session,
             );
         }
@@ -175,40 +183,34 @@ pub(super) async fn relay_upstream_error(
     out.body(Body::from(body))
         .unwrap_or_else(|_| unreachable!())
 }
-
+#[path = "server_forward_headers.rs"]
+mod headers;
 #[cfg(test)]
 #[path = "server_forward_tests.rs"]
 mod tests;
-
-#[path = "server_forward_headers.rs"]
-mod headers;
-
 /// The 422 keeps Vibe's retry policy from repeating a slow compaction for several minutes.
 fn compaction_timeout(session: Option<&str>) -> Response {
     error_for_session(
         StatusCode::UNPROCESSABLE_ENTITY,
         "vibe_work_compaction_timeout",
-        "Context compaction took too long. The turn was stopped; try your next message or compact again.",
+        super::sentences::COMPACTION_TIMEOUT,
         session,
     )
 }
-
 fn attachment_timeout(session: Option<&str>) -> Response {
     error_for_session(
         StatusCode::UNPROCESSABLE_ENTITY,
         "vibe_work_attachment_timeout",
-        "The attachment request took too long. The turn was stopped; try your next message.",
+        super::sentences::ATTACHMENT_TIMEOUT,
         session,
     )
 }
-
 /// A refusal decided before anything is forwarded (small, so `Result`s stay cheap).
 struct Refusal {
     status: StatusCode,
     kind: &'static str,
     message: &'static str,
 }
-
 fn refuse(status: StatusCode, kind: &'static str, message: &'static str) -> Refusal {
     Refusal {
         status,
@@ -248,7 +250,7 @@ fn admit(
         return Err(refuse(
             StatusCode::UNAUTHORIZED,
             "vibe_work_proxy_token",
-            "Vibe Work's model proxy refused this request: it does not carry the current proxy token.",
+            super::sentences::PROXY_TOKEN,
         ));
     }
     let path = parts.uri.path();
@@ -258,21 +260,9 @@ fn admit(
         refuse(
             StatusCode::FORBIDDEN,
             "vibe_work_proxy_path",
-            "Vibe Work's model proxy does not forward this Mistral endpoint.",
+            super::sentences::PROXY_PATH,
         )
     })
-}
-
-/// The sentence a 503 `vibe_work_key_unavailable` carries: what the owner does to get a key in place.
-pub(super) fn key_unavailable(need: KeyNeed) -> &'static str {
-    match need {
-        KeyNeed::Unlock => {
-            "Vibe Work's vault is locked. Unlock it in Vibe Work, then run the turn again."
-        }
-        KeyNeed::Setup => {
-            "No Mistral API key is set up in Vibe Work. Add one in Settings, then run the turn again."
-        }
-    }
 }
 
 fn stopping(shared: &Shared) -> Refusal {
@@ -280,7 +270,7 @@ fn stopping(shared: &Shared) -> Refusal {
     refuse(
         StatusCode::UNPROCESSABLE_ENTITY,
         "vibe_work_proxy_stopping",
-        "Vibe Work is closing. This model request was stopped; try again after restart.",
+        super::sentences::PROXY_STOPPING,
     )
 }
 
@@ -308,12 +298,12 @@ async fn authorization(
     if *stopping_rx.borrow() {
         return Err(stopping(shared));
     }
-    let unavailable = |need: KeyNeed| {
+    let unavailable = |_: KeyNeed| {
         shared.stats.no_key.fetch_add(1, Ordering::Relaxed);
         refuse(
             StatusCode::SERVICE_UNAVAILABLE,
             "vibe_work_key_unavailable",
-            key_unavailable(need),
+            super::sentences::KEY_UNAVAILABLE,
         )
     };
     let key = if wait {
@@ -344,7 +334,7 @@ async fn authorization(
         refuse(
             StatusCode::SERVICE_UNAVAILABLE,
             "vibe_work_key_unavailable",
-            "The stored Mistral key contains characters a key cannot have. Replace it in Settings.",
+            super::sentences::KEY_UNAVAILABLE,
         )
     })?;
     auth.set_sensitive(true);
@@ -371,6 +361,10 @@ pub(super) fn timed_out(compaction: bool, session: Option<&str>) -> Response {
     }
 }
 
+enum BodyReadFailure {
+    TooLarge,
+    Interrupted,
+}
 /// Read just enough to identify a Vibe compaction. Other routes keep their existing body rule.
 async fn prepared_body(
     shared: &Shared,
@@ -392,28 +386,43 @@ async fn prepared_body(
             return Err(Box::new(error(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "vibe_work_chat_too_large",
-                "The model request is too large; remove some attachments or start a new chat.",
+                super::sentences::CHAT_TOO_LARGE,
             )));
         }
-        let read = tokio::time::timeout_at(
-            arrived + shared.config.compaction_deadline,
-            axum::body::to_bytes(body, MAX_CHAT_BODY),
-        )
+        let read = tokio::time::timeout_at(arrived + shared.config.compaction_deadline, async {
+            let mut stream = body.into_data_stream();
+            let mut bytes = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(|_| BodyReadFailure::Interrupted)?;
+                if chunk.len() > MAX_CHAT_BODY.saturating_sub(bytes.len()) {
+                    return Err(BodyReadFailure::TooLarge);
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(axum::body::Bytes::from(bytes))
+        })
         .await;
         let bytes = match read {
             Ok(Ok(bytes)) => bytes,
-            Ok(Err(_)) => {
+            Ok(Err(BodyReadFailure::TooLarge)) => {
                 return Err(Box::new(error(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "vibe_work_chat_too_large",
-                    "The model request is too large; remove some attachments or start a new chat.",
+                    super::sentences::CHAT_TOO_LARGE,
+                )));
+            }
+            Ok(Err(BodyReadFailure::Interrupted)) => {
+                return Err(Box::new(error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "vibe_work_chat_input_interrupted",
+                    super::sentences::CHAT_INPUT_INTERRUPTED,
                 )));
             }
             Err(_) => {
                 return Err(Box::new(error(
                     StatusCode::UNPROCESSABLE_ENTITY,
-                    "vibe_work_chat_upload_timeout",
-                    "The model request upload took too long; try again with fewer attachments.",
+                    "vibe_work_local_request_timeout",
+                    super::sentences::LOCAL_REQUEST_TIMEOUT,
                 )));
             }
         };
@@ -663,7 +672,7 @@ async fn relay_response(
         .as_mut()
         .is_some_and(|lease| lease.route.changed.has_changed().unwrap_or(true))
     {
-        return route_unreachable_for_session(session);
+        return route_changed_after_response(session);
     }
     shared.stats.forwarded.fetch_add(1, Ordering::Relaxed);
     debug!(
@@ -724,14 +733,23 @@ async fn relay_response(
         let read = if let Some(lease) = lease.as_mut() {
             tokio::select! {
                 biased;
-                _ = lease.route.changed.changed() => return route_unreachable_for_session(session),
+                _ = lease.route.changed.changed() => return route_changed_after_response(session),
                 read = tokio::time::timeout_at(deadline, reading) => read,
             }
         } else {
             tokio::time::timeout_at(deadline, reading).await
         };
-        let Ok(Ok(bytes)) = read else {
-            return compaction_timeout(session);
+        let bytes = match read {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(_)) => {
+                return error_for_session(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "vibe_work_response_interrupted",
+                    super::sentences::RESPONSE_INTERRUPTED,
+                    session,
+                );
+            }
+            Err(_) => return compaction_timeout(session),
         };
         return out
             .body(Body::from(bytes))
@@ -774,7 +792,7 @@ async fn relay_response(
         error_for_session(
             StatusCode::BAD_GATEWAY,
             "vibe_work_upstream_unreachable",
-            "Mistral's answer could not be passed on.",
+            super::sentences::UPSTREAM_UNREACHABLE,
             session,
         )
     })

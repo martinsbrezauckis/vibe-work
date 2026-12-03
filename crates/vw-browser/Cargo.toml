@@ -44,6 +44,7 @@ ts-rs = { workspace = true, optional = true, features = ["serde-json-impl", "no-
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
+vw-agent-tools = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Older system WebKitGTK printers omit PDF annotations (upstream 302265). Keep a text-only fallback for those

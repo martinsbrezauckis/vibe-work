@@ -180,18 +180,16 @@ impl Browser {
             scopes: probe.scopes.clone(),
         };
         let _authorization_wait = self.sessions.authorization_wait(session_id, by);
-        if !confirmer.confirm(request).await {
-            return Err(refused(confirmer.refusal_text(session_id).unwrap_or_else(
-                || {
-                    vw_ask::agent_text(
-                        &vw_ask::Outcome::Refused {
-                            by: vw_ask::AnsweredBy::Person,
-                            note: None,
-                        },
-                        &format!("access to {service} through {}", provider.name()),
-                    )
-                },
-            )));
+        if let Err(reason) = confirmer.confirm(request).await {
+            return Err(refused(reason.unwrap_or_else(|| {
+                vw_ask::agent_text(
+                    &vw_ask::Outcome::Refused {
+                        by: vw_ask::AnsweredBy::Person,
+                        note: None,
+                    },
+                    &format!("access to {service} through {}", provider.name()),
+                )
+            })));
         }
         Ok(())
     }

@@ -14,6 +14,8 @@
 //!   session was deleted, the user starts reviewing again). A result is installed only under the slots lock
 //!   and only if the generation it started in is still current; otherwise it is dropped (its watcher stops)
 //!   and, when its caller was writing the baseline folder, that folder is removed.
+//! - Review id: every review installed (a new folder, a restart, an expiry) gets a new unpredictable id, kept in the
+//!   tracker and here. Keep and Revert act only when the id their caller met is still the tracker's.
 //! - At most one writer of a session's baseline folder at a time: the holder of the session's `Claim`.
 //!   Taking, moving and restarting a baseline need it; reads never write the folder and never load it while
 //!   someone else holds the claim. Dropping the claim releases it (also on a panic).
@@ -41,6 +43,8 @@ pub(crate) struct Slots {
     next: u64,
     /// The receiver of each session's claim; the claim is held while its sender lives.
     claims: HashMap<String, watch::Receiver<()>>,
+    /// The id of each session's current review (`Tracker::review_id`), readable without the tracker's lock.
+    reviews: HashMap<String, String>,
 }
 
 impl Slots {
@@ -52,6 +56,20 @@ impl Slots {
         self.next += 1;
         self.generations.insert(session_id.to_owned(), self.next);
         self.next
+    }
+
+    /// A new review id for `session_id` (`None`, and none kept, when no random id is available: no review is
+    /// then offered to Keep or Revert).
+    fn mint(&mut self, session_id: &str) -> Option<String> {
+        let mut bytes = [0_u8; 16];
+        let id = getrandom::fill(&mut bytes)
+            .ok()
+            .map(|()| format!("review-{}", hex::encode(bytes)));
+        match &id {
+            Some(id) => self.reviews.insert(session_id.to_owned(), id.clone()),
+            None => self.reviews.remove(session_id),
+        };
+        id
     }
 
     /// The receiver of a claim that is still held.
@@ -75,6 +93,13 @@ pub trait ChangesTestHooks: Send + Sync {
     fn before_install(&self, _session_id: &str) {}
     /// After its result was installed or dropped (a dropped baseline's folder is already removed).
     fn after_take(&self, _session_id: &str) {}
+    /// In the move of a chat to another folder, after the folder was compared with its last commit and before the
+    /// starting point is saved (on the blocking thread).
+    fn after_probe(&self, _session_id: &str) {}
+    /// In that move, after the starting point was saved at the last commit and before it is looked at again.
+    fn after_save(&self, _session_id: &str) {}
+    /// At the start of a Keep or Revert, on its blocking thread, before it looks at the session's folder or review.
+    fn before_act(&self, _session_id: &str) {}
 }
 
 /// The right to write one session's baseline folder; released when dropped.
@@ -100,6 +125,28 @@ impl Hub {
         self.slots.lock_or_recover()
     }
 
+    /// The id of the session's current review, if it has one (never waits for a tracker).
+    pub(crate) fn review_id(&self, session_id: &str) -> Option<String> {
+        self.slots().reviews.get(session_id).cloned()
+    }
+
+    /// Whether `tracker` (the caller holds its lock) is still the session's current one and `review_id` its
+    /// current review: the check that a Keep or Revert met the review it acts on.
+    pub(crate) fn holds(
+        &self,
+        session_id: &str,
+        tracker: &Arc<Mutex<Tracker>>,
+        review_id: Option<&str>,
+    ) -> bool {
+        let slots = self.slots();
+        review_id.is_some()
+            && slots.reviews.get(session_id).map(String::as_str) == review_id
+            && slots
+                .trackers
+                .get(session_id)
+                .is_some_and(|current| Arc::ptr_eq(current, tracker))
+    }
+
     /// The current tracker of `session_id`, if one exists.
     pub(crate) fn tracker(&self, session_id: &str) -> Option<Arc<Mutex<Tracker>>> {
         self.slots().trackers.get(session_id).cloned()
@@ -123,15 +170,16 @@ impl Hub {
     }
 
     /// Runs `apply` (the caller holds `tracker`'s lock) under the slots lock if `generation` is still the
-    /// session's, and makes `tracker` the current one. A reader (`writer: false`) never replaces a different
-    /// current tracker. Returns whether `apply` ran; when it did not, everything it captured is dropped.
+    /// session's, and makes `tracker` the current one. `apply` gets the id of the review it installs: a new one
+    /// each time. A reader (`writer: false`) never replaces a different current tracker. Returns whether `apply`
+    /// ran; when it did not, everything it captured is dropped.
     pub(crate) fn install(
         &self,
         session_id: &str,
         generation: u64,
         tracker: &Arc<Mutex<Tracker>>,
         writer: bool,
-        apply: impl FnOnce(),
+        apply: impl FnOnce(Option<String>),
     ) -> bool {
         let mut slots = self.slots();
         if slots.generation(session_id) != generation {
@@ -146,7 +194,8 @@ impl Hub {
                     .insert(session_id.to_owned(), tracker.clone());
             }
         }
-        apply();
+        let review = slots.mint(session_id);
+        apply(review);
         true
     }
 
@@ -208,6 +257,7 @@ impl Hub {
         tracker.opened = true;
         let mut slots = self.slots();
         let generation = slots.bump(session_id);
+        tracker.review_id = slots.mint(session_id);
         slots
             .trackers
             .insert(session_id.to_owned(), Arc::new(Mutex::new(tracker)));
@@ -225,6 +275,7 @@ impl Hub {
         {
             let mut slots = self.slots();
             slots.trackers.remove(session_id);
+            slots.reviews.remove(session_id);
             if delete_data {
                 slots.bump(session_id);
             }
@@ -240,21 +291,65 @@ impl Hub {
 
     /// Session `old`'s conversation continues as `new` (a hand-off): its tracker stops (the next read of
     /// `new` opens the moved baseline), its generation ends, and its baseline folder and diff comments move to
-    /// `new` (blocking). A baseline still being written for `old` (its claim is held) is left where it is: its
-    /// writer installs it under `old`'s generation, which this ends, so it is dropped; `new` then has no review
-    /// until the user starts one, as after any lost baseline.
+    /// `new` (blocking). If the folder cannot be transferred intact (including a busy writer), the destination
+    /// is marked unknown and its current review/generation invalidated rather than guessing a new baseline.
     pub(crate) fn hand_off(&self, old: &str, new: &str) {
         let busy = {
             let mut slots = self.slots();
             slots.trackers.remove(old);
+            slots.reviews.remove(old);
             slots.bump(old);
             slots.held(old).is_some()
         };
-        if let Some(dir) = &self.dir
-            && !busy
-            && let Err(error) = SessionDir::rename_existing(dir, old, new)
-        {
-            warn!(%error, "changes: baseline folder did not follow the hand-off");
+        let carried = if busy {
+            false
+        } else if let Some(dir) = &self.dir {
+            match SessionDir::rename_existing(dir, old, new) {
+                Ok(carried) => carried,
+                Err(error) => {
+                    warn!(%error, "changes: baseline folder did not follow the hand-off");
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        if !carried {
+            // Hold the slots lock across invalidation and publication: a destination writer that started
+            // earlier cannot install after this generation, and a new one cannot start before the marker.
+            let mut slots = self.slots();
+            slots.bump(new);
+            let removed = slots.trackers.remove(new);
+            slots.reviews.remove(new);
+            if let Some(dir) = &self.dir {
+                let marked = match SessionDir::open(dir, new) {
+                    Ok(session_dir) => match crate::changes::changes_pending::mark(&session_dir) {
+                        Ok(_) => true,
+                        Err(error) => {
+                            warn!(session_id = new, %error, "changes: hand-off unknown marker could not be saved");
+                            false
+                        }
+                    },
+                    Err(error) => {
+                        warn!(session_id = new, %error, "changes: hand-off data folder not usable");
+                        false
+                    }
+                };
+                if !marked {
+                    // Even if storage cannot record the marker or invalidate the old state, this process
+                    // must not reload it. A later lookup rediscovers its folder as an already-lost review.
+                    let mut sentinel = Tracker::unopened(Path::new(""));
+                    sentinel.opened = true;
+                    sentinel.review = Some(Review::StorageLost(
+                        "the starting point could not be saved safely".into(),
+                    ));
+                    slots
+                        .trackers
+                        .insert(new.to_owned(), Arc::new(Mutex::new(sentinel)));
+                }
+            }
+            drop(slots);
+            drop(removed);
         }
         if let Some(comments) = &self.comments
             && let Err(error) = comments.move_session(old, new)
@@ -276,8 +371,10 @@ impl Hub {
     /// a late baseline ended: whatever it wrote goes, unless the session was reviewed again meanwhile.
     pub(crate) fn remove_data_if(&self, session_id: &str, generation: u64) {
         let current = self.slots().generation(session_id);
-        if current == generation {
-            self.remove_data(session_id);
+        if current == generation
+            && let Some(dir) = &self.dir
+        {
+            crate::changes::changes_pending::remove_if_safe(dir, session_id);
         }
     }
 }

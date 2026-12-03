@@ -121,6 +121,32 @@ async fn vault_filled_document_refuses_script_before_evaluation() {
 }
 
 #[tokio::test]
+async fn unreadable_script_answer_after_page_effect_is_not_a_refusal() {
+    let rig = Rig::new().await;
+    let error = script(&rig, "(window.effectCount = (window.effectCount || 0) + 1, Object.defineProperty(window, Object.getOwnPropertyNames(window).find(k => k.startsWith('__page_result_')), {configurable:true, get(){throw new Error('result lost')}}), 42)")
+        .await.expect_err("the result cannot be read");
+    assert_eq!(rig.engine.eval("window.effectCount").await, json!(1));
+    let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"browser_act","arguments":{}}});
+    let mut output = Vec::new();
+    vw_agent_tools::mcp::serve(
+        std::io::Cursor::new(format!("{request}\n")),
+        &mut output,
+        |_: &str, _: Value| Err(error.clone()),
+    )
+    .unwrap();
+    let reply: Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert!(
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Page JavaScript failed:"),
+        "{reply}"
+    );
+}
+
+#[tokio::test]
 async fn inserted_styles_are_measured_and_pending_scripts_time_out_without_replay() {
     let rig = Rig::new().await;
     let answer = rig

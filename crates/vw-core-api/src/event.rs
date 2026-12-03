@@ -142,6 +142,10 @@ pub enum CoreEvent {
     Change {
         /// The change.
         change: SessionChange,
+        /// The generation of the channel that produced this change, when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional, type = "number"))]
+        generation: Option<u64>,
     },
     /// The client fell behind and missed items; fresh snapshots follow.
     Lagged {},
@@ -218,6 +222,17 @@ pub enum CoreEvent {
         kind: AlertKind,
         /// Text for the UI.
         message: String,
+    },
+    /// An app-owned recovery failure that names a repair target, never a path chosen by a caller.
+    RepairAlert {
+        /// Session concerned, when there is one.
+        session_id: Option<String>,
+        /// What happened.
+        kind: AlertKind,
+        /// Text for the UI.
+        message: String,
+        /// The closed repair target chosen by the core.
+        repair: crate::RepairTarget,
     },
     /// A session became stuck (Vibe could not reopen it after a restart: its commands are refused until
     /// `retryReopen` succeeds or the user continues in a new session) or stopped being stuck.
@@ -648,18 +663,29 @@ impl CoreEvent {
                 snapshot: (*view).into(),
             }),
             Delivery::Change(change) => {
-                SessionChange::from_change(change).map(|change| Self::Change { change })
+                SessionChange::from_change(change).map(|change| Self::Change {
+                    change,
+                    generation: None,
+                })
+            }
+            Delivery::TaggedChange(change, generation) => {
+                SessionChange::from_change(change).map(|change| Self::Change {
+                    change,
+                    generation: Some(generation),
+                })
             }
         }?;
         crate::provider_errors::event(&mut event);
         match &mut event {
             Self::Change {
                 change: SessionChange::EntryUpserted { entry, .. },
+                ..
             } => {
                 crate::ask::tool_calls::project_never(entry);
             }
             Self::Change {
                 change: SessionChange::EntryPatched { patch, .. },
+                ..
             } => {
                 patch
                     .iter_mut()
@@ -680,7 +706,7 @@ impl CoreEvent {
             Self::ProtectedChange { proposal } => proposal.session_id == id,
             Self::PausedTools { view } => view.session_id == id,
             Self::Snapshot { snapshot } => snapshot.session_id == id,
-            Self::Change { change } => change.concerns(id),
+            Self::Change { change, .. } => change.concerns(id),
             Self::GuardRefused { session_id, .. }
             | Self::ReadAloud { session_id, .. }
             | Self::PanelRead { session_id, .. }
@@ -697,6 +723,10 @@ impl CoreEvent {
             Self::Alert {
                 session_id: Some(s),
                 ..
+            }
+            | Self::RepairAlert {
+                session_id: Some(s),
+                ..
             } => s == id,
             Self::Terminal { event } => event.session_id() == id,
             Self::PreviewChanged { session_id }
@@ -710,6 +740,7 @@ impl CoreEvent {
             | Self::WorktreesChanged {}
             | Self::Refused { .. }
             | Self::Alert { .. }
+            | Self::RepairAlert { .. }
             | Self::DebugApi { .. }
             | Self::KeyNeeded { .. }
             | Self::KeyStatusChanged {}

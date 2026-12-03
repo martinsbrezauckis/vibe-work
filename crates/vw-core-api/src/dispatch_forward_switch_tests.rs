@@ -55,6 +55,50 @@ async fn a_switch_between_before_work_and_send_refuses_old_runtime_work() {
     }
 }
 
+#[tokio::test]
+async fn run_now_window_refuses_a_switch_before_the_send() {
+    Box::pin(one_send(
+        "loop-ui",
+        Origin::Ui,
+        "loops/run",
+        json!({"sessionId":"race-chat", "loopId":"loop-1"}),
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn run_now_debug_refuses_a_switch_before_the_send() {
+    Box::pin(one_send(
+        "loop-debug",
+        Origin::DebugApi,
+        "loops/run",
+        json!({"sessionId":"race-chat", "loopId":"loop-1"}),
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn queue_edit_save_refuses_a_switch_before_the_send() {
+    Box::pin(one_send(
+        "edit-save-ui",
+        Origin::Ui,
+        "session/turn/queue/edit/save",
+        json!({"sessionId":"race-chat", "queueItemId":"q1", "editId":"e1",
+            "idempotencyKey":"save-1", "entries":[{"role":"user","content":[{"type":"text","text":"edited"}]}]}),
+    )).await;
+}
+
+#[tokio::test]
+async fn run_now_generic_transport_failure_still_reports_missing_server() {
+    let core = crate::offline_core::start("loop-no-server").await;
+    let error = core.not_installed_reason(crate::CoreError::new(
+        crate::ErrorCode::ServerUnavailable,
+        "transport unavailable",
+    ));
+    assert_eq!(error.server_code.as_deref(), Some("notInstalled"));
+    core.shutdown().await;
+}
+
 async fn one_send(name: &str, origin: Origin, method: &str, params: serde_json::Value) {
     let entered = Arc::new(AtomicBool::new(false));
     let (release, waiting) = mpsc::channel();

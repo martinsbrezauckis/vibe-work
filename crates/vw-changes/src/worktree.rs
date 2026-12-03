@@ -47,6 +47,9 @@ pub struct LargeFile {
     /// The name as git's bytes (`path` is its shown form).
     #[serde(default)]
     pub raw: Vec<u8>,
+    /// Volume and object numbers when the file was recorded (absent in older records).
+    #[serde(default)]
+    pub id: Option<(u64, u64)>,
 }
 
 /// The working tree as index entries.
@@ -57,6 +60,8 @@ pub(crate) struct Scan {
     pub(crate) entries: Entries,
     pub(crate) large: Vec<LargeFile>,
     pub(crate) notes: Vec<String>,
+    /// The saved ignore rules could not be checked, so new-looking paths are not safe to delete.
+    pub(crate) unsafe_new: bool,
 }
 
 fn in_scope(repo: &Repo, path: &[u8]) -> bool {
@@ -159,7 +164,7 @@ struct ExactNames {
 impl ExactNames {
     fn new(root: &Path) -> Self {
         Self {
-            insensitive: case_insensitive(root),
+            insensitive: case_insensitive_or_unknown(root),
             root: root.to_path_buf(),
             listings: std::collections::HashMap::new(),
         }
@@ -233,6 +238,7 @@ fn gather(
     base: &Entries,
     list_index: &Path,
     rules: Option<&IgnoreSnapshot>,
+    start: Option<&crate::ignored_start::IgnoredStart>,
 ) -> Result<(Scan, Vec<Vec<u8>>), ChangesError> {
     let mut scan = Scan::default();
     let mut candidates: Vec<Vec<u8>> = Vec::new();
@@ -265,8 +271,13 @@ fn gather(
     // After the baseline: new files the rules *now* ignore but the baseline's rules did not (the agent
     // wrote a `.gitignore` line, `.git/info/exclude`, or `core.excludesFile`) are listed all the same. No cap here: a
     // flood of new files makes the review slow, never blind.
-    let (revived, note) = revived(repo, list_index, rules)?;
+    let (mut revived, note) = revived(repo, list_index, rules)?;
+    if let Some(start) = start {
+        let insensitive = case_insensitive_or_unknown(&repo.root);
+        revived.retain(|path| !start.contains(path, insensitive));
+    }
     found.extend(revived);
+    scan.unsafe_new = note.is_some();
     scan.notes.extend(note);
     candidates.extend(found);
     Ok((scan, candidates))
@@ -296,7 +307,7 @@ fn revived(
     let mut note = None;
     let mut fail_open = |error: ChangesError| {
         note = Some(format!(
-            "The ignore rules from the start of the chat could not be checked ({error}): every file git ignores now is listed."
+            "The ignore rules from the start of the chat could not be checked ({error}): every file git ignores now is listed, and Revert keeps files that look new."
         ));
         std::collections::HashSet::new()
     };
@@ -426,6 +437,13 @@ fn same_as_git(
     }
 }
 
+/// Saved ignore evidence for a scan, if available.
+#[derive(Clone, Copy)]
+pub(crate) struct IgnoreEvidence<'a> {
+    pub rules: Option<&'a IgnoreSnapshot>,
+    pub ignored_at_start: Option<&'a crate::ignored_start::IgnoredStart>,
+}
+
 /// Reads the working tree: `base` gives the tracked paths (and keeps everything outside the scope and
 /// every submodule as it is), `list_index` holds the same entries for `ls-files --others`. With `trust`
 /// false (and on platforms where the cache is not trusted) every file is read and hashed again.
@@ -435,11 +453,17 @@ pub(crate) fn scan(
     list_index: &Path,
     cache: &mut StatCache,
     trust: bool,
-    rules: Option<&IgnoreSnapshot>,
+    evidence: IgnoreEvidence<'_>,
     compare: Compare,
 ) -> Result<Scan, ChangesError> {
     let trust = trust && crate::statcache::trusted();
-    let (mut scan, mut candidates) = gather(repo, base, list_index, rules)?;
+    let (mut scan, mut candidates) = gather(
+        repo,
+        base,
+        list_index,
+        evidence.rules,
+        evidence.ignored_at_start,
+    )?;
     let mut exact = ExactNames::new(&repo.root);
     // Every path already on the list, so a case twin found below is added once (ExactNames).
     let mut listed: std::collections::HashSet<Vec<u8>> = candidates.iter().cloned().collect();
@@ -490,6 +514,7 @@ pub(crate) fn scan(
                 path: key,
                 size: meta.len(),
                 modified_ms: u64::try_from(stat.mtime_ns / 1_000_000).unwrap_or(u64::MAX),
+                id: crate::origin::probe(&full).map(|p| p.id),
             });
             continue;
         }
@@ -564,10 +589,85 @@ pub fn watch_ignored(
     Ok(keep)
 }
 
-/// Whether names in the working tree at `root` compare without case (Windows, macOS by default): `.git`
-/// exists in every working tree root (folder or file), its upper-case twin only then. Used by the diff to
-/// mark case-only renames (`FileChange::case_only`), which a revert renames back instead of deleting.
-pub(crate) fn case_insensitive(root: &Path) -> bool {
-    std::fs::symlink_metadata(root.join(".GIT")).is_ok()
-        && std::fs::symlink_metadata(root.join(".git")).is_ok()
+/// What the upper-case spelling of `.git` says about the working tree at `root`.
+#[derive(PartialEq, Eq)]
+enum CaseRules {
+    Sensitive,
+    Insensitive,
+    Unknown,
 }
+
+fn case_rules(root: &Path) -> CaseRules {
+    fn identity(path: &Path) -> std::io::Result<(u64, u64)> {
+        #[cfg(windows)]
+        {
+            let file = vw_platform::final_path::open_metadata(path)?;
+            let (id, _) = vw_platform::final_path::identity(&file)?;
+            Ok(id.components())
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+
+            // Check the named entry and a link's target without opening either one.
+            let named = std::fs::symlink_metadata(path)?;
+            if !named.is_dir() && !named.is_file() && !named.file_type().is_symlink() {
+                return Err(std::io::Error::other("special .git entry"));
+            }
+            let target = std::fs::metadata(path)?;
+            if !target.is_dir() && !target.is_file() {
+                return Err(std::io::Error::other("special .git target"));
+            }
+            // A replacement FIFO still opens immediately; the held handle is checked again.
+            // Keep the open so permission-denied entries remain Unknown as before.
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path)?;
+            let opened = file.metadata()?;
+            if !opened.is_dir() && !opened.is_file() {
+                return Err(std::io::Error::other("special .git entry opened"));
+            }
+            let (id, _) = vw_platform::final_path::identity(&file)?;
+            Ok(id.components())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
+    }
+    let lower = match identity(&root.join(".git")) {
+        Ok(lower) => lower,
+        // A plain folder review has no `.git`; any other failure leaves the rules undecided.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return CaseRules::Sensitive;
+        }
+        Err(_) => return CaseRules::Unknown,
+    };
+    match identity(&root.join(".GIT")) {
+        Ok(upper) if upper == lower => CaseRules::Insensitive,
+        Ok(_) => CaseRules::Sensitive,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => CaseRules::Sensitive,
+        Err(_) => CaseRules::Unknown,
+    }
+}
+
+/// Whether names in the working tree at `root` compare without case (Windows, macOS by default): `.git`
+/// exists in every working tree root (folder or file), and its upper-case spelling opens the very same
+/// entry only then. Used by the diff to mark case-only renames (`FileChange::case_only`), which a revert
+/// renames back instead of deleting.
+pub(crate) fn case_insensitive(root: &Path) -> bool {
+    case_rules(root) == CaseRules::Insensitive
+}
+
+/// Like [`case_insensitive`], but also true when that cannot be decided (`.git` opens and `.GIT` fails for a
+/// reason other than not existing). Used wherever a wrong "no" could lose a file: the refusals of a revert
+/// (refusing a restore too often is safe, writing over a differently-cased file is not) and the protective
+/// keeps of the diff (a new-looking file that is a case variant of a tracked, ignored or large file is kept).
+pub(crate) fn case_insensitive_or_unknown(root: &Path) -> bool {
+    case_rules(root) != CaseRules::Sensitive
+}
+
+#[cfg(all(test, unix))]
+#[path = "case_probe_tests.rs"]
+mod case_probe_tests;

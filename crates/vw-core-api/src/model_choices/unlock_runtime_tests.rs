@@ -8,6 +8,21 @@ use std::sync::atomic::Ordering;
 mod model_api;
 use model_api::LocalModelApi;
 
+#[path = "unconfirmed_start_runtime_tests.rs"]
+mod unconfirmed_start_runtime_tests;
+
+#[path = "catalog_recovery_runtime_tests.rs"]
+mod catalog_recovery_runtime_tests;
+
+#[path = "catalog_blackhole_runtime_tests.rs"]
+mod catalog_blackhole_runtime_tests;
+
+#[path = "catalog_missing_alias_runtime_tests.rs"]
+mod catalog_missing_alias_runtime_tests;
+
+#[path = "detached_model_notice_runtime_tests.rs"]
+mod detached_model_notice_runtime_tests;
+
 #[path = "offline_start_runtime_tests.rs"]
 mod offline_start_runtime_tests;
 #[path = "schedguard_runtime_tests.rs"]
@@ -25,6 +40,8 @@ mod approval_fixture;
 
 #[path = "defaultpin_restart_runtime_tests.rs"]
 mod defaultpin_restart_runtime_tests;
+#[path = "instruction_parked_gate_tests.rs"]
+mod instruction_parked_gate_tests;
 #[path = "unlock_catalog_runtime_tests.rs"]
 mod unlock_catalog_runtime_tests;
 
@@ -604,3 +621,9 @@ async fn pinned_315_two_saved_chats_wait_for_new_key_then_send_their_own_choices
     core.shutdown().await;
     api.task.abort();
 }
+
+#[path = "reopen_retired_runtime_tests.rs"]
+mod reopen_retired_runtime_tests;
+
+#[path = "reopen_schedule_runtime_tests.rs"]
+mod reopen_schedule_runtime_tests;

@@ -56,6 +56,7 @@ impl Core {
                     offer_history: false,
                     watching: false,
                     took_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    review_id: None,
                 },
             })
         })

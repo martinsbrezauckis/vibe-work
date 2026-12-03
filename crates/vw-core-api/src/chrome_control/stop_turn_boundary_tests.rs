@@ -278,6 +278,134 @@ async fn owned_firefox_window_end_is_not_attributed_to_the_person() {
     connection_end_is_not_attributed_to_the_person("firefox:agent", "Firefox").await;
 }
 
+#[cfg(feature = "your-firefox")]
+fn firefox_control_loss_status(core: &crate::Core) {
+    core.shared.chrome_control.work.lock().unwrap().open(
+        "task-b",
+        "b",
+        "active",
+        "chrome:p",
+        Some("one"),
+    );
+    owner::update_work_for_test(
+        &core.shared,
+        &json!({"structuredContent":{
+            "version":1,"clientId":"vibework-owner",
+            "profiles":[
+                {"profileId":"firefox:agent","connected":false},
+                {"profileId":"chrome:p","connected":true}
+            ],
+            "sessions":[
+                {"sessionId":"task-a","state":"stopped","profileId":"firefox:agent",
+                 "suspensionReason":"FIREFOX_CONTROL_LOST_WINDOW_CLOSED"},
+                {"sessionId":"task-b","state":"active","profileId":"chrome:p"}
+            ]
+        }}),
+    );
+}
+
+#[cfg(feature = "your-firefox")]
+#[tokio::test]
+async fn firefox_control_loss_names_the_cause_in_the_chat_warning() {
+    let core = fixture("firefox-control-loss-warning", "firefox:agent").await;
+    let mut events = core.subscribe(None);
+    let calls = runtime(&core);
+    firefox_control_loss_status(&core);
+    let notice = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let value = serde_json::to_value(events.next().await.unwrap()).unwrap();
+            if value["change"]["kind"] == "notice" {
+                break value;
+            }
+        }
+    })
+    .await
+    .expect("the ended Firefox session must leave a notice in its chat");
+    assert_eq!(notice["change"]["sessionId"], "a");
+    assert_eq!(
+        notice["change"]["params"]["warning"]["message"],
+        "Stopped in Firefox: the connection to the agent's Firefox was lost, so its window closed, including any tab you opened in it. Your chat is kept. Ask Vibe to open Firefox again to continue."
+    );
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while core.shared.store.view("a").unwrap().state["turns"][0]["status"] != "interrupted" {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the Firefox connection loss still ends the turn");
+    assert_eq!(
+        *calls.lock().unwrap(),
+        vec![json!({"sessionId":"a","expectedTurnId":"one"})]
+    );
+    assert_eq!(
+        core.shared.store.view("b").unwrap().state["turns"][0]["status"],
+        "in_progress"
+    );
+    core.shutdown().await;
+}
+
+#[cfg(feature = "your-firefox")]
+#[tokio::test]
+async fn firefox_control_loss_explains_a_call_racing_the_interrupt() {
+    let core = fixture("firefox-control-loss-interrupt-race", "firefox:agent").await;
+    firefox_control_loss_status(&core);
+    let next = gateway::call(
+        &core.shared,
+        "a",
+        "chrome_execute",
+        json!({"sessionId":"task-a","action":"page.read","args":{}}),
+    )
+    .await;
+    assert_eq!(
+        next.err().as_deref(),
+        Some(vw_vocabulary::texts::AGENT_FIREFOX_CONTROL_LOST)
+    );
+    core.shutdown().await;
+}
+
+#[cfg(feature = "your-firefox")]
+#[tokio::test]
+async fn firefox_control_loss_explains_why_the_old_session_cannot_run_again() {
+    let core = fixture("firefox-control-loss-next-call", "firefox:agent").await;
+    firefox_control_loss_status(&core);
+    turn(&core, "a", "two", true);
+    let args = json!({"sessionId":"task-a","action":"page.read","args":{}});
+    let message = vw_vocabulary::texts::AGENT_FIREFOX_CONTROL_LOST;
+    for mode in ["accept-edits", "auto-approve"] {
+        core.shared
+            .access
+            .observe_request("session/agent/update", "a", &json!({"agentName":mode}));
+        let reply = gateway::call(&core.shared, "a", "chrome_execute", args.clone())
+            .await
+            .expect("return a typed browser refusal");
+        assert_eq!(
+            reply["vwMcpResult"]["structuredContent"]["error"],
+            json!({"code":"FIREFOX_CONTROL_LOST_WINDOW_CLOSED","message":message}),
+            "{mode}"
+        );
+        assert_eq!(
+            reply["vwMcpResult"]["structuredContent"]["profileId"],
+            super::profiles::AGENT_FIREFOX,
+            "{mode}"
+        );
+        let model_text = reply["vwMcpResult"]["content"][0]["text"]
+            .as_str()
+            .expect("the agent receives text");
+        let model_receipt: serde_json::Value =
+            serde_json::from_str(model_text).expect("the agent receives the browser receipt");
+        assert_eq!(model_receipt["error"]["message"], message);
+    }
+    core.shared
+        .access
+        .observe_request("session/agent/update", "a", &json!({"agentName":"ask"}));
+    let prepared =
+        super::read_consent::prepare(&core.shared, "a", "a", "old-firefox", args.clone()).await;
+    assert_eq!(prepared.err().as_deref(), Some(message));
+    let other = gateway::call(&core.shared, "b", "chrome_execute", args).await;
+    assert!(!format!("{other:?}").contains("the connection to the agent's Firefox was lost"));
+    core.shutdown().await;
+}
+
 /// The helper's confirmation of the agent frame a call shows first.
 fn frame(args: &serde_json::Value) -> serde_json::Value {
     json!({"structuredContent":{"sessionId":args["sessionId"],"frame":{"state":args["state"]}}})

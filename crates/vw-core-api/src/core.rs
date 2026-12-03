@@ -103,7 +103,7 @@ pub(crate) struct Shared {
     /// Person-paused agent tools (the browser) and the calls waiting on them. Boxed: `Core::start` builds `Shared`
     /// inside its future, which must stay within the large-future limit on every platform.
     pub(crate) paused_tools: Box<crate::paused_tools::PausedTools>,
-    pub(crate) queue_returns: crate::queue_return::Returns,
+    pub(crate) queue_returns: Arc<crate::queue_return::Returns>,
     /// Queue locks acquired through this core, released before its server stops.
     pub(crate) queue_edits: crate::queue_edit_locks::Edits,
     /// Sessions Vibe could not reopen after a restart (`stuck.rs`).

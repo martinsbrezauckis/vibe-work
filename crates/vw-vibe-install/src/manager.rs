@@ -170,7 +170,7 @@ impl VibeInstaller {
             .map_or(InstallPhase::NotInstalled {}, |layout| {
                 if let Some(choice) = layout.choice() {
                     let warning = if choice.version == pinned {
-                        crate::existing::interpreter_warning(&choice.path)
+                        crate::existing::interpreter_warning(&choice.path, &pinned)
                     } else {
                         Some(crate::existing::version_warning(&choice.version, &pinned))
                     };
@@ -506,7 +506,9 @@ impl VibeInstaller {
                     }),
                 ));
             }
-            if let Some(warning) = crate::existing::interpreter_warning(Path::new(path)) {
+            if let Some(warning) =
+                crate::existing::interpreter_warning(Path::new(path), &self.inner.pinned)
+            {
                 return Err(InstallError::UnsupportedVersion(warning));
             }
             let version = found

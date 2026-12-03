@@ -17,12 +17,24 @@ const RECEIPT_IDENTITY: [&str; 9] = [
     "leaseEpoch",
 ];
 
+/// Lease-bound profile and checked request action supplied by the gateway when a raw helper body omits them.
+#[derive(Clone, Copy, Default)]
+pub(super) struct ReceiptContext<'a> {
+    pub(super) profile: Option<&'a str>,
+    pub(super) action: Option<&'a str>,
+}
+
 /// What the model receives for an owner answer: the helper's inside the envelope ([`mark`]); the core's own failure
 /// as it is, so the model reads it as the tool's own error (it holds only Vibe Work's fixed words).
 pub(super) fn for_model(answer: Answer) -> Value {
+    for_model_with_context(answer, ReceiptContext::default())
+}
+
+/// The gateway supplies the context from the request and its bound session when a broker refusal omits it.
+pub(super) fn for_model_with_context(answer: Answer, context: ReceiptContext<'_>) -> Value {
     match answer {
         Answer::Helper(mut result) => {
-            mark(&mut result);
+            mark_with_context(&mut result, context);
             result
         }
         Answer::Own(result) => result,
@@ -30,6 +42,10 @@ pub(super) fn for_model(answer: Answer) -> Value {
 }
 
 pub(super) fn mark(result: &mut Value) {
+    mark_with_context(result, ReceiptContext::default());
+}
+
+fn mark_with_context(result: &mut Value, context: ReceiptContext<'_>) {
     let mut payload = if let Some(body) = result.get_mut("structuredContent") {
         body.take()
     } else {
@@ -46,7 +62,13 @@ pub(super) fn mark(result: &mut Value) {
         |profile| super::agent_browser::Browser::from_profile(profile).words("{browser} page"),
     );
     let verdict = vw_browser::guard::check([(channel, text.as_str())]);
-    let diagnostic = helper_error(&payload);
+    // The broker, not adapter data, owns a valid hostError marker. Preserve only this
+    // provenance bit separately from the copied diagnostic, so callers do not infer a
+    // failed receipt from an adapter-supplied code.
+    let broker_failure = payload
+        .get("hostError")
+        .is_some_and(|error| error["code"].is_string() && error["message"].is_string());
+    let diagnostic = helper_error(&payload, context);
     let mut body = json!({
         "untrustedPageContent":payload,
         "promptGuard":vw_browser::observe::guard_json(&verdict),
@@ -54,6 +76,9 @@ pub(super) fn mark(result: &mut Value) {
     });
     if let Some(error) = diagnostic {
         body["error"] = error;
+    }
+    if broker_failure {
+        body["brokerFailure"] = json!(true);
     }
     // Only broker-owned receipt identity is copied outside the page boundary.
     // Wrapping the whole remaining result also covers future page-derived fields.
@@ -172,11 +197,35 @@ fn withhold_receipt_values(payload: &mut Value) {
     copies(payload, &withheld, true);
 }
 
+/// The one sentence for a Chrome or Edge extension that is too old for what was asked; the call is refused with it
+/// either by the helper's answer (below) or by the app before the call is sent (`login_targets`).
+pub(super) fn extension_update(browser: &str) -> String {
+    format!(
+        "The {browser} extension needs an update. Ask the user to update {} in {browser} before trying again.",
+        vw_vocabulary::label("workNames", "chromeExtension")
+    )
+}
+
+/// The same refusal while the signed support manifest says the new extension is not published yet (`store_review`):
+/// there is no update to install, so the agent is told to have the person sign in and when this mode works again.
+pub(super) fn extension_update_pending(browser: &str) -> String {
+    format!(
+        "The {browser} extension needs an update that is not published yet. Ask the user to sign in themselves for now. Sign-in from this access mode works after {} updates in {browser}.",
+        vw_vocabulary::label("workNames", "chromeExtension")
+    )
+}
+
 // Only the broker-failure marker proves provenance of its message. Legacy adapter
 // errors use fixed diagnoses and instructions; their free text stays inside the envelope.
-fn helper_error(receipt: &Value) -> Option<Value> {
-    let profile = receipt["profileId"].as_str().unwrap_or_default();
-    let action = receipt["action"].as_str().unwrap_or_default();
+fn helper_error(receipt: &Value, context: ReceiptContext<'_>) -> Option<Value> {
+    let profile = context
+        .profile
+        .or_else(|| receipt["profileId"].as_str())
+        .unwrap_or_default();
+    let action = context
+        .action
+        .or_else(|| receipt["action"].as_str())
+        .unwrap_or_default();
     let firefox = profile == "firefox" || profile.starts_with("firefox:");
     // This field is set by the helper's broker-failure path, never by adapter result data.
     if let Some(error) = receipt.get("hostError")
@@ -184,8 +233,12 @@ fn helper_error(receipt: &Value) -> Option<Value> {
         && error["message"].is_string()
     {
         if error["code"] == "EXTENSION_UPDATE_REQUIRED" && firefox {
-            let message = if action == "page.type" && error["message"].as_str().is_some_and(|text|
-                text.starts_with("This extension does not support typing into the focused field without a ref")) {
+            let message = if action == "page.type"
+                && error["message"].as_str().is_some_and(|text| {
+                    text.starts_with(
+                        "This extension does not support typing into the focused field without a ref",
+                    )
+                }) {
                 FIREFOX_MISSING_REF
             } else {
                 FIREFOX_ACTION_RECOVERY
@@ -223,17 +276,11 @@ fn helper_error(receipt: &Value) -> Option<Value> {
             let message = if firefox {
                 FIREFOX_ACTION_RECOVERY.to_owned()
             } else if profile == "edge" || profile.starts_with("edge:") {
-                format!(
-                    "The Edge extension needs an update. Ask the user to update {} in Edge before trying again.",
-                    vw_vocabulary::label("workNames", "chromeExtension")
-                )
+                extension_update("Edge")
             } else if profile == "safari" || profile.starts_with("safari:") {
                 "This Safari action needs a newer Vibe Work version. Ask the user to update Vibe Work and reconnect Safari before trying again.".to_owned()
             } else {
-                format!(
-                    "The Chrome extension needs an update. Ask the user to update {} in Chrome before trying again.",
-                    vw_vocabulary::label("workNames", "chromeExtension")
-                )
+                extension_update("Chrome")
             };
             return Some(json!({"code":code,"message":message}));
         }
@@ -290,7 +337,11 @@ mod tests {
     }
     #[test]
     fn uncertain_download_does_not_claim_multiple_downloads_exist() {
-        let error = helper_error(&json!({"error":{"code":"DOWNLOAD_AMBIGUOUS"}})).unwrap();
+        let error = helper_error(
+            &json!({"error":{"code":"DOWNLOAD_AMBIGUOUS"}}),
+            ReceiptContext::default(),
+        )
+        .unwrap();
         let message = error["message"].as_str().unwrap();
         assert!(!message.contains("More than one"), "{message}");
         assert!(
@@ -365,7 +416,11 @@ mod tests {
     }
     #[test]
     fn invalid_browser_argument_fallback_offers_action_specific_recovery() {
-        let error = helper_error(&json!({"error":{"code":"INVALID_ARGUMENT"}})).unwrap();
+        let error = helper_error(
+            &json!({"error":{"code":"INVALID_ARGUMENT"}}),
+            ReceiptContext::default(),
+        )
+        .unwrap();
         let message = error["message"].as_str().unwrap();
         eprintln!("BROWSER_ARGUMENT_RECOVERY_HINT={message}");
         assert!(message.contains("chrome_status"), "{message}");
@@ -398,11 +453,14 @@ mod tests {
     }
     #[test]
     fn typing_after_confirmed_navigation_names_the_navigation() {
-        let typed = helper_error(&json!({
-            "action":"page.type",
-            "error":{"code":"stale_document","message":"chrome_error from resolveNode",
-                "details":{"action":"page.type","reason":"document_navigated"}}
-        }))
+        let typed = helper_error(
+            &json!({
+                "action":"page.type",
+                "error":{"code":"stale_document","message":"chrome_error from resolveNode",
+                    "details":{"action":"page.type","reason":"document_navigated"}}
+            }),
+            ReceiptContext::default(),
+        )
         .unwrap();
         assert_eq!(
             typed["message"],
@@ -416,7 +474,7 @@ mod tests {
             json!({"action":"page.click", "error":{"code":"stale_document","message":"other stale page",
                 "details":{"action":"page.type","reason":"document_navigated"}}}),
         ] {
-            let error = helper_error(&other).unwrap();
+            let error = helper_error(&other, ReceiptContext::default()).unwrap();
             assert_eq!(
                 error["message"],
                 "The page changed since it was read. Read the page again before acting."
@@ -477,7 +535,7 @@ mod tests {
             let body = &result["structuredContent"];
             assert_eq!(
                 body["error"],
-                helper_error(&json!({"error":{"code":code}})).unwrap()
+                helper_error(&json!({"error":{"code":code}}), ReceiptContext::default()).unwrap()
             );
             assert!(body["error"].get("details").is_none());
             assert_eq!(
@@ -511,11 +569,19 @@ mod tests {
         assert!(short.chars().count() < 240);
         assert_eq!(
             body["error"],
-            helper_error(&json!({"error":{"code":"INVALID_ARGUMENT"}})).unwrap()
+            helper_error(
+                &json!({"error":{"code":"INVALID_ARGUMENT"}}),
+                ReceiptContext::default(),
+            )
+            .unwrap()
         );
         assert_eq!(
             body["error"],
-            helper_error(&json!({"error":{"code":"INVALID_ARGUMENT","message":42}})).unwrap()
+            helper_error(
+                &json!({"error":{"code":"INVALID_ARGUMENT","message":42}}),
+                ReceiptContext::default()
+            )
+            .unwrap()
         );
         assert_eq!(body["untrustedPageContent"]["error"]["message"], message);
     }

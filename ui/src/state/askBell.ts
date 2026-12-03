@@ -17,6 +17,9 @@ import { type Obj, inProgress, obj, statusOf } from "../features/transcript/mode
 import type { CoreState } from "./coreModel";
 import { sessionTitle } from "./sessionSummary";
 
+/** Wait for a missing ask update before falling back to the metadata the window already has (ms). */
+export const ASK_UPDATE_WAIT_MS = 5000;
+
 /** What a waiting ask is about, for bell words: the session title, the card's question and its summary. */
 export interface AskWords {
   session: string;

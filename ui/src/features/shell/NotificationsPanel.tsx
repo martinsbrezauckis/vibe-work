@@ -21,6 +21,7 @@ import { SecurityEntry } from "./SecurityEntry";
 import { goHome } from "./home";
 import { showChatPrompts } from "../ask/waiting";
 import { PluginNoticeText } from "./PluginNoticeText";
+import { openRepairFile } from "./openRepair";
 
 const FILTERS = [
   { value: "all", label: "All", empty: "No notifications" },
@@ -295,6 +296,19 @@ export function NotificationsPanel() {
                     }}
                   >
                     {term("workNames", "session").tooltip}
+                  </Button>
+                )}
+                {toast.repair !== undefined && (
+                  <Button
+                    data-testid="shell.notifications-panel-repair-open"
+                    data-user-only="true"
+                    data-debug-exclude="true"
+                    shape="outlined"
+                    onClick={() => {
+                      if (toast.repair !== undefined) void openRepairFile(app, toast.repair);
+                    }}
+                  >
+                    Show file
                   </Button>
                 )}
                 {toast.feedback && (

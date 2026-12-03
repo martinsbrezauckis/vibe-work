@@ -27,15 +27,41 @@ pub struct SessionStore {
     inner: Arc<Mutex<Inner>>,
 }
 
+/// Holds the store admission lock while a caller checks and records producer-scoped state.
+pub struct GenerationGuard<'a> {
+    inner: MutexGuard<'a, Inner>,
+}
+
+impl GenerationGuard<'_> {
+    /// Highest producer generation admitted to this store.
+    #[must_use]
+    pub fn generation(&self) -> Option<u64> {
+        self.inner.generation
+    }
+
+    /// Copies a session under the same admission lock as the generation check.
+    #[must_use]
+    pub fn view(&self, session_id: &str) -> Option<SessionView> {
+        self.inner.sessions.get(session_id).map(SessionEntry::view)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Inner {
     pub(crate) sessions: BTreeMap<String, SessionEntry>,
+    /// Highest producer generation admitted to this store.
+    pub(crate) generation: Option<u64>,
+    /// Generation attached to changes published during one tagged store operation.
+    pub(crate) publishing_generation: Option<u64>,
+    /// Monotonic arrival serial, independent of producer event numbering.
+    pub(crate) event_serial: u128,
     /// Events for sessions not loaded yet (the notification can overtake the `session/start`
     /// response), replayed by `load`. Bounded per session and in session count.
     pub(crate) pending: BTreeMap<String, VecDeque<Notification>>,
     /// The latest `runtime/updated` snapshot of a session not loaded yet (Vibe sends it right after a lifecycle
     /// reply, which the load follows only after the core's own awaits), applied by `load`. Bounded with `pending`.
     pending_runtime: BTreeMap<String, Value>,
+    pub(crate) pending_turn_generations: BTreeMap<String, BTreeMap<String, u64>>,
     pending_order: VecDeque<String>,
     subs: Vec<Weak<SubShared>>,
     /// Subscribers that received something during the current call, to wake after unlock.
@@ -51,6 +77,15 @@ impl SessionStore {
 
     pub(crate) fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Holds admission still through a short producer-fenced write.
+    ///
+    /// The core's lock order is Stops -> store. Never acquire Stops while holding this guard,
+    /// and never call another store operation while it is held.
+    #[must_use]
+    pub fn generation_guard(&self) -> GenerationGuard<'_> {
+        GenerationGuard { inner: self.lock() }
     }
 
     /// Runs `f` under the lock, then wakes touched subscribers after the lock is released.
@@ -180,6 +215,13 @@ impl SessionStore {
 }
 
 impl Inner {
+    pub(crate) fn clear_generation_pending(&mut self) {
+        self.pending.clear();
+        self.pending_runtime.clear();
+        self.pending_turn_generations.clear();
+        self.pending_order.clear();
+    }
+
     fn views_scoped(&self, session_id: Option<&str>) -> Vec<SessionView> {
         match session_id {
             Some(id) => self
@@ -263,7 +305,7 @@ impl Inner {
             return Applied::default();
         };
         let Some(entry) = self.sessions.get_mut(&sid) else {
-            self.buffer_pending(sid, n);
+            self.buffer_pending(&sid, n);
             return Applied::default();
         };
         let applied = entry.apply_event(n);
@@ -273,18 +315,31 @@ impl Inner {
 
     /// Stores an event for a session that is not loaded, evicting the oldest session's buffer
     /// when too many sessions are waiting.
-    fn buffer_pending(&mut self, sid: String, n: Notification) {
-        self.reserve_pending(&sid);
-        let queue = self.pending.entry(sid).or_default();
-        if queue.len() == EVENT_LOG_CAP {
-            queue.pop_front();
-        }
+    fn buffer_pending(&mut self, sid: &str, n: Notification) {
+        self.reserve_pending(sid);
+        let queue = self.pending.entry(sid.to_owned()).or_default();
+        let evicted = if queue.len() == EVENT_LOG_CAP {
+            queue.pop_front()
+        } else {
+            None
+        };
         queue.push_back(n);
+        if let Some(old) = evicted
+            && old.method == "turn/started"
+            && let Some(turn) = old.params.pointer("/turn/id").and_then(Value::as_str)
+            && !queue.iter().any(|event| {
+                event.method == "turn/started"
+                    && event.params.pointer("/turn/id").and_then(Value::as_str) == Some(turn)
+            })
+            && let Some(origins) = self.pending_turn_generations.get_mut(sid)
+        {
+            origins.remove(turn);
+        }
     }
 
     /// Makes `sid` one of the sessions whose early events and runtime are kept, forgetting the oldest such session
     /// when too many are waiting.
-    fn reserve_pending(&mut self, sid: &str) {
+    pub(crate) fn reserve_pending(&mut self, sid: &str) {
         if self.pending_order.iter().any(|s| s == sid) {
             return;
         }
@@ -293,6 +348,7 @@ impl Inner {
         {
             self.pending.remove(&old);
             self.pending_runtime.remove(&old);
+            self.pending_turn_generations.remove(&old);
         }
         self.pending_order.push_back(sid.to_owned());
     }
@@ -314,6 +370,8 @@ impl Inner {
         Applied {
             changes,
             actions: Vec::new(),
+            boundary_generation: None,
+            producer_generation: None,
         }
     }
 
@@ -343,7 +401,10 @@ impl Inner {
                 };
                 if sub.push(|| match snapshot {
                     Some(entry) => Delivery::Snapshot(Box::new(entry.view())),
-                    None => Delivery::Change(change.clone()),
+                    None => match self.publishing_generation {
+                        Some(generation) => Delivery::TaggedChange(change.clone(), generation),
+                        None => Delivery::Change(change.clone()),
+                    },
                 }) && !self.touched.iter().any(|t| Arc::ptr_eq(t, &sub))
                 {
                     self.touched.push(sub);

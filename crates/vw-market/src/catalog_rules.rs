@@ -6,7 +6,8 @@
 //! address.
 
 use crate::catalog::{
-    Entry, FileSpec, Kind, McpServerSpec, PluginSpec, REQUIRED_TARGETS, Rules, check_url,
+    Entry, FileSpec, Kind, McpServerSpec, PlaceBase, PluginSpec, ProgramPlace, ProgramSpec,
+    REQUIRED_TARGETS, Rules, check_url,
 };
 
 type Rule = Result<(), String>;
@@ -17,19 +18,136 @@ pub(crate) fn check_kind(entry: &Entry, rules: Rules) -> Rule {
         entry.pack.is_some(),
         entry.server.is_some(),
         entry.plugin.is_some(),
+        entry.program.is_some(),
     );
     match (entry.kind, blocks) {
-        (Kind::Pack, (true, false, false)) => check_pack(entry, rules),
-        (Kind::Server, (false, true, false)) => {
+        (Kind::Pack, (true, false, false, false)) => check_pack(entry, rules),
+        (Kind::Server, (false, true, false, false)) => {
             let server = entry.server.as_ref().ok_or("missing server")?;
             check_url(&server.url, rules.allow_loopback_http).map_err(str::to_owned)?;
             plain(&server.checked)
         }
-        (Kind::Plugin, (false, false, true)) => {
+        (Kind::Plugin, (false, false, true, false)) => {
             check_plugin(entry.plugin.as_ref().ok_or("missing plugin")?, rules)
+        }
+        (Kind::Program, (false, false, false, true)) => {
+            check_program(entry.program.as_ref().ok_or("missing program")?)
         }
         _ => Err("exactly the block of its kind must be present".to_owned()),
     }
+}
+
+/// The most places one system may list, and the most arguments a program may be started with.
+const MAX_PLACES: usize = 4;
+const MAX_ARGS: usize = 8;
+/// The longest argument: a short plain word. A longer value could be a key and is refused (the core refuses a
+/// key-like argument again when the server is added).
+const MAX_ARG_LEN: usize = 16;
+
+/// A program entry: a valid server name, plain program file names, a short list of plain arguments, supported
+/// systems from the known list and, for each system that has any, one to four fixed plain places that match its
+/// operating system and end in one of the program names. No download address, hash, runtime or environment exists
+/// in this kind.
+fn check_program(program: &ProgramSpec) -> Rule {
+    check_server_name(&program.server_name)?;
+    if let Some(hint) = &program.path_hint {
+        plain(hint)?;
+        if hint.len() > 200 {
+            return Err("a path hint is one short sentence".to_owned());
+        }
+    }
+    if program.program_names.is_empty() || !program.program_names.iter().all(|n| is_file_name(n)) {
+        return Err("program names must be plain file names (no / or \\)".to_owned());
+    }
+    if program.args.len() > MAX_ARGS || !program.args.iter().all(|a| is_plain_argument(a)) {
+        return Err(format!(
+            "a program takes at most {MAX_ARGS} short plain arguments (no keys)"
+        ));
+    }
+    if program.targets.is_empty() {
+        return Err("a program needs at least one supported system".to_owned());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for target in &program.targets {
+        if !REQUIRED_TARGETS.contains(&target.as_str()) || !seen.insert(target.as_str()) {
+            return Err("program systems must be known and listed once".to_owned());
+        }
+    }
+    for (target, places) in &program.places {
+        if !seen.contains(target.as_str()) {
+            return Err("places may only name a listed system".to_owned());
+        }
+        if places.is_empty() || places.len() > MAX_PLACES {
+            return Err(format!(
+                "a system with places needs 1 to {MAX_PLACES} of them"
+            ));
+        }
+        for place in places {
+            check_place(target, place, &program.program_names)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_place(target: &str, place: &ProgramPlace, names: &[String]) -> Rule {
+    let windows = target.starts_with("win-");
+    match (windows, place.base) {
+        (true, PlaceBase::LocalAppData | PlaceBase::ProgramFiles)
+        | (false, PlaceBase::Absolute) => {}
+        _ => {
+            return Err(
+                "Windows places start from localAppData or programFiles, other systems use absolute"
+                    .to_owned(),
+            );
+        }
+    }
+    let path = place.path.as_str();
+    // An absolute place starts with one `/`; the parts after it (or all of a relative one) are checked alike. A
+    // network path (`//host/share`) leaves an empty first part and is refused with the other empty parts.
+    let parts = if place.base == PlaceBase::Absolute {
+        path.strip_prefix('/')
+            .ok_or("an absolute place must start with /")?
+    } else {
+        path
+    };
+    let plain_chars = !path.is_empty()
+        && path.len() <= 512
+        && !path.contains(['\\', ':', '~', '$', '%', '*', '?', '<', '>', '|', '"'])
+        && !path.chars().any(char::is_control);
+    let plain_parts = parts
+        .split('/')
+        .all(|part| !part.is_empty() && part != "." && part != "..");
+    if !plain_chars || !plain_parts {
+        return Err(
+            "a place is a plain path: no .., ~, variables, wildcards, drives, network paths or empty parts"
+                .to_owned(),
+        );
+    }
+    let leaf = path.rsplit('/').next().unwrap_or_default();
+    if !names.iter().any(|n| n == leaf) {
+        return Err("a place must end in one of the program names".to_owned());
+    }
+    Ok(())
+}
+
+/// A plain file name: no separator, drive, control character or dot-only name.
+fn is_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\\', ':'])
+        && !name.chars().any(char::is_control)
+}
+
+/// A short plain word or flag (`mcp`, `--stdio`): letters, digits, `.` and `-` only, at most [`MAX_ARG_LEN`].
+fn is_plain_argument(arg: &str) -> bool {
+    !arg.is_empty()
+        && arg.len() <= MAX_ARG_LEN
+        && arg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        && arg.bytes().any(|b| b.is_ascii_alphabetic())
 }
 
 fn check_pack(entry: &Entry, rules: Rules) -> Rule {

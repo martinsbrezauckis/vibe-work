@@ -61,8 +61,12 @@ impl Core {
             ChangesRequest::ReadRepo { session_id, repo } => {
                 self.changes_repo(&session_id, &repo).await
             }
-            ChangesRequest::Keep { session_id, target } => {
-                self.changes_act(&session_id, move |tracker| {
+            ChangesRequest::Keep {
+                session_id,
+                target,
+                review_id,
+            } => {
+                self.changes_act(&session_id, review_id, false, move |tracker| {
                     let Some(Review::Git { baseline, .. }) = &mut tracker.review else {
                         return Err(no_review(tracker));
                     };
@@ -76,9 +80,10 @@ impl Core {
                 session_id,
                 target,
                 delete_paths,
+                review_id,
             } => {
                 let deletes = delete_paths.unwrap_or_default();
-                self.changes_act(&session_id, move |tracker| {
+                self.changes_act(&session_id, review_id, true, move |tracker| {
                     let Some(Review::Git { baseline, .. }) = &tracker.review else {
                         return Err(no_review(tracker));
                     };
@@ -112,7 +117,9 @@ impl Core {
                 let hub_owner = self.shared.clone();
                 let id = session_id.clone();
                 blocking(move || {
-                    hub_owner.changes.restart(&id, &folder, &claim);
+                    hub_owner
+                        .changes
+                        .restart(&id, &folder, &claim, &|| hub_owner.place_of(&id));
                 })
                 .await?;
                 self.changes_read(&session_id).await
@@ -175,7 +182,9 @@ impl Core {
                 crate::git_identity::save(&hub_owner.git, &author)?;
             }
             hub_owner.changes.forget(&id, false);
-            hub_owner.changes.ensure(&id, &folder, Some(&claim));
+            hub_owner
+                .changes
+                .ensure(&id, &folder, Some(&claim), &|| hub_owner.place_of(&id));
             Ok::<(), CoreError>(())
         })
         .await??;
@@ -185,8 +194,9 @@ impl Core {
     /// Takes the chat's baseline if it has none, before `method` reaches Vibe (`dispatch::forward`).
     /// Bounded by `CoreConfig::changes_baseline_limit`; never fails the call.
     ///
-    /// Past the limit the review is "unavailable" at once (a new generation), and the work goes on without a
-    /// baseline. The blocking task cannot be stopped: a cleanup task waits for it (its own late result is
+    /// Past the limit (also while it waits for a baseline another caller is writing, such as the one of a chat that
+    /// just moved to another folder) the review is "unavailable" at once (a new generation), and the work goes on
+    /// without a baseline. The blocking task cannot be stopped: a cleanup task waits for it (its own late result is
     /// dropped by the generation check in `Hub::ensure`), removes what it left in the chat's baseline
     /// folder, and only then releases the claim, so "Start reviewing from now" never overlaps it.
     pub(crate) async fn changes_before_work(&self, params: &Value) {
@@ -215,6 +225,13 @@ impl Core {
                 session_id,
                 "changes: the chat's baseline is still being written; the work starts without it"
             );
+            // Taken late, that baseline (also one of a folder the chat just moved to) could hold the agent's first
+            // edits: "unavailable" now, in a new generation, which drops its late result.
+            self.shared.changes.expire(
+                session_id,
+                &folder,
+                "Recording the folder took too long before the chat started.",
+            );
             return;
         };
         if self.review_ready(session_id, &folder) {
@@ -229,7 +246,9 @@ impl Core {
             if let Some(hooks) = &hooks {
                 hooks.before_take(&id);
             }
-            hub_owner.changes.ensure(&id, &target, Some(&claim));
+            hub_owner
+                .changes
+                .ensure(&id, &target, Some(&claim), &|| hub_owner.place_of(&id));
             if let Some(hooks) = &hooks {
                 hooks.after_take(&id);
             }
@@ -322,7 +341,9 @@ impl Core {
         let hub_owner = self.shared.clone();
         let id = session_id.to_owned();
         let view = blocking(move || {
-            let tracker = hub_owner.changes.ensure(&id, &folder, None);
+            let tracker = hub_owner
+                .changes
+                .ensure(&id, &folder, None, &|| hub_owner.place_of(&id));
             let mut guard = tracker.lock_or_recover();
             let before = guard.fingerprint.clone();
             let view = build_view(&hub_owner.changes, &id, &mut guard, &session);
@@ -334,17 +355,50 @@ impl Core {
     }
 
     /// Runs a keep/revert on the session's tracker, then answers with the fresh view.
+    ///
+    /// It acts only on the review its caller met: `review_id` is the id of the view the person saw; a caller
+    /// without one is held to the review current when its request arrived for Keep; Revert requires an id.
+    /// A move, a restart or an expiry in between makes it out of date: nothing is changed in either folder.
     async fn changes_act(
         &self,
         session_id: &str,
+        review_id: Option<String>,
+        require_id: bool,
         act: impl FnOnce(&mut Tracker) -> Result<(), CoreError> + Send + 'static,
     ) -> Result<ChangesResult, CoreError> {
         let (session, folder) = self.session_facts(session_id)?;
+        let met = if require_id {
+            review_id
+        } else {
+            review_id.or_else(|| self.shared.changes.review_id(session_id))
+        };
         let hub_owner = self.shared.clone();
         let id = session_id.to_owned();
+        let hooks = self.shared.config.changes_test_hooks.clone();
         let view = blocking(move || {
-            let tracker: Arc<Mutex<Tracker>> = hub_owner.changes.ensure(&id, &folder, None);
+            if let Some(hooks) = &hooks {
+                hooks.before_act(&id);
+            }
+            if require_id && met.is_none() {
+                return Err(core_error(vw_changes::ChangesError::Stale {
+                    path: "*".into(),
+                }));
+            }
+            let tracker: Arc<Mutex<Tracker>> =
+                hub_owner
+                    .changes
+                    .ensure(&id, &folder, None, &|| hub_owner.place_of(&id));
             let mut guard = tracker.lock_or_recover();
+            let current = hub_owner.place_of(&id);
+            if !hub_owner.changes.holds(&id, &tracker, met.as_deref())
+                || current
+                    .as_ref()
+                    .is_none_or(|place| path_key(&place.folder) != path_key(&guard.folder))
+            {
+                return Err(core_error(vw_changes::ChangesError::Stale {
+                    path: "*".into(),
+                }));
+            }
             act(&mut guard)?;
             let before = guard.fingerprint.clone();
             let view = build_view(&hub_owner.changes, &id, &mut guard, &session);
@@ -490,10 +544,13 @@ fn same_repository(their: &Path, folder: &Path, root: &Path) -> bool {
 }
 
 fn no_review(tracker: &Tracker) -> CoreError {
-    if matches!(tracker.review, Some(Review::Lost { .. })) {
+    if matches!(
+        tracker.review,
+        Some(Review::Lost { .. } | Review::StorageLost(_))
+    ) {
         return CoreError::new(
             ErrorCode::Denied,
-            "the starting point for this chat was lost: start reviewing from now before keeping or reverting",
+            "the starting point for this chat is not known: start reviewing from now before keeping or reverting",
         );
     }
     CoreError::new(

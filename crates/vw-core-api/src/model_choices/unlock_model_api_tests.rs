@@ -2,7 +2,7 @@
 //! Records requests with synthetic credentials only; used by the parent runtime test modules.
 use super::*;
 use std::sync::Mutex;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -42,13 +42,28 @@ fn local_completion(request: &Value, first_request: bool) -> (&'static str, &'st
     }
 }
 
-fn local_catalog() -> (&'static str, &'static str, String) {
-    let models = [SAVED, OTHER, "mistral-large-4-0", "zai-glm-5-3-flash"].map(|id| {
-        json!({"id":id,"label":id,"provider":"mistral",
-            "max_context_length":32768,
-            "capabilities":{"completion_chat":true,"function_calling":true},
-            "parameters":{"reasoning":["none","low","high"]}})
-    });
+fn local_catalog(has_glm: bool, large_4_medium: bool) -> (&'static str, &'static str, String) {
+    let models: Vec<_> = [SAVED, OTHER, "mistral-large-4-0", "zai-glm-5-3-flash"]
+        .into_iter()
+        .filter(|id| has_glm || *id != "zai-glm-5-3-flash")
+        .map(|id| {
+            let medium_large_4 = large_4_medium && id == "mistral-large-4-0";
+            let label = if medium_large_4 {
+                "Mistral Large 4"
+            } else {
+                id
+            };
+            let levels = if medium_large_4 {
+                ["low", "medium", "high"]
+            } else {
+                ["none", "low", "high"]
+            };
+            json!({"id":id,"label":label,"provider":"mistral",
+                "max_context_length":32768,
+                "capabilities":{"completion_chat":true,"function_calling":true},
+                "parameters":{"reasoning":levels}})
+        })
+        .collect();
     (
         "200 OK",
         "application/json",
@@ -70,22 +85,33 @@ fn captured_completion(
     response
 }
 
+/// `catalog`: `None` serves no model list; `Some((has_glm, large_4_medium))` serves one with or without GLM,
+/// and with `large_4_medium` Large 4 offers the Medium thinking level instead of the default levels.
+/// `hold_auxiliary` keeps every answer to the title request waiting while it is set (the request is still recorded).
+#[allow(clippy::too_many_arguments)] // One explicit fixture control for a held title answer.
 fn spawn_local_model_api(
-    listener: TcpListener,
-    catalog: bool,
+    listener: Arc<TcpListener>,
+    catalog: Arc<Mutex<Catalog>>,
     captured: Arc<Mutex<Vec<Value>>>,
     seen_routes: Arc<Mutex<Vec<String>>>,
     saved_auth: Arc<AtomicU64>,
     other_auth: Arc<AtomicU64>,
     arrivals: Arc<tokio::sync::Notify>,
+    hold_auxiliary: Arc<AtomicBool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
+            let catalog = *catalog.lock().unwrap();
+            if matches!(catalog, Catalog::Offline) {
+                // A transport outage yields no HTTP response while this fixture keeps the port.
+                continue;
+            }
             let captured = Arc::clone(&captured);
             let seen_routes = Arc::clone(&seen_routes);
             let saved_auth = Arc::clone(&saved_auth);
             let other_auth = Arc::clone(&other_auth);
             let arrivals = Arc::clone(&arrivals);
+            let hold_auxiliary = Arc::clone(&hold_auxiliary);
             tokio::spawn(async move {
                 let mut input = Vec::new();
                 let mut buffer = [0_u8; 8192];
@@ -126,6 +152,7 @@ fn spawn_local_model_api(
                     }
                     input.extend_from_slice(&buffer[..n]);
                 }
+                let mut auxiliary = false;
                 let (status, content_type, body) = if route.starts_with("POST ") {
                     // Retain only the match, never a credential header or its value.
                     let has_test_key = headers.lines().any(|line| {
@@ -141,15 +168,23 @@ fn spawn_local_model_api(
                         if has_test_key && body["model"] == OTHER {
                             other_auth.fetch_add(1, Ordering::Relaxed);
                         }
+                        auxiliary = body["messages"]
+                            .to_string()
+                            .contains("You name coding-agent sessions");
                         captured_completion(body, &captured, &arrivals)
                     } else {
                         ("400 Bad Request", "application/json", "{}".to_owned())
                     }
-                } else if catalog && route.starts_with("GET /v1/model-catalog?") {
-                    local_catalog()
+                } else if let Catalog::Models(has_glm, large_4_medium) = catalog
+                    && route.starts_with("GET /v1/model-catalog?")
+                {
+                    local_catalog(has_glm, large_4_medium)
                 } else {
                     ("200 OK", "application/json", json!({"data":[]}).to_string())
                 };
+                while auxiliary && hold_auxiliary.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
                 let reply = format!(
                     "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -160,14 +195,24 @@ fn spawn_local_model_api(
     })
 }
 
+#[derive(Clone, Copy)]
+enum Catalog {
+    Offline,
+    Empty,
+    Models(bool, bool),
+}
+
 pub(super) struct LocalModelApi {
     pub(super) base: String,
+    catalog: Arc<Mutex<Catalog>>,
     pub(super) requests: Arc<Mutex<Vec<Value>>>,
     pub(super) routes: Arc<Mutex<Vec<String>>>,
     pub(super) authorized_saved: Arc<AtomicU64>,
     pub(super) authorized_other: Arc<AtomicU64>,
     model_arrived: Arc<tokio::sync::Notify>,
     pub(super) task: tokio::task::JoinHandle<()>,
+    /// While set, the title request's answer is held (see `spawn_local_model_api`).
+    pub(super) hold_auxiliary: Arc<AtomicBool>,
 }
 
 impl LocalModelApi {
@@ -176,39 +221,87 @@ impl LocalModelApi {
     }
 
     pub(super) async fn start_with_catalog(catalog: bool) -> Self {
-        Self::start_with_catalog_on(catalog, "127.0.0.1:0").await
+        let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        Self::serve(listener, catalog, false)
     }
 
-    pub(super) async fn start_with_catalog_on(catalog: bool, bind: &str) -> Self {
-        let listener = TcpListener::bind(bind).await.unwrap();
+    pub(super) async fn start_with_large_4_medium_catalog() -> Self {
+        let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        Self::serve(listener, true, true)
+    }
+
+    pub(super) fn serve_catalog(listener: Arc<TcpListener>) -> Self {
+        Self::serve(listener, true, false)
+    }
+
+    fn serve(listener: Arc<TcpListener>, catalog: bool, large_4_medium: bool) -> Self {
         let base = format!("http://{}", listener.local_addr().unwrap());
+        let catalog = if catalog {
+            Catalog::Models(true, large_4_medium)
+        } else {
+            Catalog::Empty
+        };
+        let catalog = Arc::new(Mutex::new(catalog));
         let requests = Arc::new(Mutex::new(Vec::new()));
         let routes = Arc::new(Mutex::new(Vec::new()));
         let authorized_saved = Arc::new(AtomicU64::new(0));
         let authorized_other = Arc::new(AtomicU64::new(0));
         let model_arrived = Arc::new(tokio::sync::Notify::new());
+        let hold_auxiliary = Arc::new(AtomicBool::new(false));
         let task = spawn_local_model_api(
             listener,
-            catalog,
+            Arc::clone(&catalog),
             Arc::clone(&requests),
             Arc::clone(&routes),
             Arc::clone(&authorized_saved),
             Arc::clone(&authorized_other),
             Arc::clone(&model_arrived),
+            Arc::clone(&hold_auxiliary),
         );
         Self {
             base,
+            catalog,
             requests,
             routes,
             authorized_saved,
             authorized_other,
             model_arrived,
             task,
+            hold_auxiliary,
         }
+    }
+
+    pub(super) fn set_catalog(&self, catalog: Option<(bool, bool)>) {
+        *self.catalog.lock().unwrap() = match catalog {
+            Some((has_glm, large_4_medium)) => Catalog::Models(has_glm, large_4_medium),
+            None => Catalog::Empty,
+        };
+    }
+
+    pub(super) fn set_offline(&self) {
+        *self.catalog.lock().unwrap() = Catalog::Offline;
     }
 
     pub(super) async fn wait_for_model_request(&self) -> Value {
         self.wait_for(SAVED).await
+    }
+
+    /// The first recorded request that `matches`, woken by each arrival (a barrier, not a timer). Panics after 90 s.
+    pub(super) async fn wait_request(&self, what: &str, matches: impl Fn(&Value) -> bool) -> Value {
+        let found = tokio::time::timeout(Duration::from_secs(90), async {
+            loop {
+                let arrived = self.model_arrived.notified();
+                tokio::pin!(arrived);
+                // Register before checking, so an arrival between the check and the wait still wakes it.
+                let _ = arrived.as_mut().enable();
+                if let Some(request) = self.requests.lock().unwrap().iter().find(|r| matches(r)) {
+                    return request.clone();
+                }
+                arrived.await;
+            }
+        })
+        .await;
+        found.unwrap_or_else(|_| panic!("no local request arrived: {what}"))
     }
 
     pub(super) async fn wait_for(&self, model: &str) -> Value {
@@ -272,6 +365,64 @@ async fn model_request_wait_follows_arrival_without_advancing_a_timer() {
     })
     .await;
     assert_eq!(observed, request);
+    api.task.abort();
+}
+
+#[tokio::test]
+async fn local_model_api_swaps_catalog_without_rebinding() {
+    let api = LocalModelApi::start_with_catalog(true).await;
+    let addr = api.base.trim_start_matches("http://").to_owned();
+    let read_json = || async {
+        let mut stream = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        stream
+            .write_all(
+                format!(
+                    "GET /v1/model-catalog?v=1 HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        let body = std::str::from_utf8(&raw)
+            .unwrap()
+            .split_once("\r\n\r\n")
+            .unwrap()
+            .1;
+        serde_json::from_str::<Value>(body).unwrap()
+    };
+
+    let initial = read_json().await;
+    let has_glm = |body: &Value| {
+        body["models"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["id"] == "zai-glm-5-3-flash"))
+    };
+    assert!(has_glm(&initial), "{initial}");
+
+    api.set_offline();
+    let mut stream = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    let mut byte = [0];
+    assert_eq!(stream.read(&mut byte).await.unwrap(), 0);
+    assert_eq!(
+        TcpListener::bind(&addr).await.unwrap_err().kind(),
+        std::io::ErrorKind::AddrInUse
+    );
+
+    api.set_catalog(Some((false, false)));
+    let without_glm = read_json().await;
+    assert!(!has_glm(&without_glm), "{without_glm}");
+    assert!(
+        without_glm["models"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["id"] == "mistral-large-4-0")),
+        "{without_glm}"
+    );
+
+    api.set_catalog(None);
+    let empty = read_json().await;
+    assert_eq!(empty, json!({"data":[]}));
     api.task.abort();
 }
 

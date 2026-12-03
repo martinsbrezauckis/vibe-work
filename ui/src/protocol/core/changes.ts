@@ -26,7 +26,13 @@ sessionId: string,
 /**
  * What to keep, with the blob/hunk id or fingerprint the user saw.
  */
-target: Target, } | { "op": "revert",
+target: Target,
+/**
+ * The `reviewId` of the view the user saw. A review that was replaced since (the chat's folder changed,
+ * the review was restarted) is out of date, even with the same files. Without it, the request is held
+ * to the review current when it arrived.
+ */
+reviewId?: string, } | { "op": "revert",
 /**
  * Session id.
  */
@@ -38,7 +44,11 @@ target: Target,
 /**
  * Files the revert may delete (created during the session); must name every one it would delete.
  */
-deletePaths?: Array<string>, } | { "op": "previewUndo",
+deletePaths?: Array<string>,
+/**
+ * The `reviewId` of the view the user saw (see `keep`).
+ */
+reviewId?: string, } | { "op": "previewUndo",
 /**
  * Session id.
  */
@@ -163,7 +173,12 @@ watching: boolean,
 /**
  * How long the refresh took (ms).
  */
-tookMs: number, };
+tookMs: number,
+/**
+ * Names this review for `keep` and `revert`: new whenever the review is replaced (another folder, a restart).
+ * Only a review that can be kept or reverted has one.
+ */
+reviewId?: string, };
 
 export type ChangesMode = "none" | "git" | "uncommitted" | "effects" | "unavailable";
 
@@ -339,7 +354,19 @@ turn: TurnLabel | null,
  * A rename whose two names differ only in case, on a case-insensitive file system (Windows, macOS):
  * both names are one file, so a revert renames it back and deletes nothing.
  */
-caseOnly: boolean, };
+caseOnly: boolean,
+/**
+ * Revert keeps this new-looking file because it may have been present at the start.
+ */
+keptOnRevert: boolean,
+/**
+ * Whether git currently ignores this file; None means the check failed.
+ */
+ignoredNow: boolean | null,
+/**
+ * Whether git currently tracks this path; None means the check failed.
+ */
+trackedNow: boolean | null, };
 
 export type FileStatus = "added" | "modified" | "deleted" | "renamed" | "typeChanged";
 

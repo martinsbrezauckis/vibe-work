@@ -2,32 +2,63 @@
 //! This exercises `HTTP_PROXY` without the supervisor's intentional loopback bypass; never resolves an external host.
 use std::fmt::Write as _;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-pub(super) struct ProviderProxy(tokio::task::JoinHandle<()>);
+/// A loopback address that refuses connections, with the socket that reserves its port for the caller.
+///
+/// A socket that is bound and never listens refuses connects, and holding it keeps another test from taking the
+/// port. Whether a given stack really refuses is checked, not assumed: a candidate that accepts a connection (a stack
+/// can connect a client to its own port, or let another socket share it) is dropped and the next one is tried.
+pub(super) fn refusing_address() -> (socket2::Socket, SocketAddr) {
+    for _ in 0..32 {
+        let socket =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        socket
+            .bind(&"127.0.0.1:0".parse::<SocketAddr>().unwrap().into())
+            .unwrap();
+        let address = socket.local_addr().unwrap().as_socket().unwrap();
+        if std::net::TcpStream::connect(address).is_err() {
+            return (socket, address);
+        }
+    }
+    panic!("none of 32 loopback ports refused a connection");
+}
+
+pub(super) struct ProviderProxy {
+    listener: Arc<TcpListener>,
+    task: tokio::task::JoinHandle<()>,
+}
 
 impl ProviderProxy {
-    pub(super) async fn start(bind: SocketAddr, target: SocketAddr) -> Self {
-        let listener = TcpListener::bind(bind).await.unwrap();
-        Self(tokio::spawn(async move {
+    pub(super) fn serve(listener: Arc<TcpListener>, target: SocketAddr) -> Self {
+        let accepting = Arc::clone(&listener);
+        let task = tokio::spawn(async move {
             let mut children = tokio::task::JoinSet::new();
             loop {
                 tokio::select! {
-                    accepted = listener.accept() => {
+                    accepted = accepting.accept() => {
                         let (stream, _) = accepted.unwrap();
                         children.spawn(forward(stream, target));
                     }
                     Some(completed) = children.join_next() => { completed.unwrap(); }
                 }
             }
-        }))
+        });
+        Self { listener, task }
+    }
+
+    pub(super) async fn stop_accepting(mut self) -> Arc<TcpListener> {
+        self.task.abort();
+        let _ = (&mut self.task).await;
+        Arc::clone(&self.listener)
     }
 }
 
 impl Drop for ProviderProxy {
     fn drop(&mut self) {
-        self.0.abort();
+        self.task.abort();
     }
 }
 

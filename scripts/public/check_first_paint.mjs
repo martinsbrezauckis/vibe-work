@@ -24,7 +24,11 @@ import { REPO_ROOT } from "./lib_files.mjs";
 // chat-switch capture notice (68 bytes over).
 // 2_017_000 -> 1_650_000 after moving voice chat, covering pages and side-panel tabs into on-demand chunks
 // (measured 1,561,545 bytes; requirement: <= 2,010,000). The macOS move-to-Applications update copy adds about 486 bytes.
-const BUDGET = 1_650_000;
+// 1_650_000 -> 1_670_000 on purpose for 0.1.21: native preference hydration, queue-edit recovery, diagram
+// controls, config repair, Cut program state and tool-reply wording (27,389 bytes net growth since the 32-file base).
+// Removing the top-level preference wait cuts 105 -> 36 files and saves 17,816 bytes; the remaining first paint
+// measures 1,665,647 bytes, leaving 4,353 bytes of headroom. The <= 2,010,000 product requirement is unchanged.
+const BUDGET = 1_670_000;
 // A class name only CodeMirror's view package carries; survives minification.
 const EDITOR_MARK = "cm-scroller";
 

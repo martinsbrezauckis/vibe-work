@@ -1,4 +1,6 @@
 /** Remembered accessibility choices. Used by Settings, shell wiring, prompt audio and reply announcements. */
+import { savePreference } from "./persist";
+
 import { createStore } from "./createStore";
 
 /** Text size choices in percent of the default size. */
@@ -63,7 +65,7 @@ export function createAccessibility(persist: boolean) {
       store.set(parseAccessibility({ ...store.get(), ...patch }));
       if (persist) {
         try {
-          localStorage.setItem(KEY, JSON.stringify(store.get()));
+          savePreference(KEY, JSON.stringify(store.get()));
         } catch {
           /* The choice still applies for this window. */
         }

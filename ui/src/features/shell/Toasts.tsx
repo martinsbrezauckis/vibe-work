@@ -23,10 +23,11 @@ import { type CSSProperties, useEffect, useLayoutEffect, useRef, useState } from
 import { ToastItem } from "./ToastItem";
 import { FeedbackAction } from "../feedback/FeedbackAction";
 import { NotificationsPanel } from "./NotificationsPanel";
-import { IconButton } from "../../components/Controls";
+import { Button, IconButton } from "../../components/Controls";
 import { NATIVE_LAYOUT_EVENT, nativeRects, reserve } from "../../components/nativeLayer";
 import { useStore } from "../../state/createStore";
 import { useApp } from "./AppContext";
+import { openRepairFile } from "./openRepair";
 import {
   BOTTOM,
   type Corner,
@@ -140,7 +141,8 @@ function signature(rects: readonly Rect[]): string {
 
 /** The toast stack. */
 export function Toasts() {
-  const { toasts, core } = useApp();
+  const app = useApp();
+  const { toasts, core } = app;
   const list = useStore(toasts.store, (s) => s);
   const reading = useStore(toasts.panel, (s) => s.open);
   const ref = useRef<HTMLDivElement>(null);
@@ -395,7 +397,20 @@ export function Toasts() {
                       toasts.dismiss(toast.id);
                     }}
                   />
-                ) : undefined
+                ) : toast.repair === undefined ? undefined : (
+                  <Button
+                    data-testid="shell.toast-repair-open"
+                    data-user-only="true"
+                    data-debug-exclude="true"
+                    data-item-id={String(toast.id)}
+                    appearance="link"
+                    onClick={() => {
+                      if (toast.repair !== undefined) void openRepairFile(app, toast.repair);
+                    }}
+                  >
+                    Show file
+                  </Button>
+                )
               }
               onOpen={() => {
                 toasts.open(toast.id);

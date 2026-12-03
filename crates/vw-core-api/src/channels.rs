@@ -38,7 +38,12 @@
 //!   request, so no event of the session is missed.
 //! - Bindings carry the server generation; a restart drops them all (`reset`). A binding whose
 //!   channel is dead counts as no channel (a command then opens one on the new server).
+//! - Every live channel has a saved-instruction number (`channels_instructions.rs`): it is written when the channel
+//!   opens, from the same Vibe process it keeps the older number, and closing, losing or resetting a channel never
+//!   changes it.
 //! - A session being restored to its profile (`recovery.rs`) counts as having no channel.
+//! - A request that makes Vibe read the project's command servers is checked once more where it is written,
+//!   after every wait of the registry (`channels_admit.rs`); a refused one is not written.
 //! - A failure of the core itself around a request (session ownership, plugin approvals) is returned as
 //!   `RpcError::Local` carrying the core's own `CoreError`, never dressed up as a server answer.
 //! - When ownership of a session that this very request created (`session/start`, an attaching
@@ -48,7 +53,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use vw_platform::sync::LockRecover;
 
@@ -58,8 +63,12 @@ use tracing::{debug, warn};
 use vw_rpc::{Connection, DeathCause, RpcError, Subscription};
 use vw_supervisor::{Supervisor, SupervisorError};
 
+#[path = "channels_admit.rs"]
+mod admit;
 #[path = "channels_children.rs"]
 mod children;
+#[path = "channels_instructions.rs"]
+mod instructions;
 #[path = "plugin_pins.rs"]
 mod plugin_pins;
 #[path = "channels_quiet.rs"]
@@ -80,10 +89,10 @@ mod test_peer;
 /// Identifies one channel across restarts: (server generation, channel id).
 pub(crate) type ChannelKey = (u64, u64);
 
-/// A new channel's subscription, for the pump.
-pub(crate) struct Feed {
-    pub(crate) key: ChannelKey,
-    pub(crate) sub: Subscription,
+/// A new subscription or producer boundary, delivered to the pump without blocking admission.
+pub(crate) enum Feed {
+    Channel { key: ChannelKey, sub: Subscription },
+    Boundary(vw_session::Applied),
 }
 
 /// One session's channel.
@@ -112,6 +121,8 @@ struct Inner {
     viewed: BTreeMap<&'static str, String>,
     /// Sessions whose channel should close as soon as they are quiet (archive or runtime refresh).
     close_when_quiet: BTreeSet<String>,
+    /// Which saved instructions each chat's loaded copy may have been built with (`channels_instructions.rs`).
+    instructions: instructions::State,
 }
 
 /// One open channel as the status report shows it.
@@ -127,6 +138,8 @@ pub(crate) struct Channels {
     #[cfg(test)]
     pub(crate) test_transport: Mutex<Option<Arc<crate::history_test_vibe::FakeVibe>>>,
     supervisor: Arc<Supervisor>,
+    pub(crate) queue_returns: Arc<crate::queue_return::Returns>,
+    store: OnceLock<vw_session::SessionStore>,
     wait: Duration,
     inner: Mutex<Inner>,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -150,6 +163,8 @@ pub(crate) struct Channels {
     history_loading: Arc<crate::history_loading::HistoryLoading>,
     /// Bumped by each Developer-switch transition that changed command servers (`channels_switch.rs`).
     switch_generation: AtomicU64,
+    /// The core that the last check of a project's command servers runs against (`channels_admit.rs`).
+    admit_core: admit::Link,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -197,6 +212,8 @@ impl Channels {
             #[cfg(test)]
             test_transport: Mutex::new(None),
             supervisor,
+            queue_returns: Arc::default(),
+            store: OnceLock::new(),
             wait,
             inner: Mutex::new(Inner::default()),
             locks: Mutex::new(HashMap::new()),
@@ -210,6 +227,37 @@ impl Channels {
             plugin_approvals,
             history_loading,
             switch_generation: AtomicU64::new(0),
+            admit_core: admit::Link::default(),
+        }
+    }
+
+    /// Installs the session store before any request is admitted.
+    pub(crate) fn bind_store(&self, store: vw_session::SessionStore) {
+        assert!(self.store.set(store).is_ok(), "session store already bound");
+    }
+
+    /// Enqueues an admitted boundary before any request can fail or be cancelled. The pump
+    /// receiver is gone only during shutdown, when all continuations are ending too.
+    pub(crate) fn deliver_boundary(&self, applied: vw_session::Applied) {
+        if applied.boundary_generation.is_some() {
+            let _ = self.feeds.send(Feed::Boundary(applied));
+        }
+    }
+
+    /// Establishes the producer boundary before writing to its channel.
+    fn admit_generation(&self, generation: u64, method: &str) -> Result<(), RpcError> {
+        let Some(store) = self.store.get() else {
+            return Ok(());
+        };
+        if let Some(applied) = store.advance_generation(generation) {
+            self.deliver_boundary(applied);
+            Ok(())
+        } else {
+            Err(RpcError::Timeout {
+                method: method.to_owned(),
+                id: 0,
+                after: self.wait,
+            })
         }
     }
 
@@ -231,12 +279,21 @@ impl Channels {
 
     #[cfg(test)]
     fn bind(&self, id: &str, conn: Connection, key: ChannelKey) {
-        self.bind_applied(id, conn, key, self.switch_generation());
+        self.bind_applied(
+            id,
+            conn,
+            key,
+            self.switch_generation(),
+            self.instruction_last(),
+        );
     }
 
-    /// Binds a channel whose open request was sent at Developer-switch generation `applied`.
-    fn bind_applied(&self, id: &str, conn: Connection, key: ChannelKey, applied: u64) {
+    /// Binds a channel whose open request was sent at Developer-switch generation `applied`, after the save
+    /// numbers up to `last` (read before that request). The chat's instruction number is written in the same locked
+    /// step as the slot, so a live channel always has one.
+    fn bind_applied(&self, id: &str, conn: Connection, key: ChannelKey, applied: u64, last: u64) {
         let mut inner = locked(&self.inner);
+        inner.instructions.open(id, key, last);
         if let Some(old) = inner.slots.get(id).filter(|old| old.alive()) {
             // Never expected (opens are serialized per session); keep the newer, report it.
             warn!(
@@ -245,6 +302,7 @@ impl Channels {
                 "a session got a second channel; keeping the newer"
             );
         }
+        self.queue_returns.channel_replaced(id);
         inner.slots.insert(
             id.to_owned(),
             Slot {
@@ -300,7 +358,10 @@ impl Channels {
                 "channel now carries a new session id"
             );
             self.leases.retain(to, slot.key, lease);
+            self.queue_returns.channel_replaced(from);
+            self.queue_returns.channel_replaced(to);
             inner.slots.insert(to.to_owned(), slot);
+            inner.instructions.inherit(from, to);
             self.leases.release(from);
         }
         Ok(())
@@ -314,7 +375,7 @@ impl Channels {
     }
 
     /// The live channel and its generation captured together, so a late replacement cannot be closed by a delete.
-    fn bound_with_key(&self, id: &str) -> Option<(Connection, ChannelKey)> {
+    pub(crate) fn bound_with_key(&self, id: &str) -> Option<(Connection, ChannelKey)> {
         let mut inner = locked(&self.inner);
         let slot = inner.slots.get_mut(id).filter(|slot| slot.alive())?;
         slot.last_used = Instant::now();
@@ -437,7 +498,7 @@ impl Channels {
     }
 
     /// The live channel a guest callback arrived on, marked as used now.
-    fn guest_channel(&self, callback_id: &str) -> Option<Connection> {
+    fn guest_channel(&self, callback_id: &str) -> Option<(Connection, ChannelKey)> {
         let channel_id = *locked(&self.guest_callbacks).get(callback_id)?;
         let mut inner = locked(&self.inner);
         let slot = inner
@@ -445,7 +506,7 @@ impl Channels {
             .values_mut()
             .find(|slot| slot.key.1 == channel_id && slot.alive())?;
         slot.last_used = Instant::now();
-        Some(slot.conn.clone())
+        Some((slot.conn.clone(), slot.key))
     }
 
     /// A new server generation: every binding of an older one is dead. Returns the sessions that
@@ -508,5 +569,24 @@ impl Channels {
 }
 
 #[cfg(test)]
+#[path = "channels_generation_tests.rs"]
+mod generation_tests;
+#[cfg(test)]
 #[path = "channels_unit_tests.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+#[path = "channels_admit_tests.rs"]
+mod admit_tests;
+#[cfg(all(test, unix))]
+#[path = "channels_continue_target_tests.rs"]
+mod continue_target_tests;
+#[cfg(all(test, unix))]
+#[path = "channels_forms_tests.rs"]
+mod forms_tests;
+#[cfg(all(test, unix))]
+#[path = "channels_recovery_hold_tests.rs"]
+mod recovery_hold_tests;
+#[cfg(all(test, unix))]
+#[path = "channels_test_server.rs"]
+pub(crate) mod test_server;

@@ -90,7 +90,11 @@ impl Channels {
 
     /// `session/resume`: on the session's channel, or on a new one bound on success. Uses the
     /// supervisor's resume (it publishes progress while a slow resume runs).
-    pub(super) async fn resume(&self, id: &str, params: Value) -> Result<Value, RpcError> {
+    pub(super) async fn resume(
+        &self,
+        id: &str,
+        params: Value,
+    ) -> Result<(Value, Option<u64>), RpcError> {
         let lock = self.session_lock(id);
         let _held = lock.lock().await;
         let method = "session/resume";
@@ -110,6 +114,10 @@ impl Channels {
                 })
         };
         if let Some((conn, key)) = existing {
+            // The chat lock wait is over: check before connection hand-off (`channels_admit.rs`).
+            // Refused before the restore captures the chat's own channel, so that channel stays as it is.
+            self.admit_write(method, &params).await?;
+            self.admit_generation(key.0, method)?;
             self.capture_restore(
                 id,
                 RestoreBinding {
@@ -123,11 +131,17 @@ impl Channels {
                 .supervisor
                 .resume_on(&conn, id, params)
                 .await
+                .map(|value| (value, Some(key.0)))
                 .map_err(|e| to_rpc(method, self.wait, e));
         }
         // Captured before the open: Vibe reads the command-server config after this point.
         let applied = self.switch_generation();
         let (conn, key) = self.open(method).await?;
+        // The open waited; check before hand-off, and close the channel it made if refused.
+        self.admit_opened(&conn, key.0, method, &params).await?;
+        // Written before the request: a resume that times out may still have attached an older loaded copy.
+        // After the refusal above, so a refused resume leaves no instruction record behind.
+        let last = self.instruction_open(id, key);
         match self.supervisor.resume_on(&conn, id, params).await {
             Ok(result) => {
                 let actual = result_session(&result).unwrap_or(id);
@@ -152,13 +166,14 @@ impl Channels {
                     },
                 );
                 self.leases.retain(actual, key, lease);
-                self.bind_applied(actual, conn, key, applied);
+                self.bind_applied(actual, conn, key, applied, last);
                 if actual != id {
                     locked(&self.inner)
                         .imported
                         .insert(id.to_owned(), actual.to_owned());
+                    self.instruction_inherit(id, actual);
                 }
-                Ok(result)
+                Ok((result, Some(key.0)))
             }
             Err(error) => {
                 conn.close_input().await;

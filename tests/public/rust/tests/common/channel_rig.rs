@@ -254,6 +254,7 @@ pub fn went_idle(e: &CoreEvent) -> bool {
     match e {
         CoreEvent::Change {
             change: SessionChange::SessionPatched { patch, .. },
+            ..
         } => patch.iter().any(|op| {
             (op["path"] == "/status" && op["value"]["type"] == "idle")
                 || (op["path"] == "/status/type" && op["value"] == "idle")

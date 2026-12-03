@@ -36,18 +36,7 @@ async fn closed_proxy_keeps_saved_medium_visible_without_a_false_notice() {
                 enable_model_catalog = true\nactive_model = 'mistral-medium-latest'\ndefault_approval_policy = '{policy}'\n"),
         ).unwrap();
         let keys = isolated_keys(root.path(), &api).await;
-        let socket =
-            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
-        socket
-            .bind(
-                &"127.0.0.1:0"
-                    .parse::<std::net::SocketAddr>()
-                    .unwrap()
-                    .into(),
-            )
-            .unwrap();
-        let closed = socket.local_addr().unwrap().as_socket().unwrap();
-        assert!(std::net::TcpStream::connect(closed).is_err());
+        let (_reserved, closed) = proxy::refusing_address();
         let core = proxy_core(root.path(), &work, &keys, &format!("http://{closed}")).await;
         core.register_picked_folder(&work).unwrap();
         let offline = call(&core, "config/read", json!({})).await;
@@ -303,7 +292,6 @@ async fn proxy_core(
 #[allow(clippy::too_many_lines)] // One unchanged app state crosses failed launch, restored network and restart.
 async fn scenario(policy: &str, dead_proxy: bool) {
     let api = LocalModelApi::start_with_catalog(true).await;
-    let endpoint = api.base.trim_start_matches("http://").to_owned();
     let root = tempfile::tempdir().unwrap();
     let work = root.path().join("work");
     std::fs::create_dir_all(&work).unwrap();
@@ -316,22 +304,11 @@ async fn scenario(policy: &str, dead_proxy: bool) {
     let config = root.path().join("vibe-home/config.toml");
     std::fs::write(&config, &text).unwrap();
     let keys = isolated_keys(root.path(), &api).await;
-    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
-    socket
-        .bind(
-            &"127.0.0.1:0"
-                .parse::<std::net::SocketAddr>()
-                .unwrap()
-                .into(),
-        )
-        .unwrap();
-    let proxy_bind = socket.local_addr().unwrap().as_socket().unwrap();
-    let proxy_url = format!("http://{proxy_bind}");
-    let mut api = Some(api);
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let proxy_url = format!("http://{}", socket.local_addr().unwrap());
     if !dead_proxy {
-        let stopped = api.take().unwrap();
-        stopped.task.abort();
-        let _ = stopped.task.await;
+        api.set_offline();
     }
     let core = if dead_proxy {
         proxy_core(root.path(), &work, &keys, &proxy_url).await
@@ -354,15 +331,17 @@ async fn scenario(policy: &str, dead_proxy: bool) {
     eprintln!("OFFLINE_START_NOTICES policy={policy} dead_proxy={dead_proxy} events={notices:?}");
     // Repair the connection while this Core and its two chats stay alive.
     let proxy_server = if dead_proxy {
-        drop(socket);
         let target = keys
             .proxy_base()
             .trim_start_matches("http://")
             .parse()
             .unwrap();
-        Some(proxy::ProviderProxy::start(proxy_bind, target).await)
+        Some(proxy::ProviderProxy::serve(
+            Arc::new(socket.listen(1024).unwrap()),
+            target,
+        ))
     } else {
-        api = Some(LocalModelApi::start_with_catalog_on(true, &endpoint).await);
+        api.set_catalog(Some((true, false)));
         None
     };
     let still = call(&core, "config/read", json!({})).await;
@@ -387,10 +366,13 @@ async fn scenario(policy: &str, dead_proxy: bool) {
     );
     assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
     core.shutdown().await;
-    drop(proxy_server);
+    let proxy_listener = match proxy_server {
+        Some(proxy) => Some(proxy.stop_accepting().await),
+        None => None,
+    };
     // App shutdown marks its key proxy as closing. A real relaunch creates a fresh service.
     keys.shutdown().await;
-    let online_keys = restarted_keys(root.path(), api.as_ref().unwrap()).await;
+    let online_keys = restarted_keys(root.path(), &api).await;
     online_keys
         .unlock(
             vw_vault::SecretString::new("unlockpick test password"),
@@ -405,7 +387,7 @@ async fn scenario(policy: &str, dead_proxy: bool) {
             .trim_start_matches("http://")
             .parse()
             .unwrap();
-        Some(proxy::ProviderProxy::start(proxy_bind, target).await)
+        Some(proxy::ProviderProxy::serve(proxy_listener.unwrap(), target))
     } else {
         None
     };
@@ -436,7 +418,7 @@ async fn scenario(policy: &str, dead_proxy: bool) {
         .unwrap();
     wait_completed(&online, &id).await;
     assert_eq!(
-        api.as_ref().unwrap().wait_for("zai-glm-5-3-flash").await["model"],
+        api.wait_for("zai-glm-5-3-flash").await["model"],
         "zai-glm-5-3-flash"
     );
     eprintln!(
@@ -460,7 +442,7 @@ async fn offline_start_diagnostic_compares_reachable_empty_catalog_and_closed_pr
             "enable_telemetry = false\nenable_otel = false\nenable_connectors = false\nenable_model_catalog = true\nactive_model = 'zai-glm-5-3-flash'\n").unwrap();
         let keys = isolated_keys(root.path(), &api).await;
         if !reachable {
-            api.task.abort();
+            api.set_offline();
         }
         // Each Core gets a fresh, ready key service: shutdown deliberately closes its old proxy.
         let core = keyed_core(root.path(), &work, &keys).await;

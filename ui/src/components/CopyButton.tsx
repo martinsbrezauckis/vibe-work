@@ -51,7 +51,7 @@ export function CopyButton({
       data-testid={testId}
       type="button"
       className={`copy-btn${state === "idle" ? "" : ` ${state}`}`}
-      aria-label={actionLabel}
+      aria-label={state === "idle" ? label : undefined}
       title={actionLabel}
       onClick={() => void copy()}
     >

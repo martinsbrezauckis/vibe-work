@@ -212,7 +212,7 @@ impl Core {
                 }));
             }
             self.write_removals(origin, &removals).await?;
-            crate::ask::tool_calls::invalidate_person_rules(&self.shared);
+            crate::ask::tool_calls::observe_person_rule_sources(&self.shared).await;
             tracing::info!(?removals, "lasting Vibe tool rules removed");
             removed = count;
         }

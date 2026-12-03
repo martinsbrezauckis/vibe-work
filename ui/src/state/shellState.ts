@@ -14,9 +14,10 @@ import { term } from "../vocabulary";
 /**
  * The side panel's tabs: Project (the project handbook), Plan (the plan checklist,
  * with steps beside the chat), Browser, Changes, Terminal, File (a file the chat mentions;
- * offered only once a file was opened).
+ * offered only once a file was opened), Diagram (a diagram the chat drew, opened larger; offered only once one was).
  */
-export type TabKind = "project" | "plan" | "browser" | "git" | "changes" | "terminal" | "file";
+export type TabKind =
+  "project" | "plan" | "browser" | "git" | "changes" | "terminal" | "file" | "diagram";
 
 /** Tab metadata: label and whether the tab wants room (collapses the list, compacts the chat). */
 export const TAB_META: Readonly<Record<TabKind, { label: string; size: "side" | "wide" }>> = {
@@ -27,6 +28,7 @@ export const TAB_META: Readonly<Record<TabKind, { label: string; size: "side" | 
   changes: { label: "Changes", size: "wide" },
   terminal: { label: "Terminal", size: "wide" },
   file: { label: "File", size: "side" },
+  diagram: { label: "Diagram", size: "wide" },
 };
 
 /** Tab order everywhere (header buttons, "add tab"). */
@@ -38,6 +40,7 @@ export const TAB_KINDS: readonly TabKind[] = [
   "changes",
   "terminal",
   "file",
+  "diagram",
 ];
 
 /** One side panel. */

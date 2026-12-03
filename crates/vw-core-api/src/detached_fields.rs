@@ -67,7 +67,8 @@ impl Core {
                 "settings read: the helper chat could not be deleted"
             );
         }
-        let reply = reply.map_err(|e| CoreError::from_gate(method, &e))?;
+        let reply =
+            reply.map_err(|e| crate::config_validation::from_gate(&self.shared, method, &e))?;
         Ok(CommandResult::Reply {
             result: reply.result,
             client_user_message_id: None,

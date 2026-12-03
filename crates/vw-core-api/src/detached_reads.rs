@@ -73,6 +73,7 @@ pub(crate) async fn answer(
         result,
         client_user_message_id: None,
         user_entry_ids: Vec::new(),
+        generation: None,
     }))
 }
 

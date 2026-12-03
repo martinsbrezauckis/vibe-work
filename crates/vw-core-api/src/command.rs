@@ -66,6 +66,20 @@ pub enum Command {
         /// The text to copy (at most one million bytes).
         text: String,
     },
+    /// Puts the person's diagram picture (a PNG) on the native clipboard and reads it back to confirm. The only
+    /// clipboard write that may carry more than 256 KiB (up to 4 MiB); the agent browser's limits are unchanged.
+    CopyPicture {
+        /// The PNG, base64 without a `data:` prefix.
+        png: String,
+    },
+    /// Writes a diagram picture to a file. The Debug API names the absolute `destination`; the window is denied
+    /// (it saves through the native save dialog and never names a path).
+    SavePicture {
+        /// The PNG, base64 without a `data:` prefix.
+        png: String,
+        /// The absolute path of the file to write; its folder must exist.
+        destination: String,
+    },
     /// `session/list` merged with sessions the server does not list yet.
     ListSessions {
         /// Page size (server default when absent).

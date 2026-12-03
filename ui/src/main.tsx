@@ -15,6 +15,7 @@ import { createApp } from "./features/shell/createApp";
 import { registerChangesTab } from "./features/changes/register";
 import { registerGitBrowser } from "./features/git-browser/register";
 import { registerPlaceholderTabs } from "./features/shell/PlaceholderTabs";
+import { registerDiagramTab } from "./features/diagram/register";
 import { registerFilesTab } from "./features/files/register";
 import { registerPagesTab } from "./features/pages/register";
 import { registerPreviewTab } from "./features/preview/register";
@@ -55,6 +56,7 @@ import "./styles/worktrees.css";
 import "./styles/git.css";
 import "./styles/git-browser.css";
 import "./styles/explorer.css";
+import "./styles/diagram.css";
 import "./styles/updates.css";
 import "./styles/settings-page.css";
 import "./styles/mistral-keys.css";
@@ -66,33 +68,54 @@ import "./styles/feel.css";
 import "./styles/editor-workspace.css";
 import "./styles/accessibility.css";
 
+import { restoreErrorDetail } from "./state/errorDetail";
+import { initializePreferences } from "./state/persist";
+
 const container = document.getElementById("root");
 if (container === null) {
   throw new Error("index.html is missing the #root element");
 }
 
-const app: App = createApp({ client: selectClient() });
-if (insideTauri())
-  void import("./features/preview/browserVideo")
-    .then((m) => m.startBrowserVideo())
-    .catch(() => undefined);
-registerPlaceholderTabs(app.panelTabs);
-registerTerminalTab(app);
-registerChangesTab(app);
-registerGitBrowser(app);
-registerPreviewTab(app);
-registerPagesTab(app);
-registerFilesTab(app);
-registerProjects(app);
-void app.core?.start();
-void app.newChat?.start();
+/**
+ * Restores ordinary native preferences before creating stores and mounting the window.
+ * Keep the wait inside startup: a top-level await fragments shared first-paint code into extra preloads.
+ */
+async function start(container: HTMLElement): Promise<void> {
+  const client = selectClient();
+  if (client?.desktop?.preferences !== undefined) {
+    try {
+      await initializePreferences(client.desktop.preferences);
+    } catch {
+      // Unavailable native storage retains the existing localStorage behavior.
+    }
+  }
+  restoreErrorDetail();
+  const app: App = createApp({ client });
+  if (insideTauri())
+    void import("./features/preview/browserVideo")
+      .then((m) => m.startBrowserVideo())
+      .catch(() => undefined);
+  registerPlaceholderTabs(app.panelTabs);
+  registerTerminalTab(app);
+  registerChangesTab(app);
+  registerGitBrowser(app);
+  registerPreviewTab(app);
+  registerPagesTab(app);
+  registerFilesTab(app);
+  registerDiagramTab(app);
+  registerProjects(app);
+  void app.core?.start();
+  void app.newChat?.start();
 
-createRoot(container).render(
-  <StrictMode>
-    <AppErrorBoundary app={app}>
-      <AppProvider app={app}>
-        <Shell />
-      </AppProvider>
-    </AppErrorBoundary>
-  </StrictMode>,
-);
+  createRoot(container).render(
+    <StrictMode>
+      <AppErrorBoundary app={app}>
+        <AppProvider app={app}>
+          <Shell />
+        </AppProvider>
+      </AppErrorBoundary>
+    </StrictMode>,
+  );
+}
+
+void start(container);

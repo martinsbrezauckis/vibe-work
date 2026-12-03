@@ -27,6 +27,8 @@ export const THINKING_LEVELS = Object.keys(vocabulary.thinkingLevels);
 export interface ModelChoice {
   alias: string;
   label: string;
+  /** The saved default is shown while its catalog is unconfirmed; it cannot be picked yet. */
+  waiting?: true;
   /** Levels this model accepts (all when Vibe does not say; High only for a model that always thinks). */
   thinkingLevels: readonly string[];
   /** The model always thinks (Large 4): any set level shows as High (`state/thinkingLevels`). */
@@ -78,6 +80,26 @@ export function unfetchedAccountModels(source: JsonValue | undefined): boolean {
   return configView(source)?.["activeModelPinned"] === false && missingAccountModelRows(source);
 }
 
+/**
+ * A loaded account catalog judges a saved pin, including the display of a detached chat. Only a model the catalog
+ * names by its own id can be judged: a project or local alias answers to another wire name, and a folder read
+ * that lists no project rows is no evidence that it is gone.
+ */
+export function unavailableSavedModel(source: JsonValue | undefined): boolean {
+  const config = configView(source);
+  const active = obj(config?.["activeModel"]);
+  const alias = active?.["alias"];
+  const wire = active?.["name"];
+  return (
+    config?.["activeModelPinned"] === true &&
+    typeof alias === "string" &&
+    alias !== "" &&
+    (typeof wire !== "string" || wire === "" || wire === alias) &&
+    !missingAccountModelRows(source) &&
+    !offeredModelAlias(source, alias)
+  );
+}
+
 function choiceOf(value: JsonValue): ModelChoice | null {
   const m = obj(value);
   const alias = m?.["alias"];
@@ -108,11 +130,11 @@ function choiceOf(value: JsonValue): ModelChoice | null {
 export function modelChoices(source: JsonValue | undefined): ModelChoice[] {
   const config = configView(source);
   const models = config?.["models"];
-  if (!Array.isArray(models)) return [];
+  const rows = Array.isArray(models) ? models : [];
   const active = obj(config?.["activeModel"]);
   const inUse = active?.["alias"];
-  const listed = listedRows(models.map(obj), typeof inUse === "string" ? inUse : null);
-  return models.flatMap((m) => {
+  const listed = listedRows(rows.map(obj), typeof inUse === "string" ? inUse : null);
+  const choices = rows.flatMap((m) => {
     const row = obj(m);
     if (!listed(row)) return [];
     const choice = choiceOf(
@@ -120,6 +142,18 @@ export function modelChoices(source: JsonValue | undefined): ModelChoice[] {
     );
     return choice === null ? [] : [choice];
   });
+  const waiting = unresolvedDefaultAlias(source);
+  if (waiting !== null && !choices.some((choice) => choice.alias === waiting)) {
+    choices.push({
+      alias: waiting,
+      label: `${modelTerm(waiting).name}${TEXT.modelWaitingSuffix}`,
+      thinkingLevels: [],
+      supportsImages: false,
+      contextLabel: "",
+      waiting: true,
+    });
+  }
+  return choices;
 }
 
 /** The session's model alias and thinking level, as far as known. */

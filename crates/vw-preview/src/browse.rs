@@ -532,7 +532,12 @@ impl PreviewService {
             .policy
             .navigation(&parsed, &entry.allowed, mount.class, entry.mount_lan_host())
             .map_err(|why| {
-                format!("the page that answered is not one this browser reads here ({why})")
+                // The engine's own error page (the app's parsed address, never page text) says the page did not load.
+                if parsed.scheme() == "chrome-error" {
+                    crate::frames::ERROR_PAGE_READ.to_owned()
+                } else {
+                    format!("the page that answered is not one this browser reads here ({why})")
+                }
             })
     }
 

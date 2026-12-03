@@ -327,6 +327,21 @@ pub async fn export_session(
         .map(Some)
 }
 
+/// Saves a diagram picture: checks the PNG (a bad one never opens the dialog), opens the native save dialog (Rust
+/// owns it: the webview sends the picture and nothing that names a place) and writes the picture there whole.
+/// Answers the path written, or `None` when the user cancelled.
+///
+/// # Errors
+/// `invalidParams` for a picture that is not a PNG within the limits or a destination that cannot be written.
+#[tauri::command]
+pub async fn save_picture(app: AppHandle, png: String) -> Result<Option<String>, CoreError> {
+    let picture = vw_core_api::Picture::from_base64(&png)?;
+    let Some(destination) = dialogs::save_diagram_picture(&app, "Diagram.png").await else {
+        return Ok(None);
+    };
+    picture.save_to(&destination).await.map(Some)
+}
+
 /// Shows a session's folder in the file manager. The host refuses any path no session works in.
 ///
 /// # Errors
@@ -352,6 +367,19 @@ pub async fn open_link(host: State<'_, HostHandle>, url: String) -> Result<(), C
 #[tauri::command]
 pub async fn open_mail_link(host: State<'_, HostHandle>, url: String) -> Result<(), CoreError> {
     host.get().await.open_mail_link(&url)
+}
+
+/// Shows the app's own Vibe config file in its folder. The command takes no argument:
+/// the core names the file, and any argument a script adds is ignored, so no path can be chosen from the page.
+///
+/// # Errors
+/// `notFound` when the file is missing, `denied` when it is not an ordinary file inside the app's folder or changed,
+/// `internal` when the file manager cannot be started.
+#[tauri::command]
+pub async fn open_config_file(
+    host: State<'_, HostHandle>,
+) -> Result<vw_host::ConfigFileOpened, CoreError> {
+    host.get().await.open_config_file()
 }
 
 /// Shows an OS notification for a session; a click comes back as a host event.
@@ -667,4 +695,20 @@ pub fn desktop_title_bar(app: AppHandle, dark: bool) -> Result<(), String> {
 pub fn app_quit(app: AppHandle) {
     // Asks the person first while agent work runs; the Debug API can ask to quit but never answer the question.
     crate::quit_guard::request(&app, crate::quit_guard::End::Quit);
+}
+
+/// Reads or replaces ordinary UI preferences independently of the browser's sensitive profile.
+///
+/// # Errors
+/// The existing settings file cannot be read or atomically written, or a key is not an ordinary preference.
+#[tauri::command]
+pub async fn desktop_preferences(
+    app: AppHandle,
+    update: Option<std::collections::BTreeMap<String, String>>,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let path = crate::startup::data_dir(&app)?.join("settings.json");
+    tauri::async_runtime::spawn_blocking(move || vw_host::settings::ui_preferences(&path, update))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())
 }

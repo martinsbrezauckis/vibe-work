@@ -162,15 +162,12 @@ pub struct ConsentRequest {
     pub scopes: Vec<String>,
 }
 
-/// A native confirmation response future.
-pub type ConsentFuture<'a> = Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
+/// A confirmation returns this invocation's refusal, never a shared last-per-page reason. An absent reason means
+/// the normal person-declined sentence should be used.
+pub type ConsentFuture<'a> = Pin<Box<dyn Future<Output = Result<(), Option<String>>> + Send + 'a>>;
 
 /// The only way to approve a wider provider grant for an automated browser action.
 pub trait ConsentConfirmer: Send + Sync {
-    /// Asks the user in a native dialog; false means the action must not run.
+    /// Asks the user in a native dialog; any error means the action must not run.
     fn confirm(&self, request: ConsentRequest) -> ConsentFuture<'_>;
-    /// Terminal permission sentence when the presenter retains a shared ask record.
-    fn refusal_text(&self, _session_id: &str) -> Option<String> {
-        None
-    }
 }

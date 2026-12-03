@@ -60,7 +60,8 @@ pub fn issue_receipt(error_type: &str, session_id: Option<&str>) -> Option<Strin
         write!(&mut id, "{byte:02x}").ok()?;
     }
     let now = Instant::now();
-    let preauth = error_type == "vibe_work_proxy_token" && session_id.is_none();
+    let preauth = matches!(error_type, "vibe_work_proxy_token" | "vibe_work_mcp_token")
+        && session_id.is_none();
     let registry = if preauth { preauth_table() } else { table() };
     let mut entries = registry.lock().ok()?;
     prune(
@@ -231,5 +232,24 @@ mod tests {
             let _ = issue_receipt("vibe_work_proxy_token", None);
         }
         assert!(consume_receipt(&bound, "real-chat", kind));
+    }
+
+    /// The MCP forwarder's wrong-token refusal has its own kind but the same unauthenticated caller.
+    #[test]
+    fn unauthenticated_mcp_token_flood_does_not_evict_a_bound_receipt() {
+        let _guard = PREAUTH_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let kind = "vibe_work_upstream_unreachable";
+        let bound = issue_receipt(kind, Some("real-chat"))
+            .unwrap_or_else(|| panic!("test random source failed"));
+        let mut latest = String::new();
+        for _ in 0..5_000 {
+            latest = issue_receipt("vibe_work_mcp_token", None)
+                .unwrap_or_else(|| panic!("test random source failed"));
+        }
+        assert!(consume_receipt(&bound, "real-chat", kind));
+        assert!(consume_receipt(&latest, "chat-a", "vibe_work_mcp_token"));
+        assert!(!consume_receipt(&latest, "chat-a", "vibe_work_mcp_token"));
     }
 }

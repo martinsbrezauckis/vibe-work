@@ -120,12 +120,33 @@ pub fn terminate_verified(
     start_token: u64,
     wait: Duration,
 ) -> Result<bool, TerminateError> {
+    terminate_verified_outcome(pid, start_token, wait).map(|outcome| outcome.exited)
+}
+
+/// Whether a terminate call was actually accepted and whether the process exited within the wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminateOutcome {
+    /// The OS accepted this caller's terminate request for the verified target.
+    pub delivered: bool,
+    /// The verified target exited within the requested wait.
+    pub exited: bool,
+}
+
+/// Like [`terminate_verified`], retaining whether this caller actually terminated the process.
+///
+/// # Errors
+/// [`TerminateError`] when the process cannot be opened, was reused, or the call failed.
+pub fn terminate_verified_outcome(
+    pid: u32,
+    start_token: u64,
+    wait: Duration,
+) -> Result<TerminateOutcome, TerminateError> {
     imp::terminate_verified(pid, start_token, wait)
 }
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use super::{Duration, ProcessFacts, TerminateError};
+    use super::{Duration, ProcessFacts, TerminateError, TerminateOutcome};
 
     /// `SZOMB` in `<sys/proc.h>`.
     const SZOMB: u32 = 5;
@@ -165,7 +186,7 @@ mod imp {
         _pid: u32,
         _start_token: u64,
         _wait: Duration,
-    ) -> Result<bool, TerminateError> {
+    ) -> Result<TerminateOutcome, TerminateError> {
         Err(TerminateError::Unsupported)
     }
 
@@ -237,7 +258,7 @@ mod imp {
 
 #[cfg(windows)]
 mod imp {
-    use super::{Duration, ProcessFacts, TerminateError};
+    use super::{Duration, ProcessFacts, TerminateError, TerminateOutcome};
     use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows::Win32::System::Threading::{
         GetProcessTimes, OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -312,7 +333,7 @@ mod imp {
         pid: u32,
         start_token: u64,
         wait: Duration,
-    ) -> Result<bool, TerminateError> {
+    ) -> Result<TerminateOutcome, TerminateError> {
         let handle = open(
             pid,
             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
@@ -328,11 +349,15 @@ mod imp {
         // SAFETY: the handle is open with PROCESS_SYNCHRONIZE.
         let waited = unsafe { WaitForSingleObject(handle.0, millis) };
         match terminated {
-            Ok(()) => Ok(waited == WAIT_OBJECT_0),
-            // TerminateProcess answers ERROR_ACCESS_DENIED for a process that is already exiting (Windows 11:
-            // the `conhost.exe` of a console process whose client was terminated a moment
-            // earlier). The handle is the verified process, so if it has exited by now the stop succeeded.
-            Err(_) if waited == WAIT_OBJECT_0 => Ok(true),
+            Ok(()) => Ok(TerminateOutcome {
+                delivered: true,
+                exited: waited == WAIT_OBJECT_0,
+            }),
+            // Windows may reject an already-exiting process; it exited, but we did not terminate it.
+            Err(_) if waited == WAIT_OBJECT_0 => Ok(TerminateOutcome {
+                delivered: false,
+                exited: true,
+            }),
             Err(e) => Err(TerminateError::Failed {
                 pid,
                 reason: format!("{} (HRESULT 0x{:08X})", e.message(), e.code().0),
@@ -343,7 +368,7 @@ mod imp {
 
 #[cfg(not(any(windows, target_os = "macos")))]
 mod imp {
-    use super::{Duration, ProcessFacts, TerminateError};
+    use super::{Duration, ProcessFacts, TerminateError, TerminateOutcome};
 
     pub(super) fn process_facts(_pid: u32) -> Option<ProcessFacts> {
         None
@@ -361,7 +386,7 @@ mod imp {
         _pid: u32,
         _start_token: u64,
         _wait: Duration,
-    ) -> Result<bool, TerminateError> {
+    ) -> Result<TerminateOutcome, TerminateError> {
         Err(TerminateError::Unsupported)
     }
 }

@@ -38,7 +38,7 @@ async fn fixture_impl(
     std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>>,
 ) {
     let core = if with_tools {
-        profile_binding_tests::connected_with_tools(name).await
+        profile_binding_tests::connected_impl(name, true).await
     } else {
         profile_binding_tests::connected(name).await
     };

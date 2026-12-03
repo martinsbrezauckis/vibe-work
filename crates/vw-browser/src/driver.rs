@@ -53,6 +53,10 @@ pub trait Navigate: Send + Sync {
 /// The text of a refused agent action after the user's Stop.
 pub const STOPPED: &str = "Not run: the user pressed Stop in Vibe Work's browser. Do not use the browser again in this turn; tell \
     them what you were doing and wait for their answer.";
+/// The same Stop after an act that can change something had started: it may have had its effect.
+pub const STOPPED_UNCONFIRMED: &str = "Outcome unknown: the user pressed Stop in Vibe Work's browser while this action was running, so it may have run. Do not use the browser again in this turn; tell the user what you were doing and that its outcome is not confirmed, then wait for their answer.";
+/// The turn ended or was replaced after an act that can change something had started.
+pub const CANCELED_UNCONFIRMED: &str = "Outcome unknown: this browser act was canceled because its turn ended or was replaced while it was running, so it may have run. Check the page before repeating it.";
 /// Nothing is open.
 pub const NOTHING_OPEN: &str =
     "the browser has no page open: use browser_act with action \"navigate\" and a url first";
@@ -215,7 +219,7 @@ impl Browser {
         nav: &dyn Navigate,
         consent: Option<&Value>,
         by: Actor,
-        native_sent: Arc<std::sync::atomic::AtomicBool>,
+        native_sent: Arc<crate::act_effect::ActState>,
     ) -> Result<Value, ActError> {
         self.check_ref(session_id, action)?;
         let before = self.current_seen(session_id).map(Box::new);
@@ -227,6 +231,19 @@ impl Browser {
         let marks = self.act_marks(session_id);
         let mut result = json!({"action": action.name()});
         let mut page_target = Value::Null;
+        // Navigation, history and upload change the page at their first step; the other page acts mark theirs in
+        // `page_element_act`, and native input has its own state.
+        if matches!(
+            action,
+            Action::Navigate { .. }
+                | Action::Back
+                | Action::Forward
+                | Action::Reload
+                | Action::ReloadBypassCache
+                | Action::Upload { .. }
+        ) {
+            native_sent.may_have_effect(action);
+        }
         match action {
             Action::Navigate { url } => self
                 .navigate(session_id, url, nav, by)

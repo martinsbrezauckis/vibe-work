@@ -7,6 +7,11 @@ use std::{sync::Arc, time::Duration};
 use vw_ask::chrome::Tier;
 use vw_platform::sync::LockRecover;
 
+#[cfg(all(test, feature = "your-firefox", feature = "your-edge"))]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[path = "agent_close_no_send_tests.rs"]
+mod no_send_tests;
+
 const STOP_WAIT: Duration = Duration::from_secs(5);
 /// The helper's own-window close reads a final inventory; it gets its own budget per window before the Stop.
 const WINDOW_WAIT: Duration = Duration::from_secs(4);
@@ -81,7 +86,7 @@ pub(super) async fn call(
     }
     super::check::authorize_read(shared, chat, "chrome_session", args, consent)?;
     let pending = super::person_stop::PendingCall::new(shared, chat, "chrome_session", args);
-    pending.finish(shared, chat, browser, &super::owner::own("", "OK"))?;
+    pending.check_before_send(shared, chat, browser, &super::owner::own("", "OK"))?;
     if crate::stops::personally_stopped(shared, chat) {
         return Err(super::person_stop::refusal(browser));
     }
@@ -113,9 +118,18 @@ async fn close_firefox(
             .await
             .map_err(|error| error.to_string())?;
     }
-    pending.finish(shared, chat, Browser::Firefox, &super::owner::own("", "OK"))?;
+    let answer = super::owner::own("", "OK");
+    if already {
+        pending.check_before_send(shared, chat, Browser::Firefox, &answer)?;
+    } else {
+        pending.finish(shared, chat, Browser::Firefox, &answer)?;
+    }
     if crate::stops::personally_stopped(shared, chat) {
-        return Err(super::person_stop::refusal(Browser::Firefox));
+        return Err(if already {
+            super::person_stop::refusal(Browser::Firefox)
+        } else {
+            super::person_stop::stop_unconfirmed(Browser::Firefox, false)
+        });
     }
     release(shared, chat, profile);
     let name = vw_vocabulary::texts::FIREFOX_NAME.trim_start_matches("Your ");
@@ -187,9 +201,18 @@ async fn close_person_browser(
         )
         .await;
     }
-    pending.finish(shared, chat, browser, &super::owner::own("", "OK"))?;
+    let answer = super::owner::own("", "OK");
+    if attempted {
+        pending.finish(shared, chat, browser, &answer)?;
+    } else {
+        pending.check_before_send(shared, chat, browser, &answer)?;
+    }
     if crate::stops::personally_stopped(shared, chat) {
-        return Err(super::person_stop::refusal(browser));
+        return Err(if attempted {
+            super::person_stop::stop_unconfirmed(browser, false)
+        } else {
+            super::person_stop::refusal(browser)
+        });
     }
     release(shared, chat, profile);
     let name = browser.name();

@@ -292,18 +292,40 @@ impl Core {
         session_id: &str,
         target: ProcessRef,
     ) -> Result<StopOutcome, CoreError> {
+        self.stop_session_process(session_id, target, false).await
+    }
+
+    /// Receipt-backed Stop also requires the exact original registration at monitor admission.
+    pub(crate) async fn stop_registered_process(
+        &self,
+        session_id: &str,
+        target: ProcessRef,
+    ) -> Result<StopOutcome, CoreError> {
+        self.stop_session_process(session_id, target, true).await
+    }
+
+    async fn stop_session_process(
+        &self,
+        session_id: &str,
+        target: ProcessRef,
+        exact: bool,
+    ) -> Result<StopOutcome, CoreError> {
         note_vibe_server(&self.shared);
         let monitor = self.shared.procmon.clone();
         let sessions = self.session_contexts();
         let id = session_id.to_owned();
-        blocking(move || monitor.stop(&id, target, &sessions))
-            .await?
-            .map_err(|e| match e {
-                StopError::Refused(refusal) => {
-                    CoreError::new(ErrorCode::Denied, refusal.to_string())
-                }
-                other => scan_error(&other),
-            })
+        blocking(move || {
+            if exact {
+                monitor.stop_registered(&id, target, &sessions)
+            } else {
+                monitor.stop(&id, target, &sessions)
+            }
+        })
+        .await?
+        .map_err(|e| match e {
+            StopError::Refused(refusal) => CoreError::new(ErrorCode::Denied, refusal.to_string()),
+            other => scan_error(&other),
+        })
     }
 
     /// Stops a process the user confirmed in the UI after seeing its name, pid and owner: any process of

@@ -7,12 +7,14 @@
 //!   own issue sentences are copied; a dropped plugin's file is shown by its last two path parts only.
 //! - Every quoted catalog value in the dialog goes through `vw_gate::dialog_value`, preventing spoofed lines.
 
+use std::collections::BTreeMap;
+
 use serde_json::Value;
 use vw_market::{Catalog, Entry, Kind, Store};
 
 use crate::market_view::{
     CategoryView, ComponentView, DroppedView, InstallProgress, InstalledView, MarketEntryView,
-    MarketView, SessionPluginView, SkillStateView,
+    MarketView, ProgramView, SessionPluginView, SkillStateView,
 };
 
 /// What [`view`] needs.
@@ -27,6 +29,8 @@ pub(crate) struct Inputs<'a> {
     pub(crate) installing: Option<InstallProgress>,
     pub(crate) discovered: Vec<crate::market_view::LocalPluginView>,
     pub(crate) discovery_error: Option<String>,
+    /// Where each `program` entry stands on this computer, by entry id (`market_program`).
+    pub(crate) programs: BTreeMap<String, ProgramView>,
 }
 
 fn categories() -> Vec<CategoryView> {
@@ -64,15 +68,24 @@ pub(crate) fn view(inputs: Inputs<'_>) -> MarketView {
         .entries
         .iter()
         .map(|entry| {
+            // A program entry (an app the person installs) has no plugin folder, receipt, session state or
+            // "foreign" folder: a folder of the same name in plugins is somebody else's and is left alone.
+            let plugin_state = entry.kind != Kind::Program;
             let off_folder = inputs
                 .store
                 .plugins_dir()
                 .with_file_name("plugins-off")
                 .join(&entry.id);
-            let off_receipt = crate::market_local::receipt(&off_folder);
+            let off_receipt = plugin_state
+                .then(|| crate::market_local::receipt(&off_folder))
+                .flatten();
             let off = !installed.contains_key(&entry.id) && off_receipt.is_some();
-            let receipt = installed.get(&entry.id).or(off_receipt.as_ref());
-            let foreign = entry.kind != Kind::Server
+            let receipt = if plugin_state {
+                installed.get(&entry.id).or(off_receipt.as_ref())
+            } else {
+                None
+            };
+            let foreign = matches!(entry.kind, Kind::Pack | Kind::Plugin)
                 && receipt.is_none()
                 && (off_folder.exists()
                     || inputs.store.plugin_dir(&entry.id).is_ok_and(|d| d.exists()));
@@ -96,8 +109,9 @@ pub(crate) fn view(inputs: Inputs<'_>) -> MarketView {
                     .into_owned()
                 }),
                 installable: crate::market::installable(entry),
-                in_session: (session_read && entry.kind != Kind::Server)
+                in_session: (session_read && matches!(entry.kind, Kind::Pack | Kind::Plugin))
                     .then(|| session_plugin(&entry.id, inputs.plugins, inputs.skills)),
+                program: inputs.programs.get(&entry.id).cloned(),
                 entry: entry.clone(),
             }
         })
@@ -283,6 +297,51 @@ pub(crate) fn consent_summary(entry: &Entry) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_program_does_not_claim_a_plugin_folder_with_the_same_name() {
+        let home = tempfile::tempdir().unwrap();
+        let catalog = Catalog::built_in().unwrap();
+        let store = Store::new(home.path());
+        let folder = store.plugin_dir("shellx-cut").unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("keep.txt"), b"other plugin data").unwrap();
+        let plugin = catalog
+            .entries
+            .iter()
+            .find(|e| e.kind == Kind::Plugin)
+            .unwrap();
+        std::fs::create_dir_all(store.plugin_dir(&plugin.id).unwrap()).unwrap();
+        let result = view(Inputs {
+            catalog: &catalog,
+            store: &store,
+            plugins: &Value::Null,
+            skills: &Value::Null,
+            session_id: None,
+            installing: None,
+            discovered: Vec::new(),
+            discovery_error: None,
+            programs: BTreeMap::new(),
+        });
+        let program = result
+            .entries
+            .iter()
+            .find(|e| e.entry.id == "shellx-cut")
+            .unwrap();
+        assert!(!program.foreign && program.folder.is_none() && program.installed.is_none());
+        assert!(
+            result
+                .entries
+                .iter()
+                .find(|e| e.entry.id == plugin.id)
+                .unwrap()
+                .foreign
+        );
+        assert_eq!(
+            std::fs::read(folder.join("keep.txt")).unwrap(),
+            b"other plugin data"
+        );
+    }
 
     #[test]
     fn native_unavailable_plugin_row_is_not_loaded() {

@@ -2,8 +2,9 @@
 use crate::chrome_control::agent_browser::{self, Browser};
 use crate::chrome_control::browser_text::Fixed;
 use crate::core::Shared;
-use serde_json::Value;
+use serde_json::{Value, json};
 use vw_platform::sync::LockRecover;
+use vw_vocabulary::texts::AGENT_FIREFOX_CONTROL_LOST;
 
 pub(in crate::chrome_control) fn validate_session(
     shared: &Shared,
@@ -41,6 +42,15 @@ pub(super) fn lease_refusal(
     live: bool,
     reason: String,
 ) -> Result<Value, String> {
+    if reason == AGENT_FIREFOX_CONTROL_LOST {
+        let mut answer = super::super::owner::own(
+            AGENT_FIREFOX_CONTROL_LOST,
+            super::super::person_stop::FIREFOX_CONTROL_LOST,
+        );
+        answer.value_mut()["structuredContent"]["profileId"] =
+            json!(super::super::profiles::AGENT_FIREFOX);
+        return Ok(json!({"vwMcpResult":answer.into_value()}));
+    }
     // `validate_session` names the session's own browser, so match the ownership refusal in every browser's words.
     if [
         Browser::Chrome,
@@ -71,6 +81,9 @@ fn refusal(
     let chrome = &shared.chrome_control;
     let shown = {
         let work = chrome.work.lock_or_recover();
+        if work.firefox_control_lost(task, session) {
+            return AGENT_FIREFOX_CONTROL_LOST.to_owned();
+        }
         work.chat_of(task).map(|chat| {
             (
                 chat == session,
@@ -108,5 +121,36 @@ fn refusal(
         None => {
             "Not run: no browser session with this id; open one with chrome_session.".to_owned()
         }
+    }
+}
+
+#[cfg(all(test, feature = "your-firefox"))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn firefox_connection_loss_lease_refusal_names_bound_profile() {
+        let core = crate::chrome_control::person_stop_tests::fixture(
+            "firefox-connection-loss-lease-refusal",
+            super::super::super::profiles::AGENT_FIREFOX,
+        )
+        .await;
+        let answer = lease_refusal(
+            &core.shared,
+            Browser::Firefox,
+            false,
+            AGENT_FIREFOX_CONTROL_LOST.to_owned(),
+        )
+        .expect("core returns a structured refusal");
+        let result = &answer["vwMcpResult"];
+        assert_eq!(result["isError"], false);
+        assert_eq!(result["content"][0]["text"], AGENT_FIREFOX_CONTROL_LOST);
+        assert_eq!(
+            result["structuredContent"],
+            json!({"profileId":super::super::super::profiles::AGENT_FIREFOX,
+                "error":{"code":super::super::super::person_stop::FIREFOX_CONTROL_LOST,
+                    "message":AGENT_FIREFOX_CONTROL_LOST}})
+        );
+        core.shutdown().await;
     }
 }

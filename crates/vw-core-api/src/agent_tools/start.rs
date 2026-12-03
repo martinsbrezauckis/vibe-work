@@ -362,7 +362,8 @@ fn wait_for_it(
             tracing::warn!(%error, "ledger refresh after the listener appeared failed");
         }
     }
-    let status = match started.exited() {
+    let exit = started.exited();
+    let status = match exit {
         Some(Some(code)) => format!("exited (code {code})"),
         Some(None) => "exited (signal)".to_owned(),
         None if listeners.is_empty() => "running (not listening yet)".to_owned(),
@@ -383,8 +384,12 @@ fn wait_for_it(
         "urlsInOutput": urls,
         "status": status,
         "firstOutput": first_output(log),
-        "note": "keeps running after this turn and after Vibe Work closes; stop it with process_stop",
     });
+    if exit.is_none() {
+        reply["note"] = json!(
+            "keeps running after this turn and after Vibe Work closes; stop it with process_stop"
+        );
+    }
     add_port_note(&mut reply, port, &ports);
     reply
 }

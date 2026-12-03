@@ -50,6 +50,7 @@ mod hooks;
 mod ids;
 mod layout;
 mod load_addresses;
+mod load_failure;
 mod local_access;
 pub use local_access::{LocalVerdict, MAX_SITES, SiteAnswer, blocked_text, site_of, site_of_text};
 
@@ -96,12 +97,13 @@ pub use engine::{
 };
 pub use engine_pool::{BrowserSaveGuard, EnginePoolSnapshot, MemoryProbe, effective_browser_cap};
 pub use frames::{
-    DETACHED_FRAME, FrameAnswer, NATIVE_SELECT_POPUP_REFUSAL, UNREADABLE_FRAME,
-    UNREPORTING_FRAME_REFUSAL, checked_frame_request, detached_aware, main_answer, main_script,
-    validate_frame_point,
+    DETACHED_FRAME, ERROR_PAGE_READ, FrameAnswer, MAIN_DOCUMENT_UNAVAILABLE,
+    NATIVE_SELECT_POPUP_REFUSAL, UNREADABLE_FRAME, UNREPORTING_FRAME_REFUSAL,
+    checked_frame_request, detached_aware, main_answer, main_script, validate_frame_point,
 };
 pub use ids::{LABEL_PREFIX, StorageKey, is_preview_label};
 pub use layout::{DeviceWidth, MIN_SIDE, PARKED_AREA, Placement, Rect, parked, place};
+pub use load_failure::{LoadFailure, NetworkFailure};
 pub use names::{
     CACHE_CAP, LOOKUP_LIMIT, MAX_LOOKUPS, MAX_QUEUED, MAX_WAITERS, NameResolver, NameStats,
     NameVerdict, RETRY_AFTER, TTL, system_resolver,

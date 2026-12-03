@@ -161,7 +161,7 @@ function Header({ title, sessionId }: { title: string; sessionId: string }) {
 }
 
 /** The New chat screen works before a session exists: Browser, Files and Terminal (no Project, Plan, Changes). */
-const NEW_CHAT_TABS: readonly TabKind[] = ["browser", "git", "terminal"];
+const NEW_CHAT_TABS = ["browser", "git", "terminal"] as const satisfies readonly TabKind[];
 
 /** The New chat header's side panel toggles (as a session's, for the tabs that work before the chat). */
 function NewChatToggles() {

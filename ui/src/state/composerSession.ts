@@ -14,11 +14,16 @@ import { writeClipboard } from "./clipboard";
 import { retryPluginRefresh } from "./composerPluginRecovery";
 import { TEXT } from "../vocabulary";
 import { PLUGIN_RELOAD_REFUSED } from "./composerStore";
-import type { JsonValue } from "../protocol/core";
+import type { CoreError, JsonValue } from "../protocol/core";
 import { formatTokens } from "./account";
 import { toCallError } from "../protocol/client/types";
 import { currentModeId, modeOf } from "../features/composer/model/access";
-import { currentPick, selectedModel, type CurrentPick } from "../features/composer/model/models";
+import {
+  currentPick,
+  selectedModel,
+  unresolvedDefaultAlias,
+  type CurrentPick,
+} from "../features/composer/model/models";
 import { anchorProblem } from "../features/composer/model/session";
 import { type Obj, arr, obj, str } from "../features/transcript/model/entries";
 import type { ComposerStore } from "./composerStore";
@@ -28,6 +33,7 @@ import type { RewindActions } from "./composerRewind";
 import type { CoreController } from "./coreStore";
 import type { SessionActions } from "./sessionActions";
 import type { Shell } from "./shellStore";
+import { repairOf } from "./notifications";
 import type { Toasts } from "./toastStore";
 import {
   requireModelWriteAccepted,
@@ -105,9 +111,14 @@ export function createSessionControls(deps: {
         sessionId,
         fresh,
         held,
-        (message) => {
-          composer.note(sessionId, message);
-          toasts.push({ kind: "error", bellKind: "failure", text: message });
+        (error) => {
+          composer.note(sessionId, error.message);
+          toasts.push({
+            kind: "error",
+            bellKind: "failure",
+            text: error.message,
+            ...repairOf(error),
+          });
         },
       );
     },
@@ -123,16 +134,38 @@ export function createSessionControls(deps: {
         return false;
       }
     },
-    /** Refreshes the configured models from the lobby so later saved choices apply to new chats. */
-    async loadConfig(): Promise<boolean> {
+    /**
+     * Refreshes the configured models from the lobby so later saved choices apply to new chats. With `waitMs`, a
+     * read that has not answered by then is no longer waited for (`false`): it carries on and its answer is kept
+     * when it comes.
+     */
+    async loadConfig(waitMs?: number): Promise<boolean> {
+      const read = async (): Promise<boolean> => {
+        try {
+          const cwd = shell.store.get().newFolder;
+          const refresh = unresolvedDefaultAlias(composer.store.get().config ?? undefined) !== null;
+          const result = await call("config/read", {
+            ...(cwd === null ? {} : { cwd }),
+            ...(refresh ? { refreshModelCatalog: true } : {}),
+          });
+          if (result === null) return false;
+          composer.setConfig(result);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      if (waitMs === undefined) return read();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const late = new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => {
+          resolve(false);
+        }, waitMs);
+      });
       try {
-        const cwd = shell.store.get().newFolder;
-        const result = await call("config/read", cwd === null ? {} : { cwd });
-        if (result === null) return false;
-        composer.setConfig(result);
-        return true;
-      } catch {
-        return false;
+        return await Promise.race([read(), late]);
+      } finally {
+        clearTimeout(timer);
       }
     },
     /** Loads the skills the `/` menu offers (`skills/list`), once per session. */
@@ -200,7 +233,12 @@ export function createSessionControls(deps: {
       } catch (thrown) {
         const error = toCallError(thrown).error;
         if (error.code !== "accessModeUnverified")
-          toasts.push({ kind: "error", bellKind: "failure", text: error.message });
+          toasts.push({
+            kind: "error",
+            bellKind: "failure",
+            text: error.message,
+            ...repairOf(error),
+          });
         return false;
       }
     },
@@ -236,16 +274,26 @@ export function createSessionControls(deps: {
       } catch (thrown) {
         const error = toCallError(thrown).error;
         if (error.code !== "confirmationDeclined" && error.code !== "accessModeUnverified")
-          toasts.push({ kind: "error", bellKind: "failure", text: error.message });
+          toasts.push({
+            kind: "error",
+            bellKind: "failure",
+            text: error.message,
+            ...repairOf(error),
+          });
         return false;
       }
     },
     /** Runs a GUI `/` command (`slashNames.ts`); `args` is the text after the name. */
     async runCommand(sessionId: string, name: string, args: string): Promise<SendOutcome> {
       const done = (): SendOutcome => ({ ok: true, kind: "command" });
-      const fail = (message: string): SendOutcome => {
+      const fail = (message: string, error?: CoreError): SendOutcome => {
         composer.note(sessionId, message);
-        toasts.push({ kind: "error", bellKind: "failure", text: message });
+        toasts.push({
+          kind: "error",
+          bellKind: "failure",
+          text: message,
+          ...(error === undefined ? {} : repairOf(error)),
+        });
         return { ok: false, kind: "command", message };
       };
       const invalid = (message: string): SendOutcome => {
@@ -477,7 +525,9 @@ export function createSessionControls(deps: {
         }
       } catch (thrown) {
         const error = toCallError(thrown).error;
-        return error.code === "accessModeUnverified" ? invalid(error.message) : fail(error.message);
+        return error.code === "accessModeUnverified"
+          ? invalid(error.message)
+          : fail(error.message, error);
       }
     },
   };

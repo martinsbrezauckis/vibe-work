@@ -49,9 +49,10 @@ pub(crate) fn build_view(
         offer_history: false,
         watching: false,
         took_ms: 0,
+        review_id: None,
     };
     match &tracker.review {
-        Some(Review::Unavailable(reason)) => {
+        Some(Review::Unavailable(reason) | Review::StorageLost(reason)) => {
             view.mode = ChangesMode::Unavailable;
             view.reason = Some(reason.clone());
             view.fingerprint = format!("unavailable:{reason}");
@@ -117,6 +118,10 @@ pub(crate) fn build_view(
     if view.mode == ChangesMode::Git {
         view.turns =
             crate::changes_effects::child_turns(session, view.repo_root.as_deref().map(Path::new));
+        // Only a review that Keep and Revert can change has an id (a lost one is read only).
+        if !view.baseline_lost {
+            view.review_id.clone_from(&tracker.review_id);
+        }
     }
     view.took_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     // Child history may arrive after the file watcher. Publish newly known authors even if the diff is unchanged;
@@ -255,7 +260,7 @@ fn interesting(event: &CoreEvent) -> Interest {
     if let CoreEvent::Snapshot { snapshot } = event {
         return Interest::Snapshot(snapshot.session_id.clone());
     }
-    let CoreEvent::Change { change } = event else {
+    let CoreEvent::Change { change, .. } = event else {
         return Interest::None;
     };
     match change {
@@ -320,7 +325,9 @@ pub(crate) async fn refresh_and_emit(shared: &Arc<Shared>, session_id: &str) {
         if let Some(hooks) = &hub_owner.changes.hooks {
             hooks.before_refresh(&id);
         }
-        let tracker = hub_owner.changes.ensure(&id, &folder, None);
+        let tracker = hub_owner
+            .changes
+            .ensure(&id, &folder, None, &|| hub_owner.place_of(&id));
         let mut guard = tracker.lock_or_recover();
         let before = guard.fingerprint.clone();
         let view = build_view(&hub_owner.changes, &id, &mut guard, &session_facts);

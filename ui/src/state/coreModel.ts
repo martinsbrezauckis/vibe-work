@@ -2,8 +2,9 @@
  * The UI's model of the core: server status, the Debug API flag and the sessions, plus the pure
  * reducer that folds `CoreEvent`s and command results into it (Rust owns the session,
  * the UI owns the screen, components read this model only).
- * Depends on: protocol/core types, sessionChanges, sessionSummary. Called by: coreStore.
- * Invariants: reducers are pure; a newer `snapshot` replaces Vibe state, retaining local warning notices; a change for an unknown
+ * Depends on: protocol/core types, sessionChanges, sessionSummary, composer/model/session. Called by: coreStore.
+ * Invariants: reducers are pure; a server that runs again marks the running turns read from the old one
+ * (`SessionEntry.staleTurn`); a newer `snapshot` replaces Vibe state, retaining local warning notices; a change for an unknown
  * session is ignored (and reported by `needsRefresh`); `lagged` keeps the model and waits for the
  * fresh snapshots that follow it by the subscription's rule.
  */
@@ -25,9 +26,11 @@ import type {
   SessionRowView,
   SessionSnapshot,
 } from "../protocol/core";
+import { runningTurnId } from "../features/composer/model/session";
 import { applyChange } from "./sessionChanges";
 import { type IndexState, initialIndex, mergeRows } from "./sessionIndex";
 import type { SessionEntry, StuckMap } from "./sessionSummary";
+import { withDeadTurns, withEffectiveMark } from "./staleTurn";
 import { retryOfState, withRetryNotice, withoutRetry } from "./turnRetry";
 import { keepRuntimeWarnings, withRuntimeWarning, withoutConfigWarnings } from "./runtimeWarnings";
 
@@ -37,7 +40,8 @@ type ServerView =
   | { phase: "unavailable"; reason: string }
   | { phase: "starting" }
   | { phase: "notInstalled"; reason: string }
-  | { phase: "running"; name: string; version: string }
+  // `generation` counts the server's starts; only a state built by hand (a test) lacks it.
+  | { phase: "running"; name: string; version: string; generation?: number }
   | { phase: "restarting"; attempt: number; retryInMs: number }
   | { phase: "dead"; reason: string }
   | { phase: "stopped" };
@@ -57,6 +61,8 @@ export interface CoreState {
   /** Settings › Browser › Your Chrome as the core last said (`chromeControl` event or result); `null` before. */
   chromeControl: ChromeControlView | null;
   server: ServerView;
+  /** Last observed running generation, retained through window-local command errors. */
+  lastRunningGeneration?: number;
   debugApi: DebugApiFlag;
   /** Vibe Work's version as the core reports it (`status`); `null` until the first status arrives. */
   appVersion: string | null;
@@ -135,7 +141,12 @@ function serverView(status: ServerStatus): ServerView {
     case "notInstalled":
       return { phase: "notInstalled", reason: status.reason };
     case "running":
-      return { phase: "running", name: status.serverName, version: status.serverVersion };
+      return {
+        phase: "running",
+        name: status.serverName,
+        version: status.serverVersion,
+        generation: status.generation,
+      };
     case "restarting":
       return { phase: "restarting", attempt: status.attempt, retryInMs: status.retryInMs };
     case "dead":
@@ -143,6 +154,33 @@ function serverView(status: ServerStatus): ServerView {
     case "stopped":
       return { phase: "stopped" };
   }
+}
+
+/**
+ * Folds a server status. A turn is marked only when its producer generation is known and older than the
+ * running server. Status delivery and untagged reads cannot establish a turn's provenance.
+ */
+function withServer(state: CoreState, status: ServerStatus): CoreState {
+  const server = serverView(status);
+  if (
+    server.phase === "running" &&
+    server.generation !== undefined &&
+    state.lastRunningGeneration !== undefined &&
+    server.generation < state.lastRunningGeneration
+  )
+    return state;
+  const next =
+    server.phase === "running" && server.generation !== undefined
+      ? { ...state, server, lastRunningGeneration: server.generation }
+      : { ...state, server };
+  if (server.phase !== "running" || server.generation === undefined) return next;
+  const sessions = Object.fromEntries(
+    Object.entries(state.sessions).map(([id, entry]) => [
+      id,
+      withSourceMark(entry, server.generation),
+    ]),
+  );
+  return { ...next, sessions };
 }
 
 function entryFromSnapshot(
@@ -154,27 +192,46 @@ function entryFromSnapshot(
   const object = typeof state === "object" && state !== null && !Array.isArray(state) ? state : {};
   const session = object["session"];
   const accessMode = snapshot.accessMode ?? previous?.accessMode;
+  const generation = snapshot.generation ?? previous?.generation;
   const retry = retryOfState(object);
-  return {
-    id: snapshot.sessionId,
-    session:
-      typeof session === "object" && session !== null && !Array.isArray(session) ? session : {},
-    state: keepRuntimeWarnings(object, previous),
-    localOnly: snapshot.localOnly,
-    ...(previous?.ownedByParent === undefined ? {} : { ownedByParent: previous.ownedByParent }),
-    ...(accessMode === undefined ? {} : { accessMode }),
-    openCallbackIds: previous?.openCallbackIds ?? [],
-    childCallbackIds: Object.entries(cards)
-      .filter(([, card]) => card.parentSessionId === snapshot.sessionId)
-      .map(([id]) => id),
-    // A snapshot carries no runtime: keep the last one.
-    ...(previous?.runtime === undefined ? {} : { runtime: previous.runtime }),
-    ...(retry === undefined ? {} : { retry }),
-  };
+  return withDeadTurns(
+    {
+      id: snapshot.sessionId,
+      session:
+        typeof session === "object" && session !== null && !Array.isArray(session) ? session : {},
+      state: keepRuntimeWarnings(object, previous),
+      localOnly: snapshot.localOnly,
+      ...(generation === undefined ? {} : { generation }),
+      ...(previous?.ownedByParent === undefined ? {} : { ownedByParent: previous.ownedByParent }),
+      ...(accessMode === undefined ? {} : { accessMode }),
+      openCallbackIds: previous?.openCallbackIds ?? [],
+      childCallbackIds: Object.entries(cards)
+        .filter(([, card]) => card.parentSessionId === snapshot.sessionId)
+        .map(([id]) => id),
+      // A snapshot carries no runtime: keep the last one.
+      ...(previous?.runtime === undefined ? {} : { runtime: previous.runtime }),
+      ...(retry === undefined ? {} : { retry }),
+      ...(previous?.deadTurns === undefined ? {} : { deadTurns: previous.deadTurns }),
+      turnGenerations: { ...snapshot.turnGenerations, ...previous?.turnGenerations },
+    },
+    snapshot.interruptedTurns,
+  );
+}
+
+function withSourceMark(entry: SessionEntry, generation: number | undefined): SessionEntry {
+  if (generation === undefined || entry.state === null) return entry;
+  const turn = runningTurnId(entry.state, entry.session);
+  const origin = turn === null ? undefined : entry.turnGenerations?.[turn];
+  return turn !== null && origin !== undefined && origin < generation
+    ? withDeadTurns(entry, [turn])
+    : entry;
 }
 
 function withSession(state: CoreState, entry: SessionEntry): CoreState {
-  return { ...state, sessions: { ...state.sessions, [entry.id]: entry } };
+  return {
+    ...state,
+    sessions: { ...state.sessions, [entry.id]: withSourceMark(entry, state.lastRunningGeneration) },
+  };
 }
 
 function without(sessions: CoreState["sessions"], id: string): CoreState["sessions"] {
@@ -257,6 +314,14 @@ export function applyEvent(state: CoreState, event: CoreEvent): CoreState {
       return withSession(state, { ...entry, state: { ...entry.state, history: next } });
     }
     case "snapshot": {
+      const currentGeneration = state.sessions[event.snapshot.sessionId]?.generation;
+      if (
+        event.snapshot.generation !== undefined &&
+        ((currentGeneration !== undefined && event.snapshot.generation < currentGeneration) ||
+          (state.lastRunningGeneration !== undefined &&
+            event.snapshot.generation < state.lastRunningGeneration))
+      )
+        return state;
       // A background page can reach the event stream before the original open/read reply reaches the window.
       // Local versions also order authoritative replacements; Vibe event IDs can reset on resume.
       const next = event.snapshot.state;
@@ -284,13 +349,21 @@ export function applyEvent(state: CoreState, event: CoreEvent): CoreState {
     }
     case "change": {
       const change = event.change;
+      const currentGeneration =
+        change.sessionId === null ? undefined : state.sessions[change.sessionId]?.generation;
+      if (
+        event.generation !== undefined &&
+        currentGeneration !== undefined &&
+        event.generation < currentGeneration
+      )
+        return state;
       if (change.kind === "notice") {
         const target = change.sessionId === null ? undefined : state.sessions[change.sessionId];
         if (target === undefined) return state;
         if (change.method === "turn/retrying")
           return withSession(state, withRetryNotice(target, change.params));
         if (change.method !== "warning") return state;
-        const next = withRuntimeWarning(target, change.params);
+        const next = withRuntimeWarning(target, change.params, event.generation);
         return next === target ? state : withSession(state, next);
       }
       if (change.kind === "removed")
@@ -298,7 +371,46 @@ export function applyEvent(state: CoreState, event: CoreEvent): CoreState {
       const entry = state.sessions[change.sessionId];
       if (entry === undefined) return state;
       const applied = applyChange(entry, change);
+      // Boundary terminal changes intentionally carry the old producer. They may clear the old
+      // turn, but must not establish a running target after a newer server has been observed.
+      if (
+        event.generation !== undefined &&
+        state.lastRunningGeneration !== undefined &&
+        event.generation < state.lastRunningGeneration &&
+        ((change.kind === "sessionPatched" &&
+          runningTurnId(applied.entry.state, applied.entry.session) !== null) ||
+          (change.kind === "turnUpserted" &&
+            typeof change.turn === "object" &&
+            change.turn !== null &&
+            !Array.isArray(change.turn) &&
+            change.turn["status"] === "in_progress"))
+      )
+        return state;
+      if (event.generation !== undefined)
+        applied.entry = { ...applied.entry, generation: event.generation };
+      if (
+        change.kind === "turnUpserted" &&
+        typeof change.turn === "object" &&
+        change.turn !== null &&
+        !Array.isArray(change.turn)
+      ) {
+        const id = change.turn["id"];
+        if (typeof id === "string") {
+          if (
+            change.turn["status"] === "in_progress" &&
+            event.generation !== undefined &&
+            applied.entry.turnGenerations?.[id] === undefined
+          )
+            applied.entry = {
+              ...applied.entry,
+              turnGenerations: { ...applied.entry.turnGenerations, [id]: event.generation },
+            };
+          if (change.turn["status"] === "interrupted")
+            applied.entry = withDeadTurns(applied.entry, [id]);
+        }
+      }
       if (change.kind === "runtimeUpdated") applied.entry = withoutConfigWarnings(applied.entry);
+      applied.entry = withEffectiveMark(applied.entry);
       // The turn moved on: its retry, if any, is over.
       const moved =
         change.kind === "entryUpserted" ||
@@ -312,7 +424,7 @@ export function applyEvent(state: CoreState, event: CoreEvent): CoreState {
     case "lagged":
       return { ...state, lagged: true };
     case "server":
-      return { ...state, server: serverView(event.status) };
+      return withServer(state, event.status);
     case "debugApi":
       return { ...state, debugApi: event.flag };
     case "sessionStuck": {
@@ -377,6 +489,7 @@ export function applyEvent(state: CoreState, event: CoreEvent): CoreState {
       return state.identityAsk?.askId === event.askId ? { ...state, identityAsk: null } : state;
     case "refused":
     case "alert":
+    case "repairAlert":
     case "terminal":
     case "keyNeeded":
     case "keyStatusChanged":
@@ -438,8 +551,7 @@ export function applyStatus(state: CoreState, status: CoreStatus): CoreState {
   const stuck: Record<string, string | null> = {};
   for (const s of status.channels.stuck) stuck[s.sessionId] = s.continuedIn;
   return {
-    ...state,
-    server: serverView(status.server.status),
+    ...withServer(state, status.server.status),
     debugApi: status.debugApi,
     appVersion: status.appVersion,
     rateLimits: status.rateLimits,

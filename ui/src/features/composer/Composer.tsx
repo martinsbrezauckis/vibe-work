@@ -31,6 +31,7 @@ import { registerComposerFocus } from "../../state/composerFocus";
 import { NEW_CHAT } from "../../state/newChatKey";
 import { useStore } from "../../state/createStore";
 import { NO_SESSION_TOOLS } from "../../state/sessionTools";
+import { BADGE_LABEL } from "../../state/sessionSummary";
 import { retryLabel } from "../../state/turnRetry";
 import { useApp } from "../shell/AppContext";
 import { useKeyReadiness } from "../shell/KeyNotice";
@@ -55,7 +56,13 @@ import { ComposerTools } from "./ComposerTools";
 import { NONE, useComposerState } from "./hooks";
 import { configuredModeId, currentModeId, modeOf, offeredModes } from "./model/access";
 import { keyAction } from "./model/keys";
-import { currentPick, modelChoices, modelLabel, newChatPick } from "./model/models";
+import {
+  currentPick,
+  modelChoices,
+  modelLabel,
+  newChatPick,
+  unavailableSavedModel,
+} from "./model/models";
 import { pendingProtectedChanges } from "../transcript/model/protectedChange";
 import { lastTurnProblem, queuedTurns, runningTurnId, waitingForInput } from "./model/session";
 import { type MenuItem, menuItems } from "./model/slash";
@@ -122,7 +129,7 @@ export default function Composer({ sessionId }: { sessionId: string }): ReactEle
   const sending = useComposerState((s) => s.sending[sessionId] === true);
   const lobbyStarting = useComposerState((s) => s.sending[NEW_CHAT] === true);
   const compacting = useComposerState((s) => s.compacting[sessionId] === true);
-  const note = useComposerState((s) => s.notes[sessionId] ?? null);
+  const savedNote = useComposerState((s) => s.notes[sessionId] ?? null);
   const reloadFailed = useComposerState((s) => s.pluginReloadFailed[sessionId] === true);
   // Sticky provenance marks (composerStore): the Debug API's is a label; the rewind's has the way out.
   const mark = useComposerState((s) =>
@@ -152,6 +159,8 @@ export default function Composer({ sessionId }: { sessionId: string }): ReactEle
   const history = usePromptHistory(sessionId, draft, box);
   // The draft when prompt search (Ctrl+R) opened; null while it is closed.
   const [searchFrom, setSearchFrom] = useState<string | null>(null);
+  const [queueResuming, setQueueResuming] = useState(false);
+  const queueResumePending = useRef(false);
   const reportCaret = useDictationCaret(sessionId, box);
   const cwd = entry?.session["cwd"];
   const project = isNew ? newFolder : typeof cwd === "string" ? cwd : null;
@@ -164,7 +173,8 @@ export default function Composer({ sessionId }: { sessionId: string }): ReactEle
   const session = entry?.session;
   const activeTurnId = runningTurnId(state, session);
   const running = activeTurnId !== null;
-  const inputWaiting = waitingForInput(state, activeTurnId);
+  const staleTurn = activeTurnId !== null && activeTurnId === entry?.staleTurn;
+  const inputWaiting = !staleTurn && waitingForInput(state, activeTurnId);
   const queued = useMemo(() => queuedTurns(state), [state]);
   const queueSnapshot = state?.["turnQueue"];
   const queueObject =
@@ -204,6 +214,8 @@ export default function Composer({ sessionId }: { sessionId: string }): ReactEle
         : -1;
   const suggestions = mention.mention !== null || items !== null;
   const runtime = entry?.runtime;
+  const modelUnavailable = !isNew && unavailableSavedModel(runtime);
+  const note = savedNote ?? (modelUnavailable ? TEXT.savedModelUnavailable : null);
   const models = useMemo(
     () => modelChoices(isNew ? (config ?? undefined) : runtime),
     [isNew, runtime, config],
@@ -237,12 +249,17 @@ export default function Composer({ sessionId }: { sessionId: string }): ReactEle
     [sessionId],
   );
   // Every composer resolves all three chips at entry; model menus also refresh their available choices.
+  // The new-chat composer does not read again when its own Send starts or ends: that Send reads the lobby itself,
+  // and each extra read would wait on the model list again when it is unreachable.
+  const firstSendRunning = !isNew && lobbyStarting;
   useEffect(() => {
     // The first-send action owns admission of held picks. Its newly selected composer must not
     // apply the global preference in parallel; unrelated fresh chats initialize when it finishes.
-    if (!isNew && entry?.localOnly === true && lobbyStarting) return;
-    void actions?.prepareSession(sessionId);
-  }, [actions, sessionId, isNew, newFolder, lobbyStarting, entry?.localOnly]);
+    if (!isNew && entry?.localOnly === true && firstSendRunning) return;
+    if (isNew) void actions?.prepareSession(sessionId);
+    else if (actions !== null)
+      void actions.loadRuntime(sessionId).then(() => actions.prepareSession(sessionId));
+  }, [actions, sessionId, isNew, newFolder, firstSendRunning, entry?.localOnly]);
   // A new Vibe process (Vibe Work's controlled restart after an unlock) can confirm the saved default model: the
   // new-chat composer reads the lobby again, so its unconfirmed-default guard clears without reopening it.
   const serverRunning = useCoreState((s) => s.server.phase === "running");
@@ -302,6 +319,17 @@ export default function Composer({ sessionId }: { sessionId: string }): ReactEle
         saving={queueEditor.saving}
         saveError={queueEditor.error}
         turnEnded={queueEditor.ended}
+        paused={queueObject?.["paused"] === true}
+        resuming={queueResuming}
+        onResume={() => {
+          if (queueResumePending.current) return;
+          queueResumePending.current = true;
+          setQueueResuming(true);
+          void actions.resumeQueue(sessionId).finally(() => {
+            queueResumePending.current = false;
+            setQueueResuming(false);
+          });
+        }}
         onEdit={queueEditor.open}
         onChange={(text) => {
           if (editing !== null) composer.setEditing({ ...editing, text });
@@ -382,13 +410,19 @@ export default function Composer({ sessionId }: { sessionId: string }): ReactEle
                     count: String(sessionPrompts),
                     shortcut: formatKeys(GO_TO_PROMPT_KEYS),
                   })
-                : status
+                : entry?.state === null
+                  ? BADGE_LABEL.stuck
+                  : staleTurn
+                    ? "Ready for a new turn."
+                    : status
             }
             waiting={sessionWaiting}
             onShowPrompt={() => {
               goToWaitingPrompt(app, sessionId);
             }}
             inputWaiting={inputWaiting}
+            unread={entry?.state === null}
+            staleTurn={staleTurn}
             onStop={() => void actions.stop(sessionId)}
           />
         ) : null}
@@ -494,7 +528,7 @@ export default function Composer({ sessionId }: { sessionId: string }): ReactEle
                 metaKey: e.metaKey,
                 isComposing: e.nativeEvent.isComposing,
               },
-              { running, slashOpen: items !== null && items.length > 0, hasContent },
+              { running, staleTurn, slashOpen: items !== null && items.length > 0, hasContent },
             );
             if (action === null) return;
             e.preventDefault();
@@ -528,7 +562,10 @@ export default function Composer({ sessionId }: { sessionId: string }): ReactEle
               })}
           mode={mode}
           modes={offeredModes(runtime)}
-          modelLabel={modelLabel(models, pick.alias, pick.modelDisplayName)}
+          modelLabel={
+            modelLabel(models, pick.alias, pick.modelDisplayName) +
+            (modelUnavailable ? TEXT.modelUnavailableSuffix : "")
+          }
           effort={pick.effort}
           alias={pick.alias}
           models={models}

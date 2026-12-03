@@ -134,6 +134,8 @@ function stoppedByPerson(entry: Obj): string | null {
   const browser = STOPPED_BY_PERSON.exec(text.trim())?.[1];
   return browser === undefined ? null : TEXT.browserStoppedCall.replace(/\bChrome\b/gu, browser);
 }
+const FIREFOX_CONTROL_LOST = "FIREFOX_CONTROL_LOST_WINDOW_CLOSED";
+const FIREFOX_CONTROL_LOST_LINE = "Not done: Firefox lost its connection and its window closed.";
 const LOST = TEXT.chromeLost;
 const LATE = TEXT.chromeLate;
 const UNKNOWN = TEXT.chromeUnknown;
@@ -229,6 +231,22 @@ function failureLine(answer: Obj | null, status: string | null): string | null {
   return status === "unknown" && !line.startsWith("Not known:") ? UNKNOWN : line;
 }
 
+/** The core's Firefox connection-loss refusal requires its bound profile, never a page-envelope code. */
+function firefoxControlLost(
+  answer: Obj | null,
+  batch: Obj | null,
+  status: string | null,
+): string | null {
+  if (obj(answer?.["error"])?.["code"] !== FIREFOX_CONTROL_LOST) return null;
+  const hasAnswerProfile = answer !== null && Object.hasOwn(answer, "profileId");
+  const hasBatchProfile = batch !== null && Object.hasOwn(batch, "profileId");
+  const fallback = status === "unknown" ? UNKNOWN : ANY_PROBLEM;
+  if (!hasAnswerProfile && !hasBatchProfile) return fallback;
+  if (hasAnswerProfile && answer["profileId"] !== "firefox:agent") return fallback;
+  if (hasBatchProfile && batch["profileId"] !== "firefox:agent") return fallback;
+  return status === "unknown" ? UNKNOWN : FIREFOX_CONTROL_LOST_LINE;
+}
+
 /** The helper's exact Safari world-mismatch code and cause, without its free text or page data. */
 function safariExtensionConflict(answer: Obj | null, status: string | null): string | null {
   if (!str(answer?.["profileId"])?.startsWith("safari:")) return null;
@@ -258,42 +276,113 @@ const BY_STATUS: Readonly<Record<string, string>> = {
   expired: "Not done: the request ran out in Chrome.",
 };
 
-/** Per-tab failures are app receipts; never promote helper or page text into the transcript. */
+/** Why a tab was not inspected, as far as the app's own receipts say. */
+type TabReason =
+  | "closed"
+  | "unavailable"
+  | "disconnected"
+  | "paused"
+  | "unknown"
+  | "stopped"
+  | "busy"
+  | "notRunning"
+  | "other";
+
+/**
+ * The reasons the app knows, by the typed value that names them: the core's own kinds for a tab it could not inspect
+ * (gateway_inspect.rs `reason`) and the helper's codes for the same facts, the closed list this window already
+ * reads ({@link LINES}). The core maps a helper code to a kind the same way, but a row without a kind (a helper's
+ * own batch row) carries the code. A code not here, and any sentence, gives no reason: the general text. `CONTROL_SUSPENDED`
+ * says the chat's browser session was not active (Stop pressed, or its start not confirmed), which is not a paused tab.
+ */
+const TAB_REASON: ReadonlyMap<string, TabReason> = new Map<string, TabReason>([
+  ["TARGET_CLOSED", "closed"],
+  ["window_closed", "closed"],
+  ["UNAVAILABLE", "unavailable"],
+  ["DISCONNECTED", "disconnected"],
+  ["ADAPTER_DISCONNECTED", "disconnected"],
+  ["ADAPTER_UNAVAILABLE", "disconnected"],
+  ["OWNER_REQUIRED", "disconnected"],
+  ["TRANSPORT_LOST", "disconnected"],
+  ["disconnected", "disconnected"],
+  ["PAUSED", "paused"],
+  ["PERSON_PAUSED", "paused"],
+  ["NOT_RUNNING", "notRunning"],
+  ["CONTROL_SUSPENDED", "notRunning"],
+  ["UNKNOWN", "unknown"],
+  ["OUTCOME_UNKNOWN", "unknown"],
+  ["OUTCOME_UNREPORTED", "unknown"],
+  ["ACTION_TIMEOUT", "unknown"],
+  ["timeout", "unknown"],
+  ["STOPPED", "stopped"],
+  ["STOP_REQUESTED", "stopped"],
+  ["CANCEL_REQUESTED", "stopped"],
+  ["CANCELLED", "stopped"],
+  ["cancelled", "stopped"],
+  ["BUSY", "busy"],
+  ["TAB_BUSY", "busy"],
+  ["OPERATION_BUSY", "busy"],
+  ["busy", "busy"],
+]);
+
+/** The single-step line's own words for a chat whose browser work was not running ({@link NOT_RUNNING}), as a clause. */
+const NOT_RUNNING_CLAUSE = NOT_RUNNING.replace(/^Not run: /u, "").replace(/\.$/u, "");
+
+/** The clause of each reason, for one tab and for several (present tense, except for a closed tab). */
+const TAB_CLAUSES: Readonly<Record<TabReason, readonly [string, string]>> = {
+  closed: ["it was closed", "they were closed"],
+  unavailable: [
+    "it is unavailable or outside this chat",
+    "they are unavailable or outside this chat",
+  ],
+  disconnected: ["the browser connection is unavailable", "the browser connection is unavailable"],
+  paused: ["browser control is paused", "browser control is paused"],
+  unknown: [
+    "it is not known whether it was inspected",
+    "it is not known whether they were inspected",
+  ],
+  stopped: ["the inspection stopped first", "the inspection stopped first"],
+  busy: ["it is busy", "they are busy"],
+  notRunning: [NOT_RUNNING_CLAUSE, NOT_RUNNING_CLAUSE],
+  other: ["it could not be inspected", "they could not be inspected"],
+};
+
+/** The reason of one row: its typed values only (status, the core's kind, a code of the closed list), never a sentence. */
+function tabReason(status: string, kind: string | null, code: string | null): TabReason {
+  if (status === "unknown") return "unknown";
+  const ofKind = kind === null ? undefined : TAB_REASON.get(kind);
+  // The core's catch-all kind (UNAVAILABLE) is refined by the helper's own code; its other kinds stand.
+  if (ofKind !== undefined && ofKind !== "unavailable") return ofKind;
+  const ofCode = code === null ? undefined : TAB_REASON.get(code);
+  if (ofCode !== undefined) return ofCode;
+  if (ofKind !== undefined || status === "unavailable") return "unavailable";
+  return status === "not_run" ? "stopped" : "other";
+}
+
+/** Per-tab failures are app receipts; group only typed reasons and never show tab IDs or page text. */
 function inspectFailures(answer: Obj | null): string | null {
   const rows = answer?.["results"];
   if (!Array.isArray(rows)) return null;
-  const failures: string[] = [];
+  const counts = new Map<TabReason, number>();
   for (const raw of rows) {
     const row = obj(raw);
     const result = obj(row?.["result"]);
     const status = str(result?.["status"]) ?? str(row?.["status"]);
     if (status === null || status === "completed") continue;
-    const rawId = row?.["tabId"] ?? row?.["tab"];
-    const id =
-      typeof rawId === "number" && Number.isSafeInteger(rawId) && rawId >= 0
-        ? String(rawId)
-        : typeof rawId === "string" && rawId.length <= 64 && rawId.trim() !== ""
-          ? rawId
-          : null;
-    if (id === null) continue;
-    const fixedReasons: Readonly<Record<string, string>> = {
-      TARGET_CLOSED: "The tab was closed.",
-      UNAVAILABLE: "The tab is unavailable or outside this chat.",
-      DISCONNECTED: "The browser connection is unavailable.",
-      PAUSED: "Browser control is paused.",
-      UNKNOWN: "The inspection outcome is unknown.",
-      STOPPED: "The inspection stopped before this tab was inspected.",
-    };
-    const reasonCode = str(result?.["reason"]) ?? str(row?.["reason"]);
-    const fixed =
-      (reasonCode === null ? null : fixedReasons[reasonCode]) ??
-      (status === "not_run" ? fixedReasons["STOPPED"] : null) ??
-      failureLine(result, status);
-    const reason =
-      fixed?.replace(/^Not done: /u, "") ?? "The tab was unavailable or could not be inspected.";
-    failures.push(`Tab ${id}: ${reason}`);
+    // A tab is counted whether or not its id is usable: the line never shows the id.
+    const reason = tabReason(
+      status,
+      str(result?.["reason"]) ?? str(row?.["reason"]),
+      str(obj(result?.["error"])?.["code"]) ??
+        str(obj(obj(result?.["untrustedPageContent"])?.["error"])?.["code"]),
+    );
+    counts.set(reason, (counts.get(reason) ?? 0) + 1);
   }
-  return failures.length === 0 ? null : failures.join(" ");
+  const lines = [...counts].map(
+    ([reason, count]) =>
+      `${String(count)} ${count === 1 ? "tab was" : "tabs were"} not inspected: ${TAB_CLAUSES[reason][count === 1 ? 0 : 1]}.`,
+  );
+  return lines.length === 0 ? null : lines.join(" ");
 }
 
 /** The outcome line of a finished Chrome Control step, or `null`. */
@@ -316,7 +405,7 @@ export function chromeOutcome(entry: Obj): string | null {
     last?.["action"] === "tabs.inspect_other"
   ) {
     const line = inspectFailures(last ?? batch);
-    if (line !== null) return line;
+    if (line !== null) return browserWords(entry, line);
   }
   if (builtinInspect) return null;
   // The core's own plain-text refusal after the person's Stop: the person's line, never the agent's instruction.
@@ -340,6 +429,9 @@ export function chromeOutcome(entry: Obj): string | null {
   )
     return "The wait ended: the page did not show what the agent waited for in time.";
   if (status === "failed" && code === "timeout") return browserWords(entry, ANY_PROBLEM);
+  // The host diagnosis for this code has instructions for the agent. The step uses the person's line.
+  const firefoxLost = firefoxControlLost(answer, batch, status);
+  if (firefoxLost !== null) return browserWords(entry, firefoxLost);
   const failure = failureLine(answer, status);
   const reason = chromeErrorReason(answer, status, failure?.startsWith("Not known:") ?? false);
   if (reason !== null) return reason;

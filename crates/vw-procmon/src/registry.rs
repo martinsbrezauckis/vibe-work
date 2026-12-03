@@ -110,9 +110,20 @@ impl OwnProcessRegistry {
     /// Moves every registration of session `old` to `new` (a session id hand-off). Returns how many.
     #[must_use = "the moved items tell what followed the hand-off"]
     pub fn hand_off(&self, old: &str, new: &str) -> usize {
+        self.hand_off_except(old, new, &std::collections::HashSet::new())
+    }
+
+    /// Moves registrations other than explicitly retained process identities.
+    #[must_use = "the moved items tell what followed the hand-off"]
+    pub fn hand_off_except(
+        &self,
+        old: &str,
+        new: &str,
+        retained: &std::collections::HashSet<crate::types::ProcessRef>,
+    ) -> usize {
         let mut moved = 0;
         for process in self.lock().values_mut() {
-            if process.session_id.as_deref() == Some(old) {
+            if process.session_id.as_deref() == Some(old) && !retained.contains(&process.process) {
                 process.session_id = Some(new.to_owned());
                 moved += 1;
             }

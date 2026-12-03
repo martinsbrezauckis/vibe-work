@@ -12,6 +12,7 @@ import type { CoreController } from "../../state/coreStore";
 import { useApp } from "../shell/AppContext";
 import { useCoreState } from "../shell/hooks";
 import { DocEditorView } from "./DocEditor";
+import { plural } from "./allowed/wording";
 
 type Scope = "personal" | "project";
 interface Props {
@@ -171,7 +172,11 @@ function OwnSkillsLive({
       )}
       {!state.loading && state.rows.length === 0 && (
         <EmptyState glyph="folder" small>
-          <p>You have no skills of your own yet.</p>
+          <p>
+            {scope === "project"
+              ? "This project has no skills of its own yet."
+              : "You have no skills of your own yet."}
+          </p>
         </EmptyState>
       )}
       <ul
@@ -372,8 +377,10 @@ function OwnSkillsLive({
                   <li key={path}>
                     <span className="mono">{path}</span>{" "}
                     <span className="key-field-hint">
-                      {new TextEncoder().encode(typeof content === "string" ? content : "").length}{" "}
-                      bytes
+                      {plural(
+                        new TextEncoder().encode(typeof content === "string" ? content : "").length,
+                        "byte",
+                      )}
                     </span>
                   </li>
                 ))}

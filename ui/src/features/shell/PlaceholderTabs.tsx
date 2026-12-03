@@ -15,6 +15,7 @@ const TEXT: Record<TabKind, string> = {
   changes: "File changes will show here.",
   terminal: "The terminal will show here.",
   file: "Click a file name in the chat to preview it here.",
+  diagram: "Choose Open larger on a diagram in the chat.",
 };
 
 /** Registers the placeholder bodies. Returns the function that removes them. */

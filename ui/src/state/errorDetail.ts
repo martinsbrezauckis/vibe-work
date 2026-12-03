@@ -7,6 +7,8 @@
  * applies; reads validate the stored value; writes never throw. A verified relay sentence for an
  * immutable transcript row is retained with its identity and consumed receipt across reloads.
  */
+import { savePreference } from "./persist";
+
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useOptionalApp } from "../features/shell/AppContext";
 import { createStore, useStore } from "./createStore";
@@ -96,11 +98,16 @@ function load(): ErrorDetailMode {
 /** The preference. */
 export const errorDetail = createStore<ErrorDetailMode>(load());
 
+/** Refreshes the import-time store after native preferences have been restored at startup. */
+export function restoreErrorDetail(): void {
+  errorDetail.set(load());
+}
+
 /** Sets and remembers the preference. */
 export function setErrorDetail(mode: ErrorDetailMode): void {
   errorDetail.set(mode);
   try {
-    localStorage.setItem(KEY, mode);
+    savePreference(KEY, mode);
   } catch {
     // Not remembered; the choice still applies until the window closes.
   }

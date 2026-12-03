@@ -60,7 +60,7 @@ fn event_name(event: &CoreEvent) -> &'static str {
         CoreEvent::CallbackOpened { .. } => "callbackOpened",
         CoreEvent::CallbackAnswered { .. } => "callbackAnswered",
         CoreEvent::Refused { .. } => "refused",
-        CoreEvent::Alert { .. } => "alert",
+        CoreEvent::Alert { .. } | CoreEvent::RepairAlert { .. } => "alert",
         CoreEvent::SessionStuck { .. } => "sessionStuck",
         CoreEvent::SessionHolder { .. } => "sessionHolder",
         CoreEvent::QueueReturned { .. } => "queueReturned",
@@ -98,12 +98,29 @@ struct Feed {
 
 /// The SSE item for one core event (an encoding failure becomes a comment line, never a panic). Every stored
 /// secret value in it is replaced by its marker first (`secret_guard`).
+fn public_event(event: &CoreEvent) -> std::borrow::Cow<'_, CoreEvent> {
+    match event {
+        CoreEvent::RepairAlert {
+            session_id,
+            kind,
+            message,
+            ..
+        } => std::borrow::Cow::Owned(CoreEvent::Alert {
+            session_id: session_id.clone(),
+            kind: *kind,
+            message: message.clone(),
+        }),
+        _ => std::borrow::Cow::Borrowed(event),
+    }
+}
+
 fn sse_event(event: &CoreEvent, id: u64) -> Event {
-    let Ok(json) = serde_json::to_string(event) else {
+    let event = public_event(event);
+    let Ok(json) = serde_json::to_string(&event) else {
         return Event::default().comment("an event could not be encoded");
     };
     Event::default()
-        .event(event_name(event))
+        .event(event_name(&event))
         .id(id.to_string())
         .data(crate::secret_guard::scrub_event(json))
 }
@@ -147,4 +164,25 @@ pub(crate) async fn events(
     Sse::new(feed(sub, state.stop.clone()))
         .keep_alive(keep_alive)
         .into_response()
+}
+
+#[cfg(test)]
+mod repair_alert_tests {
+    use super::*;
+
+    #[test]
+    fn sse_downgrades_repair_alert_without_leaking_the_target() {
+        let event = CoreEvent::RepairAlert {
+            session_id: Some("s1".into()),
+            kind: vw_core_api::AlertKind::ReopenFailed,
+            message: "repair".into(),
+            repair: vw_core_api::RepairTarget::AppConfig,
+        };
+        let visible = public_event(&event);
+        assert_eq!(event_name(&visible), "alert");
+        let data = serde_json::to_value(&visible).unwrap();
+        assert_eq!(data["type"], "alert");
+        assert!(data.get("repair").is_none());
+        assert!(matches!(event, CoreEvent::RepairAlert { .. }));
+    }
 }

@@ -117,7 +117,7 @@ export function HunkBlock(props: {
               type="button"
               shape="outlined"
               variant="danger"
-              disabled={busy}
+              disabled={busy || file.keptOnRevert}
               data-action="revert-hunk"
               aria-label={`Revert ${label}`}
               onClick={() => void changes.revertHunk(sessionId, file, hunk)}

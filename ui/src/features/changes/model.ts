@@ -109,10 +109,24 @@ export function fileActions(file: FileChange): boolean {
   return file.content !== "submodule";
 }
 
+/** Explain why Revert keeps a file that may predate the chat. */
+export const KEPT_REASON = "Revert keeps this file: it may have been here before the chat.";
+/** Explain why Revert keeps a file that git ignores. */
+export const IGNORED_REASON = "Revert keeps this file because git ignores it.";
+/** Explain why Revert keeps a file that git tracks. */
+export const TRACKED_REASON = "Revert keeps this file because git tracks it.";
+
+/** Choose the keeping reason from the file's current ignored and tracked state. */
+export function revertReason(file: FileChange): string {
+  if (file.ignoredNow === true) return IGNORED_REASON;
+  return file.trackedNow === true ? TRACKED_REASON : KEPT_REASON;
+}
+
 /** The path a revert of `file` deletes (a file created in the session, the new path of a move). A
  * case-only rename on a case-insensitive file system (`caseOnly`) is one file under two names: it is
  * renamed back and nothing is deleted. */
 export function deletedByRevert(file: FileChange): string | null {
+  if (file.keptOnRevert) return null;
   if (file.status === "added") return file.path;
   return file.status === "renamed" && !file.caseOnly ? file.path : null;
 }
@@ -123,6 +137,25 @@ export function bulkDeletes(view: ChangesView): string[] {
     .filter((f) => f.content !== "submodule")
     .map(deletedByRevert)
     .filter((p): p is string => p !== null);
+}
+
+/** Every path Revert all restores or overwrites (both spellings of a case-only rename); files it keeps are left out. */
+export function bulkRestores(view: ChangesView): string[] {
+  return Array.from(
+    new Set(
+      view.files
+        .filter(
+          (file) => !file.keptOnRevert && file.content !== "submodule" && file.status !== "added",
+        )
+        .flatMap((file) =>
+          file.oldPath === null
+            ? [file.path]
+            : file.caseOnly
+              ? [file.oldPath, file.path]
+              : [file.oldPath],
+        ),
+    ),
+  );
 }
 
 /** "lines 12–18" of a hunk (current side, or the baseline side for a pure removal). */

@@ -19,7 +19,7 @@ import { intervalWord, LoopEdit } from "./LoopEdit";
 import { useApp } from "../shell/AppContext";
 import { NONE, useComposerState, useNowSeconds } from "./hooks";
 import type { AccessMode } from "./model/access";
-import { everyText, loopsRun, nextText, shortPrompt, soonest } from "./model/loops";
+import { everyText, loopPromptName, loopsRun, nextText, soonest } from "./model/loops";
 
 /** How long after a loop's time a re-read waits (Vibe starts it within a second when the session is idle), seconds. */
 const OVERDUE_GRACE = 2;
@@ -149,7 +149,7 @@ export function LoopsStrip({
       {open ? (
         <div id={listId} className="loops-body">
           <ul className="loops-list" aria-label="Loops of this chat">
-            {rows.map((row) => {
+            {rows.map((row, index) => {
               const run = runs?.[row.id];
               const reasonId = `loop-cron-${sessionId}-${row.id}`;
               const close = (id: string): void => {
@@ -175,7 +175,7 @@ export function LoopsStrip({
                     <LoopEdit sessionId={sessionId} close={close} />
                   </li>
                 );
-              const short = shortPrompt(row.prompt, 40);
+              const short = loopPromptName(row.prompt, 40);
               return (
                 <li key={row.id} className="loops-item" data-loop-id={row.id}>
                   <span className="loops-prompt" title={row.prompt}>
@@ -229,7 +229,10 @@ export function LoopsStrip({
                       variant="danger"
                       disabled={deleting.has(row.id)}
                       title={`Delete this loop: ${short}`}
-                      aria-label={`Delete loop ${row.id}: ${short}`}
+                      aria-label={wording(
+                        rows.length === 1 ? TEXT.loopDeleteName : TEXT.loopDeleteNameOf,
+                        { n: String(index + 1), total: String(rows.length), prompt: short },
+                      )}
                       onClick={() => {
                         remove(row.id);
                       }}

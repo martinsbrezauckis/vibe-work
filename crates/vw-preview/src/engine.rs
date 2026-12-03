@@ -222,6 +222,25 @@ pub trait PreviewHooks: Send + Sync {
         false
     }
 
+    /// The mount's current navigation generation (`None`: unavailable or not mounted).
+    fn navigation_generation(&self, label: &str) -> Option<u64> {
+        let _ = label;
+        None
+    }
+
+    /// Applies `events` under the registry lock only while mount `label` is still at `generation`.
+    /// Returns `Some(true)` when applied, `Some(false)` on policy refusal, and `None` when a
+    /// newer navigation, close, or unsupported engine superseded `generation`.
+    fn page_events_at_generation(
+        &self,
+        label: &str,
+        generation: u64,
+        events: Vec<PageEvent>,
+    ) -> Option<bool> {
+        let _ = (label, generation, events);
+        None
+    }
+
     /// The app-tracked URL for this live mount; absent after close or before an address is known.
     /// Native adapters use this instead of querying a possibly closing native view.
     fn current_url(&self, label: &str) -> Option<Url> {
@@ -645,5 +664,46 @@ pub trait PreviewEngine: Send + Sync {
                 "this preview engine cannot evaluate page scripts".to_owned(),
             ))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct DefaultHooks(AtomicBool);
+
+    impl PreviewHooks for DefaultHooks {
+        fn allow_navigation(&self, _: &str, _: &Url) -> bool {
+            false
+        }
+        fn navigation_allowed(&self, _: &str, _: &Url) -> bool {
+            false
+        }
+        fn network_guard(&self, _: &str, _: GuardCheck) {}
+        fn request_allowed(&self, _: &str, _: &Url) -> bool {
+            false
+        }
+        fn page_event(&self, _: &str, _: PageEvent) -> bool {
+            self.0.store(true, Ordering::SeqCst);
+            true
+        }
+        fn new_window_refused(&self, _: &str, _: &Url) {}
+        fn download_destination(&self, _: &str, _: &Url, _: &Path) -> Option<PathBuf> {
+            None
+        }
+        fn download_finished(&self, _: &str, _: &Url, _: Option<&Path>, _: bool) {}
+    }
+
+    #[test]
+    fn default_page_events_at_generation_fails_closed() {
+        let hooks = DefaultHooks(AtomicBool::new(false));
+        let url = Url::parse("https://example.com/").unwrap();
+        assert_eq!(
+            hooks.page_events_at_generation("mount-1", 1, vec![PageEvent::Started(url)]),
+            None
+        );
+        assert!(!hooks.0.load(Ordering::SeqCst));
     }
 }

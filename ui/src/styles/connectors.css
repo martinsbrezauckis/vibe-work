@@ -134,8 +134,33 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* A program card whose status and button are both long ("Needs Developer permissions" and "Developer settings") does
+   not fit on one line in a narrow card: its footer stacks the status, the publisher and the button, so nothing is
+   clipped. Other cards keep one line (the publisher gives way, above). */
+.ctile[data-footer="stacked"] .ctile-foot {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+.ctile[data-footer="stacked"] .ctile-foot > .ctile-via {
+  flex: none;
+  max-width: 100%;
+}
+.ctile[data-footer="stacked"] .ctile-foot > .tb-btn {
+  align-self: flex-end;
+}
 .cstat {
   white-space: nowrap;
+}
+/* Where an app's program was found: a long path wraps inside its card or panel, never scrolls the page sideways. */
+.cpath {
+  overflow-wrap: anywhere;
+}
+.ctile-path {
+  margin: 0;
+  padding: 0 12px 4px;
+  font-size: var(--text-sm);
+  min-width: 0;
 }
 .cstat.connected {
   background: var(--green-soft);

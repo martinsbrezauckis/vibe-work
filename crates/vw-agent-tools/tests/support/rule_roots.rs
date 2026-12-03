@@ -38,6 +38,10 @@ impl TestCore {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         require(
+                            stream.set_nonblocking(false),
+                            "set blocking accepted socket",
+                        );
+                        require(
                             stream.set_read_timeout(Some(Duration::from_secs(2))),
                             "set read timeout",
                         );

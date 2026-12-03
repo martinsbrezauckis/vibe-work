@@ -106,7 +106,7 @@ fn every_shell_command_naming_the_runtime_is_refused() {
     }
     for command in &commands {
         assert!(
-            check_command(&layout, command, None, &|_, _| Ok(())).is_some(),
+            check_command("bash", &layout, command, None, &|_, _| Ok(())).is_some(),
             "{command:?}"
         );
     }

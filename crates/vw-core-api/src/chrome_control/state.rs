@@ -245,22 +245,30 @@ impl ChromeControl {
             .remove(chat);
         self.end_chat(chat, false);
     }
-    /// The browser whose session the person stopped in this turn, independent of later requested profiles.
+    /// Why this browser's session ended in this turn, independent of later requested profiles.
+    pub(super) fn person_stop(
+        &self,
+        chat: &str,
+        browser: agent_browser::Browser,
+        turn: Option<&str>,
+    ) -> Option<person_stop::Cause> {
+        self.stopped_by_person
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(chat)?
+            .iter()
+            .find(|held| held.browser == browser && held.turn.as_deref() == turn)
+            .map(|held| held.cause)
+    }
+    /// Whether the browser's work was stopped in this turn (by the person or because its connection ended).
+    #[cfg(test)]
     pub(super) fn stopped_by_person(
         &self,
         chat: &str,
         browser: agent_browser::Browser,
         turn: Option<&str>,
     ) -> bool {
-        self.stopped_by_person
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(chat)
-            .is_some_and(|browsers| {
-                browsers
-                    .iter()
-                    .any(|held| held.browser == browser && held.turn.as_deref() == turn)
-            })
+        self.person_stop(chat, browser, turn).is_some()
     }
     pub(crate) fn end_chat(&self, chat: &str, deleted: bool) {
         self.external_video.cancel_chat(chat);

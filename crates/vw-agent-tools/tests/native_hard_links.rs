@@ -4,11 +4,21 @@
 #![cfg(any(unix, windows))]
 
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+
+fn set_request_deadline(stream: &TcpStream, deadline: Instant) -> std::io::Result<()> {
+    // On macOS an accepted socket inherits its listener's nonblocking mode.
+    stream.set_nonblocking(false)?;
+    let remaining = deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(1));
+    stream.set_read_timeout(Some(remaining))?;
+    stream.set_write_timeout(Some(remaining))
+}
 
 #[test]
 fn grep_directory_asks_the_core_about_linked_files() {
@@ -37,6 +47,7 @@ fn grep_directory_asks_the_core_about_linked_files() {
         while Instant::now() < deadline {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    set_request_deadline(&stream, deadline).unwrap();
                     let mut line = String::new();
                     BufReader::new(&stream).read_line(&mut line).unwrap();
                     let request: Value = serde_json::from_str(&line).unwrap();
@@ -107,6 +118,7 @@ fn grep_without_an_ignore_option_forwards_vibes_default() {
         while Instant::now() < deadline {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    set_request_deadline(&stream, deadline).unwrap();
                     let mut line = String::new();
                     BufReader::new(&stream).read_line(&mut line).unwrap();
                     let request: Value = serde_json::from_str(&line).unwrap();
@@ -352,6 +364,7 @@ fn an_exclusively_held_safe_alias_reaches_the_core() {
         while Instant::now() < deadline {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    set_request_deadline(&stream, deadline).unwrap();
                     let mut line = String::new();
                     BufReader::new(&stream).read_line(&mut line).unwrap();
                     let request: Value = serde_json::from_str(&line).unwrap();

@@ -60,40 +60,67 @@ fn effect(method: &str) -> Effect {
 ///
 /// # Errors
 /// [`CoreError`] (`internal`) when a loading method's result carries no usable state.
+#[cfg(test)]
 pub(crate) async fn observe(
     shared: &Arc<Shared>,
     method: &str,
     params: &Value,
     result: &Value,
 ) -> Result<Option<String>, CoreError> {
-    // The profile each session runs with (`access.rs`): from any result that carries a runtime, and
-    // from an accepted switch.
-    if let Some(id) = params.get("sessionId").and_then(Value::as_str) {
-        let previous_mode = crate::chrome_control::chat_mode(shared, id);
-        if matches!(
-            method,
-            "session/approvalPolicy/update" | "session/agent/update"
-        ) {
-            shared.access.observe_request(method, id, params);
+    observe_from(shared, method, params, result, None).await
+}
+
+pub(crate) async fn observe_from(
+    shared: &Arc<Shared>,
+    method: &str,
+    params: &Value,
+    result: &Value,
+    generation: Option<u64>,
+) -> Result<Option<String>, CoreError> {
+    observe_fenced_from(shared, method, params, result, generation, None).await
+}
+
+fn apply_load(
+    shared: &Arc<Shared>,
+    method: &str,
+    generation: Option<u64>,
+    state: Value,
+    kind: LoadKind,
+    fence: Option<&vw_session::ResumeFence>,
+) -> Result<vw_session::Applied, CoreError> {
+    match generation {
+        Some(generation) => {
+            let result = if kind == LoadKind::Resume {
+                shared.store.load_resume_from(generation, state, fence)
+            } else {
+                shared.store.load_from(generation, state, kind)
+            };
+            result
+                .map_err(|e| CoreError::bad_result(method, &e.to_string()))?
+                .ok_or_else(|| superseded(method))
         }
-        // Only an attached, verified runtime can replace the record.
-        if let Some(runtime) = result
-            .get("runtime")
-            .filter(|_| shared.channels.has_channel(id))
-        {
-            shared.access.observe_runtime(id, runtime);
-        }
-        crate::chrome_control::mode_changed(shared, id, previous_mode.as_deref());
+        None => shared
+            .store
+            .load(state, kind)
+            .map_err(|e| CoreError::bad_result(method, &e.to_string())),
     }
-    // `model_choices::pick` already saved a confirmed model write with its resolved backend.
-    if matches!(method, "turn/start" | "turn/retry") {
-        // The chat runs the turn Vibe answered with before Vibe's own events for it arrive. Subscribers (the window,
-        // the Debug API) see it now; the pump's turn bookkeeping waits for Vibe's events, as before.
-        if let (Some(id), Some(turn)) = (params["sessionId"].as_str(), result.get("turn")) {
-            let _ = shared.store.note_accepted_turn(id, turn);
-        }
-        Box::pin(crate::model_choices::turn_started(shared, params)).await;
+}
+
+pub(crate) async fn observe_fenced_from(
+    shared: &Arc<Shared>,
+    method: &str,
+    params: &Value,
+    result: &Value,
+    generation: Option<u64>,
+    fence: Option<&vw_session::ResumeFence>,
+) -> Result<Option<String>, CoreError> {
+    if let Some(generation) = generation {
+        let Some(boundary) = shared.store.advance_generation(generation) else {
+            return Err(superseded(method));
+        };
+        shared.channels.deliver_boundary(boundary);
     }
+    observe_before_effect(shared, method, params, result, generation).await;
     match effect(method) {
         Effect::None => Ok(None),
         Effect::Archive => {
@@ -144,10 +171,15 @@ pub(crate) async fn observe(
             }
             // file the session (a new one by hint, source, folder; a resumed one only if never seen).
             crate::projects_filing::loaded(shared, params, &state, kind == LoadKind::New).await;
-            let applied = shared
-                .store
-                .load(state, kind)
-                .map_err(|e| CoreError::bad_result(method, &e.to_string()))?;
+            let applied = apply_load(shared, method, generation, state, kind, fence)?;
+            // A replacement must reach the pump even if this future is cancelled before its
+            // bounded load notification. Its combined effects are delivered exactly once.
+            let applied = if applied.boundary_generation.is_some() {
+                shared.channels.deliver_boundary(applied);
+                None
+            } else {
+                Some(applied)
+            };
             shared.history_loading.start(shared, &id);
             if kind != LoadKind::Read {
                 shared.supervisor.track_session(&id);
@@ -163,7 +195,9 @@ pub(crate) async fn observe(
             }
             // Bounded channel: waits if the pump is behind; fails only when the pump is gone,
             // which happens only during shutdown.
-            let _ = shared.loads.send(applied).await;
+            if let Some(applied) = applied {
+                let _ = shared.loads.send(applied).await;
+            }
             // `/clear` and a rewind into a new session answer a new id (the channel already moved):
             // the session's resources follow it (`handoff`). A fork keeps its source's.
             if matches!(
@@ -176,6 +210,52 @@ pub(crate) async fn observe(
             Ok(Some(id))
         }
     }
+}
+
+async fn observe_before_effect(
+    shared: &Arc<Shared>,
+    method: &str,
+    params: &Value,
+    result: &Value,
+    generation: Option<u64>,
+) {
+    // Observe the accepted profile and only a runtime from an attached, verified channel.
+    if let Some(id) = params.get("sessionId").and_then(Value::as_str) {
+        let previous_mode = crate::chrome_control::chat_mode(shared, id);
+        if matches!(
+            method,
+            "session/approvalPolicy/update" | "session/agent/update"
+        ) {
+            shared.access.observe_request(method, id, params);
+        }
+        if let Some(runtime) = result
+            .get("runtime")
+            .filter(|_| shared.channels.has_channel(id))
+        {
+            shared.access.observe_runtime(id, runtime);
+        }
+        crate::chrome_control::mode_changed(shared, id, previous_mode.as_deref());
+    }
+    if matches!(method, "turn/start" | "turn/retry") {
+        // An accepted turn is visible before its later channel events.
+        if let (Some(id), Some(turn)) = (params["sessionId"].as_str(), result.get("turn")) {
+            if let Some(generation) = generation {
+                let applied = shared.store.note_accepted_turn_from(generation, id, turn);
+                shared.channels.deliver_boundary(applied);
+            } else {
+                let _ = shared.store.note_accepted_turn(id, turn);
+            }
+        }
+        Box::pin(crate::model_choices::turn_started(shared, params)).await;
+    }
+}
+
+fn superseded(method: &str) -> CoreError {
+    CoreError::new(
+        crate::ErrorCode::ServerUnavailable,
+        "Vibe could not finish this request. Try again when Vibe reconnects.",
+    )
+    .with_method(method)
 }
 
 /// The store's snapshot of a loaded session.

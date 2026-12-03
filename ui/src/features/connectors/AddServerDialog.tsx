@@ -7,6 +7,8 @@
  * and starts the OAuth sign-in) and "Command on this computer" (a program Vibe starts; `CommandSection`). The last is
  * greyed with its reason and a button to Settings > Developer while Developer permissions is off. The choices are the
  * shared Selector: Tab reaches it, arrows, Home and End move, Enter picks.
+ * A marketplace entry can open it on "Command on this computer" with its name and arguments filled in and the Command
+ * field empty and focused (`AddPrefill.command`), only while Developer permissions is on.
  * Depends on: Modal, hooks, model/url, model/keyDraft, model/commandDraft, KeySection, CommandSection. Called by: ConnectorsPage.
  * Invariants: nothing is sent while the address or the key part is refused here; the core and the gate check
  * again; a typed key value is cleared when the dialog closes (it is unmounted). A refused add keeps the dialog open
@@ -107,14 +109,22 @@ function Dialog(): ReactElement {
   const actions = useConnectorActions();
   const prefill = useConnectors((s) => s.addPrefill);
   const dialog = useRef<HTMLDivElement>(null);
+  const developer = useConnectors((s) => s.view?.developerPermissions === true);
   const [url, setUrl] = useState(prefill?.url ?? "");
   const [name, setName] = useState(prefill?.name ?? "");
-  const [mode, setMode] = useState<AuthMode>(prefill?.key === true ? "key" : "oauth");
+  // A command prefill opens on "Command on this computer", but never in its disabled state (Developer permissions
+  // off): the dialog then starts as for any other server.
+  const startsAsCommand = prefill?.command !== undefined && developer;
+  const [mode, setMode] = useState<AuthMode>(
+    startsAsCommand ? "command" : prefill?.key === true ? "key" : "oauth",
+  );
   const needsKey = mode === "key";
   const command = mode === "command";
-  const developer = useConnectors((s) => s.view?.developerPermissions === true);
   const { shell } = useApp();
-  const [commandDraft, setCommandDraft] = useState<CommandDraft>(emptyCommandDraft);
+  const [commandDraft, setCommandDraft] = useState<CommandDraft>(() => ({
+    ...emptyCommandDraft(),
+    args: [...(prefill?.command?.args ?? [])],
+  }));
   const [keySectionCheck, setKeySectionCheck] = useState<{
     available: boolean;
     status: KeyStatusView | null;
@@ -242,7 +252,13 @@ function Dialog(): ReactElement {
             shell.actions.openSettings("developer");
           }}
         />
-        {command ? <CommandSection draft={commandDraft} onChange={setCommandDraft} /> : null}
+        {command ? (
+          <CommandSection
+            draft={commandDraft}
+            onChange={setCommandDraft}
+            hint={prefill?.command?.hint ?? null}
+          />
+        ) : null}
         {needsKey ? (
           <KeySection
             draft={draft}

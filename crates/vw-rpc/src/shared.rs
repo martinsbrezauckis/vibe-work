@@ -226,8 +226,19 @@ impl Shared {
         removed.is_some()
     }
 
+    /// Removes a request whose frame was never written (a local commit check refused it). Nothing
+    /// reached Vibe, so unlike `forget` this never marks the channel uncertain.
+    pub(crate) fn forget_unsent(&self, id: i64) {
+        locked(&self.state).pending.remove(&id);
+    }
+
     /// Routes a response to its waiter; unknown ids are counted and dropped.
-    pub(crate) fn complete(self: &Arc<Self>, id: &Value, outcome: Result<Value, Value>) {
+    pub(crate) fn complete(
+        self: &Arc<Self>,
+        id: &Value,
+        outcome: Result<Value, Value>,
+        ambiguous: bool,
+    ) {
         let mut state = locked(&self.state);
         let pending = id.as_i64().and_then(|id| state.pending.remove(&id));
         let Some(Pending {
@@ -272,10 +283,33 @@ impl Shared {
                 None => state.uncertain = true,
             }
         }
-        if attaches && outcome.is_err() {
-            // An open/resume may have attached before a later setup step failed. With no verified
-            // session identity there is no safe interrupt target for a graceful channel close.
-            state.uncertain = true;
+        if attaches && let Err(error) = &outcome {
+            // Only these Vibe refusals are known to occur before attachment. Other failures may
+            // leave a session attached without a verified identity for a graceful close.
+            let pre_attach = matches!(
+                method.as_str(),
+                "session/start" | "session/resume" | "session/continue"
+            ) && !ambiguous
+                && error.as_object().is_some_and(|fields| {
+                    fields
+                        .keys()
+                        .all(|key| matches!(key.as_str(), "code" | "message" | "data"))
+                })
+                && error.get("message").and_then(Value::as_str).is_some()
+                && match error.get("code").and_then(Value::as_str) {
+                    Some("invalid_params") => {
+                        error.pointer("/data/kind").and_then(Value::as_str) == Some("configuration")
+                    }
+                    Some("not_found") => true,
+                    Some("conflict") => {
+                        error.pointer("/data/harnessCode").and_then(Value::as_str)
+                            == Some("session_busy")
+                    }
+                    _ => false,
+                };
+            if !pre_attach {
+                state.uncertain = true;
+            }
         }
         let stopped = method == "session/stop"
             && outcome.is_ok()

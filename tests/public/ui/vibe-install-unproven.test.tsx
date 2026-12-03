@@ -12,7 +12,7 @@ import { RUNNING_STATUS } from "./support/fakeClient";
 import { renderShell } from "./support/renderShell";
 
 const REFUSAL =
-  "This Vibe installation cannot run with Vibe Work's safety guards: choose Install Vibe for Vibe Work, or a Vibe installed in its own Python environment.";
+  "This Vibe install cannot be used: Vibe Work needs Vibe 3.1.5 running in its own Python environment. Let Vibe Work install it, or choose a Vibe 3.1.5 installed that way.";
 
 function failed(
   error: string,

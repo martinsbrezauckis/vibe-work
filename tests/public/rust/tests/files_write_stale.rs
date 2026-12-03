@@ -114,7 +114,7 @@ async fn editor_save_survives_changes_file_revert() {
         .find(|change| change.path == "notes.txt")
         .unwrap();
     let command: Command = serde_json::from_value(json!({"type": "changes", "request": {
-        "op": "revert", "sessionId": session,
+        "op": "revert", "sessionId": session, "reviewId": view.review_id,
         "target": {"kind": "file", "path": "notes.txt", "blob": agent_change.blob}
     }}))
     .unwrap();
@@ -172,7 +172,7 @@ async fn editor_save_through_a_linked_folder_survives_changes_file_revert() {
         .find(|change| change.path == "notes.txt")
         .unwrap();
     let command: Command = serde_json::from_value(json!({"type": "changes", "request": {
-        "op": "revert", "sessionId": session,
+        "op": "revert", "sessionId": session, "reviewId": view.review_id,
         "target": {"kind": "file", "path": "notes.txt", "blob": agent_change.blob}
     }}))
     .unwrap();
@@ -234,7 +234,7 @@ async fn failed_editor_save_rolls_back_changes_baseline() {
         .find(|change| change.path == "notes.txt")
         .unwrap();
     let command: Command = serde_json::from_value(json!({"type": "changes", "request": {
-        "op": "revert", "sessionId": session,
+        "op": "revert", "sessionId": session, "reviewId": view.review_id,
         "target": {"kind": "file", "path": "notes.txt", "blob": agent_change.blob}
     }}))
     .unwrap();
@@ -257,6 +257,19 @@ async fn failed_attribution_disables_unsafe_revert() {
     drop(repo.baseline(&session));
     repo.write("notes.txt", "agent edit\nuser line\n");
     let (file, fingerprint) = open(&rig, &session, "notes.txt").await;
+
+    // Retain the real review id: the later refusal must be due to the lost baseline, not a missing id.
+    let command: Command = serde_json::from_value(json!({"type": "changes", "request": {
+        "op": "read", "sessionId": session
+    }}))
+    .unwrap();
+    let CommandResult::Changes {
+        result: ChangesResult::View { view: before },
+    } = rig.core.execute(Origin::Ui, command).await.unwrap()
+    else {
+        panic!("expected Changes view")
+    };
+    let review_id = before.review_id.expect("writable review id");
 
     // `commit_index` reaches persist after changing base.idx; make that final write fail.
     let large = repo.data.join("sessions").join(&session).join("large.json");
@@ -294,7 +307,7 @@ async fn failed_attribution_disables_unsafe_revert() {
         "failed attribution left a writable review"
     );
     let command: Command = serde_json::from_value(json!({"type": "changes", "request": {
-        "op": "revert", "sessionId": session,
+        "op": "revert", "sessionId": session, "reviewId": review_id,
         "target": {"kind": "file", "path": "notes.txt", "blob": null}
     }}))
     .unwrap();

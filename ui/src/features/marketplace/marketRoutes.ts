@@ -13,16 +13,25 @@
  *   detail), `installOffer {id}` = the detail's Install (installs exactly the shown offer; without one it shows the
  *   offer first, like the click), `cancelOffer {id}` = Escape on the offer; `read` lists them under `offers`;
  * - `turnOnPlugin {path}`, `turnOffPlugin {path}`, `removePlugin {path}`: a plugin Vibe found (`discovered` in `read`),
- *   also one not installed from the catalog.
+ *   also one not installed from the catalog;
+ * - an app's program (kind `program`, an MCP server in an app the person installs): `read` adds `program`
+ *   `{supported, find, path}` (what the core's look in the fixed places found), its `status` and its main `action`
+ *   (`add`, `get`, `otherPath`, `developer` or null) with the `buttons` the details show. `addServer {id}` goes
+ *   through the Debug API's own facade and is refused by the core (only the person's window can add a command
+ *   server); `checkProgram {id}` reads the Marketplace again; `useOtherPath {id}` only opens the Add dialog on
+ *   "Command on this computer" with the entry's name and arguments (it saves nothing, and does not open while
+ *   Developer permissions is off); `showConnector {id}` opens the added server's details under Connectors.
  * Depends on: AppContext, uiControl, model. Called by: useShellWiring.
  * Invariants: bodies are validated (`invalidParams`).
  */
+import type { MarketEntryView } from "../../protocol/core";
 import { toCallError } from "../../protocol/client/types";
 import { offersReport } from "../../state/installOffers";
 import { UiControlError } from "../../state/uiControl";
 import { bodyObject } from "../../state/uiControlBody";
 import type { App } from "../shell/AppContext";
 import { MARKET_FILTERS, type MarketFilter, marketGroups, statusOf } from "./model";
+import { type ProgramContext, programInfo } from "./programModel";
 
 function text(input: Record<string, unknown>, key: string): string {
   const value = input[key];
@@ -30,10 +39,25 @@ function text(input: Record<string, unknown>, key: string): string {
   throw new UiControlError("invalidParams", `${key} must be a non-empty string`);
 }
 
+/** What an entry of kind `program` needs to know of the rest of the app (the same facts the views use). */
+function programContext(app: App): ProgramContext {
+  const connectors = app.connectors?.store.get().view ?? null;
+  const market = app.market?.store.get();
+  return {
+    loaded: connectors !== null,
+    developer: connectors?.developerPermissions === true,
+    servers: connectors?.servers ?? [],
+    platform: market?.view?.platform ?? null,
+    checking: market?.checking ?? false,
+    adding: market?.adding ?? null,
+  };
+}
+
 function read(app: App): unknown {
   const s = app.market?.store.get();
   if (s === undefined) return null;
   const servers = app.connectors?.store.get().view?.servers ?? [];
+  const program = programContext(app);
   return {
     open: app.connectors?.store.get().open ?? false,
     tab: s.tab,
@@ -58,11 +82,12 @@ function read(app: App): unknown {
         name: e.entry.name,
         publisher: e.entry.publisher,
         licence: e.entry.licence,
-        status: statusOf(e, s.installing, servers).text,
+        status: statusOf(e, s.installing, servers, program).text,
         installed: e.installed?.version ?? null,
         updateAvailable: e.installed?.updateAvailable ?? false,
         installable: e.installable,
         access: e.entry.server?.access ?? null,
+        ...programRead(e, program),
         inSession:
           e.inSession === null
             ? null
@@ -73,6 +98,18 @@ function read(app: App): unknown {
               },
       })),
     })),
+  };
+}
+
+/** The extra fields of an entry of kind `program` in `read`: nothing for the other kinds. */
+function programRead(e: MarketEntryView, ctx: ProgramContext): Record<string, unknown> {
+  const info = programInfo(e, ctx);
+  if (info === null) return {};
+  return {
+    program: e.program ?? null,
+    action: info.main,
+    buttons: info.details,
+    added: info.server?.name ?? null,
   };
 }
 
@@ -138,6 +175,16 @@ async function handleMarket(app: App, body: unknown): Promise<unknown> {
         break;
       case "addServer":
         await a.addServer(text(input, "id"));
+        break;
+      case "checkProgram":
+        text(input, "id");
+        await a.checkProgram();
+        break;
+      case "useOtherPath":
+        await a.useOtherPath(text(input, "id"));
+        break;
+      case "showConnector":
+        await a.showConnector(text(input, "id"));
         break;
       default:
         throw new UiControlError(

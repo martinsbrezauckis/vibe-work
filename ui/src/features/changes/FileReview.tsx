@@ -10,7 +10,7 @@ import { Selector } from "../../components/Selector";
 import { useStore } from "../../state/createStore";
 import type { FileChange, ChangesView } from "../../protocol/core";
 import { HunkBlock } from "./HunkBlock";
-import { fileActions, fileNote, fileTurnText } from "./model";
+import { fileActions, fileNote, fileTurnText, revertReason } from "./model";
 import type { Changes } from "./store";
 
 /** The review of one file. */
@@ -50,7 +50,8 @@ export function FileReview(props: {
               type="button"
               shape="outlined"
               variant="danger"
-              disabled={busy}
+              disabled={busy || file.keptOnRevert}
+              title={file.keptOnRevert ? revertReason(file) : undefined}
               data-action="revert-file"
               onClick={() => void changes.revertFile(sessionId, file)}
             >
@@ -59,6 +60,7 @@ export function FileReview(props: {
           </>
         )}
       </div>
+      {file.keptOnRevert && <p className="bnote">{revertReason(file)}</p>}
       <div className="dtool">
         <Selector
           testId="changes.file-review-set-layout"

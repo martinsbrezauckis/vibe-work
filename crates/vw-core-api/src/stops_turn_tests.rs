@@ -214,6 +214,170 @@ async fn a_stale_interrupt_keeps_the_running_turn_and_approval_open() {
     assert!(shared.asks.get(&ask.ask.id).is_some());
 }
 
+/// A replacement can be admitted before its boundary reaches the Pump. Neither preflight nor
+/// counting the Stop may use the superseded record as its first read after admission.
+async fn replacement_interrupt_first_reader(first_preflight: bool) {
+    {
+        let core = crate::offline_core::start(if first_preflight {
+            "replacement-preflight"
+        } else {
+            "replacement-requested"
+        })
+        .await;
+        let shared = &core.shared;
+        load(shared, "s", &[], &[]);
+        let _ = shared.store.note_accepted_turn_from(
+            1,
+            "s",
+            &json!({"id":"t1", "status":"in_progress"}),
+        );
+        super::observe_from(
+            shared,
+            &vw_session::Change::TurnUpserted {
+                session_id: "s".into(),
+                turn: json!({"id":"t1", "status":"in_progress"}),
+            },
+            Some(1),
+            None,
+        );
+        let ask = shared.asks.open_own(
+            "approval",
+            Some("s".into()),
+            vw_ask::Requester::Agent,
+            vec![vw_ask::Choice::Once, vw_ask::Choice::No],
+            None,
+        );
+        let boundary = shared.store.advance_generation(2).unwrap();
+        assert_ne!(boundary.changes.len(), 0); // intentionally not delivered
+        let command = Command::InterruptTurn {
+            session_id: "s".into(),
+            expected_turn_id: "t1".into(),
+        };
+        if first_preflight {
+            let error =
+                super::stale_interrupt_error(shared, &command).expect("old turn must conflict");
+            assert_eq!(error.server_code.as_deref(), Some("conflict"));
+        } else {
+            assert!(
+                super::requested(shared, &command).is_empty(),
+                "old turn must not count a Stop"
+            );
+        }
+        assert!(shared.asks.get(&ask.ask.id).is_some());
+        assert!(!super::personally_stopped(shared, "s"));
+        core.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn replacement_preflight_first_rejects_the_old_turn() {
+    replacement_interrupt_first_reader(true).await;
+}
+
+#[tokio::test]
+async fn replacement_requested_first_does_not_stop_the_old_turn() {
+    replacement_interrupt_first_reader(false).await;
+}
+
+#[tokio::test]
+async fn replacement_preflight_rejects_old_receipt_even_when_snapshot_is_unproven() {
+    let core = crate::offline_core::start("replacement-unproven-snapshot").await;
+    let shared = &core.shared;
+    load(shared, "s", &[("t1", "in_progress")], &[]);
+    let _ = shared.store.advance_generation(1).unwrap();
+    let ticket = super::generation(shared, "s");
+    super::epoch::sent_from(
+        shared,
+        Some(ticket),
+        ticket,
+        "turn/start",
+        &json!({"sessionId":"s"}),
+        &json!({"turn":{"id":"t1", "status":"in_progress"}}),
+        Some(1),
+    );
+    let _boundary = shared.store.advance_generation(2).unwrap();
+    assert_eq!(
+        shared.store.view("s").unwrap().state["session"]["status"]["activeTurnId"],
+        "t1"
+    ); // snapshot has no proven origin
+    let command = Command::InterruptTurn {
+        session_id: "s".into(),
+        expected_turn_id: "t1".into(),
+    };
+    assert!(
+        super::stale_interrupt_error(shared, &command).is_some(),
+        "superseded receipt must not authorize the old turn"
+    );
+    assert_eq!(super::requested(shared, &command).len(), 0);
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn replacement_cannot_retarget_to_an_unobserved_old_receipt() {
+    let core = crate::offline_core::start("replacement-retarget").await;
+    let shared = &core.shared;
+    load(shared, "s", &[], &[]);
+    let _ = shared.store.advance_generation(1).unwrap();
+    let ticket = super::generation(shared, "s");
+    super::epoch::sent_from(
+        shared,
+        Some(ticket),
+        ticket,
+        "turn/start",
+        &json!({"sessionId":"s"}),
+        &json!({"turn":{"id":"t1", "status":"in_progress"}}),
+        Some(1),
+    );
+    super::stopped(shared, "s");
+    let _boundary = shared.store.advance_generation(2).unwrap(); // intentionally undelivered
+    let params = json!({"sessionId":"s", "expectedTurnId":"old"});
+    assert_eq!(
+        super::retarget(shared, "turn/interrupt", params.clone()),
+        params
+    );
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn replacement_current_turn_can_still_be_stopped() {
+    let core = crate::offline_core::start("replacement-current-stop").await;
+    let shared = &core.shared;
+    load(shared, "s", &[], &[]);
+    let _ = shared.store.advance_generation(1).unwrap();
+    let _ = shared.store.advance_generation(2).unwrap();
+    let _ =
+        shared
+            .store
+            .note_accepted_turn_from(2, "s", &json!({"id":"t2", "status":"in_progress"}));
+    super::observe_from(
+        shared,
+        &vw_session::Change::TurnUpserted {
+            session_id: "s".into(),
+            turn: json!({"id":"t2", "status":"in_progress"}),
+        },
+        Some(2),
+        None,
+    );
+    let ask = shared.asks.open_own(
+        "approval",
+        Some("s".into()),
+        vw_ask::Requester::Agent,
+        vec![vw_ask::Choice::Once, vw_ask::Choice::No],
+        None,
+    );
+    let command = Command::InterruptTurn {
+        session_id: "s".into(),
+        expected_turn_id: "t2".into(),
+    };
+    assert!(super::stale_interrupt_error(shared, &command).is_none());
+    let stopping = super::requested(shared, &command);
+    assert_eq!(stopping, vec!["s"]);
+    assert!(shared.asks.get(&ask.ask.id).is_none());
+    assert!(super::personally_stopped(shared, "s"));
+    super::finished(shared, &stopping, true);
+    core.shutdown().await;
+}
+
 /// A checked app send that started the newer turn still needs the person's Stop fence.
 #[tokio::test]
 async fn a_stop_retargeted_to_a_checked_start_still_closes_its_approval() {
@@ -482,12 +646,12 @@ async fn a_subagents_stop_is_not_lifted_by_the_parents_message() {
 /// until the person's next message; without them nothing was running, so it is taken.
 #[test]
 fn no_active_turn_is_taken_only_without_subagents() {
-    let mut error = crate::CoreError::new(
-        crate::ErrorCode::ServerError,
-        "turn/interrupt: conflict: No active turn",
-    );
-    error.server_code = Some("conflict".into());
-    let result: Result<(), _> = Err(error);
+    let rpc = vw_rpc::RpcError::Remote {
+        method: "turn/interrupt".to_owned(),
+        error: serde_json::from_value(json!({"code": "conflict", "message": "No active turn"}))
+            .unwrap(),
+    };
+    let result: Result<(), _> = Err(crate::CoreError::from_rpc("turn/interrupt", &rpc));
     assert!(super::took(&result, &["s".into()]));
     assert!(!super::took(&result, &["s".into(), "c".into()]));
     let stale: Result<(), _> = Err(crate::CoreError::new(

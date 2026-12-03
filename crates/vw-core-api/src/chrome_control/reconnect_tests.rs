@@ -411,7 +411,7 @@ async fn a_person_stop_received_during_reconnect_prevents_the_action() {
                 chat: "s".into(),
                 browser: Browser::Edge,
                 turn: None,
-                connection_ended: false,
+                cause: super::person_stop::Cause::Person,
             }]);
         json!({"structuredContent":{"profiles":[]}})
     });

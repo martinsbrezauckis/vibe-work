@@ -309,7 +309,9 @@ export async function handleComposer(app: App, body: unknown): Promise<unknown> 
           const source = isNew
             ? (app.composer.store.get().config ?? undefined)
             : app.core?.store.get().sessions[sessionId]?.runtime;
-          if (!modelChoices(source).some((model) => model.alias === alias))
+          if (
+            !modelChoices(source).some((model) => model.alias === alias && model.waiting !== true)
+          )
             throw new UiControlError(
               "invalidParams",
               `model alias ${alias} is not offered in the model chooser; choose an offered alias`,

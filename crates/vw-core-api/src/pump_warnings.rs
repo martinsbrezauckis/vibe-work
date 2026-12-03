@@ -4,11 +4,28 @@
 use vw_rpc::Notification;
 use vw_session::{Applied, SessionStore};
 
-pub(super) fn apply(
+#[cfg(test)]
+fn apply(
     store: &SessionStore,
-    mut notification: Notification,
+    notification: Notification,
     channel_session: Option<String>,
 ) -> Applied {
+    store.apply(normalize(notification, channel_session))
+}
+
+pub(super) fn apply_from(
+    store: &SessionStore,
+    generation: u64,
+    notification: Notification,
+    channel_session: Option<String>,
+) -> Applied {
+    store.apply_from(generation, normalize(notification, channel_session))
+}
+
+fn normalize(
+    mut notification: Notification,
+    channel_session: Option<String>,
+) -> vw_session::Notification {
     // Vibe's ServerWarningParams carries no session id; the attached channel owns the warning.
     if notification.method == "warning"
         && notification
@@ -21,10 +38,7 @@ pub(super) fn apply(
     {
         params.insert("sessionId".into(), session.into());
     }
-    store.apply(vw_session::Notification::new(
-        notification.method,
-        notification.params,
-    ))
+    vw_session::Notification::new(notification.method, notification.params)
 }
 
 #[cfg(test)]

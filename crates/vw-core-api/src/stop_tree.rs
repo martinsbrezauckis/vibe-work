@@ -61,7 +61,7 @@ pub(crate) async fn owned(shared: &Shared, id: &str) -> Result<bool, CoreError> 
             .gate
             .call("session/read", json!({"sessionId":id}), None)
             .await
-            .map_err(|e| CoreError::from_gate("session/read", &e))?
+            .map_err(|e| crate::config_validation::from_gate(shared, "session/read", &e))?
             .result["state"]
             .clone(),
     };
@@ -177,10 +177,11 @@ pub(crate) async fn descendants(shared: &Shared, session: &str) -> Result<(), Co
             .flatten()
             .any(|r| r["outcome"] == "failed")
         {
-            return Err(CoreError::bad_result(
-                METHOD,
-                "a child could not be interrupted",
-            ));
+            return Err(CoreError::new(
+                crate::ErrorCode::Internal,
+                vw_vocabulary::texts::STOP_SUBAGENT_NOT_CONFIRMED,
+            )
+            .with_method(METHOD));
         }
     }
     Ok(())

@@ -83,41 +83,11 @@ impl SessionStore {
     }
 
     /// Marks the listed turns of `session_id` `interrupted`, whatever status they have now, and
-    /// publishes them as `TurnUpserted`. For turns the client knows were cut off, whatever status the
-    /// server reports for them (the caller decides which). Unknown sessions or turn ids are skipped.
+    /// publishes them as `TurnUpserted`. If the active turn was marked, publishes its session status as idle.
+    /// For turns the client knows were cut off, whatever status the server reports for them (the caller
+    /// decides which). Unknown sessions or turn ids are skipped.
     pub fn mark_interrupted(&self, session_id: &str, turn_ids: &[String]) -> Applied {
-        self.with(|inner| {
-            let Some(entry) = inner.sessions.get_mut(session_id) else {
-                return Applied::default();
-            };
-            let mut marked = Vec::new();
-            if let Some(Value::Array(turns)) = entry.state.get_mut("turns") {
-                for turn in turns.iter_mut() {
-                    let Some(id) = turn.get("id").and_then(Value::as_str).map(str::to_owned) else {
-                        continue;
-                    };
-                    if !turn_ids.contains(&id) || turn["status"] == "interrupted" {
-                        continue;
-                    }
-                    turn["status"] = Value::from("interrupted");
-                    marked.push(turn.clone());
-                    entry.interrupted_turns.push(id.clone());
-                    entry.anomalies.record(
-                        AnomalyKind::InterruptedTurn,
-                        None,
-                        format!("turn {id} was cut off by a server restart; marked interrupted"),
-                    );
-                }
-            }
-            let changes = marked
-                .into_iter()
-                .map(|turn| Change::TurnUpserted {
-                    session_id: session_id.to_owned(),
-                    turn,
-                })
-                .collect();
-            inner.emit_all(changes)
-        })
+        self.with(|inner| inner.mark_interrupted(session_id, turn_ids))
     }
 
     /// Vibe answered `turn/start` for `session_id` with `turn`. Vibe runs an accepted turn at once but publishes
@@ -138,6 +108,7 @@ impl SessionStore {
         self.with(|inner| {
             let _ = inner.take_pending(session_id);
             let _ = inner.take_pending_runtime(session_id);
+            inner.pending_turn_generations.remove(session_id);
             if inner.sessions.remove(session_id).is_some() {
                 inner.emit_all(vec![Change::Removed {
                     session_id: session_id.to_owned(),
@@ -207,6 +178,55 @@ fn session_id_of(state: &Value) -> Option<&str> {
 }
 
 impl Inner {
+    pub(crate) fn mark_interrupted(&mut self, session_id: &str, turn_ids: &[String]) -> Applied {
+        let Some(entry) = self.sessions.get_mut(session_id) else {
+            return Applied::default();
+        };
+        let mut marked = Vec::new();
+        if let Some(Value::Array(turns)) = entry.state.get_mut("turns") {
+            for turn in turns.iter_mut() {
+                let Some(id) = turn.get("id").and_then(Value::as_str).map(str::to_owned) else {
+                    continue;
+                };
+                if !turn_ids.contains(&id) || turn["status"] == "interrupted" {
+                    continue;
+                }
+                turn["status"] = Value::from("interrupted");
+                marked.push(turn.clone());
+                entry.interrupted_turns.push(id.clone());
+                entry.anomalies.record(
+                    AnomalyKind::InterruptedTurn,
+                    None,
+                    format!("turn {id} was cut off by a server restart; marked interrupted"),
+                );
+            }
+        }
+        let active_marked = entry
+            .state
+            .pointer("/session/status/activeTurnId")
+            .and_then(Value::as_str)
+            .is_some_and(|active| marked.iter().any(|turn| turn["id"] == active));
+        let mut changes: Vec<Change> = marked
+            .into_iter()
+            .map(|turn| Change::TurnUpserted {
+                session_id: session_id.to_owned(),
+                turn,
+            })
+            .collect();
+        if active_marked && let Some(session) = entry.state.get_mut("session") {
+            let patch = vec![
+                serde_json::json!({"op":"replace", "path":"/status", "value":{"type":"idle"}}),
+            ];
+            if crate::patch::apply_patch(session, &patch).is_ok() {
+                changes.push(Change::SessionPatched {
+                    session_id: session_id.to_owned(),
+                    patch,
+                });
+            }
+        }
+        self.emit_all(changes)
+    }
+
     pub(crate) fn note_accepted_turn(&mut self, session_id: &str, turn: &Value) -> Applied {
         let Some(id) = turn
             .get("id")
@@ -305,8 +325,14 @@ impl Inner {
     ) -> (Vec<Notification>, Vec<Value>) {
         let mut replay = self.take_pending(sid);
         let early_runtime = self.take_pending_runtime(sid);
+        let origins = self
+            .pending_turn_generations
+            .remove(sid)
+            .unwrap_or_default();
         let Some(entry) = self.sessions.get_mut(sid) else {
             let mut entry = SessionEntry::new(state, kind == LoadKind::New);
+            entry.generation = self.publishing_generation;
+            entry.turn_generations = origins;
             // A runtime that arrived before the load folds in now (the snapshot that follows the load carries it).
             if early_runtime.is_some() {
                 entry.runtime = early_runtime;
@@ -317,17 +343,36 @@ impl Inner {
             self.sessions.insert(sid.to_owned(), entry);
             return (replay, Vec::new());
         };
-        let previous_turns = entry
+        if self.publishing_generation.is_some() {
+            entry.generation = self.publishing_generation;
+        }
+        for (turn, generation) in origins {
+            entry.turn_generations.entry(turn).or_insert(generation);
+        }
+        let mut previous_turns = entry
             .state
             .get("turns")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        if kind == LoadKind::Resume
+            && let Some(generation) = self.publishing_generation
+        {
+            previous_turns.retain(|turn| {
+                turn["id"]
+                    .as_str()
+                    .and_then(|id| entry.turn_generations.get(id))
+                    .is_some_and(|origin| *origin < generation)
+            });
+        }
         let next = match kind {
             LoadKind::Read => merged_read(entry, state),
             LoadKind::Resume => {
                 let mut state = state;
                 retain_history_prefix(&entry.state, &mut state);
+                if let Some(generation) = self.publishing_generation {
+                    crate::generation::preserve_live_turns(entry, &mut state, generation);
+                }
                 state
             }
             LoadKind::New | LoadKind::Replace => state,
@@ -335,7 +380,7 @@ impl Inner {
         if matches!(kind, LoadKind::New | LoadKind::Replace) {
             entry.history_paging.truncated = false;
         }
-        replay.extend(entry.replace_state(next));
+        replay.extend(entry.replace_state(next, self.publishing_generation.is_some()));
         let _ = entry.fold_runtime_into_session();
         let interrupted = if kind == LoadKind::Resume {
             entry.mark_interrupted(&previous_turns)

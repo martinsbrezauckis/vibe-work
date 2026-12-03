@@ -46,17 +46,17 @@ async fn delete_receipt_requires_the_attached_session_and_success() {
         json!({}),
         json!({"sessionId":""}),
         json!({"sessionId":"other"}),
-        json!({"sessionId":"chat"}),
+        json!({"sessionId":"session-1"}),
     ] {
         let (mux, mut peer) = pair();
-        let conn = attached(&mux, &mut peer, "chat").await;
+        let conn = attached(&mux, &mut peer, "session-1").await;
         let delete = tokio::spawn({
             let conn = conn.clone();
             let params = params.clone();
             async move { conn.request("session/delete", params).await }
         });
         let frame = peer.next().await;
-        if params["sessionId"] == "chat" {
+        if params["sessionId"] == "session-1" {
             peer.send(json!({"channelId":frame["channelId"],"message":{
                 "jsonrpc":"2.0","id":frame["message"]["id"],
                 "error":{"code":"conflict","message":"A late turn started"}
@@ -70,10 +70,10 @@ async fn delete_receipt_requires_the_attached_session_and_success() {
         let close = tokio::spawn(async move { conn.close_input().await });
         let read = peer.next().await;
         assert_eq!(read["message"]["method"], "session/read");
-        assert_eq!(read["message"]["params"]["sessionId"], "chat");
+        assert_eq!(read["message"]["params"]["sessionId"], "session-1");
         peer.reply(
             &read,
-            json!({"state":{"session":{"id":"chat","status":{"type":"idle"}}}}),
+            json!({"state":{"session":{"id":"session-1","status":{"type":"idle"}}}}),
         )
         .await;
         let frame = peer.next().await;
@@ -87,11 +87,11 @@ async fn delete_receipt_requires_the_attached_session_and_success() {
 #[tokio::test]
 async fn successful_delete_fences_new_work_before_close_starts() {
     let (mux, mut peer) = pair();
-    let conn = attached(&mux, &mut peer, "chat").await;
+    let conn = attached(&mux, &mut peer, "session-1").await;
     let delete = tokio::spawn({
         let conn = conn.clone();
         async move {
-            conn.request("session/delete", json!({"sessionId":"chat"}))
+            conn.request("session/delete", json!({"sessionId":"session-1"}))
                 .await
         }
     });
@@ -99,7 +99,7 @@ async fn successful_delete_fences_new_work_before_close_starts() {
     peer.reply(&frame, json!({})).await;
     delete.await.unwrap().unwrap();
     assert!(matches!(
-        conn.request("turn/start", json!({"sessionId":"chat"}))
+        conn.request("turn/start", json!({"sessionId":"session-1"}))
             .await,
         Err(crate::RpcError::ServerDead(_))
     ));
@@ -114,11 +114,11 @@ async fn successful_delete_fences_new_work_before_close_starts() {
 #[tokio::test]
 async fn delete_does_not_hide_already_admitted_work() {
     let (mux, mut peer) = pair();
-    let conn = attached(&mux, &mut peer, "chat").await;
+    let conn = attached(&mux, &mut peer, "session-1").await;
     let work = tokio::spawn({
         let conn = conn.clone();
         async move {
-            conn.request("turn/start", json!({"sessionId":"chat"}))
+            conn.request("turn/start", json!({"sessionId":"session-1"}))
                 .await
         }
     });
@@ -126,7 +126,7 @@ async fn delete_does_not_hide_already_admitted_work() {
     let delete = tokio::spawn({
         let conn = conn.clone();
         async move {
-            conn.request("session/delete", json!({"sessionId":"chat"}))
+            conn.request("session/delete", json!({"sessionId":"session-1"}))
                 .await
         }
     });

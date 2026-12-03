@@ -233,7 +233,7 @@ for line in sys.stdin:
         .await
         .unwrap();
         let expected = format!(
-            "tools.bash.permission: Input should be 'always', 'never' or 'ask'. Open {} to fix the rule.",
+            "The rule for tools.bash.permission in Vibe's settings file is not valid: it must be always, never or ask. The rule was not changed. Open {} to fix the rule, then try again.",
             home.join("config.toml").display()
         );
         let choice = Choice {
@@ -286,7 +286,7 @@ pub(super) async fn after_ready(
             .gate
             .call(method, json!({"sessionId":id,"reloadRuntime":true}), None)
             .await
-            .map_err(|error| CoreError::from_gate(method, &error))?;
+            .map_err(|error| crate::config_validation::from_gate(shared, method, &error))?;
         runtime = ready_runtime(shared, id).await?;
     }
     Ok((runtime, cold_missing))
@@ -298,7 +298,7 @@ async fn ready_runtime(shared: &Shared, id: &str) -> Result<Value, CoreError> {
         .gate
         .call(method, json!({"sessionId":id}), None)
         .await
-        .map_err(|error| CoreError::from_gate(method, &error))?;
+        .map_err(|error| crate::config_validation::from_gate(shared, method, &error))?;
     if reply.result["ready"] != false {
         return Ok(reply.result["runtime"].clone());
     }

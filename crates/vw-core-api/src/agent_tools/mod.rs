@@ -22,7 +22,9 @@ mod browser_batch;
 mod browser_dialog_tests;
 mod browser_tools;
 mod browser_waiting;
-pub(crate) use browser_tools::check_current as check_browser_current;
+pub(crate) use browser_tools::{
+    check_current as check_browser_current, check_receipt_rule as check_browser_receipt_rule,
+};
 #[cfg(feature = "video")]
 mod video_budget;
 #[cfg(feature = "video")]
@@ -65,7 +67,7 @@ pub(crate) mod shell_commands;
 mod start;
 mod tools;
 pub(crate) use prepare::prepare;
-pub(crate) use tools::{call_prepared, restart_launch};
+pub(crate) use tools::{call_prepared, call_prepared_with_rule, restart_launch};
 mod work_tools;
 
 /// The secret broker's dialog method (one of the vault's native-only dialogs, `vault_scope`).

@@ -208,6 +208,55 @@ fn windows_resolves_bare_names_through_pathext_and_keeps_explicit_extensions() {
 }
 
 #[test]
+fn windows_explicit_exe_is_literal_even_when_pathext_omits_exe() {
+    let fake = Fake {
+        vars: [("PATHEXT", ".CMD")].into(),
+        files: [r"C:\Tools\cutd.exe", r"C:\Tools\cutd.exe.cmd"].into(),
+        ..Fake::default()
+    };
+    assert_eq!(
+        resolve(OsKind::Windows, r"C:\Tools\cutd.exe", None, &fake).unwrap(),
+        r"C:\Tools\cutd.exe"
+    );
+    let missing = Fake {
+        files: [r"C:\Tools\cutd.exe.cmd"].into(),
+        ..fake
+    };
+    assert!(matches!(
+        resolve(OsKind::Windows, r"C:\Tools\cutd.exe", None, &missing),
+        Err(ResolveError::NotFound { .. })
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn host_probe_accepts_regular_files_and_links_but_not_special_nodes() {
+    use std::os::unix::{
+        fs::{PermissionsExt, symlink},
+        net::UnixListener,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("file");
+    std::fs::write(&file, b"test").unwrap();
+    let link = dir.path().join("link");
+    symlink(&file, &link).unwrap();
+    let socket = dir.path().join("socket");
+    let _listener = UnixListener::bind(&socket).unwrap();
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let socket_link = dir.path().join("socket-link");
+    symlink(&socket, &socket_link).unwrap();
+    for path in [&file, &link] {
+        assert_eq!(
+            HostProbe.kind(path.to_str().unwrap()),
+            Some(EntryKind::File)
+        );
+    }
+    for path in [&socket, &socket_link] {
+        assert_eq!(HostProbe.kind(path.to_str().unwrap()), None);
+    }
+}
+
+#[test]
 fn windows_scripts_start_only_with_plain_arguments_and_exe_always() {
     let exe = r"C:\Tools\mcp-fixture.exe";
     assert!(check_launch(OsKind::Windows, exe, &["--a b".to_owned()]).is_ok());

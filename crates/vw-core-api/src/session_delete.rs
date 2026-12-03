@@ -392,6 +392,7 @@ pub(crate) async fn finish(
             result: json!({}),
             client_user_message_id: None,
             user_entry_ids: Vec::new(),
+            generation: None,
         }),
         Err(cause) => {
             tracing::warn!(session_id = id, %cause, durable, "chat files remain; keeping deletion for the next start, without an immediate retry");

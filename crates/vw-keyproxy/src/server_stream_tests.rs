@@ -11,6 +11,9 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use vw_netguard::ModelRouteLease;
 
+#[path = "server_stream_corrective_tests.rs"]
+mod corrective_tests;
+
 fn assert_marker(bytes: &[u8], kind: &str, code: &str) -> String {
     let text = std::str::from_utf8(bytes).unwrap();
     let prefix = format!("event: {kind}\ndata: \"{code}:");
@@ -23,6 +26,13 @@ fn assert_marker(bytes: &[u8], kind: &str, code: &str) -> String {
 }
 
 async fn response_with_body(body: Vec<u8>) -> (reqwest::Response, watch::Sender<bool>) {
+    response_with_body_coding(body, false).await
+}
+
+async fn response_with_body_coding(
+    body: Vec<u8>,
+    gzip: bool,
+) -> (reqwest::Response, watch::Sender<bool>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!(
         "http://{}/v1/chat/completions",
@@ -38,10 +48,12 @@ async fn response_with_body(body: Vec<u8>) -> (reqwest::Response, watch::Sender<
             assert!(n > 0);
             head.extend_from_slice(&part[..n]);
         }
-        socket
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
-            .await
-            .unwrap();
+        let headers = if gzip {
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n".as_slice()
+        } else {
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n".as_slice()
+        };
+        socket.write_all(headers).await.unwrap();
         socket
             .write_all(format!("{:x}\r\n", body.len()).as_bytes())
             .await
@@ -462,21 +474,21 @@ async fn revocation_precedes_a_second_buffered_complete_event() {
         .unwrap()
         .unwrap()
         .unwrap();
-    let receipt = assert_marker(&second, "vibe_work_upstream_unreachable", "r");
+    let receipt = assert_marker(&second, "vibe_work_route_changed", "r");
     assert!(!crate::receipt::consume_receipt(
         &receipt,
         "chat-b",
-        "vibe_work_upstream_unreachable"
+        "vibe_work_route_changed"
     ));
     assert!(crate::receipt::consume_receipt(
         &receipt,
         "chat-a",
-        "vibe_work_upstream_unreachable"
+        "vibe_work_route_changed"
     ));
     assert!(!crate::receipt::consume_receipt(
         &receipt,
         "chat-a",
-        "vibe_work_upstream_unreachable"
+        "vibe_work_route_changed"
     ));
     assert!(stream.next().await.is_none());
 }
@@ -493,7 +505,7 @@ async fn overlarge_unfinished_sse_event_fails_closed_without_a_retryable_close()
         .expect("unfinished event must hit the bounded cap before responder closes")
         .unwrap()
         .unwrap();
-    assert_marker(&first, "vibe_work_upstream_unreachable", "s");
+    assert_marker(&first, "vibe_work_upstream_too_large", "s");
     assert!(stream.next().await.is_none());
 }
 
@@ -576,63 +588,8 @@ async fn route_failure_before_headers_has_existing_type_and_nonretryable_status(
     assert_eq!(value["error"]["type"], "vibe_work_upstream_unreachable");
     assert_eq!(
         value["error"]["message"],
-        "Vibe Work could not reach Mistral. Check the network or proxy settings."
+        "Vibe Work could not pass on a complete answer. Your saved messages are kept. Check the connection and try again."
     );
-}
-
-#[tokio::test]
-async fn owned_route_cut_while_reading_error_body_is_typed_and_nonretryable() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!(
-        "http://{}/v1/chat/completions",
-        listener.local_addr().unwrap()
-    );
-    tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let mut head = Vec::new();
-        let mut part = [0_u8; 1024];
-        while !head.windows(4).any(|window| window == b"\r\n\r\n") {
-            let n = socket.read(&mut part).await.unwrap();
-            assert!(n > 0);
-            head.extend_from_slice(&part[..n]);
-        }
-        socket
-            .write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n9\r\n{\"error\":\r\n")
-            .await
-            .unwrap();
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-    });
-    let response = vw_mistral::tls_builder()
-        .build()
-        .unwrap()
-        .post(url)
-        .body("{}")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 429);
-    let (route, _) = watch::channel(true);
-    let lease = lease(&route);
-    route.send_replace(true);
-    let out = axum::http::Response::builder().status(429);
-    let passed = super::super::forward::relay_upstream_error(
-        out,
-        response,
-        Some(lease),
-        None,
-        std::time::Duration::from_secs(5),
-        None,
-    )
-    .await;
-    assert_eq!(
-        passed.status(),
-        axum::http::StatusCode::UNPROCESSABLE_ENTITY
-    );
-    let bytes = axum::body::to_bytes(passed.into_body(), 4096)
-        .await
-        .unwrap();
-    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(value["error"]["type"], "vibe_work_upstream_unreachable");
 }
 
 /// Local TLS first-event measurement. Linux only: it talks rustls to a local responder, and Windows and

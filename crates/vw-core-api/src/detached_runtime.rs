@@ -58,9 +58,11 @@ fn saved_model(config: &mut Value, session: &Value, name: &str, provider: &str) 
         config["activeModelPinned"] = json!(true);
         return;
     }
+    // The saved wire name tells a project or local alias from a catalog model, which Vibe names by its own id.
+    let wire = if name.is_empty() { alias } else { name };
     config["activeModel"] = listed.unwrap_or_else(|| {
         json!({
-            "alias":alias,"name":alias,"displayName":alias,
+            "alias":alias,"name":wire,"displayName":alias,
             "thinking":effort.unwrap_or_default(),"supportsImages":false
         })
     });

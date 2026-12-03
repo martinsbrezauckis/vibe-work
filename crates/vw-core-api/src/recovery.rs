@@ -5,6 +5,8 @@
 //! with any unfinished old turn interrupted first; passive reads never resume it.
 //! Explicit attaches restore the chosen profile before admitting new work. Idle closure preserves callbacks,
 //! queued work, background processes, loops and never-run chats (Vibe has not stored those yet).
+//! A quiet open chat whose loaded copy may hold older saved instructions is switched by the same check, viewed or not,
+//! and the end of an attach starts that switch for a chat that is older than the newest save (`instructions_refresh`).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -73,6 +75,12 @@ impl Core {
         .await
     }
 
+    /// Checks the project's command servers twice before the resume request is built, both times as an early refusal
+    /// before a side effect: the first before the interrupted-send record, the restore mark and the waits for the old
+    /// chat's handoff and lease (up to a minute); the second after those waits and before the token is minted, the
+    /// folder is captured and the model hold is taken (a hold dropped unreleased leaves the chat's model requests
+    /// refused until its next reopen, `vw-keyproxy` `resume.rs`, `Hold`). The registry checks again before handing
+    /// the request to the connection (`channels_admit.rs`); the connection can still wait after that check.
     async fn reattach_session(
         &self,
         origin: Origin,
@@ -109,9 +117,14 @@ impl Core {
         let _lease = self.claim_session(session_id).await?;
         let method = "session/resume";
         let stopping = self.shared.interrupted_send.pending(session_id).is_some();
+        // The wait for the old chat's lease can last a minute while its work runs, and that work can
+        // add a command server to the project's Vibe config: check again before the request, and any
+        // token it mints, is built for Vibe to read it.
+        crate::project_mcp::admit(&self.shared, method, &json!({"sessionId": session_id})).await?;
         let (params, token) = restore.resume_request(stopping)?;
         let entry_project = crate::entry_projects::before_open(&self.shared, method, &params).await;
         let mut model_hold = crate::resume_models::begin(&self.shared, session_id, bound)?;
+        let resume_fence = self.shared.store.resume_fence(session_id);
         let mut reply = match self
             .shared
             .gate
@@ -120,7 +133,16 @@ impl Core {
         {
             Ok(reply) => reply,
             Err(error) => {
-                let error = crate::config_validation::from_gate(&self.shared, method, &error);
+                let local = matches!(
+                    error,
+                    vw_gate::GateError::Transport(vw_rpc::RpcError::Local { .. })
+                );
+                let mut error = crate::config_validation::from_gate(&self.shared, method, &error);
+                // A last admission refusal after a hold leaves its model fence failed until the next reopen.
+                // Earlier refusals and unrelated local or remote errors retain their original guidance.
+                if local && model_hold.is_some() {
+                    recovery_blocked_guidance(&mut error);
+                }
                 if error.server_code.as_deref() == Some("sessionHeld") {
                     self.session_holder_after_refusal(session_id).await?;
                 }
@@ -150,9 +172,19 @@ impl Core {
         if let Some(opening) = entry_project {
             opening.finish(&self.shared, &reply.result);
         }
-        sessions::observe(&self.shared, method, &params, &reply.result).await?;
+        sessions::observe_fenced_from(
+            &self.shared,
+            method,
+            &params,
+            &reply.result,
+            reply.generation,
+            resume_fence.as_ref(),
+        )
+        .await?;
         self.restore_profile(origin, restore).await?;
-        Box::pin(self.refresh_removed_plugins(session_id)).await
+        Box::pin(self.refresh_removed_plugins(session_id)).await?;
+        crate::instructions_refresh::after_attach(&self.shared, session_id);
+        Ok(())
     }
 
     /// Selection keeps a live channel alive. A detached chat is only read: resuming it would recover
@@ -218,7 +250,14 @@ pub(crate) fn restore_detached(shared: &Arc<Shared>, inflight: Vec<(String, Vec<
                         crate::config_validation::from_gate(&core.shared, "session/read", &error)
                     })?;
                 sessions::project_result(&core.shared, "session/read", &params, &mut reply.result);
-                sessions::observe(&core.shared, "session/read", &params, &reply.result).await?;
+                sessions::observe_from(
+                    &core.shared,
+                    "session/read",
+                    &params,
+                    &reply.result,
+                    reply.generation,
+                )
+                .await?;
                 let scheduled = reply.result["state"]["session"]["archivedAt"].is_null()
                     && reply.result["state"]["session"]["loops"]
                         .as_array()
@@ -258,11 +297,20 @@ pub(crate) fn restore_detached(shared: &Arc<Shared>, inflight: Vec<(String, Vec<
                         code = error.code.as_str(),
                         "reading a session after restart failed"
                     );
-                    core.shared.emit(CoreEvent::Alert {
-                        session_id: Some(id),
-                        kind: AlertKind::ReopenFailed,
-                        message: error.message,
-                    });
+                    let event = match error.repair {
+                        Some(repair) => CoreEvent::RepairAlert {
+                            session_id: Some(id),
+                            kind: AlertKind::ReopenFailed,
+                            message: error.message,
+                            repair,
+                        },
+                        None => CoreEvent::Alert {
+                            session_id: Some(id),
+                            kind: AlertKind::ReopenFailed,
+                            message: error.message,
+                        },
+                    };
+                    core.shared.emit(event);
                 }
             }
         });
@@ -270,7 +318,11 @@ pub(crate) fn restore_detached(shared: &Arc<Shared>, inflight: Vec<(String, Vec<
 }
 
 /// The turns of each session that are `in_progress` in the store right now (before a detached restore).
-pub(crate) fn in_progress_turns(shared: &Shared, ids: Vec<String>) -> Vec<(String, Vec<String>)> {
+pub(crate) fn in_progress_turns(
+    shared: &Shared,
+    ids: Vec<String>,
+    generation: u64,
+) -> Vec<(String, Vec<String>)> {
     ids.into_iter()
         .map(|id| {
             let turns = shared.store.view(&id).map_or_else(Vec::new, |view| {
@@ -279,7 +331,13 @@ pub(crate) fn in_progress_turns(shared: &Shared, ids: Vec<String>) -> Vec<(Strin
                     .into_iter()
                     .flatten()
                     .filter(|t| t["status"] == "in_progress")
-                    .filter_map(|t| t["id"].as_str().map(str::to_owned))
+                    .filter_map(|t| t["id"].as_str())
+                    .filter(|id| {
+                        view.turn_generations
+                            .get(*id)
+                            .is_some_and(|source| *source < generation)
+                    })
+                    .map(str::to_owned)
                     .collect()
             });
             (id, turns)
@@ -291,22 +349,44 @@ pub(crate) fn in_progress_turns(shared: &Shared, ids: Vec<String>) -> Vec<(Strin
 /// `CoreConfig::channel_idle_close` (or were archived).
 pub(crate) fn close_idle(shared: &Arc<Shared>) {
     let idle = shared.config.channel_idle_close;
-    let ids = shared.channels.idle(idle, |id| quiet(shared, id));
+    let mut ids = shared.channels.idle(idle, |id| quiet(shared, id));
+    // A quiet open chat that may hold older saved instructions is switched now, viewed or not.
+    for open in shared.channels.open_channels() {
+        let id = open.session_id;
+        if !ids.contains(&id)
+            && crate::instructions_refresh::stale(shared, &id)
+            && quiet(shared, &id)
+        {
+            ids.push(id);
+        }
+    }
     for id in ids {
-        if shared.plugin_refresh.instructions_pending(&id) {
-            crate::instructions::close_when_quiet(shared, id);
+        if crate::instructions_refresh::stale(shared, &id) {
+            crate::instructions_refresh::refresh_later(shared, id);
             continue;
         }
         tokio::spawn(close_idle_session(shared.clone(), id));
     }
 }
 
+/// The recovery guidance a last admission refusal gets after a model hold was taken.
+fn recovery_blocked_guidance(error: &mut CoreError) {
+    let guidance = vw_vocabulary::texts::PROJECT_COMMAND_SERVER_RECOVERY_BLOCKED;
+    match error.server_code.as_deref() {
+        Some("projectCommandServerBlocked") => guidance.clone_into(&mut error.message),
+        Some("projectPluginCommandServerBlocked") => {
+            error.message = format!("{guidance} {}", error.message);
+        }
+        _ => {}
+    }
+}
+
 /// Runs one selected idle check under the chat lock; tests drive the RPC boundary directly.
 async fn close_idle_session(shared: Arc<Shared>, id: String) {
     let _held = shared.plugin_refresh.lock(&id).await;
-    // Apply may have marked this chat while the generic idle worker waited for its lock.
-    // Its next tick takes admission first and performs the instruction-specific shutdown.
-    if shared.plugin_refresh.instructions_pending(&id) {
+    // A save may have landed while the generic idle worker waited for its lock. The next check takes admission
+    // first and performs the instruction-specific switch.
+    if crate::instructions_refresh::stale(&shared, &id) {
         return;
     }
     if shared.store.view(&id).is_none() || !quiet(&shared, &id) {

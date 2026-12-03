@@ -70,6 +70,14 @@ impl Drop for StagingGuard<'_> {
     }
 }
 
+/// The refusal for a program entry (an MCP server in an app the person installs separately).
+fn program_not_installable() -> MarketError {
+    MarketError::NotInstallable(
+        "a program of an app you install yourself is added as a command server, never installed here"
+            .to_owned(),
+    )
+}
+
 impl Installer<'_> {
     /// Installs `id`, replacing an older install of it.
     ///
@@ -95,6 +103,10 @@ impl Installer<'_> {
             .catalog
             .entry(id)
             .ok_or_else(|| MarketError::UnknownEntry(id.to_owned()))?;
+        // Nothing of a program entry is ever installed: refused before anything is read or written.
+        if entry.kind == Kind::Program {
+            return Err(program_not_installable());
+        }
         self.store.receipt(id)?;
         // A fresh folder per install (no shared staging between two installs, nothing planted reused).
         let root = self.store.begin_staging(id)?;
@@ -128,6 +140,7 @@ impl Installer<'_> {
                     "a remote server is added from the Connectors page, not installed".to_owned(),
                 ));
             }
+            Kind::Program => return Err(program_not_installable()),
         };
         written.write(
             &root,

@@ -15,6 +15,35 @@ const SKIP: &[&str] = &[
     ".venv",
     "__pycache__",
 ];
+const MAX_SEARCH_FILE: u64 = 1 << 20;
+
+fn read_search_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags};
+        use std::io::Read as _;
+
+        let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mut file = std::fs::File::from(
+            rustix::fs::open(path, flags, Mode::empty()).map_err(std::io::Error::from)?,
+        );
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::other("special search file opened"));
+        }
+        let mut bytes = Vec::new();
+        (&mut file)
+            .take(MAX_SEARCH_FILE + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_SEARCH_FILE {
+            return Err(std::io::Error::other("search file exceeded read limit"));
+        }
+        Ok(bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::read(path)
+    }
+}
 pub(crate) fn failed() -> CoreError {
     CoreError::new(
         ErrorCode::NotFound,
@@ -243,10 +272,16 @@ pub(crate) fn search(
         let Ok(meta) = std::fs::symlink_metadata(&full) else {
             continue;
         };
-        if !meta.is_file() || meta.len() > 1 << 20 {
+        if !meta.is_file() || meta.len() > MAX_SEARCH_FILE {
             continue;
         }
-        let Ok(content) = std::fs::read(&full) else {
+        #[cfg(test)]
+        AFTER_SEARCH_CHECK.with(|hook| {
+            if let Some(hook) = hook.borrow().as_ref() {
+                hook(&full);
+            }
+        });
+        let Ok(content) = read_search_file(&full) else {
             continue;
         };
         bytes += content.len();
@@ -277,6 +312,13 @@ pub(crate) fn search(
         hits,
         truncated: limited,
     })
+}
+
+#[cfg(test)]
+type SearchHook = std::cell::RefCell<Option<Box<dyn Fn(&Path)>>>;
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AFTER_SEARCH_CHECK: SearchHook = const { std::cell::RefCell::new(None) };
 }
 
 fn git_search(

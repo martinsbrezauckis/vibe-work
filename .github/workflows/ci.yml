@@ -33,6 +33,11 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_TERM_COLOR: always
   CARGO_BUILD_JOBS: "4"
+  # Test fixtures compare folders byte for byte.
+  # Background Git maintenance must stay out of those folders during the checks.
+  GIT_CONFIG_COUNT: "1"
+  GIT_CONFIG_KEY_0: maintenance.auto
+  GIT_CONFIG_VALUE_0: "false"
   # This repository is the public one: the public-paths scan then requires every tracked file to be allowlisted.
   VW_PUBLIC_REPO: "1"
   # The check's own memory cap needs a systemd user session, which hosted runners lack; it falls back to

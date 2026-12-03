@@ -149,8 +149,59 @@ pub async fn decide(
     decide_for(resolver, scope, host, port, None, false, false).await
 }
 
-/// Where to connect for `host:port` for a request from `initiator` (see [`LocalRequest::initiator`] and
-/// [`LocalRequest::nested`]), or the refusal text.
+/// Why a request was declined.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeclinedKind {
+    /// The policy refused the target: its address class, port, scope or rule.
+    Policy,
+    /// The host name has no address: the resolver found none or failed.
+    NameNotFound,
+    /// The resolver did not answer within [`RESOLVE_LIMIT`].
+    NameTimedOut,
+}
+
+/// A declined request: the refusal text for the page and the kind of decline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Declined {
+    /// Why, as text that names the host and the address class.
+    pub text: String,
+    /// What kind of decline it is.
+    pub kind: DeclinedKind,
+}
+
+impl From<String> for Declined {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            kind: DeclinedKind::Policy,
+        }
+    }
+}
+
+impl Declined {
+    fn timed_out(name: &str) -> Self {
+        Self {
+            text: format!("{name} did not resolve within 5 s"),
+            kind: DeclinedKind::NameTimedOut,
+        }
+    }
+
+    fn unresolved(name: &str, why: &dyn std::fmt::Display) -> Self {
+        Self {
+            text: format!("{name} could not be resolved ({why})"),
+            kind: DeclinedKind::NameNotFound,
+        }
+    }
+
+    fn no_address(name: &str) -> Self {
+        Self {
+            text: format!("{name} has no address"),
+            kind: DeclinedKind::NameNotFound,
+        }
+    }
+}
+
+/// [`decide_typed`] with the refusal as text only.
 ///
 /// # Errors
 /// The reason, as text that names the host and the address class.
@@ -163,6 +214,25 @@ pub async fn decide_for(
     nested: bool,
     tls: bool,
 ) -> Result<Vec<SocketAddr>, String> {
+    decide_typed(resolver, scope, host, port, initiator, nested, tls)
+        .await
+        .map_err(|declined| declined.text)
+}
+
+/// Where to connect for `host:port` for a request from `initiator` (see [`LocalRequest::initiator`] and
+/// [`LocalRequest::nested`]), or why not: the refusal text and its kind.
+///
+/// # Errors
+/// The [`Declined`] reason, as text that names the host and the address class.
+pub async fn decide_typed(
+    resolver: &dyn Resolve,
+    scope: &dyn Scope,
+    host: &str,
+    port: u16,
+    initiator: Option<&str>,
+    nested: bool,
+    tls: bool,
+) -> Result<Vec<SocketAddr>, Declined> {
     let host = bare_host(host);
     let lower = host.trim_end_matches('.').to_ascii_lowercase();
     if scope.browser_addresses() || scope.system_client_addresses() {
@@ -176,8 +246,8 @@ pub async fn decide_for(
         } else {
             tokio::time::timeout(RESOLVE_LIMIT, resolver.resolve(&lower, port))
                 .await
-                .map_err(|_| format!("{lower} did not resolve within 5 s"))?
-                .map_err(|error| format!("{lower} could not be resolved ({error})"))?
+                .map_err(|_| Declined::timed_out(&lower))?
+                .map_err(|error| Declined::unresolved(&lower, &error))?
         };
         // Every answer is checked: one non-public answer makes the whole target local (no rebinding around the ask).
         if let Some(class) = local_class(&addrs) {
@@ -216,23 +286,24 @@ pub async fn decide_for(
             }
             IpClass::Loopback => Err(format!(
                 "{ip} is not a spelling of this computer that is opened (only 127.0.0.1, [::1] and localhost)"
-            )),
-            class => Err(format!("{ip} is {}", class.describe())),
+            )
+            .into()),
+            class => Err(format!("{ip} is {}", class.describe()).into()),
         };
     }
     if lower == "localhost" || lower.ends_with(".localhost") {
-        return Err(format!("{lower} is reserved for this computer"));
+        return Err(format!("{lower} is reserved for this computer").into());
     }
     if lower.is_empty() || lower.len() > 253 {
-        return Err("the host name is not valid".to_owned());
+        return Err("the host name is not valid".to_owned().into());
     }
     let answers = match tokio::time::timeout(RESOLVE_LIMIT, resolver.resolve(&lower, port)).await {
         Ok(Ok(answers)) => answers,
-        Ok(Err(error)) => return Err(format!("{lower} could not be resolved ({error})")),
-        Err(_) => return Err(format!("{lower} did not resolve within 5 s")),
+        Ok(Err(error)) => return Err(Declined::unresolved(&lower, &error)),
+        Err(_) => return Err(Declined::timed_out(&lower)),
     };
     if answers.is_empty() {
-        return Err(format!("{lower} has no address"));
+        return Err(Declined::no_address(&lower));
     }
     // The user's own local-network page may resolve to private / carrier-grade-NAT addresses; nothing else may.
     let own_lan = scope.local_network(&lower);
@@ -244,7 +315,8 @@ pub async fn decide_for(
             "{lower} resolves to {}, {}",
             bad.ip(),
             classify(bad.ip()).describe()
-        ));
+        )
+        .into());
     }
     Ok(answers
         .into_iter()

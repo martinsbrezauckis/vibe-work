@@ -89,7 +89,10 @@ impl Core {
         let hub = self.shared.clone();
         let id = session_id.to_owned();
         blocking(move || {
-            let tracker = folder.as_deref().map(|folder| hub.changes.ensure(&id, folder, claim.as_ref()));
+            let tracker = folder.as_deref().map(|folder| {
+                hub.changes
+                    .ensure(&id, folder, claim.as_ref(), &|| hub.place_of(&id))
+            });
             // The same lock serializes a save with Changes keep/revert and the watcher refresh.
             let mut review = tracker.as_ref().map(|tracker| tracker.lock_or_recover());
             let meta = std::fs::metadata(&path).map_err(|_| refuse("the file is not there any more"))?;

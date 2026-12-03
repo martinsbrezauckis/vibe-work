@@ -4,7 +4,9 @@
  * its actions (install / update / stop / remove; for servers add, with the vendor's own rule when it only allows
  * approved apps and what to do instead). An install shows the offer block directly above Install, which
  * then installs exactly that offer.
- * Depends on: AppContext (link dialog), hooks, model, MarketCard (glyph, main action), InstallOffer.
+ * An app's program (kind `program`) shows where it was found or why not in a status region, with its buttons right
+ * under it (they come from `programModel`, ProgramParts); the long notes follow.
+ * Depends on: AppContext (link dialog), hooks, model, MarketCard (glyph, main action), InstallOffer, ProgramParts.
  * Called by: MarketplacePage.
  * Invariants: vendor pages open only through the link dialog; the headless browser's note that it has none of the
  * built-in browser's address guards is the catalog's text, shown as is.
@@ -17,8 +19,16 @@ import { useApp } from "../shell/AppContext";
 import { CategoryIcon } from "../connectors/CategoryIcon";
 import { escapeCloses, InstallOffer, useOfferFocus } from "../connectors/InstallOffer";
 import { glyphOf, mainAction } from "./MarketCard";
-import { useMarket, useMarketActions, useMarketOffers, useServers } from "./hooks";
+import {
+  useMarket,
+  useMarketActions,
+  useMarketOffers,
+  useProgramContext,
+  useServers,
+} from "./hooks";
 import { categoryLabel, contents, pinLine, progressText, statusOf } from "./model";
+import { ProgramDetailButtons, ProgramSaid } from "./ProgramParts";
+import { programInfo } from "./programModel";
 
 function SessionPart({ e }: { e: MarketEntryView }): ReactElement | null {
   const s = e.inSession;
@@ -203,7 +213,9 @@ function Body({ e, view }: { e: MarketEntryView; view: MarketView | null }): Rea
   const { transcript } = useApp();
   const installing = useMarket((s) => s.installing);
   const servers = useServers();
-  const status = statusOf(e, installing, servers);
+  const ctx = useProgramContext();
+  const info = programInfo(e, ctx);
+  const status = statusOf(e, installing, servers, ctx);
   const pin = pinLine(e);
   const what = contents(e);
   const plugin = e.entry.plugin;
@@ -221,11 +233,18 @@ function Body({ e, view }: { e: MarketEntryView; view: MarketView | null }): Rea
         </div>
       </header>
       <p>{e.entry.summary}</p>
-      <p>
+      <p {...(info === null ? {} : { role: "status" })}>
         <Badge presentation="market-status" state={status.tone}>
           {status.text}
         </Badge>
       </p>
+      {info === null ? null : (
+        <>
+          <ProgramSaid info={info} />
+          {/* Right under the status, where it was found and the buttons: the notes below are long. */}
+          <ProgramDetailButtons e={e} info={info} />
+        </>
+      )}
       {installing !== null && installing.id === e.entry.id ? (
         <p className="cmuted" role="status">
           {progressText(installing)}
@@ -272,7 +291,7 @@ function Body({ e, view }: { e: MarketEntryView; view: MarketView | null }): Rea
       )}
       <SessionPart e={e} />
       <Offer e={e} />
-      <Actions e={e} />
+      {info === null ? <Actions e={e} /> : null}
     </>
   );
 }

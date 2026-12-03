@@ -91,6 +91,12 @@ pub(crate) fn managed(path: &Path, home: &Path, project: Option<&Path>, off: boo
     })
 }
 
+fn owns_plugin(catalog: &vw_market::Catalog, id: &str) -> bool {
+    catalog
+        .entry(id)
+        .is_some_and(|entry| matches!(entry.kind, vw_market::Kind::Pack | vw_market::Kind::Plugin))
+}
+
 /// All discovered non-receipted plugins, plus pins whose source is no longer installed.
 pub(crate) fn project(
     discovery: Option<&Value>,
@@ -128,13 +134,13 @@ pub(crate) fn project(
             // Rejected folders must keep their unreadable card even with a marketplace receipt.
             if row["readable"] != false
                 && ((receipt(Path::new(path))
-                    .is_some_and(|r| catalog.is_some_and(|c| c.entry(&r.entry_id).is_some()))
+                    .is_some_and(|r| catalog.is_some_and(|c| owns_plugin(c, &r.entry_id)))
                     && Path::new(path).parent().is_some_and(|root| {
                         root == store.plugins_dir()
                             || root == store.plugins_dir().with_file_name("plugins-off")
                     }))
                     || receipts.keys().any(|id| {
-                        catalog.is_some_and(|c| c.entry(id).is_some())
+                        catalog.is_some_and(|c| owns_plugin(c, id))
                             && store
                                 .plugin_dir(id)
                                 .is_ok_and(|folder| folder == Path::new(path))
@@ -232,4 +238,51 @@ fn servers(
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn program_receipt_never_hides_a_readable_local_plugin() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Store::new(home.path());
+        let catalog = vw_market::Catalog::built_in().unwrap();
+        let plugin = catalog
+            .entries
+            .iter()
+            .find(|e| e.kind == vw_market::Kind::Plugin)
+            .unwrap();
+        for root in ["plugins-off", "plugins"] {
+            for id in ["shellx-cut", plugin.id.as_str()] {
+                let folder = home.path().join(root).join(id);
+                std::fs::create_dir_all(&folder).unwrap();
+                let receipt = vw_market::Receipt {
+                    entry_id: id.into(),
+                    version: "1".into(),
+                    catalog_version: "1".into(),
+                    installed_at_ms: 0,
+                    files: std::collections::BTreeMap::default(),
+                };
+                std::fs::write(
+                    folder.join(vw_market::RECEIPT),
+                    serde_json::to_vec(&receipt).unwrap(),
+                )
+                .unwrap();
+                let rows = json!({"plugins": [{"name": id, "path": folder, "readable": true, "off": root == "plugins-off"}]});
+                let result = project(
+                    Some(&rows),
+                    &Value::Null,
+                    &Value::Null,
+                    &store,
+                    home.path(),
+                    None,
+                    Some(&catalog),
+                );
+                assert_eq!(result.len(), usize::from(id == "shellx-cut"), "{root}/{id}");
+            }
+        }
+    }
 }

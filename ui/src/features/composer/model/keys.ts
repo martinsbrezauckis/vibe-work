@@ -20,6 +20,8 @@ export interface KeyInfo {
 /** The composer's situation when the key arrives. */
 export interface KeyContext {
   running: boolean;
+  /** The shown turn belongs to a replaced server. */
+  staleTurn?: boolean;
   slashOpen: boolean;
   /** The text box holds something to send (text, chips or images); Tab queues only then. */
   hasContent: boolean;
@@ -41,6 +43,7 @@ export function keyAction(key: KeyInfo, ctx: KeyContext): KeyAction {
   }
   // Enter never inserts a line break (Shift+Enter does); with nothing to send it does nothing.
   if (key.key === "Enter" && plain && !key.shiftKey) return ctx.running ? "steer" : "send";
-  if (key.key === "Tab" && plain && !key.shiftKey && ctx.running && ctx.hasContent) return "queue";
+  if (key.key === "Tab" && plain && !key.shiftKey && ctx.running && ctx.hasContent)
+    return ctx.staleTurn === true ? "send" : "queue";
   return null;
 }

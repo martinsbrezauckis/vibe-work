@@ -100,6 +100,7 @@ fn guard_refusal(guard: &vw_netguard::NetGuard, since: u64, url: &Url) -> Option
                 vw_netguard::upstream::Error::Authentication,
                 vw_netguard::upstream::Error::Refused,
                 vw_netguard::upstream::Error::Protocol,
+                vw_netguard::upstream::Error::RouteChanged,
             ] {
                 if refusal.reason == error.outcome() {
                     return (format!("refused: {}", error.state()), true);
@@ -109,7 +110,13 @@ fn guard_refusal(guard: &vw_netguard::NetGuard, since: u64, url: &Url) -> Option
             if refusal.reason.contains("through your proxy") {
                 return ("refused: The proxy could not be reached.".to_owned(), true);
             }
-            (format!("refused: {}", refusal.reason), false)
+            // An unattributed log entry can belong to another chat on a shared store. Its policy detail is
+            // never safe to export in the capture result or media manifest.
+            (
+                "refused: The browser did not open this address because of a network access rule."
+                    .to_owned(),
+                false,
+            )
         })
 }
 
@@ -479,6 +486,14 @@ mod tests {
     }
 }
 
+#[cfg(all(test, feature = "proxy-transports", feature = "e2e-script"))]
+#[path = "browser_capture_privacy_tests.rs"]
+mod privacy_tests;
+
 #[cfg(all(test, feature = "proxy-transports"))]
 #[path = "browser_capture_proxy_tests.rs"]
 mod proxy_tests;
+
+#[cfg(all(test, feature = "proxy-transports", feature = "e2e-script"))]
+#[path = "browser_capture_listener_tests.rs"]
+mod listener_tests;

@@ -28,7 +28,7 @@
  *   full text back in place of each marker, so what is sent is the message as pasted. Only what the user
  *   can see is a command: a message that starts with a marker is sent as text (`literal`).
  */
-import type { ChromeTab, CoreError, JsonValue } from "../protocol/core";
+import type { ChromeTab, CoreError, JsonValue, PageTab } from "../protocol/core";
 import {
   type DraftBy,
   type Drafts,
@@ -49,6 +49,7 @@ import {
 import { NEW_CHAT } from "./newChatKey";
 import { createStore } from "./createStore";
 import { loadDefaultReasoning, saveDefaultReasoning } from "./defaultReasoning";
+import { restoreQueueEdit, type RestoredQueueEdit } from "./queueEditRestore";
 
 /** The plain note when Vibe refuses to load changed plugins into an open chat. */
 export const PLUGIN_RELOAD_REFUSED =
@@ -90,7 +91,7 @@ export interface RewindDialog {
 export interface ChromePicker {
   /** Browser explicitly chosen by the person; omitted for the original Chrome picker. */
   browser?: "Edge" | "Safari" | "Firefox" | "Vibe Work";
-  builtinRows?: readonly import("../protocol/core").PageTab[];
+  builtinRows?: readonly PageTab[];
   sessionId: string;
   rows: readonly ChromeTab[];
   loading: boolean;
@@ -331,10 +332,7 @@ export function createComposerStore(persist: boolean) {
   const taking = new Set<string>();
   // Item ids outlive a pause and clearing/sending the draft: late partial events must remain harmless.
   const returnedQueueItems = new Map<string, Set<string>>();
-  const restoredQueueEdits = new Map<
-    string,
-    { queueItemId: string; text: string; draft: string }
-  >();
+  const restoredQueueEdits = new Map<string, RestoredQueueEdit>();
   const nextId = (prefix: string) => {
     counter += 1;
     return `${prefix}-${String(Date.now())}-${String(counter)}`;
@@ -668,42 +666,15 @@ export function createComposerStore(persist: boolean) {
       }));
     },
     /** Keeps an edit whose queued message has gone, alongside any message already being typed. */
-    restoreQueueEdit(sessionId: string, text: string, queueItemId?: string): void {
-      store.set((s) => {
-        const draft = s.drafts[sessionId] ?? "";
-        const previous = restoredQueueEdits.get(sessionId);
-        if (
-          queueItemId !== undefined &&
-          previous?.queueItemId === queueItemId &&
-          previous.text === text &&
-          previous.draft === draft
-        )
-          return s;
-        const restored = draft === "" ? text : `${draft}\n\n${text}`;
-        const edit = s.editingBySession[sessionId];
-        const fromApi =
-          text !== "" &&
-          edit?.by === "debug-api" &&
-          (queueItemId === undefined || edit.queueItemId === queueItemId);
-        if (queueItemId !== undefined)
-          restoredQueueEdits.set(sessionId, { queueItemId, text, draft: restored });
-        return {
-          ...s,
-          drafts: withDraft(s.drafts, sessionId, restored),
-          literal: setIn(s.literal, sessionId, true),
-          draftBy: setIn(
-            s.draftBy,
-            sessionId,
-            restored !== "" && (s.draftBy[sessionId] === "debug-api" || fromApi)
-              ? "debug-api"
-              : undefined,
-          ),
-          editingBySession:
-            queueItemId === undefined || s.editingBySession[sessionId]?.queueItemId === queueItemId
-              ? setIn(s.editingBySession, sessionId, undefined)
-              : s.editingBySession,
-        };
-      });
+    restoreQueueEdit(
+      sessionId: string,
+      text: string,
+      queueItemId?: string,
+      options?: { by?: "debug-api" | "user"; keepEditor?: boolean; operation?: string },
+    ): void {
+      store.set((s) =>
+        restoreQueueEdit(s, restoredQueueEdits, sessionId, text, queueItemId, options),
+      );
     },
     setRewind(rewind: RewindDialog | null): void {
       store.set((s) => ({ ...s, rewind }));

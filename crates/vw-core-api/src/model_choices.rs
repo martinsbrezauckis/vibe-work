@@ -442,7 +442,7 @@ async fn apply(shared: &Shared, id: &str, choice: &Choice) -> Result<Value, Core
         .gate
         .call(read, json!({"sessionId":id}), None)
         .await
-        .map_err(|e| CoreError::from_gate(read, &e))?;
+        .map_err(|e| crate::config_validation::from_gate(shared, read, &e))?;
     let method = "config/model/write";
     let reply = shared
         .gate
@@ -453,7 +453,7 @@ async fn apply(shared: &Shared, id: &str, choice: &Choice) -> Result<Value, Core
             None,
         )
         .await
-        .map_err(|e| CoreError::from_gate(method, &e))?;
+        .map_err(|e| crate::config_validation::from_gate(shared, method, &e))?;
     accepted(&reply.result)?;
     if !identified_actual(shared, id, &reply.result)
         .await

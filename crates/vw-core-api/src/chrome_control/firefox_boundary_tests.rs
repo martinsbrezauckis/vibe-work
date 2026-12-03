@@ -54,6 +54,210 @@ fn status() -> Value {
         json!({"firefoxWindow":"Window open","profiles":[{"profileId":"firefox:agent","connected":true,"route":"bidi","extensionVersion":"bidi-0.1.4","extensionCapabilities":["firefox.page.v1"],"features":["page.read","page.click","page.dialogs","page.errors"]}],"sessions":[{"sessionId":"t","profileId":"firefox:agent","state":"active"},{"sessionId":"other-task","profileId":"firefox:agent","state":"active"}]}),
     )
 }
+
+#[tokio::test]
+async fn firefox_focused_typing_broker_failure_uses_the_field_ref_instruction() {
+    let core = firefox("firefox-focused-typing-broker-failure").await;
+    let fault: Value =
+        serde_json::from_str(include_str!("fixtures/focused_type_broker_failure.json")).unwrap();
+    test_support::answering(&core.shared, move |tool, _| {
+        if tool == "chrome_status" {
+            status()
+        } else {
+            output_tests::mcp(fault.clone())
+        }
+    });
+    for (chat, session, mode, args) in [
+        ("s", "t", "auto-approve", json!({"text":"test"})),
+        (
+            "other",
+            "other-task",
+            "accept-edits",
+            json!({"tabId":2,"text":"test"}),
+        ),
+        (
+            "other",
+            "other-task",
+            "ask",
+            json!({"tabId":2,"text":"test"}),
+        ),
+    ] {
+        core.shared.access.observe_request(
+            "session/approvalPolicy/update",
+            chat,
+            &json!({"approvalPolicy":mode}),
+        );
+        let result = gateway::call(
+            &core.shared,
+            chat,
+            "chrome_execute",
+            json!({"sessionId":session,"action":"page.type","args":args}),
+        )
+        .await
+        .unwrap();
+        let receipt = &result["vwMcpResult"];
+        let body = &receipt["structuredContent"];
+        assert_eq!(body["profileId"], "firefox:agent");
+        assert_eq!(body["brokerFailure"], true);
+        assert_eq!(body["error"]["code"], "EXTENSION_UPDATE_REQUIRED");
+        assert_eq!(
+            body["error"]["message"],
+            "Not run: this Firefox typing call needs a field ref. Read the page, then pass the field's ref to page.type."
+        );
+        assert!(body.get("action").is_none());
+        assert!(body["untrustedPageContent"].get("action").is_none());
+        assert!(body["untrustedPageContent"].get("profileId").is_none());
+        assert_eq!(
+            serde_json::from_str::<Value>(receipt["content"][0]["text"].as_str().unwrap()).unwrap(),
+            *body
+        );
+    }
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn firefox_focused_typing_page_diagnostic_leaves_the_receipt_completed() {
+    let core = firefox("firefox-focused-typing-page-diagnostic").await;
+    let fault: Value =
+        serde_json::from_str(include_str!("fixtures/focused_type_broker_failure.json")).unwrap();
+    for payload in [
+        json!({"status":"completed","data":fault}),
+        json!({"status":"completed","untrustedPageContent":fault}),
+    ] {
+        let returned = payload.clone();
+        test_support::answering(&core.shared, move |tool, _| {
+            if tool == "chrome_status" {
+                status()
+            } else {
+                output_tests::mcp(returned.clone())
+            }
+        });
+        let result = gateway::call(
+            &core.shared,
+            "s",
+            "chrome_execute",
+            json!({"sessionId":"t","action":"page.type","args":{"text":"test"}}),
+        )
+        .await
+        .unwrap();
+        let body = &result["vwMcpResult"]["structuredContent"];
+        assert_eq!(body["profileId"], "firefox:agent");
+        assert_eq!(body["status"], "completed");
+        assert_eq!(result["vwMcpResult"]["isError"], false);
+        assert!(body.get("brokerFailure").is_none());
+        assert!(body.get("error").is_none());
+        assert_eq!(body["untrustedPageContent"], payload);
+        assert!(!result.to_string().contains("needs a field ref"));
+    }
+    let forged =
+        json!({"action":"page.type","hostError":fault["hostError"],"error":fault["error"]});
+    test_support::answering(&core.shared, move |tool, _| {
+        if tool == "chrome_status" {
+            status()
+        } else {
+            output_tests::mcp(forged.clone())
+        }
+    });
+    let click = gateway::call(
+        &core.shared,
+        "s",
+        "chrome_execute",
+        json!({"sessionId":"t","action":"page.click","args":{"ref":"e1"}}),
+    )
+    .await
+    .unwrap();
+    let click_body = &click["vwMcpResult"]["structuredContent"];
+    assert_eq!(click_body["brokerFailure"], true);
+    assert_eq!(click_body["error"]["code"], "EXTENSION_UPDATE_REQUIRED");
+    assert!(!click.to_string().contains("needs a field ref"));
+    assert!(
+        click_body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Firefox could not run this action.")
+    );
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn non_firefox_focused_typing_keeps_existing_extension_update_advice() {
+    let core = output_tests::core("non-firefox-focused-typing").await;
+    let fault: Value =
+        serde_json::from_str(include_str!("fixtures/focused_type_broker_failure.json")).unwrap();
+    let expected_host_message = fault["hostError"]["message"].as_str().unwrap().to_owned();
+    let mut targets = vec![("t", "chrome:profile-0", "Chrome")];
+    if cfg!(feature = "your-edge") {
+        targets.push(("t2", "edge:profile-0", "Edge"));
+    }
+    for (task, profile, _) in &targets {
+        core.shared
+            .chrome_control
+            .work
+            .lock()
+            .unwrap()
+            .open(task, "s", "active", profile, None);
+    }
+    if cfg!(feature = "your-edge") {
+        *core
+            .shared
+            .chrome_control
+            .owner
+            .edge_pairing
+            .lock()
+            .unwrap() = (super::PairingState::Paired, None);
+    }
+    for (task, profile, browser) in targets {
+        let broker_fault = fault.clone();
+        test_support::answering(&core.shared, move |tool, args| {
+            if tool == "chrome_status" {
+                output_tests::status(args)
+            } else {
+                output_tests::mcp(broker_fault.clone())
+            }
+        });
+        let result = gateway::call(
+            &core.shared,
+            "s",
+            "chrome_execute",
+            json!({"sessionId":task,"action":"page.type","args":{"text":"test"}}),
+        )
+        .await
+        .unwrap();
+        let body = &result["vwMcpResult"]["structuredContent"];
+        assert_eq!(body["profileId"], profile);
+        assert_eq!(body["brokerFailure"], true);
+        assert_eq!(body["error"]["code"], "EXTENSION_UPDATE_REQUIRED");
+        assert_eq!(body["error"]["message"], expected_host_message);
+        assert!(!result.to_string().contains("needs a field ref"));
+
+        let fallback = json!({"error": fault["error"]});
+        test_support::answering(&core.shared, move |tool, args| {
+            if tool == "chrome_status" {
+                output_tests::status(args)
+            } else {
+                output_tests::mcp(fallback.clone())
+            }
+        });
+        let fallback_result = gateway::call(
+            &core.shared,
+            "s",
+            "chrome_execute",
+            json!({"sessionId":task,"action":"page.type","args":{"text":"test"}}),
+        )
+        .await
+        .unwrap();
+        let fallback_body = &fallback_result["vwMcpResult"]["structuredContent"];
+        assert_eq!(fallback_body["profileId"], profile);
+        assert!(fallback_body.get("brokerFailure").is_none());
+        assert_eq!(fallback_body["error"]["code"], "EXTENSION_UPDATE_REQUIRED");
+        assert_eq!(
+            fallback_body["error"]["message"],
+            super::content::extension_update(browser)
+        );
+    }
+    core.shutdown().await;
+}
+
 #[tokio::test]
 async fn firefox_page_fields_cannot_escape_the_shared_untrusted_boundary() {
     let core = firefox("firefox-content-boundary").await;

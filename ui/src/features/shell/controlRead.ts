@@ -12,6 +12,7 @@ function safeText(element: HTMLElement): string {
   if (element.matches(SECRET)) return "[secret field]";
   const copy = element.cloneNode(true) as HTMLElement;
   for (const secret of copy.querySelectorAll(SECRET)) secret.replaceWith("[secret field]");
+  for (const excluded of copy.querySelectorAll("[data-debug-exclude]")) excluded.remove();
   for (const hidden of copy.querySelectorAll("script,style,[hidden],[aria-hidden=true]"))
     hidden.remove();
   return copy.textContent.trim();
@@ -43,6 +44,7 @@ export function registerControlRead(app: App): () => void {
         }
         return {
           controls: elements
+            .filter((element) => !element.closest("[data-debug-exclude]"))
             .filter((element) => includeHidden || elementVisible(element))
             .map((element) => {
               const secret = element.matches(SECRET);

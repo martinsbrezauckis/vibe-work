@@ -97,8 +97,8 @@ pub(crate) async fn refresh(shared: &Shared, session_id: &str) -> Option<Applied
     shared.resync_reads.fetch_add(1, Ordering::Relaxed);
     let params = json!({"sessionId": session_id});
     let reply = shared.gate.call("session/read", params, None).await;
-    let state = match reply {
-        Ok(reply) => reply.result.get("state").cloned(),
+    let (state, generation) = match reply {
+        Ok(reply) => (reply.result.get("state").cloned(), reply.generation),
         Err(error) => {
             warn!(session_id, %error, "resync read failed");
             return None;
@@ -106,10 +106,14 @@ pub(crate) async fn refresh(shared: &Shared, session_id: &str) -> Option<Applied
     };
     let loaded = state.map(|mut s| {
         crate::title_guard::withhold_in(shared, &mut s);
-        shared.store.load(s, LoadKind::Read)
+        match generation {
+            Some(generation) => shared.store.load_from(generation, s, LoadKind::Read),
+            None => shared.store.load(s, LoadKind::Read).map(Some),
+        }
     });
     match loaded {
-        Some(Ok(applied)) => Some(applied),
+        Some(Ok(Some(applied))) => Some(applied),
+        Some(Ok(None)) => None,
         Some(Err(error)) => {
             warn!(session_id, %error, "resync result could not be loaded");
             None

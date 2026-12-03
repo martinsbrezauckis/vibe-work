@@ -1,10 +1,7 @@
 //! Serving one listener of the [`crate::NetGuard`]: the accept loop and one connection (request head, canary,
 //! decision, connect, relay). A CONNECT tunnel is one checked target by nature; a plain request goes through
-//! `forward` (one checked target per client connection).
-//!
-//! Public targets use the selected proxy; the automatic relay may use PAC for checked local targets.
+//! `forward` handles one checked target per client connection. Automatic relays may use PAC for local targets.
 //! Local WebSocket handshakes require a matching absolute `Origin` inside the tunnel (`ws_origin`).
-//!
 //! Depends on: tokio, `guard` (shared state, scope), `decide`, `head`, `forward`, `upstream`, `ws_origin`. Called by:
 //! `guard`.
 //! Refusals precede upstream connections; the semaphore caps connections, and heads have [`HEAD_LIMIT`].
@@ -17,7 +14,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::decide::decide_for;
+use crate::decide::decide_typed;
 use crate::guard::{CANARY_SUFFIX, Inner, LOOPBACK_CANARY_PATH, ListenerScope, Who};
 use crate::head::{self, Target};
 
@@ -32,7 +29,6 @@ use system_error::{answer_lookup_failure, answer_system_error};
 
 const HEAD_LIMIT: Duration = Duration::from_secs(15);
 const CONNECT_LIMIT: Duration = Duration::from_secs(10);
-
 pub(crate) fn accept_loop(
     inner: Arc<Inner>,
     listener: TcpListener,
@@ -334,7 +330,7 @@ async fn serve_target(inner: &Arc<Inner>, mut stream: TcpStream, who: &Who, head
         Target::Tunnel { .. } => (None, TUNNEL_MAY_BE_FRAME),
         Target::Direct { .. } => (None, false),
     };
-    let addrs = match decide_for(
+    let addrs = match decide_typed(
         inner.resolver.as_ref(),
         &scope,
         &host,
@@ -346,8 +342,10 @@ async fn serve_target(inner: &Arc<Inner>, mut stream: TcpStream, who: &Who, head
     .await
     {
         Ok(addrs) => addrs,
-        Err(reason) => {
-            answer(&mut stream, "403 Forbidden", &decided.refuse(&reason)).await;
+        Err(declined) => {
+            let text = decided.refuse(&declined.text);
+            inner.declined(who, decided.bare, decided.port, &declined, &text);
+            answer(&mut stream, "403 Forbidden", &text).await;
             return;
         }
     };
@@ -435,6 +433,15 @@ impl Decided<'_> {
         );
     }
 
+    fn response_received(&self) {
+        self.inner.response_received(
+            self.who,
+            self.connection_key.as_deref(),
+            self.bare,
+            self.port,
+        );
+    }
+
     /// Records a refusal and answers its page text.
     fn refuse(&self, reason: &str) -> String {
         // Under the mount it came from (a store's only member; several members: none, see `Inner::refusal_key`),
@@ -472,9 +479,12 @@ async fn open(
         None
     };
     let Some(proxy) = &route else {
-        let stream = connect(addrs)
-            .await
-            .map_err(|e| unreachable(bare, port, &e))?;
+        let stream = connect(addrs).await.map_err(|e| {
+            decided
+                .inner
+                .load_failed(decided.who, bare, port, &crate::GuardFailure::RouteFailed);
+            unreachable(bare, port, &e)
+        })?;
         return Ok((Box::new(stream), None));
     };
     let through = if tunnel {
@@ -484,9 +494,14 @@ async fn open(
     };
     match through {
         Ok(stream) => Ok((Box::new(stream), route)),
-        Err(error) => Err(format!(
-            "{bare}:{port} could not be reached through your proxy: {error}."
-        )),
+        Err(error) => {
+            decided
+                .inner
+                .load_failed(decided.who, bare, port, &crate::GuardFailure::RouteFailed);
+            Err(format!(
+                "{bare}:{port} could not be reached through your proxy: {error}."
+            ))
+        }
     }
 }
 
@@ -528,6 +543,12 @@ async fn open(
             .await
             .map(|s| (Box::new(s) as crate::stream::Stream, None))
             .map_err(|e| {
+                decided.inner.load_failed(
+                    decided.who,
+                    decided.bare,
+                    decided.port,
+                    &crate::GuardFailure::RouteFailed,
+                );
                 (
                     unreachable(decided.bare, decided.port, &e),
                     "502 Bad Gateway",
@@ -548,12 +569,9 @@ async fn open(
     match opened {
         Ok(connection) => Ok(connection),
         Err(error) => {
-            decided.inner.record(
-                decided.inner.refusal_key(decided.who).as_deref(),
-                decided.bare,
-                decided.port,
-                error.outcome(),
-            );
+            decided
+                .inner
+                .upstream_failed(decided.who, decided.bare, decided.port, error);
             let status = match error {
                 crate::upstream::Error::Discovery => "490 System Proxy Lookup Failed",
                 crate::upstream::Error::ProxyUnreachable => "491 Proxy Unreachable",
@@ -565,58 +583,8 @@ async fn open(
 }
 
 #[cfg(all(test, feature = "proxy-transports"))]
-mod proxy_lookup_tests {
-    #![allow(clippy::unwrap_used)]
-    use super::{Target, proxy_routing_url, proxy_system_lookup_url};
-    use crate::connect_protocol::Protocol;
-
-    #[test]
-    fn mac_lookup_uses_detected_protocol_at_standard_and_nonstandard_ports() {
-        for (port, detected, expected) in [
-            (80, Protocol::Http, "http"),
-            (8080, Protocol::Http, "http"),
-            (80, Protocol::Https, "https"),
-            (443, Protocol::Https, "https"),
-        ] {
-            let target = Target::Tunnel {
-                host: "public.test".into(),
-                port,
-            };
-            assert_eq!(
-                proxy_system_lookup_url(&target, Some(detected))
-                    .unwrap()
-                    .scheme(),
-                expected
-            );
-            assert_eq!(proxy_routing_url(&target).unwrap().scheme(), "https");
-        }
-        let non_mac = Target::Tunnel {
-            host: "public.test".into(),
-            port: 80,
-        };
-        assert_eq!(
-            proxy_system_lookup_url(&non_mac, None).unwrap().scheme(),
-            "https"
-        );
-    }
-
-    #[test]
-    fn explicit_forward_keeps_its_original_url() {
-        let url = url::Url::parse("http://public.test/path?query=1").unwrap();
-        let target = Target::Forward {
-            raw_host: "public.test".into(),
-            url: url.clone(),
-            method: "GET".into(),
-            version: "HTTP/1.1".into(),
-            headers: Vec::new(),
-        };
-        assert_eq!(
-            proxy_system_lookup_url(&target, Some(Protocol::Https)).unwrap(),
-            url
-        );
-        assert_eq!(proxy_routing_url(&target).unwrap(), url);
-    }
-}
+#[path = "serve_proxy_lookup_tests.rs"]
+mod proxy_lookup_tests;
 
 /// Connects a request the policy allowed (to `addrs`, or through the user's proxy for a public target) and relays it.
 async fn relay(
@@ -701,10 +669,14 @@ async fn relay(
             return;
         }
     };
+    // Connection evidence is pinned at socket-open, before any delayed response head or native commit.
     decided.connected(addrs);
     match &head.target {
-        Target::Direct { .. } => {}
+        Target::Direct { .. } => {
+            decided.response_received();
+        }
         Target::Tunnel { .. } => {
+            decided.response_received();
             relay_tunnel(
                 decided,
                 stream,
@@ -731,8 +703,6 @@ async fn relay_forward(
     route: Option<crate::upstream::Route>,
     body: u64,
 ) {
-    #[cfg(not(feature = "proxy-transports"))]
-    let _ = decided;
     let Target::Forward { headers, .. } = &head.target else {
         return;
     };
@@ -742,6 +712,12 @@ async fn relay_forward(
     let request = match forward_head(&head.target, route.as_ref(), addrs) {
         Ok(request) => request,
         Err(reason) => {
+            decided.inner.load_failed(
+                decided.who,
+                decided.bare,
+                decided.port,
+                &crate::GuardFailure::RouteFailed,
+            );
             answer(&mut stream, "502 Bad Gateway", &reason).await;
             return;
         }
@@ -753,16 +729,27 @@ async fn relay_forward(
         &head.rest,
         body,
         upgrade,
-        route.is_some(),
-        #[cfg(feature = "proxy-transports")]
-        |reason| {
-            decided.inner.record(
-                decided.inner.refusal_key(decided.who).as_deref(),
-                decided.bare,
-                decided.port,
-                reason,
-            );
-        },
+        (route.is_some(), |reason| {
+            if let Some(reason) = reason {
+                #[cfg(feature = "proxy-transports")]
+                decided.inner.record(
+                    decided.inner.refusal_key(decided.who).as_deref(),
+                    decided.bare,
+                    decided.port,
+                    reason,
+                );
+                #[cfg(not(feature = "proxy-transports"))]
+                let _ = reason;
+                decided.inner.load_failed(
+                    decided.who,
+                    decided.bare,
+                    decided.port,
+                    &crate::GuardFailure::RouteFailed,
+                );
+            } else {
+                decided.response_received();
+            }
+        }),
     )
     .await;
 }

@@ -307,7 +307,7 @@ export function auditLine(
     case "answerNotConfirmed":
       return {
         square: "warn",
-        text: "Not confirmed: Vibe did not confirm your answer.",
+        text: TEXT.answerNotConfirmed,
       };
     case "allowed":
       if (outcome.by === "grant")

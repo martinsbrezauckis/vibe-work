@@ -213,6 +213,7 @@ fn register_windows_refresh_guard(inner: &std::sync::Arc<Inner>) {
 
 #[cfg(all(windows, feature = "proxy-transports"))]
 fn revoke_windows_refresh_guards() {
+    crate::route_hold::global().revoke();
     let live = {
         let mut guards = lock(windows_refresh_guards());
         let mut live = Vec::with_capacity(guards.len());
@@ -256,7 +257,17 @@ impl NetGuard {
                 let enabled = *inner.enabled.borrow();
                 if enabled
                     && tokio::task::spawn_blocking(move || {
-                        vw_platform::proxy::refresh_discovery_if_due(revoke_windows_refresh_guards)
+                        let mut hold = None;
+                        vw_platform::proxy::refresh_discovery_if_due(
+                            |held| {
+                                if held {
+                                    hold = Some(crate::route_hold::global().hold());
+                                } else {
+                                    drop(hold.take());
+                                }
+                            },
+                            revoke_windows_refresh_guards,
+                        )
                     })
                     .await
                     .unwrap_or(false)

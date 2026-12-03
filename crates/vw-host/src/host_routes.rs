@@ -102,7 +102,11 @@ pub(super) const SHELL_ROUTES: &[(&str, &str)] = &[
     ),
     (
         "panel",
-        "Open, close or toggle the side panel and pick its tab. Body: {action: open|close|toggle, tab?: project|plan|browser|git|changes|terminal|file} (pages = project, an alias for one release). Returns the panel state.",
+        "Open, close or toggle the side panel and pick its tab. Body: {action: open|close|toggle, tab?: project|plan|browser|git|changes|terminal|file|diagram} (pages = project, an alias for one release). Returns the panel state.",
+    ),
+    (
+        "diagram",
+        "The larger view of a diagram (the Diagram tab beside the chat) of the shown chat. Body: {action: state|open|zoomIn|zoomOut|fit|fullSize|copySource|copyPicture|savePicture, source?, destination?}: state returns the shown source, its natural size, the zoom, whether Fit is on, the status line and the last result; open {source} opens a diagram that is drawn in the open chat's loaded rows (notFound otherwise); copyPicture puts a PNG of the diagram on the clipboard; savePicture {destination} writes the PNG to that absolute path as the Debug API (without a destination: invalidParams, no dialog opens), once per request.",
     ),
     (
         "state",

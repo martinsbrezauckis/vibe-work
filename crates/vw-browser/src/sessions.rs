@@ -218,6 +218,35 @@ impl Sessions {
         }
     }
 
+    /// Admit an action and mark it active atomically with checking Stop.
+    pub(crate) fn begin_unless_stopped(&self, session_id: &str, by: Actor) -> Option<Flight<'_>> {
+        if by == Actor::Agent {
+            let mut sessions = self.lock();
+            let s = sessions.entry(session_id.to_owned()).or_default();
+            if s.stopped {
+                return None;
+            }
+            if s.ended {
+                return Some(Flight {
+                    sessions: self,
+                    session_id: session_id.to_owned(),
+                    by,
+                });
+            }
+            s.in_flight += 1;
+            s.activity = Activity::Active;
+            s.last_agent_at = Some((self.wall_now)());
+            s.last_agent_clock = Some(Instant::now());
+            drop(sessions);
+            self.changed(session_id);
+        }
+        Some(Flight {
+            sessions: self,
+            session_id: session_id.to_owned(),
+            by,
+        })
+    }
+
     /// Records an ended action; its `Flight` guard owns the in-flight count.
     pub fn end(
         &self,

@@ -133,7 +133,7 @@ impl Browser {
                 &press,
                 point,
                 by,
-                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                std::sync::Arc::new(crate::act_effect::ActState::default()),
             )
             .await?;
         proved.effect = native.effect;

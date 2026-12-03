@@ -53,6 +53,16 @@ impl Request {
         })
     }
 }
+/// The fixed start of every page-script failure text (`vw-agent-tools` keeps it as a start of "ran or may have run").
+pub const PAGE_SCRIPT_FAILED: &str = "Page JavaScript failed:";
+
+/// The text of a failed page script: the app's fixed start, then the page's own error text. The script ran.
+pub(crate) fn page_script_failure(error: &str) -> String {
+    format!(
+        "{PAGE_SCRIPT_FAILED} {error}. Read the page before continuing; side effects may already have occurred."
+    )
+}
+
 impl Browser {
     pub(crate) async fn page_script(
         &self,
@@ -81,15 +91,18 @@ impl Browser {
                 self.dispatch_permission_check(session, by),
             )
             .await
-            .map_err(|e| failed(crate::driver::preview_text(&e)))?;
-        let mut admitted: Value = crate::model::parse_answer(&admitted).map_err(failed)?;
+            .map_err(|e| failed(page_script_failure(&crate::driver::preview_text(&e))))?;
+        let mut admitted: Value =
+            crate::model::parse_answer(&admitted).map_err(|e| failed(page_script_failure(&e)))?;
         if admitted["evalRefused"] == true {
             admitted = self
                 .page_script_inline(session, by, mount, &state, &key, request)
                 .await?;
         }
+        // The script's own error text follows the app's fixed start, never the other way round: a page cannot
+        // begin a reply (it could write "Not run: ..."), and the start says the script ran.
         if let Some(error) = admitted["error"].as_str() {
-            return Err(failed(error));
+            return Err(failed(page_script_failure(error)));
         }
         let poll = format!(
             "(() => {{ const key={}; const result=window[key]; if (!result) return JSON.stringify({{error:'The script result disappeared; read the page before continuing.'}}); if (result.done) delete window[key]; return JSON.stringify(result); }})()",
@@ -108,31 +121,32 @@ impl Browser {
                     self.dispatch_permission_check(session, by),
                 )
                 .await
-                .map_err(|e| failed(crate::driver::preview_text(&e)))?;
-            bound.check_read_mount().map_err(refused)?;
-            let data: Value = crate::model::parse_answer(&raw).map_err(failed)?;
+                .map_err(|e| failed(page_script_failure(&crate::driver::preview_text(&e))))?;
+            bound
+                .check_read_mount()
+                .map_err(|e| failed(page_script_failure(&e)))?;
+            let data: Value =
+                crate::model::parse_answer(&raw).map_err(|e| failed(page_script_failure(&e)))?;
             if let Some(error) = data["error"].as_str() {
-                return Err(failed(format!(
-                    "Page JavaScript failed: {error}. Read the page before continuing; side effects may already have occurred."
-                )));
+                return Err(failed(page_script_failure(error)));
             }
             if data["done"] == true {
                 let text = data.to_string();
                 let text = vw_secrets::scrub(text.as_bytes())
                     .map_or(text, |(v, _)| String::from_utf8_lossy(&v).into_owned());
                 let data: Value = serde_json::from_str(&text).map_err(|_| {
-                    failed(
-                        "The script result could not be redacted; read the page before continuing.",
-                    )
+                    failed(page_script_failure(
+                        "The script result could not be redacted",
+                    ))
                 })?;
                 return Ok(
                     json!({"ok":true,"action":request.name(),"Outcome":"Page JavaScript completed; its result was read back.","untrustedPageContent":data}),
                 );
             }
             if tokio::time::Instant::now() >= deadline {
-                return Err(failed(
-                    "The page did not finish returning its script result; read the page before continuing and do not repeat side effects automatically.",
-                ));
+                return Err(failed(page_script_failure(
+                    "The page did not finish returning its script result",
+                )));
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
@@ -169,12 +183,11 @@ impl Browser {
                 self.dispatch_permission_check(session, by),
             )
             .await
-            .map_err(|e| failed(crate::driver::preview_text(&e)))?;
+            .map_err(|e| failed(page_script_failure(&crate::driver::preview_text(&e))))?;
         if let Ok(answer) = crate::model::parse_answer(&raw) {
             return Ok(answer);
         }
-        // No readable answer: a script that did not compile (a statement list) gives none and leaves no record on
-        // the same document; anything else is reported as the failure it is, never as "did not start".
+        // No readable answer: even a missing record is not proof that page code did not run or remove it.
         let probe = format!("JSON.stringify({{started: {} in window}})", json!(key));
         let probed = self
             .service
@@ -186,15 +199,16 @@ impl Browser {
                 self.dispatch_permission_check(session, by),
             )
             .await
-            .map_err(|e| failed(crate::driver::preview_text(&e)))?;
-        let probed: Value = crate::model::parse_answer(&probed).map_err(failed)?;
+            .map_err(|e| failed(page_script_failure(&crate::driver::preview_text(&e))))?;
+        let probed: Value =
+            crate::model::parse_answer(&probed).map_err(|e| failed(page_script_failure(&e)))?;
         if probed["started"] == false {
-            return Err(failed(
-                "Page JavaScript did not start: this page's Content-Security-Policy refuses eval, so the script must be one expression, such as an immediately invoked function. Read the page before trying again.",
-            ));
+            return Err(failed(page_script_failure(
+                "The page gave no readable answer; if its Content-Security-Policy refuses eval, use one expression, such as an immediately invoked function",
+            )));
         }
-        Err(failed(
-            "The page gave no readable answer to the script; read the page before continuing, and do not repeat side effects automatically.",
-        ))
+        Err(failed(page_script_failure(
+            "The page gave no readable answer to the script",
+        )))
     }
 }

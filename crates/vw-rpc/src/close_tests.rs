@@ -42,16 +42,19 @@ pub(crate) fn pair() -> (Multiplexer, Peer) {
 }
 
 pub(crate) fn pair_with_direct_timeout(direct_interrupt_timeout: Duration) -> (Multiplexer, Peer) {
-    let (client, server) = tokio::io::duplex(65536);
-    let (output, input) = tokio::io::split(client);
-    let mux = MultiplexerBuilder::new(ConnectionConfig {
+    pair_with_config(ConnectionConfig {
         interrupt_before_close: true,
         close_timeout: Duration::from_millis(500),
         direct_interrupt_timeout,
         exit_grace: Duration::ZERO,
         ..ConnectionConfig::default()
     })
-    .start(output, input);
+}
+
+pub(crate) fn pair_with_config(config: ConnectionConfig) -> (Multiplexer, Peer) {
+    let (client, server) = tokio::io::duplex(65536);
+    let (output, input) = tokio::io::split(client);
+    let mux = MultiplexerBuilder::new(config).start(output, input);
     let (input, output) = tokio::io::split(server);
     (
         mux,

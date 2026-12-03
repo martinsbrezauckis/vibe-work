@@ -21,6 +21,14 @@ pub struct FileIdentity {
     index: u64,
 }
 
+impl FileIdentity {
+    /// Stable volume and object numbers for persisting a filesystem identity.
+    #[must_use]
+    pub fn components(self) -> (u64, u64) {
+        (self.volume, self.index)
+    }
+}
+
 /// Returns the opened file's volume/object identity and hard-link count, without reading its bytes.
 ///
 /// # Errors
@@ -95,6 +103,32 @@ pub fn identity(file: &File) -> io::Result<(FileIdentity, u64)> {
         },
         u64::from(info.nNumberOfLinks),
     ))
+}
+
+/// Returns the held Windows handle's change time, including metadata-only changes.
+///
+/// # Errors
+/// Windows could not read the handle's basic information.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub fn change_time(file: &File) -> io::Result<i64> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx,
+    };
+    let mut info = FILE_BASIC_INFO::default();
+    // SAFETY: file owns the live handle and info has the type and size requested by FileBasicInfo.
+    unsafe {
+        GetFileInformationByHandleEx(
+            HANDLE(file.as_raw_handle()),
+            FileBasicInfo,
+            (&raw mut info).cast(),
+            u32::try_from(std::mem::size_of::<FILE_BASIC_INFO>()).unwrap_or(u32::MAX),
+        )
+    }
+    .map_err(|error| io::Error::from_raw_os_error(error.code().0 & 0xffff))?;
+    Ok(info.ChangeTime)
 }
 
 /// Returns an unsupported error when the platform cannot establish file identity.

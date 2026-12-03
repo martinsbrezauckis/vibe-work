@@ -18,6 +18,8 @@
  *   only repeat it. A card of a chat that is not on screen still gets its toast while the webview has the focus.
  * - The log is bounded (`LOG_MAX`).
  */
+import { savePreference } from "./persist";
+
 import { statusType } from "./sessionSummary";
 import { pendingHistoryAsks } from "../features/transcript/model/protectedChange";
 import type { CoreClient, OsNotification } from "../protocol/client/types";
@@ -26,6 +28,7 @@ import { type CoreState, subagentCardsOf } from "./coreModel";
 import { type Store, createStore } from "./createStore";
 import type { ToastSpec } from "./notifications";
 import {
+  ASK_UPDATE_WAIT_MS as WAIT_MS,
   callbackEntry,
   stoppedWaitingText,
   toolTransport,
@@ -46,8 +49,6 @@ import {
 } from "./osNotify";
 
 const LEVEL_KEY = "vw.notifyLevel";
-/** How long a closed ask's waiting entry waits for the core's record before it says the session stopped waiting (ms). */
-const WAIT_MS = 5000;
 const LOG_MAX = 50;
 
 /** Notification settings and what happened. */
@@ -97,7 +98,7 @@ export function createNotifier(options: { persist?: boolean } = {}) {
       store.set((s) => ({ ...s, level }));
       if (options.persist === false) return;
       try {
-        localStorage.setItem(LEVEL_KEY, level);
+        savePreference(LEVEL_KEY, level);
       } catch {
         // Not remembered; the setting still applies for this run.
       }

@@ -51,11 +51,20 @@ const TOTAL_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Requests `url` once with a client built from `settings` (no redirects, 15 seconds in all).
 pub async fn probe(settings: &NetworkSettings, url: &str) -> Probe {
+    probe_with_timeouts(settings, url, CONNECT_TIMEOUT, TOTAL_TIMEOUT).await
+}
+
+async fn probe_with_timeouts(
+    settings: &NetworkSettings,
+    url: &str,
+    connect_timeout: Duration,
+    total_timeout: Duration,
+) -> Probe {
     let built = settings
         .apply(crate::tls_builder())
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(TOTAL_TIMEOUT)
+        .connect_timeout(connect_timeout)
+        .timeout(total_timeout)
         .build();
     let Ok(client) = built else {
         return Probe {
@@ -76,9 +85,25 @@ pub async fn probe(settings: &NetworkSettings, url: &str) -> Probe {
             }
         }
         Err(error) => Probe {
-            kind: classify_request_error(&error, settings.has_proxy()),
+            kind: classify_request_error(&error, proxy_for_request(settings, url)),
             status: None,
         },
+    }
+}
+
+fn proxy_for_request(settings: &NetworkSettings, url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return settings.has_proxy();
+    };
+    if parsed.host_str().is_some_and(|host| {
+        host.eq_ignore_ascii_case("localhost") || matches!(host, "127.0.0.1" | "[::1]")
+    }) {
+        return false;
+    }
+    match parsed.scheme() {
+        "http" => settings.http_proxy.is_some() || settings.all_proxy.is_some(),
+        "https" => settings.https_proxy.is_some() || settings.all_proxy.is_some(),
+        _ => settings.has_proxy(),
     }
 }
 
@@ -97,7 +122,9 @@ fn chain_text(error: &reqwest::Error) -> String {
 /// Sorts a failed request into a [`ProbeKind`] (shared with the MCP forwarder, which reports the same causes).
 #[must_use]
 pub fn classify_request_error(error: &reqwest::Error, via_proxy: bool) -> ProbeKind {
-    if error.is_timeout() {
+    // A connect that runs out of time through a configured proxy is the proxy not answering. Every other
+    // timeout stays a timeout before the text is read (reqwest's text repeats the address).
+    if error.is_timeout() && !(via_proxy && error.is_connect()) {
         return ProbeKind::TimedOut;
     }
     let text = chain_text(error);
@@ -292,5 +319,127 @@ mod lookup_failure_tests {
                 ProbeKind::ProxyLookupFailed
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::{NetworkSettings, ProbeKind, probe_with_timeouts, proxy_for_request};
+    use std::time::Duration;
+    use tokio::io::AsyncReadExt as _;
+
+    #[tokio::test]
+    async fn configured_proxy_connect_timeout_reports_proxy_unreachable() {
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = proxy.local_addr().unwrap();
+        let settings =
+            NetworkSettings::default().with("HTTPS_PROXY", Some(format!("http://{address}")));
+        let result = probe_with_timeouts(
+            &settings,
+            "https://allowed.test/",
+            Duration::from_millis(50),
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(result.kind, ProbeKind::ProxyUnreachable);
+    }
+
+    #[tokio::test]
+    async fn direct_timeout_without_proxy_stays_timed_out() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let connect_addr = silent.local_addr().unwrap();
+        let direct = NetworkSettings::default();
+        let connect_timeout = probe_with_timeouts(
+            &direct,
+            &format!("https://{connect_addr}/"),
+            Duration::from_millis(50),
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(connect_timeout.kind, ProbeKind::TimedOut);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let response_addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0_u8; 256];
+            let _ = stream.read(&mut buf).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        });
+        let response_timeout = probe_with_timeouts(
+            &direct,
+            &format!("http://{response_addr}/"),
+            Duration::from_secs(1),
+            Duration::from_millis(80),
+        )
+        .await;
+        assert_eq!(response_timeout.kind, ProbeKind::TimedOut);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_timeout_stays_a_timeout_whatever_the_address_says() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0_u8; 256];
+            let _ = stream.read(&mut buf).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        });
+        let result = probe_with_timeouts(
+            &NetworkSettings::default(),
+            &format!("http://{address}/untrusted-certificate"),
+            Duration::from_secs(1),
+            Duration::from_millis(80),
+        )
+        .await;
+        assert_eq!(result.kind, ProbeKind::TimedOut);
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn a_proxy_counts_for_a_request_only_when_it_applies_to_that_address() {
+        let https_only =
+            NetworkSettings::default().with("HTTPS_PROXY", Some("http://proxy.test:3128".into()));
+        assert!(proxy_for_request(&https_only, "https://allowed.test/"));
+        assert!(!proxy_for_request(&https_only, "http://allowed.test/"));
+        for local in [
+            "https://localhost/",
+            "https://127.0.0.1:8443/",
+            "https://[::1]/",
+        ] {
+            assert!(!proxy_for_request(&https_only, local), "{local}");
+        }
+        let all =
+            NetworkSettings::default().with("ALL_PROXY", Some("http://proxy.test:3128".into()));
+        assert!(proxy_for_request(&all, "http://allowed.test/"));
+        assert!(!proxy_for_request(
+            &NetworkSettings::default(),
+            "https://allowed.test/"
+        ));
+    }
+
+    #[tokio::test]
+    async fn response_timeout_after_proxy_connects_stays_timed_out() {
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = proxy.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = proxy.accept().await.unwrap();
+            let mut buf = [0_u8; 256];
+            let _ = stream.read(&mut buf).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        });
+        let settings =
+            NetworkSettings::default().with("HTTP_PROXY", Some(format!("http://{address}")));
+        let result = probe_with_timeouts(
+            &settings,
+            "http://allowed.test/",
+            Duration::from_secs(1),
+            Duration::from_millis(80),
+        )
+        .await;
+        assert_eq!(result.kind, ProbeKind::TimedOut);
+        server.await.unwrap();
     }
 }

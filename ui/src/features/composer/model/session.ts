@@ -6,6 +6,7 @@
  * Invariants: pure; a session without state reads as idle with an empty queue.
  */
 import type { JsonValue } from "../../../protocol/core";
+import type { SessionEntry } from "../../../state/sessionSummary";
 import { declinedTurns } from "../../transcript/model/build";
 import { type Obj, arr, obj, str } from "../../transcript/model/entries";
 
@@ -22,6 +23,12 @@ export function runningTurnId(state: Obj | null, session: Obj | undefined): stri
     if (turn?.["status"] === "in_progress") return str(turn["id"]);
   }
   return null;
+}
+
+/** A shown turn from a replaced server is not live for sending. */
+export function liveTurnId(entry: SessionEntry | undefined): string | null {
+  const shown = runningTurnId(entry?.state ?? null, entry?.session);
+  return shown !== null && shown === entry?.staleTurn ? null : shown;
 }
 
 /** A direct model wait needs steering; queuing would leave the agent asleep. */

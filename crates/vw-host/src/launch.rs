@@ -169,6 +169,7 @@ impl DevLaunch {
         }
         let mut supervisor = SupervisorConfig::new(self.server_bin.clone(), vibe_home, work);
         supervisor.require_guarded_vibe = true;
+        supervisor.required_vibe = crate::launch_version::pinned().ok();
         supervisor.home = Some(home);
         supervisor.extra_env = vec![
             ("GIT_CONFIG_GLOBAL".to_owned(), gitconfig.into_os_string()),
@@ -279,6 +280,7 @@ impl ProductLaunch {
         );
         let mut supervisor = SupervisorConfig::new(self.server_bin.clone(), vibe_home, work);
         supervisor.require_guarded_vibe = true;
+        supervisor.required_vibe = crate::launch_version::pinned().ok();
         supervisor.extra_env = vec![("PYTHONUNBUFFERED".to_owned(), OsString::from("1"))];
         if let Some(dir) = &self.cli_session_dir {
             supervisor.extra_env.push((

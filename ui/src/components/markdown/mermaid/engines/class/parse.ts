@@ -16,7 +16,7 @@ export interface ClassMember {
   /** Member text without visibility and classifier; generics already written as `<T>`. */
   text: string;
   method: boolean;
-  abstract: boolean;
+  ["abstract"]: boolean;
   static: boolean;
 }
 /** A class with label, generic parameter, stereotype, members and namespace. */
@@ -96,24 +96,30 @@ function parseMember(raw: string): ClassMember {
   const visibility = /^[+\-#~]/.test(text) ? (text[0] as ClassMember["visibility"]) : "";
   if (visibility) text = text.slice(1).trim();
   const method = text.includes("(");
-  let abstract = false;
+  let isAbstract = false;
   let isStatic = false;
   if (method) {
     const close = text.indexOf(")");
     if (close >= 0) {
       const mark = /^\s*([*$])/.exec(text.slice(close + 1))?.[1];
       if (mark) {
-        abstract = mark === "*";
+        isAbstract = mark === "*";
         isStatic = mark === "$";
         text = `${text.slice(0, close + 1)}${text.slice(close + 1).replace(/^\s*[*$]/, "")}`;
       }
     }
   } else if (/[*$]$/.test(text)) {
-    abstract = text.endsWith("*");
+    isAbstract = text.endsWith("*");
     isStatic = text.endsWith("$");
     text = text.slice(0, -1).trimEnd();
   }
-  return { visibility, text: showGenerics(text), method, abstract, static: isStatic };
+  return {
+    visibility,
+    text: showGenerics(text),
+    method,
+    ["abstract"]: isAbstract,
+    static: isStatic,
+  };
 }
 
 /** Parse `classDiagram` source (text or prepared lines); throws DiagramInputError on anything unreadable or unclosed. */

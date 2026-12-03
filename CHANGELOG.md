@@ -2,6 +2,14 @@
 
 All notable changes to Vibe Work. Versions follow [Semantic Versioning](https://semver.org/); dates are UTC.
 
+## 0.1.21 (2026-12-03)
+
+Built for Vibe 3.1.5 on Python 3.14.8.
+
+- **Changes** works like git: Revert restores a file to its earlier version, and deleting a file the chat created waits for your confirmation. Revert lists every file it will restore or delete, and files your project ignores are left alone.
+- **Diagrams**: Open larger shows a chat's diagram in the side panel with zoom, Fit and Full size, and you can copy or save it as a picture.
+- **Read prompts aloud** reads a question card's question and choices, including their numbers.
+
 ## 0.1.20 (2026-11-29)
 
 Built for Vibe 3.1.5 on Python 3.14.8.

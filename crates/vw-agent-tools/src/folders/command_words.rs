@@ -8,15 +8,35 @@ use super::{Access, Layout, Permits, mentions, shell_path_part};
 pub(super) fn check(
     layout: &Layout,
     words: &[String],
-    first_command: usize,
     index: usize,
     dir: &Path,
     access: Access,
     permits: &Permits<'_>,
+    native_windows: bool,
 ) -> Option<String> {
+    // A native shell can still launch MSYS programs whose arguments use drive mounts.
+    let native_windows = native_windows
+        && native_command(words, index).is_some_and(|command| {
+            let executable = command
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(command)
+                .to_ascii_lowercase();
+            matches!(
+                executable.strip_suffix(".exe").unwrap_or(&executable),
+                "cmd"
+                    | "choice"
+                    | "xcopy"
+                    | "findstr"
+                    | "net"
+                    | "robocopy"
+                    | "write-output"
+                    | "get-childitem"
+            )
+        });
     let word = &words[index];
     // Bare executable names use PATH, even when a local file has that name.
-    if index == first_command
+    if index == 0
         && !word.contains('/')
         && !word.contains(std::path::MAIN_SEPARATOR)
         && !word.starts_with('.')
@@ -25,24 +45,43 @@ pub(super) fn check(
         return None;
     }
     if cfg!(windows)
-        && index > first_command
+        && index > 0
         && words.get(index - 1).is_some_and(|word| word == "-c")
         && words
-            .get(first_command)
+            .first()
             .is_some_and(|word| matches!(word.as_str(), "python" | "python3" | "py"))
         && let Some(path) = literal_python_write_path(word)
     {
-        let path = mentions::native(path);
+        let path = mentions::native(path, native_windows);
         return layout.check(Path::new(&*path), dir, Access::Unknown, permits);
     }
     // Source is not a filename. Absolute protected-root mentions were already checked by
     // check_command before this word pass; later file arguments still take the ordinary path guard.
-    if inline_code_word(words, first_command, index) {
+    if inline_code_word(words, 0, index) {
         return None;
     }
-    let part = shell_path_part(word, dir).or((index == first_command).then_some(word.as_str()))?;
-    let part = mentions::native(if part.is_empty() { "." } else { part });
+    let part = shell_path_part(word, dir).or((index == 0).then_some(word.as_str()))?;
+    let part = mentions::native(if part.is_empty() { "." } else { part }, native_windows);
     layout.check(Path::new(&*part), dir, access, permits)
+}
+
+// cmd's leading options belong to cmd; the command after /c or /k has its own arguments.
+fn native_command(words: &[String], index: usize) -> Option<&str> {
+    let command = words.first()?;
+    let executable = command.rsplit(['/', '\\']).next()?;
+    if executable.eq_ignore_ascii_case("cmd") || executable.eq_ignore_ascii_case("cmd.exe") {
+        for (position, word) in words.iter().enumerate().take(index + 1).skip(1) {
+            let run = word.eq_ignore_ascii_case("/c") || word.eq_ignore_ascii_case("/k");
+            if run || !crate::msys_paths::is_bare_switch(word) {
+                let start = position + usize::from(run);
+                if start <= index {
+                    return native_command(&words[start..], index - start);
+                }
+                break;
+            }
+        }
+    }
+    Some(command)
 }
 
 // Recognize source only at a known interpreter option. The prefix allowlist contains switches
@@ -121,8 +160,23 @@ fn quoted(text: &str) -> Option<(&str, &str)> {
 #[cfg(test)]
 mod tests {
     use super::super::{Access, Layout, check_command};
-    use super::{inline_code_word, literal_python_write_path};
+    use super::{inline_code_word, literal_python_write_path, native_command};
     use std::path::Path;
+
+    #[test]
+    fn cmd_options_stop_at_the_inner_command() {
+        for (command, index, expected) in [
+            ("cmd /d /c rm -rf /c", 5, "rm"),
+            ("CMD.EXE /c cmd /k rm -rf /c", 6, "rm"),
+            ("cmd /c xcopy /c source target", 3, "xcopy"),
+            ("cmd /s /c dir", 2, "cmd"),
+            ("cmd /c dir", 2, "dir"),
+        ] {
+            let words: Vec<String> = command.split_whitespace().map(str::to_owned).collect();
+            assert_eq!(native_command(&words, index), Some(expected));
+        }
+        assert_eq!(native_command(&[], 0), None);
+    }
 
     #[test]
     fn interpreter_inline_code_is_not_resolved_as_a_filename() -> std::io::Result<()> {
@@ -149,7 +203,7 @@ mod tests {
             ("pwsh -command", format!("Write-Output '{text}/value'")),
         ] {
             let command = format!("{prefix} \"{code}\"");
-            let refusal = check_command(&layout, &command, None, &permits);
+            let refusal = check_command("bash", &layout, &command, None, &permits);
             assert!(refusal.is_none(), "{prefix}: {refusal:?}");
         }
         Ok(())
@@ -186,7 +240,7 @@ mod tests {
             ("powershell -Command", format!("Write-Output '{path}'")),
         ] {
             let command = format!("{prefix} \"{code}\"");
-            if let Some(reason) = check_command(&layout, &command, None, &permits) {
+            if let Some(reason) = check_command("bash", &layout, &command, None, &permits) {
                 refused.push((prefix, reason));
             }
         }
@@ -217,12 +271,12 @@ mod tests {
             let protected = home.join("config.toml");
             let command = format!("{prefix} \"print('{}')\"", protected.display());
             assert!(
-                check_command(&layout, &command, None, &permits).is_some(),
+                check_command("bash", &layout, &command, None, &permits).is_some(),
                 "{command}"
             );
             let command = format!("{prefix} \"1/2\" \"../app-data/vibe-home/config.toml\"");
             assert!(
-                check_command(&layout, &command, None, &permits).is_some(),
+                check_command("bash", &layout, &command, None, &permits).is_some(),
                 "{command}"
             );
         }

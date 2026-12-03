@@ -205,7 +205,7 @@ async fn status_unpaired_switched_off_and_disallowed_modes_never_launch() {
                         chat: "a".into(),
                         browser: Browser::Chrome,
                         turn: None,
-                        connection_ended: false,
+                        cause: super::person_stop::Cause::Person,
                     }]);
             }
             _ => {}
@@ -244,7 +244,7 @@ async fn stopping_while_the_extension_reconnects_prevents_session_open() {
                 chat: "a".into(),
                 browser: Browser::Chrome,
                 turn: None,
-                connection_ended: false,
+                cause: super::person_stop::Cause::Person,
             }]);
         json!({"structuredContent":{"profiles":[]}})
     });

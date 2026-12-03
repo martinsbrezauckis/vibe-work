@@ -12,6 +12,15 @@ use vw_browser::capture::{Fetch, FetchFuture, Target, parse};
 use vw_browser::{ActError, Actor, Outcome};
 use vw_preview::PageEvent;
 
+const PROXY_SENTENCE: &str = "The page did not load because the proxy connection failed. No complete capture was saved. Ask the user to check the proxy address and its port in Settings > Network, and that this computer is on the company network or VPN. Then reload the page and try again.";
+const NAME_SENTENCE: &str = "The page did not load because the site address could not be found. No complete capture was saved. Check that the address is spelled right, and ask the user to check their network. Then reload the page and try again.";
+const TIMEOUT_SENTENCE: &str = "The page did not load because the connection timed out. No complete capture was saved. Ask the user to check their network and the proxy in Settings > Network. Then reload the page and try again.";
+const OTHER_SENTENCE: &str = "The page did not load because its network connection failed. No complete capture was saved. Ask the user to check their network and the proxy in Settings > Network. Then reload the page and try again.";
+const ERROR_PAGE_SENTENCE: &str = "The page did not load: the browser showed its own error page instead of the site. No complete capture was saved. Ask the user to check their network and the proxy in Settings > Network. Then reload the page and try again.";
+const UNREAD_SENTENCE: &str = "The page could not be read: it may still be loading, or it may have failed to load. No complete capture was saved. Reload the page. If it still fails to load, ask the user to check their network and the proxy in Settings > Network.";
+const READ_SENTENCE: &str = "The page did not load: the browser shows its own error page instead of the site. Ask the user to check their network and the proxy in Settings > Network. Then reload the page and call browser_read again.";
+const LOADING_SENTENCE: &str = "The page is still loading, so capture could not read it yet. No complete capture was saved. Wait for the page to finish or reload it, then try again.";
+
 struct DeadProxy(AtomicBool);
 impl Fetch for DeadProxy {
     fn fetch<'a>(&'a self, _: &'a str, _: &'a str, _: u64) -> FetchFuture<'a> {
@@ -185,12 +194,40 @@ async fn failed_page_load_capture_names_the_browser_network_failure() {
     let error = capture(&rig, "design")
         .await
         .expect_err("the error page is not a capture");
-    assert!(error.text.contains("page did not load"), "{error:?}");
-    assert!(
-        error.text.contains("network") || error.text.contains("proxy"),
-        "{error:?}"
+    assert_eq!(error.text, PROXY_SENTENCE);
+}
+
+/// An engine error page with one recorded main-document failure, answered with the decided sentence for that reason.
+async fn error_page_sentence(error_text: &str) -> String {
+    let rig = Rig::new().await;
+    *rig.engine.capture_page_url.lock().unwrap() = Some("chrome-error://chromewebdata/".to_owned());
+    *rig.engine.capture_native_requests.lock().unwrap() = Some(
+        json!({"requests":[{"url":support::URL,"type":"Document","error":error_text,"finished":true}]}),
     );
-    assert!(!error.text.contains("chrome-error"), "{error:?}");
+    capture(&rig, "design")
+        .await
+        .expect_err("the error page is not a capture")
+        .text
+}
+
+#[tokio::test]
+async fn each_recorded_network_reason_gets_its_own_decided_sentence() {
+    assert_eq!(
+        error_page_sentence("net::ERR_NAME_NOT_RESOLVED").await,
+        NAME_SENTENCE
+    );
+    assert_eq!(
+        error_page_sentence("net::ERR_TIMED_OUT").await,
+        TIMEOUT_SENTENCE
+    );
+    assert_eq!(
+        error_page_sentence("net::ERR_CONNECTION_TIMED_OUT").await,
+        TIMEOUT_SENTENCE
+    );
+    assert_eq!(
+        error_page_sentence("net::ERR_CONNECTION_RESET").await,
+        OTHER_SENTENCE
+    );
 }
 
 #[tokio::test]
@@ -205,13 +242,7 @@ async fn unavailable_main_document_capture_gives_a_recovery_step() {
     let error = capture(&rig, "design")
         .await
         .expect_err("no main document is not a capture");
-    assert!(error.text.contains("page did not load"), "{error:?}");
-    assert!(error.text.contains("proxy connection failed"), "{error:?}");
-    assert!(error.text.contains("Reload"), "{error:?}");
-    assert!(
-        !error.text.contains("main document is unavailable"),
-        "{error:?}"
-    );
+    assert_eq!(error.text, PROXY_SENTENCE);
 }
 
 #[tokio::test]
@@ -224,9 +255,8 @@ async fn failed_page_load_does_not_use_stale_other_chat_request() {
     let error = capture(&rig, "design")
         .await
         .expect_err("error page is not a capture");
-    assert!(!error.text.contains("proxy connection failed"), "{error:?}");
+    assert_eq!(error.text, ERROR_PAGE_SENTENCE);
     assert!(!error.text.contains("second-chat"), "{error:?}");
-    assert!(!error.text.contains("chrome-error"), "{error:?}");
 }
 
 #[tokio::test]
@@ -241,11 +271,7 @@ async fn cancelled_page_load_is_not_reported_as_a_network_failure() {
     let error = capture(&rig, "design")
         .await
         .expect_err("missing document is not a capture");
-    assert!(
-        !error.text.contains("network connection failed"),
-        "{error:?}"
-    );
-    assert!(error.text.contains("Reload"), "{error:?}");
+    assert_eq!(error.text, UNREAD_SENTENCE);
 }
 
 #[tokio::test]
@@ -267,6 +293,26 @@ async fn same_url_reload_does_not_reuse_previous_failed_request() {
     let error = capture(&rig, "design")
         .await
         .expect_err("an unfinished reload has no document to capture");
-    assert!(error.text.contains("still loading"), "{error:?}");
-    assert!(!error.text.contains("proxy connection failed"), "{error:?}");
+    assert_eq!(error.text, LOADING_SENTENCE);
+}
+
+#[tokio::test]
+async fn the_browsers_own_error_page_reads_as_a_page_that_did_not_load() {
+    let rig = Rig::new().await;
+    let page = rig.service.page_accessor(SESSION).unwrap();
+    assert_eq!(
+        rig.service
+            .frame_reading_allowed(SESSION, &page, "chrome-error://chromewebdata/")
+            .unwrap_err(),
+        READ_SENTENCE
+    );
+    // Any other refused scheme keeps its own sentence.
+    let other = rig
+        .service
+        .frame_reading_allowed(SESSION, &page, "ftp://example.test/file")
+        .unwrap_err();
+    assert!(
+        other.starts_with("the page that answered is not one this browser reads here"),
+        "{other}"
+    );
 }

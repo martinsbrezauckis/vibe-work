@@ -47,7 +47,7 @@ text: string, } | { "type": "applied",
  */
 reopened: number,
 /**
- * Busy sessions that will be closed when their turn ends.
+ * Open chats that are not free yet and still hold earlier instructions; each switches when it is free.
  */
 waiting: number, };
 
@@ -102,6 +102,12 @@ linked: boolean,
  * Whether the file can be read and edited by this API.
  */
 editable: boolean, };
+
+export type ProjectInstructionApply = { "status": "applied",
+/**
+ * Open chats still waiting to switch.
+ */
+waiting: number, } | { "status": "failed" };
 
 export type ImportRequest = { "op": "detect", } | { "op": "scan",
 /**
@@ -331,7 +337,19 @@ name: string,
 /**
  * Current file state.
  */
-doc: InstructionsDoc, } | { "type": "linkDraft",
+doc: InstructionsDoc,
+/**
+ * Present only after a successful write.
+ */
+apply?: ProjectInstructionApply, } | { "type": "savedUnreadable",
+/**
+ * Relative allowlisted name.
+ */
+name: string,
+/**
+ * Outcome of attempting to apply the committed file.
+ */
+apply: ProjectInstructionApply, } | { "type": "linkDraft",
 /**
  * Current AGENTS.md state.
  */
@@ -343,4 +361,8 @@ draft: string, } | { "type": "deleted",
 /**
  * Relative allowlisted name.
  */
-name: string, };
+name: string,
+/**
+ * Outcome of attempting to apply the deletion.
+ */
+apply: ProjectInstructionApply, };

@@ -13,6 +13,44 @@ fn an_unanswered_or_malformed_loop_list_keeps_the_live_channel() {
     assert!(inventory_has_loops(Some(&json!({"loops":[{"id":"one"}]}))));
 }
 
+#[tokio::test]
+async fn detached_recovery_still_delivers_the_interrupted_turn_to_stops() {
+    use std::time::Duration;
+    let core = crate::offline_core::start("recovery-interrupted-observer").await;
+    let shared = &core.shared;
+    let _ = shared
+        .store
+        .load(
+            json!({"session":{"id":"s","status":{"type":"idle"}},"turns":[],"history":[]}),
+            vw_session::LoadKind::New,
+        )
+        .unwrap();
+    let started =
+        shared
+            .store
+            .note_accepted_turn_from(1, "s", &json!({"id":"t1","status":"in_progress"}));
+    for change in &started.changes {
+        crate::stops::observe_from(shared, change, Some(1), None);
+    }
+    assert_eq!(
+        crate::stops::test_live_turn(shared, "s").as_deref(),
+        Some("t1")
+    );
+    super::restore_detached(shared, vec![("s".to_owned(), vec!["t1".to_owned()])]);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while crate::stops::test_live_turn(shared, "s").is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the pump must observe the ordinary recovery interruption");
+    assert_eq!(
+        shared.store.view("s").unwrap().state["turns"][0]["status"],
+        "interrupted"
+    );
+    core.shutdown().await;
+}
+
 fn chat_state(used: bool) -> serde_json::Value {
     json!({"session":{"id":"new-chat","harness":"unified","createdAt":1,
         "bumpedAt":2,"status":{"type":"idle"}},

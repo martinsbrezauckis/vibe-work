@@ -59,7 +59,7 @@ pub(crate) fn event(event: &mut crate::CoreEvent) {
     use crate::event::{CoreEvent, SessionChange};
     match event {
         CoreEvent::Snapshot { snapshot } => value(&mut snapshot.state),
-        CoreEvent::Change { change } => match change {
+        CoreEvent::Change { change, .. } => match change {
             SessionChange::EntryUpserted { entry, .. } => value(entry),
             SessionChange::TurnUpserted { turn, .. } => value(turn),
             SessionChange::Notice { params, .. } => value(params),

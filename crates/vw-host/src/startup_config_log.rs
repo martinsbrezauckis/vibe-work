@@ -24,7 +24,8 @@ pub(crate) fn commit_signature(outcome: Result<CommitSignature, String>) {
     }
 }
 
-/// The trust-store step ([`crate::trust_store`]). Without it Vibe falls back to its bundled certificate list.
+/// The trust-store step ([`crate::trust_store`]). With the setting off, Vibe's local harness uses
+/// Python's default certificates (including the Windows certificate stores on Windows) plus its bundled list.
 pub(crate) fn trust_store(outcome: Result<TrustStore, String>) {
     match outcome {
         Ok(TrustStore::Added) => {
@@ -36,7 +37,7 @@ pub(crate) fn trust_store(outcome: Result<TrustStore, String>) {
             tracing::info!("TLS trust: config sets enable_system_trust_store = true, kept");
         }
         Ok(TrustStore::Kept(false)) => tracing::warn!(
-            "TLS trust: config sets enable_system_trust_store = false, kept (Vibe uses its bundled certificate list)"
+            "TLS trust: config sets enable_system_trust_store = false, kept (Vibe's local harness uses the certificates Python loads by default, which on Windows include the Windows certificate stores, plus its bundled list)"
         ),
         Ok(TrustStore::Skipped(why)) => {
             tracing::warn!(%why, "TLS trust: config not changed");

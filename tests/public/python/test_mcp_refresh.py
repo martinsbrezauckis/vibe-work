@@ -5,10 +5,16 @@ Two runtimes use a PID-writing stdio server so a short-lived start is observable
 """
 import asyncio
 from dataclasses import replace
+import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import unittest
+from unittest.mock import patch
+
+import mcp.client.stdio as sdk_stdio
+from mistralai_vibe_local_harness.vibe._mcp_models import MCPRuntimeFailure
 
 from mistralai_vibe_local_harness.vibe._mcp_models import (
     MCPAuthorizationRef, MCPAuthorizationSnapshot, MCPDescriptorCachePolicy,
@@ -52,6 +58,90 @@ class NoCredentials:
 
 
 class Refresh(unittest.IsolatedAsyncioTestCase):
+    async def test_slow_file_probe_does_not_block_other_tasks_and_can_be_cancelled(self):
+        # A drive-less slash path is not absolute on Windows and bypasses the file probe.
+        command = os.path.abspath("vw-test-slow-command")
+        self.assertTrue(os.path.isabs(command))
+        started = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+        real_isfile = os.path.isfile
+
+        def slow_isfile(path):
+            if path != command:
+                return real_isfile(path)
+            started.set()
+            release.wait()
+            finished.set()
+            return True
+
+        # A watchdog releases the synchronous old implementation so a red test cannot hang the loop.
+        watchdog = threading.Timer(8, release.set)
+        watchdog.daemon = True
+        watchdog.start()
+        task = None
+        try:
+            with patch("os.path.isfile", side_effect=slow_isfile):
+                task = asyncio.create_task(sdk_stdio._get_executable_command(command))
+
+                async def other_task():
+                    while not started.is_set():
+                        await asyncio.sleep(0.005)
+                    return not finished.is_set() and not release.is_set()
+
+                self.assertTrue(await asyncio.wait_for(other_task(), 12),
+                                "another task could not progress while the file probe was blocked")
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 3)
+                self.assertFalse(finished.is_set(), "cancellation waited for the file probe")
+                self.assertFalse(release.is_set(), "probe was released before cancellation")
+        finally:
+            release.set()
+            watchdog.cancel()
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            if started.is_set():
+                await asyncio.to_thread(finished.wait, 2)
+
+    async def test_saved_windows_absolute_exe_never_resolves_to_sibling(self):
+        command = r"C:\Users\Ana\AppData\Local\ShellX Cut\cutd.exe"
+        sibling = command + ".cmd"
+        # Model the pinned Windows SDK resolver on Linux: it would select the sibling.
+        with patch.object(sys, "platform", "win32"), \
+             patch.object(sdk_stdio, "get_windows_executable_command", return_value=sibling) as resolve, \
+             patch("os.path.isfile", return_value=False):
+            with self.assertRaises(MCPRuntimeFailure) as failure:
+                await sdk_stdio._get_executable_command(command)
+            self.assertIn("file", str(failure.exception).lower())
+            resolve.assert_not_called()
+        with patch.object(sys, "platform", "win32"), \
+             patch.object(sdk_stdio, "get_windows_executable_command", return_value=sibling) as resolve, \
+             patch("os.path.isfile", return_value=True):
+            self.assertEqual(await sdk_stdio._get_executable_command(command), command)
+            resolve.assert_not_called()
+        with patch.object(sys, "platform", "win32"), \
+             patch.object(sdk_stdio, "get_windows_executable_command", return_value="resolved.cmd") as resolve:
+            self.assertEqual(await sdk_stdio._get_executable_command("tool"), "resolved.cmd")
+            resolve.assert_called_once_with("tool")
+
+    async def test_missing_saved_file_reports_reason_in_runtime_source(self):
+        with tempfile.TemporaryDirectory(prefix="vw-mcp-missing-") as folder:
+            root = Path(folder)
+            server = ResolvedMCPServerConfig(
+                name="missing", transport="stdio", command=str(root / "missing"),
+                authorization=MCPAuthorizationRef("missing", "missing", "none", "local"),
+            )
+            runtime = MCPRuntime(cache_root=root / "cache", cache_policy=MCPDescriptorCachePolicy(),
+                                 authorization_provider=NoCredentials())
+            try:
+                snapshot = await runtime.reconfigure(ResolvedMCPCatalog("test", (server,)),
+                                                     force_remote_discovery=True)
+                self.assertEqual(snapshot.sources[0].error, "vw_command_file_unavailable")
+            finally:
+                await runtime.aclose()
+
     async def test_two_chats_refresh_disabled_and_enabled_stdio(self):
         with tempfile.TemporaryDirectory(prefix="vw-mcp-refresh-") as folder:
             root = Path(folder)

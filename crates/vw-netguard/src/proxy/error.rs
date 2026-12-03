@@ -21,6 +21,8 @@ pub enum Error {
     Refused,
     /// Proxy returned malformed protocol bytes.
     Protocol,
+    /// The system route changed while this connection was opening (a proxy was found), so it was not made.
+    RouteChanged,
 }
 impl Error {
     /// The short state shown to the person.
@@ -35,6 +37,9 @@ impl Error {
             Self::Authentication => "The proxy sign-in was refused.",
             Self::Refused => "The proxy refused the connection.",
             Self::Protocol => "The proxy response was not valid.",
+            Self::RouteChanged => {
+                "The network route changed while the request was opening, so nothing was sent. Try again."
+            }
         }
     }
     /// Diagnosis and instruction recorded for the agent. No hostname retry can bypass the guard.
@@ -67,6 +72,9 @@ impl Error {
             }
             Self::Protocol => {
                 "The proxy returned an invalid handshake. Ask the user to check the proxy type and address, then retry. Do not bypass the guard."
+            }
+            Self::RouteChanged => {
+                "The network route changed while this request was opening, so it was not sent. Ask the user to try again. Do not bypass the guard."
             }
         }
     }

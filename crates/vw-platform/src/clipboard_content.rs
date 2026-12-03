@@ -1,5 +1,9 @@
 //! Bounded HTML and PNG clipboard values shared by the serialized clipboard worker and native backend.
-//! Called by explicit browser clipboard actions; no page script or clipboard monitor uses this module.
+//! Called by explicit browser clipboard actions and by the person's own diagram picture copy; no page script or
+//! clipboard monitor uses this module.
+//! The PNG size bound travels with each request ([`PngLimit`]): the agent browser keeps 256 KiB when it writes and
+//! when it reads, and only the person's own picture copy may carry [`PICTURE_MAX_BYTES`]. The byte bound is checked in
+//! the worker for every backend, on what is written and on what is read back, never inside one shared constant.
 use super::{
     COPY_WAIT, ClipboardBackend, ClipboardError, ClipboardService, NativeClipboard, Request,
 };
@@ -16,6 +20,29 @@ pub enum ClipboardFormat {
     /// A PNG image.
     Png,
 }
+/// The largest PNG the agent browser may write or read, in bytes.
+const AGENT_PNG_MAX_BYTES: usize = 262_144;
+/// The largest PNG the person's own picture copy (and a saved picture) may carry, in bytes: 4 MiB.
+pub const PICTURE_MAX_BYTES: usize = 4_194_304;
+
+/// Who asks, which sets the PNG byte bound of that one request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PngLimit {
+    /// The agent browser, writing or reading: [`AGENT_PNG_MAX_BYTES`].
+    Agent,
+    /// The person's own picture copy: [`PICTURE_MAX_BYTES`].
+    Person,
+}
+
+impl PngLimit {
+    const fn bytes(self) -> usize {
+        match self {
+            Self::Agent => AGENT_PNG_MAX_BYTES,
+            Self::Person => PICTURE_MAX_BYTES,
+        }
+    }
+}
+
 /// Ordinary clipboard content, never a vault copy.
 #[derive(Clone, PartialEq, Eq)]
 pub enum ClipboardContent {
@@ -33,10 +60,18 @@ impl ClipboardContent {
             Self::Png(_) => ClipboardFormat::Png,
         }
     }
-    fn valid(&self) -> bool {
+    fn within(&self, limit: PngLimit) -> bool {
         match self {
             Self::Html(s) => s.len() <= 262_144,
-            Self::Png(b) => b.len() <= 262_144 && image_dimensions(b).is_some(),
+            Self::Png(b) => b.len() <= limit.bytes() && png_dimensions(b).is_some(),
+        }
+    }
+    /// The value when it is within the bounds of `limit`, else the failure every bound breach reports.
+    pub(super) fn checked(self, limit: PngLimit) -> Result<Self, ClipboardError> {
+        if self.within(limit) {
+            Ok(self)
+        } else {
+            Err(ClipboardError::Operation)
         }
     }
 }
@@ -64,13 +99,34 @@ impl ClipboardService {
         &self,
         value: ClipboardContent,
     ) -> Result<ClipboardContent, ClipboardError> {
-        if !value.valid() {
-            return Err(ClipboardError::Operation);
-        }
+        self.write_with(value, PngLimit::Agent).await
+    }
+    /// Writes the person's own picture (a PNG of at most [`PICTURE_MAX_BYTES`]) and confirms by reading it back.
+    /// Like any rich write it replaces the clipboard, a waiting vault copy included, and never reads that copy. The
+    /// agent browser's limits are not affected: it still writes and reads at most 256 KiB.
+    /// # Errors
+    /// An invalid or oversized picture, an unavailable clipboard, or a read-back that is not the same picture (the
+    /// clipboard may have changed).
+    pub async fn write_picture(&self, png: Vec<u8>) -> Result<(), ClipboardError> {
+        self.write_with(ClipboardContent::Png(png), PngLimit::Person)
+            .await
+            .map(|_| ())
+    }
+    async fn write_with(
+        &self,
+        value: ClipboardContent,
+        limit: PngLimit,
+    ) -> Result<ClipboardContent, ClipboardError> {
+        let value = value.checked(limit)?;
         let (reply, response) = oneshot::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         self.sender
-            .send(Request::WriteContent(value, Arc::clone(&cancelled), reply))
+            .send(Request::WriteContent(
+                value,
+                limit,
+                Arc::clone(&cancelled),
+                reply,
+            ))
             .map_err(|_| ClipboardError::Unavailable)?;
         match tokio::time::timeout(COPY_WAIT, response).await {
             Ok(Ok(result)) => result,
@@ -85,6 +141,7 @@ impl ClipboardService {
 pub(super) fn write(
     backend: &mut dyn ClipboardBackend,
     value: &ClipboardContent,
+    limit: PngLimit,
     cancelled: &AtomicBool,
     reply: oneshot::Sender<Result<ClipboardContent, ClipboardError>>,
 ) -> bool {
@@ -95,8 +152,16 @@ pub(super) fn write(
         let _ = reply.send(Err(error));
         return false;
     }
-    let result = backend.get_content(value.format());
+    let result = backend
+        .get_content(value.format())
+        .and_then(|actual| actual.checked(limit));
     let confirmed = result.as_ref().is_ok_and(|actual| same(actual, value));
+    // The person's picture copy is confirmed or it is an error; the agent browser is told what is there either way.
+    let result = if limit == PngLimit::Person && !confirmed {
+        result.and(Err(ClipboardError::Operation))
+    } else {
+        result
+    };
     if cancelled.load(Ordering::Acquire) || reply.is_closed() {
         if confirmed {
             let _ = backend.clear();
@@ -120,7 +185,10 @@ fn same(a: &ClipboardContent, b: &ClipboardContent) -> bool {
         _ => false,
     }
 }
-fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+/// The pixel size a PNG's header declares, when the bytes are a PNG within the clipboard's picture bounds: both sides
+/// 1 to 8192 and at most 16,777,216 pixels. Only the header is read.
+#[must_use]
+pub fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     if bytes.len() < 24 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") || &bytes[12..16] != b"IHDR" {
         return None;
     }
@@ -134,7 +202,7 @@ fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         .then_some((width, height))
 }
 fn decode(bytes: &[u8]) -> Result<image::RgbaImage, ClipboardError> {
-    image_dimensions(bytes).ok_or(ClipboardError::Operation)?;
+    png_dimensions(bytes).ok_or(ClipboardError::Operation)?;
     image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
         .map(image::DynamicImage::into_rgba8)
         .map_err(|_| ClipboardError::Operation)
@@ -169,8 +237,9 @@ pub(super) fn native_read(
     backend: &mut NativeClipboard,
     format: ClipboardFormat,
 ) -> Result<ClipboardContent, ClipboardError> {
-    let value = match format {
-        ClipboardFormat::Html => ClipboardContent::Html(super::html::read()?),
+    // The byte bound is not checked here: the worker checks every read for the limit of whoever asked.
+    match format {
+        ClipboardFormat::Html => Ok(ClipboardContent::Html(super::html::read()?)),
         ClipboardFormat::Png => {
             let raw = backend
                 .clipboard()?
@@ -192,12 +261,7 @@ pub(super) fn native_read(
             image
                 .write_to(&mut bytes, image::ImageFormat::Png)
                 .map_err(|_| ClipboardError::Operation)?;
-            ClipboardContent::Png(bytes.into_inner())
+            Ok(ClipboardContent::Png(bytes.into_inner()))
         }
-    };
-    if value.valid() {
-        Ok(value)
-    } else {
-        Err(ClipboardError::Operation)
     }
 }

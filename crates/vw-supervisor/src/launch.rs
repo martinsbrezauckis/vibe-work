@@ -261,7 +261,9 @@ pub fn start_failure_stderr(error: &SupervisorError) -> Vec<String> {
 #[must_use]
 pub fn start_failure_message(error: &SupervisorError) -> String {
     let reason = start_failure(error);
-    if reason.starts_with(GUARD_REFUSAL) || matches!(error, SupervisorError::UnprovenInterpreter) {
+    if reason.starts_with(GUARD_REFUSAL)
+        || matches!(error, SupervisorError::UnprovenInterpreter { .. })
+    {
         reason
     } else {
         format!("Vibe did not start: {reason}")
@@ -293,11 +295,17 @@ fn selected_runtime_entry(
         .map(std::path::Path::new)
         .and_then(std::path::Path::parent)
         .and_then(std::path::Path::parent)
-        .ok_or(SupervisorError::UnprovenInterpreter)?;
+        .ok_or_else(|| unproven(config))?;
     Ok((
         vw_agent_tools::folders::SELECTED_RUNTIME_ENV.into(),
         selected.as_os_str().to_owned(),
     ))
+}
+
+fn unproven(config: &SupervisorConfig) -> SupervisorError {
+    SupervisorError::UnprovenInterpreter {
+        pinned: config.required_vibe.clone().unwrap_or_default(),
+    }
 }
 
 fn is_vibe_server(program: &std::path::Path) -> bool {
@@ -323,7 +331,7 @@ fn server_argv(
         .then(|| crate::python::server_python(program))
         .flatten();
     if named_vibe_server && python.is_none() {
-        return Err(SupervisorError::UnprovenInterpreter);
+        return Err(unproven(config));
     }
     let mcp_refresh_guard = python.is_some();
     if let Some(python) = python {

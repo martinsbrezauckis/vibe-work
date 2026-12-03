@@ -85,7 +85,7 @@ impl Core {
         &self,
         method: &str,
     ) -> Option<tokio::sync::MutexGuard<'_, ()>> {
-        if crate::changes::starts_work(method) || method == "session/turn/queue/resume" {
+        if crate::changes::starts_work(method) {
             Some(self.shared.skills_lock.lock().await)
         } else {
             None

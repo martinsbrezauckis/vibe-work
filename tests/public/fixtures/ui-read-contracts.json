@@ -169,6 +169,11 @@
       "fields": {}
     },
     {
+      "route": "diagram",
+      "action": "state",
+      "fields": {}
+    },
+    {
       "route": "composer",
       "action": "read",
       "fields": {

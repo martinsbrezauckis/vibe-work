@@ -31,13 +31,27 @@
 //! session end, hand-off), `session_end`, `ask::commands` (list, remove).
 use std::collections::BTreeMap;
 use std::sync::{
-    Arc, Mutex, MutexGuard,
+    Arc, Mutex, MutexGuard, Weak,
     atomic::{AtomicBool, Ordering},
 };
 use vw_platform::sync::LockRecover;
 
 use serde_json::{Value, json};
 use vw_ask::{AnsweredBy, CoversPart, GrantOffer, GrantPermission, SessionGrant};
+
+use super::tool_calls::explicit_rules::{Context, Revision, Rule};
+
+#[path = "grants_keep.rs"]
+mod keep;
+#[path = "grants_revisions.rs"]
+mod revisions;
+
+#[derive(Clone, Debug)]
+pub(crate) struct RuleSnapshot {
+    pub was_ask: bool,
+    pub context: Context,
+    pub revisions: Vec<Revision>,
+}
 
 /// Builtins whose permission-less call Vibe answers without remembering anything (see the module docs), plus
 /// the shell tools' own names in Vibe's older approval path (`_turns.py`), so they never get a tool-wide grant.
@@ -351,10 +365,33 @@ pub(crate) struct Pending {
     session: String,
     owner: String,
     scope: Scopeable,
+    person_rule: Option<RuleSnapshot>,
+    session_lifetime: Arc<AtomicBool>,
+    owner_lifetime: Arc<AtomicBool>,
+}
+
+impl Pending {
+    pub(crate) fn rule_target(&self) -> Option<(&str, &str, &str)> {
+        let Scopeable::Grant { tool, .. } = &self.scope else {
+            return None;
+        };
+        Some((&self.owner, &self.session, tool))
+    }
+
+    pub(crate) fn set_person_rule(&mut self, rule: Option<RuleSnapshot>) {
+        self.person_rule = rule;
+    }
+
+    pub(crate) fn has_person_rule(&self) -> bool {
+        self.person_rule
+            .as_ref()
+            .is_some_and(|sample| !sample.revisions.is_empty())
+    }
 }
 
 struct Kept {
     grant: SessionGrant,
+    person_rule: Option<RuleSnapshot>,
     /// The session whose end ends the grant: the card's session, or its parent for a subagent's card.
     owner: String,
     admission: Admission,
@@ -393,6 +430,29 @@ struct State {
     next: u64,
     kept: Vec<Kept>,
     pending: BTreeMap<String, Pending>,
+    revisions: revisions::Revisions,
+    lifetimes: BTreeMap<String, Weak<AtomicBool>>,
+}
+
+impl State {
+    fn lifetime(&mut self, session: &str) -> Arc<AtomicBool> {
+        if let Some(token) = self.lifetimes.get(session).and_then(Weak::upgrade) {
+            return token;
+        }
+        self.lifetimes.retain(|_, token| token.strong_count() != 0);
+        let token = Arc::new(AtomicBool::new(true));
+        self.lifetimes
+            .insert(session.to_owned(), Arc::downgrade(&token));
+        token
+    }
+}
+
+/// Why an answered session permission could not be kept.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum KeepFailure {
+    ChatEnded,
+    SettingsUnreadable,
+    Changed,
 }
 
 /// The run's session grants (one per core).
@@ -414,12 +474,18 @@ impl Grants {
         owner: &str,
         scope: Scopeable,
     ) {
-        self.lock().pending.insert(
+        let mut state = self.lock();
+        let session_lifetime = state.lifetime(session);
+        let owner_lifetime = state.lifetime(owner);
+        state.pending.insert(
             callback_id.to_owned(),
             Pending {
                 session: session.to_owned(),
                 owner: owner.to_owned(),
                 scope,
+                person_rule: None,
+                session_lifetime,
+                owner_lifetime,
             },
         );
     }
@@ -432,51 +498,6 @@ impl Grants {
     /// Takes the grant candidate of `callback_id` before its answer is sent.
     pub(crate) fn claim(&self, callback_id: &str) -> Option<Pending> {
         self.lock().pending.remove(callback_id)
-    }
-
-    /// Keeps the grant of a claimed candidate once Vibe took the `approve` (the user chose "Allow for this
-    /// session"). An equal grant already kept is returned instead of a second copy. `None` when none can be kept.
-    pub(crate) fn keep(&self, pending: Pending, by: AnsweredBy, now: u64) -> Option<SessionGrant> {
-        let mut state = self.lock();
-        let Scopeable::Grant {
-            tool,
-            permissions,
-            labels,
-            covers,
-        } = pending.scope
-        else {
-            return None;
-        };
-        if let Some(kept) = state.kept.iter().find(|k| {
-            k.grant.session == pending.session
-                && k.grant.tool == tool
-                && k.grant.permissions == permissions
-        }) {
-            return Some(kept.grant.clone());
-        }
-        state.next += 1;
-        let grant = SessionGrant {
-            id: format!("grant-{}", state.next),
-            session: pending.session,
-            tool,
-            every_call: permissions.is_empty(),
-            permissions,
-            labels,
-            created_at: now,
-            by,
-            covers,
-            uses: 0,
-            last_used_at: None,
-        };
-        state.kept.push(Kept {
-            grant: grant.clone(),
-            owner: pending.owner,
-            admission: Admission(Arc::new(AdmissionState {
-                allowed: AtomicBool::new(true),
-                dispatch: tokio::sync::Mutex::new(()),
-            })),
-        });
-        Some(grant)
     }
 
     /// The kept grant that answers the approval callback `entry` of `session`, if one does.
@@ -518,6 +539,77 @@ impl Grants {
             }
         });
         state.kept.len() != before
+    }
+
+    /// Match and qualify a grant under one lock; stale matching admissions are revoked.
+    pub(crate) fn person_rule_match(
+        &self,
+        session: &str,
+        entry: &Value,
+        rule: Rule,
+        context: &Context,
+    ) -> (bool, bool) {
+        if rule == Rule::Unset || literal_differs_from_its_invocation(entry) {
+            return (false, false);
+        }
+        let Scopeable::Grant {
+            tool, permissions, ..
+        } = scope_of(entry)
+        else {
+            return (false, false);
+        };
+        // Mode-level batch disclosure intentionally ignores reads. An explicit rule cannot:
+        // every step must appear in this package's positively requested actions.
+        let all_steps_covered = tool != "mcp_vw.chrome_execute"
+            || entry["detail"]["effect"]["input"]["steps"]
+                .as_array()
+                .is_none_or(|steps| {
+                    let requested = permissions.first().and_then(|permission| {
+                        serde_json::from_str::<Value>(&permission.session_pattern).ok()
+                    });
+                    requested
+                        .as_ref()
+                        .and_then(|value| value["requested"].as_array())
+                        .is_some_and(|requested| {
+                            !steps.is_empty()
+                                && steps.iter().all(|step| {
+                                    step["action"].as_str().is_some_and(|action| {
+                                        requested.iter().any(|item| item.as_str() == Some(action))
+                                    })
+                                })
+                        })
+                });
+        let mut state = self.lock();
+        let mut covered = false;
+        let mut removed = false;
+        state.kept.retain(|kept| {
+            let matches = kept.grant.covers(session, &tool, &permissions)
+                || super::browser_package::covers(&kept.grant, session, &tool, &permissions);
+            let same_context = kept
+                .person_rule
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.context == *context);
+            let outdated = kept.person_rule.as_ref().is_none_or(|snapshot| {
+                same_context && (rule == Rule::Never || (rule == Rule::Ask && !snapshot.was_ask))
+            });
+            if matches && outdated {
+                kept.admission.revoke();
+                removed = true;
+                false
+            } else {
+                covered |= matches
+                    && all_steps_covered
+                    && same_context
+                    && kept.grant.tool == tool
+                    && rule == Rule::Ask
+                    && kept
+                        .person_rule
+                        .as_ref()
+                        .is_some_and(|snapshot| snapshot.was_ask);
+                true
+            }
+        });
+        (covered, removed)
     }
 
     /// Every kept grant, oldest first.
@@ -615,6 +707,13 @@ impl Grants {
     /// True when a grant was removed.
     pub(crate) fn end_session(&self, session: &str) -> bool {
         let mut state = self.lock();
+        if let Some(token) = state
+            .lifetimes
+            .remove(session)
+            .and_then(|token| token.upgrade())
+        {
+            token.store(false, Ordering::SeqCst);
+        }
         state
             .pending
             .retain(|_, p| p.session != session && p.owner != session);

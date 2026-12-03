@@ -88,6 +88,41 @@ async fn an_accepted_start_or_retry_makes_the_chat_read_running_before_vibes_eve
     }
 }
 
+#[tokio::test]
+async fn tagged_resume_observation_uses_its_pre_request_fence() {
+    let core = crate::offline_core::start("resume-fence-observation").await;
+    let shared = &core.shared;
+    let mut original = idle();
+    original["eventId"] = json!(3);
+    let _ = shared
+        .store
+        .load_from(1, original.clone(), LoadKind::New)
+        .unwrap()
+        .unwrap();
+    for id in 4..=9 {
+        let _ = shared.store.apply_from(1, vw_session::Notification::new("session/updated", json!({"sessionId":"s", "eventId":id, "patch":[{"op":"add", "path":"/updatedAt", "value":id}]})));
+    }
+    let fence = shared.store.resume_fence("s");
+    original["eventId"] = json!(5);
+    super::observe_fenced_from(
+        shared,
+        "session/resume",
+        &json!({"sessionId":"s"}),
+        &json!({"state":original}),
+        Some(1),
+        fence.as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(shared.store.view("s").unwrap().last_event_id, 5);
+    let _ = shared.store.apply_from(1, vw_session::Notification::new("session/updated", json!({"sessionId":"s", "eventId":6, "patch":[{"op":"add", "path":"/updatedAt", "value":42}]})));
+    assert_eq!(
+        shared.store.view("s").unwrap().state["session"]["updatedAt"],
+        42
+    );
+    core.shutdown().await;
+}
+
 /// `session/turn/enqueue` answers only a queue item id: nothing is listed (Vibe's queue events say what runs).
 #[tokio::test]
 async fn an_enqueue_reply_lists_no_turn() {

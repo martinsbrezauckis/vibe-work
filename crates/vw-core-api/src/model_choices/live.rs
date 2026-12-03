@@ -39,10 +39,10 @@ pub(crate) async fn before(
     method: &str,
     params: &Value,
 ) -> Result<(), CoreError> {
-    if !matches!(
-        method,
-        "turn/start" | "turn/retry" | "session/turn/enqueue" | "session/turn/queue/resume"
-    ) {
+    // Shell commands do not use the model; compaction uses it without starting an agent turn.
+    if (!crate::changes::starts_work(method) && method != "session/compact")
+        || method == "session/shellCommand"
+    {
         return Ok(());
     }
     let Some(id) = params["sessionId"].as_str() else {
@@ -82,7 +82,7 @@ pub(crate) async fn before(
                     vw_vocabulary::texts::OFFLINE_MODEL_LIST_REFUSAL
                 }
                 _ => {
-                    "The saved model for this chat cannot be checked until a Mistral key is ready. Unlock the vault or add a Mistral key, then try Send again."
+                    "The saved model for this chat cannot be checked until a Mistral key is ready. Unlock the vault or add a Mistral key, then try again."
                 }
             },
         ));
@@ -203,7 +203,7 @@ pub(crate) async fn pick(
             {
                 return Ok(replacement(shared, id, choice, runtime).await);
             }
-            Err(CoreError::from_gate(method, &error))
+            Err(crate::config_validation::from_gate(shared, method, &error))
         }
     }
 }
@@ -215,6 +215,7 @@ async fn replacement(shared: &Arc<Shared>, id: &str, choice: &Choice, runtime: V
         result: json!({"runtime":runtime,"modelChoiceFallback":true,"failures":[]}),
         client_user_message_id: None,
         user_entry_ids: vec![],
+        generation: None,
     }
 }
 
@@ -246,7 +247,7 @@ pub(crate) fn selected(shared: &Shared, method: &str, params: &mut Value) -> Opt
     selected.or_else(|| {
         Some(Choice {
             alias: params["modelAlias"].as_str()?.into(),
-            effort: params["reasoningEffort"].as_str().unwrap_or("off").into(),
+            effort: params["reasoningEffort"].as_str().unwrap_or("").into(),
             name: name
                 .as_ref()
                 .and_then(Value::as_str)

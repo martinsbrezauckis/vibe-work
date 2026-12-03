@@ -32,7 +32,7 @@ export function VoiceChatStrip({ sessionId }: { sessionId: string }): ReactEleme
   const auto = useVoiceSettings((s) => s.voiceChatAutoEnd);
   // Said once: an error. Not the loop's phases or the live words (Vibe Work's own voice is talking with the person,
   // and the microphone would hear the screen reader).
-  const said = mine && error !== null ? error : "";
+  const said = mine ? (proxyNote(error, "voiceChat", false) ?? "") : "";
   useEffect(() => {
     if (said !== "") announce(said, { assertive: true });
   }, [said]);
@@ -67,9 +67,12 @@ export function VoiceChatStrip({ sessionId }: { sessionId: string }): ReactEleme
             ? "Vibe is waiting for your answer on the card in the chat."
             : phase === "speaking"
               ? "Vibe is answering. Listening resumes after the answer."
-              : (error ?? "Voice chat stopped for a moment.");
+              : (proxyNote(error, "voiceChat", false) ?? "Voice chat stopped for a moment.");
   const extra =
-    phase === "error" ? null : (error ?? proxyNote(note, "voiceChat", phase === "listening"));
+    phase === "error"
+      ? null
+      : (proxyNote(error, "voiceChat", false) ??
+        proxyNote(note, "voiceChat", phase === "listening"));
   return (
     <div
       className={`dictation vchat-strip vchat-strip-${phase}${phase === "error" ? " dictation-error" : ""}`}

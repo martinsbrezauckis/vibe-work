@@ -22,6 +22,23 @@ pub(crate) const STOP_RESTART_MESSAGE: &str =
 /// No timeout or restart-state claim when native Stop release cannot be confirmed.
 pub(crate) const STOP_UNCONFIRMED_MESSAGE: &str = "Vibe Work could not confirm that this chat's work has ended. Check the chat when it reconnects.";
 
+/// The sentence for a Stop that Vibe refused with a typed error, or `None` for every other answer. Chosen only by
+/// the method of the refused request and the typed error: a timeout, a lost connection or a dead server never gets
+/// here. The conflict that says there is no active turn keeps its raw text: `stops::took` and
+/// `stop_tree::interrupt_finished` read it.
+fn stop_refusal(method: &str, error: &vw_protocol::ProtocolError) -> Option<String> {
+    if error.code == vw_protocol::ProtocolErrorCode::Conflict && error.message == "No active turn" {
+        return None;
+    }
+    match method {
+        "turn/interrupt" => Some(vw_vocabulary::texts::STOP_NOT_CONFIRMED.to_owned()),
+        "session/subagents/interrupt" => {
+            Some(vw_vocabulary::texts::STOP_SUBAGENT_NOT_CONFIRMED.to_owned())
+        }
+        _ => None,
+    }
+}
+
 /// Why a core could not start.
 #[derive(Debug, thiserror::Error)]
 pub enum CoreStartError {
@@ -183,6 +200,22 @@ pub struct CoreError {
     /// For `serverError`: Vibe's own error code (`not_found`, `stale_turn`, ...); for `keyService`:
     /// the key service's reason word.
     pub server_code: Option<String>,
+    /// The file the person can open to repair what this error names. Set only by the core where it builds its own
+    /// repair sentence ([`RepairTarget`] is a closed set of names, never a path), never from text Vibe, Mistral or a
+    /// page sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub repair: Option<RepairTarget>,
+}
+
+/// A file the person can open to repair what a [`CoreError`] names. The window maps each name to the one file it
+/// stands for (its command takes no path), so nothing a server, an agent or a page wrote can choose the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub enum RepairTarget {
+    /// Vibe Work's own Vibe config file (`config.toml` in the app's own Vibe home).
+    AppConfig,
 }
 
 impl CoreError {
@@ -197,6 +230,7 @@ impl CoreError {
             server_code: None,
             capture_block: None,
             protected_values_withheld: None,
+            repair: None,
         }
     }
 
@@ -309,11 +343,13 @@ impl CoreError {
             RpcError::Remote { error, .. } if error.code.as_str() == "conflict" && error.message.starts_with("A turn is already running") && matches!(method, "session/history/clear" | "session/rewind" | "turn/start") => {
                 "A reply is still running. Answer the pending approval or press Stop, then try again.".to_owned()
             }
+            remote @ RpcError::Remote { error: refusal, .. } => {
+                stop_refusal(method, refusal).unwrap_or_else(|| {
+                    crate::config_validation::detail(refusal).unwrap_or_else(|| remote.to_string())
+                })
+            }
             RpcError::Timeout { id: 0, after, .. } => {
                 format!("{method}: no ready server within {after:?}")
-            }
-            remote @ RpcError::Remote { error, .. } => {
-                crate::config_validation::detail(error).unwrap_or_else(|| remote.to_string())
             }
             other => other.to_string(),
         };
@@ -325,6 +361,7 @@ impl CoreError {
             server_code,
             capture_block: None,
             protected_values_withheld: None,
+            repair: None,
         }
     }
 
@@ -363,6 +400,7 @@ impl CoreError {
             .then(|| "stopped".to_owned()),
             capture_block: None,
             protected_values_withheld: None,
+            repair: None,
         }
     }
 }
@@ -517,3 +555,7 @@ mod tests {
 #[cfg(test)]
 #[path = "error_close_tests.rs"]
 mod close_tests;
+
+#[cfg(test)]
+#[path = "stop_refused_tests.rs"]
+mod stop_refused_tests;

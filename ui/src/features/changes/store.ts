@@ -8,6 +8,8 @@
  * - Every revert (a file, a block, all) asks first; a file is deleted only after a confirmation that
  *   names it, and the core refuses (`confirmDeletes`) any request that does not name every deleted file.
  * - `stale` ("file changed") reloads the view and says so; nothing is retried behind the user's back.
+ * - Keep and Revert name the review the person looked at (`reviewId`, kept with a pending confirmation), so a
+ *   review replaced since (the chat's folder changed, a restart) refuses them, even with the same files.
  * - A `changesUpdated` event reloads a session the store already shows.
  * - Completed reads render during ongoing edits; later refreshes never hold an earlier caller open.
  */
@@ -26,19 +28,55 @@ import type {
 import type { CoreController } from "../../state/coreStore";
 import { createStore } from "../../state/createStore";
 import { pruneSessions } from "../../state/prune";
-import { bulkDeletes, deletedByRevert, shownInFull } from "./model";
+import { bulkDeletes, bulkRestores, deletedByRevert, shownInFull } from "./model";
 import { restoreRewindReply, type RewindDestination } from "../../state/composerRewind";
 import { validIdentity } from "../../state/gitIdentity";
 import { summarize } from "../../state/sessionSummary";
 import { reviewPath, type ReviewTarget } from "./reviewTarget";
 import { createReadQueue } from "./readQueue";
 
+/** Files Revert all leaves alone, grouped by why. */
+function keptOnRevert(
+  view: ChangesView,
+): Pick<Extract<Confirm, { kind: "revertAll" }>, "kept" | "ignored" | "tracked"> {
+  const named = (pick: (file: FileChange) => boolean): string[] =>
+    view.files.filter((file) => file.keptOnRevert && pick(file)).map((file) => file.path);
+  return {
+    kept: named((f) => f.ignoredNow !== true && f.trackedNow !== true),
+    ignored: named((f) => f.ignoredNow === true),
+    tracked: named((f) => f.ignoredNow !== true && f.trackedNow === true),
+  };
+}
+
 /** A confirmation waiting in the tab. */
 export type Confirm =
-  | { kind: "keepUnseen"; sessionId: string; file: FileChange }
-  | { kind: "revertFile"; sessionId: string; file: FileChange; deletes: string[] }
-  | { kind: "revertHunk"; sessionId: string; file: FileChange; hunk: Hunk }
-  | { kind: "revertAll"; sessionId: string; fingerprint: string; deletes: string[]; files: number }
+  | { kind: "keepUnseen"; sessionId: string; file: FileChange; reviewId: string | null }
+  | {
+      kind: "revertFile";
+      sessionId: string;
+      file: FileChange;
+      deletes: string[];
+      reviewId: string | null;
+    }
+  | {
+      kind: "revertHunk";
+      sessionId: string;
+      file: FileChange;
+      hunk: Hunk;
+      reviewId: string | null;
+    }
+  | {
+      kind: "revertAll";
+      sessionId: string;
+      fingerprint: string;
+      deletes: string[];
+      restores: string[];
+      kept: string[];
+      ignored: string[];
+      tracked: string[];
+      files: number;
+      reviewId: string | null;
+    }
   | { kind: "undoTurn"; sessionId: string; turnNumber: number; preview: UndoPreview }
   | {
       kind: "history";
@@ -117,22 +155,45 @@ export function createChanges(core: CoreController, rewind: RewindDestination) {
   const setBusy = (sessionId: string, busy: boolean) => {
     store.set((s) => ({ ...s, busy: put(s.busy, sessionId, busy) }));
   };
-  const fail = async (sessionId: string, thrown: unknown): Promise<void> => {
+  const fail = async (
+    sessionId: string,
+    thrown: unknown,
+    request?: ChangesRequest,
+    reviewId?: string | null,
+  ): Promise<void> => {
     const error = toCallError(thrown).error;
     if (error.code === "confirmDeletes") {
-      const deletes = (error.summary ?? "").split("\n").filter((p) => p !== "");
       const view = store.get().views[sessionId];
-      if (view !== undefined)
+      // A late error must never turn a file action or an old review into an all-files action on a new one.
+      if (
+        request?.op === "revert" &&
+        request.target.kind === "all" &&
+        typeof reviewId === "string" &&
+        view?.reviewId === reviewId &&
+        view.fingerprint === request.target.fingerprint
+      ) {
+        const deletes = (error.summary ?? "").split("\n").filter((p) => p !== "");
+        const fingerprint = request.target.fingerprint;
         store.set((s) => ({
           ...s,
           confirm: {
             kind: "revertAll",
             sessionId,
-            fingerprint: view.fingerprint,
+            fingerprint,
             deletes,
+            restores: bulkRestores(view),
+            ...keptOnRevert(view),
             files: view.files.length,
+            reviewId,
           },
         }));
+      } else {
+        await controller.load(sessionId);
+        store.set((s) => ({
+          ...s,
+          error: put(s.error, sessionId, "File changed. Refreshed: check again."),
+        }));
+      }
       return;
     }
     // A rewind can come back with "Runtime work is pending" while Vibe finishes the last turn; the
@@ -147,18 +208,29 @@ export function createChanges(core: CoreController, rewind: RewindDestination) {
     if (error.code === "stale") await controller.load(sessionId);
     store.set((s) => ({ ...s, error: put(s.error, sessionId, message) }));
   };
-  /** Runs a request that answers with a view, with the busy flag and error handling. */
-  const act = async (sessionId: string, request: ChangesRequest): Promise<void> => {
+  /** The review the person is looking at (absent for a view that cannot be kept or reverted). */
+  const shown = (sessionId: string): string | undefined => store.get().views[sessionId]?.reviewId;
+  /** Runs a request that answers with a view, with the busy flag and error handling. Keep and Revert carry the
+   * id of the review the person looked at (`reviewId`; a confirmation keeps the one it was asked for). */
+  const act = async (
+    sessionId: string,
+    request: ChangesRequest,
+    reviewId: string | null | undefined = shown(sessionId),
+  ): Promise<void> => {
     setBusy(sessionId, true);
     try {
-      const result = await run(request);
+      const named: ChangesRequest =
+        (request.op === "keep" || request.op === "revert") && typeof reviewId === "string"
+          ? { ...request, reviewId }
+          : request;
+      const result = await run(named);
       if (result.kind === "view") {
         setView(result.view);
         if (request.op === "enableHistory")
           store.set((s) => ({ ...s, completion: put(s.completion, sessionId, "history") }));
       }
     } catch (thrown) {
-      await fail(sessionId, thrown);
+      await fail(sessionId, thrown, request, reviewId);
     } finally {
       setBusy(sessionId, false);
     }
@@ -211,6 +283,8 @@ export function createChanges(core: CoreController, rewind: RewindDestination) {
           if (repositories[sessionId] === repo)
             store.set((s) => ({
               ...s,
+              views: Object.fromEntries(Object.entries(s.views).filter(([id]) => id !== sessionId)),
+              confirm: s.confirm?.sessionId === sessionId ? null : s.confirm,
               error: put(s.error, sessionId, toCallError(thrown).error.message),
             }));
         }
@@ -240,36 +314,57 @@ export function createChanges(core: CoreController, rewind: RewindDestination) {
       file: FileChange,
       hunk: Hunk,
       confirmed = false,
+      reviewId: string | null | undefined = shown(sessionId),
     ): Promise<void> {
+      if (file.keptOnRevert) return;
       if (!confirmed) {
-        store.set((s) => ({ ...s, confirm: { kind: "revertHunk", sessionId, file, hunk } }));
+        store.set((s) => ({
+          ...s,
+          confirm: { kind: "revertHunk", sessionId, file, hunk, reviewId: reviewId ?? null },
+        }));
         return;
       }
-      await act(sessionId, { op: "revert", sessionId, target: hunkTarget(file, hunk) });
+      await act(sessionId, { op: "revert", sessionId, target: hunkTarget(file, hunk) }, reviewId);
     },
     /** Keeps a file; one the user was not shown line by line (too large, binary) is kept only after a
      * confirmation that says so. */
-    async keepFile(sessionId: string, file: FileChange, confirmed = false): Promise<void> {
+    async keepFile(
+      sessionId: string,
+      file: FileChange,
+      confirmed = false,
+      reviewId: string | null | undefined = shown(sessionId),
+    ): Promise<void> {
       if (!shownInFull(file) && !confirmed) {
-        store.set((s) => ({ ...s, confirm: { kind: "keepUnseen", sessionId, file } }));
+        store.set((s) => ({
+          ...s,
+          confirm: { kind: "keepUnseen", sessionId, file, reviewId: reviewId ?? null },
+        }));
         return;
       }
-      await act(sessionId, { op: "keep", sessionId, target: fileTarget(file) });
+      await act(sessionId, { op: "keep", sessionId, target: fileTarget(file) }, reviewId);
     },
     /** Reverts a file after a short confirmation; one the session created is deleted only after the
      * confirmation names it. */
-    async revertFile(sessionId: string, file: FileChange, confirmed = false): Promise<void> {
+    async revertFile(
+      sessionId: string,
+      file: FileChange,
+      confirmed = false,
+      reviewId: string | null | undefined = shown(sessionId),
+    ): Promise<void> {
+      if (file.keptOnRevert) return;
       const deletes = [deletedByRevert(file)].filter((p): p is string => p !== null);
       if (!confirmed) {
-        store.set((s) => ({ ...s, confirm: { kind: "revertFile", sessionId, file, deletes } }));
+        store.set((s) => ({
+          ...s,
+          confirm: { kind: "revertFile", sessionId, file, deletes, reviewId: reviewId ?? null },
+        }));
         return;
       }
-      await act(sessionId, {
-        op: "revert",
+      await act(
         sessionId,
-        target: fileTarget(file),
-        deletePaths: deletes,
-      });
+        { op: "revert", sessionId, target: fileTarget(file), deletePaths: deletes },
+        reviewId,
+      );
     },
     keepAll(sessionId: string): Promise<void> {
       const view = store.get().views[sessionId];
@@ -291,7 +386,10 @@ export function createChanges(core: CoreController, rewind: RewindDestination) {
           sessionId,
           fingerprint: view.fingerprint,
           deletes: bulkDeletes(view),
+          restores: bulkRestores(view),
+          ...keptOnRevert(view),
           files: view.files.length,
+          reviewId: view.reviewId ?? null,
         },
       }));
     },
@@ -347,18 +445,22 @@ export function createChanges(core: CoreController, rewind: RewindDestination) {
       const id = pending.sessionId;
       switch (pending.kind) {
         case "keepUnseen":
-          return controller.keepFile(id, pending.file, true);
+          return controller.keepFile(id, pending.file, true, pending.reviewId);
         case "revertFile":
-          return controller.revertFile(id, pending.file, true);
+          return controller.revertFile(id, pending.file, true, pending.reviewId);
         case "revertHunk":
-          return controller.revertHunk(id, pending.file, pending.hunk, true);
+          return controller.revertHunk(id, pending.file, pending.hunk, true, pending.reviewId);
         case "revertAll":
-          return act(id, {
-            op: "revert",
-            sessionId: id,
-            target: { kind: "all", fingerprint: pending.fingerprint },
-            deletePaths: pending.deletes,
-          });
+          return act(
+            id,
+            {
+              op: "revert",
+              sessionId: id,
+              target: { kind: "all", fingerprint: pending.fingerprint },
+              deletePaths: pending.deletes,
+            },
+            pending.reviewId,
+          );
         case "history":
           return act(id, {
             op: "enableHistory",

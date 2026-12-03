@@ -123,6 +123,10 @@ sessionId: string,
  */
 state: JsonValue,
 /**
+ * Store generation of this snapshot, when known.
+ */
+generation?: number,
+/**
  * The resolved access mode for display, including the app's trusted record before attachment.
  */
 accessMode?: string,
@@ -141,7 +145,11 @@ resyncPending: boolean,
 /**
  * Turns this store marked interrupted after a resume.
  */
-interruptedTurns: Array<string>, };
+interruptedTurns: Array<string>,
+/**
+ * Turn origins observed from accepted replies or channel events, never inferred from a read.
+ */
+turnGenerations?: Record<string, number>, };
 
 export type SessionRowView = {
 /**

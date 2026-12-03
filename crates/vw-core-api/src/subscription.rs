@@ -145,6 +145,7 @@ impl CoreSubscription {
                         runtime,
                         access_mode,
                     },
+                ..
             } => {
                 *access_mode = crate::restore::display_mode(
                     &shared,

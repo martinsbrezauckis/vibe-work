@@ -8,16 +8,19 @@
 //!
 //! What follows: the channel, the agent's tool credential (Vibe starts the new session's MCP server from the old
 //! session's derived config, so it presents the old credential), the access profile and restart tracking, the
-//! process monitor (registrations, re-attached processes, the port lease, the ledger), the agent's launch records,
-//! the preview, the terminals, the Changes baseline and diff comments, the session copy's record and the
-//! project filing. The old session's Project and File viewers close (their next use opens them for the new id).
+//! process monitor (registrations, re-attached processes, the port lease, the ledger) with Vibe's own process
+//! receipts, the agent's launch records, the preview, the terminals, the Changes baseline and diff comments, the
+//! session copy's record and the project filing. The old session's Project and File viewers close (their next use
+//! opens them for the new id).
 //!
 //! Depends on: `channels`, `agent_tools`, `access`, vw-procmon, `previews`, vw-terminal, `changes`, `worktrees`,
 //! `projects_filing`, `pages`, `files`. Called by: `sessions::observe` (request results);
 //! `new_chat` uses [`move_running`] when the first message on the New chat screen started a session.
 //! Invariants:
 //! - Idempotent: a second call for the same pair finds nothing left under `old` and moves nothing.
-//! - Nothing is stopped or restarted: the same shells, processes and ports, owned by `new`.
+//! - Nothing this module moves is stopped or restarted: the same shells, processes and ports, owned by `new`.
+//!   What it does not move stays with `old`: Vibe's own background processes keep running there and keep `old`
+//!   open, but a sub-agent running in `old` does not keep it open: it is interrupted when Vibe releases `old`.
 //! - Each moved resource announces itself for `new` (terminal, preview, changes, comments, projects events), so a
 //!   window that shows `new` re-reads it.
 
@@ -72,8 +75,15 @@ pub(crate) async fn handed_off(shared: &Arc<Shared>, old: &str, new: &str) {
 /// Moves what runs for `old` to `new`: the process monitor's records and port lease, the terminals and the
 /// preview with its web tabs. Shared by a Vibe hand-off and the New chat screen's first message (`new_chat`).
 pub(crate) async fn move_running(shared: &Arc<Shared>, old: &str, new: &str) {
-    let (monitor, from, to) = (shared.procmon.clone(), old.to_owned(), new.to_owned());
-    match tokio::task::spawn_blocking(move || monitor.session_handed_off(&from, &to)).await {
+    shared.vibe_processes.link_predecessor(old, new);
+    let (state, from, to) = (shared.clone(), old.to_owned(), new.to_owned());
+    match tokio::task::spawn_blocking(move || {
+        state
+            .vibe_processes
+            .hand_off_other_processes(&state.procmon, &from, &to)
+    })
+    .await
+    {
         Ok(Ok(report)) => tracing::debug!(?report, "process monitor followed the hand-off"),
         Ok(Err(error)) => tracing::warn!(%error, "process ledger not rewritten after a hand-off"),
         Err(error) => tracing::warn!(%error, "process monitor hand-off task failed"),

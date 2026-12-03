@@ -419,7 +419,11 @@ async fn call_prepared(
         .map_err(|reason| pending.refusal(shared, session, browser).unwrap_or(reason))?;
     let mut answer = super::output_file::send(shared, session, tool, args, consent)
         .await
-        .map_err(|reason| pending.refusal(shared, session, browser).unwrap_or(reason))?;
+        .map_err(|reason| {
+            pending
+                .refusal_after_send(shared, session, browser)
+                .unwrap_or(reason)
+        })?;
     super::person_stop::read_stop_behind(shared, tool, &answer).await;
     if request {
         answer = super::session_start::fresh(

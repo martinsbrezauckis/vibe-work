@@ -27,6 +27,10 @@ pub struct SessionSnapshot {
     pub session_id: String,
     /// The full `PublicSessionState` as wire JSON.
     pub state: Value,
+    /// Store generation of this snapshot, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional, type = "number"))]
+    pub generation: Option<u64>,
     /// The resolved access mode for display, including the app's trusted record before attachment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
@@ -40,6 +44,10 @@ pub struct SessionSnapshot {
     pub resync_pending: bool,
     /// Turns this store marked interrupted after a resume.
     pub interrupted_turns: Vec<String>,
+    /// Turn origins observed from accepted replies or channel events, never inferred from a read.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[cfg_attr(feature = "ts", ts(optional, type = "Record<string, number>"))]
+    pub turn_generations: std::collections::BTreeMap<String, u64>,
 }
 
 impl From<SessionView> for SessionSnapshot {
@@ -51,11 +59,13 @@ impl From<SessionView> for SessionSnapshot {
         Self {
             session_id: v.session_id,
             state: v.state,
+            generation: v.generation,
             access_mode: None,
             last_event_id: v.last_event_id,
             local_only: v.local_only,
             resync_pending: v.resync_pending,
             interrupted_turns: v.interrupted_turns,
+            turn_generations: v.turn_generations,
         }
     }
 }

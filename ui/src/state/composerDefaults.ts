@@ -4,7 +4,7 @@
  * Reads are coalesced across origins. Project thinking wins over the app preference; explicit picks
  * and existing conversations are never initialized again. A failed model read or pick leaves the chat sendable.
  */
-import type { JsonValue } from "../protocol/core";
+import type { CoreError, JsonValue } from "../protocol/core";
 import { toCallError } from "../protocol/client/types";
 import {
   configuredModelPin,
@@ -65,7 +65,7 @@ export function prepareComposerSession(
   sessionId: string,
   fresh = false,
   given?: CurrentPick,
-  reportFailure?: (message: string) => void,
+  reportFailure?: (error: CoreError) => void,
 ): Promise<boolean> {
   const held = given ?? {
     alias: null,
@@ -151,7 +151,7 @@ export function prepareComposerSession(
       initialization.ready.add(sessionId);
       return true;
     } catch (thrown) {
-      if (picking) reportFailure?.(toCallError(thrown).error.message);
+      if (picking) reportFailure?.(toCallError(thrown).error);
       return false;
     }
   };

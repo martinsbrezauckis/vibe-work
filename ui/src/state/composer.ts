@@ -18,7 +18,7 @@ import {
   unfetchedAccountModels,
 } from "../features/composer/model/models";
 import type { ComposerActions } from "./composerImpl";
-import { runningTurnId } from "../features/composer/model/session";
+import { liveTurnId } from "../features/composer/model/session";
 import { type SentContent, createComposerStore, takeContent } from "./composerStore";
 import { requestComposerFocus } from "./composerFocus";
 import { NEW_CHAT } from "./newChatKey";
@@ -38,6 +38,9 @@ export interface NewChatHandOver {
   finishStart(started: string | null): Promise<void>;
 }
 
+/** The most a person waits for the model list on Send while the saved default is unconfirmed. */
+const LOBBY_WAIT_MS = 3000;
+
 /** The asynchronous actions the facade forwards to the loaded implementation. */
 const DEFERRED = [
   "stop",
@@ -45,6 +48,7 @@ const DEFERRED = [
   "retryPluginRefresh",
   "replaceQueued",
   "removeQueued",
+  "resumeQueue",
   "loadRuntime",
   "prepareSession",
   "loadConfig",
@@ -113,8 +117,6 @@ export function createComposer(deps: {
       core: null,
       actions: null,
       debugApi: null,
-      // No core: nothing is ever sent, so there is nothing to hold back.
-      setSendGuard: (): void => undefined,
       setContentTaken: (): void => undefined,
       setContentSettled: (): void => undefined,
       setNewChatStarter: (): void => undefined,
@@ -144,8 +146,7 @@ export function createComposer(deps: {
     pending: new Map(),
     choices: new Map(),
   };
-  // A document admission guard and attachment send lifecycle, installed after the composer is created.
-  let sendGuard: ((sessionId: string) => string | null) | null = null;
+  // The attachment send lifecycle, installed after the composer is created.
   let contentTaken: ((sessionId: string, context: readonly ContextItem[]) => void) | null = null;
   let contentSettled:
     ((sessionId: string, context: readonly ContextItem[], sent: boolean) => void) | null = null;
@@ -274,11 +275,16 @@ export function createComposer(deps: {
       };
       try {
         const impl = await load(bound);
-        await impl.loadConfig();
-        if (
-          held.alias === null &&
-          unresolvedDefaultAlias(composer.store.get().config ?? undefined) !== null
-        ) {
+        // While the saved default is unconfirmed the read looks for the model list again, and an unreachable one
+        // can keep it for many seconds. The refusal below does not wait for that: the read goes on, and what it
+        // brings confirms the default for the next Send.
+        await impl.loadConfig(
+          unresolvedDefaultAlias(composer.store.get().config ?? undefined) === null
+            ? undefined
+            : LOBBY_WAIT_MS,
+        );
+        const unresolved = unresolvedDefaultAlias(composer.store.get().config ?? undefined);
+        if (unresolved !== null && (held.alias === null || held.alias === unresolved)) {
           composer.restore(
             NEW_CHAT,
             content.text,
@@ -469,11 +475,6 @@ export function createComposer(deps: {
         if (keyBlocked !== null)
           return Promise.resolve({ ok: false, kind: "key", message: keyBlocked });
         if (sessionId === NEW_CHAT) return sendNewChat();
-        const blocked = sendGuard?.(sessionId) ?? null;
-        if (blocked !== null) {
-          composer.note(sessionId, blocked);
-          return Promise.resolve({ ok: false as const, kind: "documents", message: blocked });
-        }
         const content = takeContent(composer, sessionId);
         if (content === null) {
           return Promise.resolve({
@@ -506,10 +507,7 @@ export function createComposer(deps: {
         const blocked = deps.keyGuard?.() ?? null;
         if (blocked !== null) return Promise.resolve({ ok: false, kind: "key", message: blocked });
         const entry = core.store.get().sessions[sessionId];
-        if (
-          composer.store.get().sending[sessionId] === true ||
-          runningTurnId(entry?.state ?? null, entry?.session) !== null
-        )
+        if (composer.store.get().sending[sessionId] === true || liveTurnId(entry) !== null)
           return Promise.resolve({
             ok: false,
             kind: "busy",
@@ -606,10 +604,6 @@ export function createComposer(deps: {
   const actions = facade("ui");
   /** What the `ui/composer` route uses: every call and every piece of content is the Debug API's. */
   const debugApi = facade("debug-api");
-  /** Installs the check that can hold a message back (the documents controller). */
-  const setSendGuard = (guard: (sessionId: string) => string | null): void => {
-    sendGuard = guard;
-  };
   const setContentTaken = (
     callback: (sessionId: string, context: readonly ContextItem[]) => void,
   ): void => {
@@ -641,7 +635,6 @@ export function createComposer(deps: {
     core,
     actions,
     debugApi,
-    setSendGuard,
     setContentTaken,
     setContentSettled,
     setNewChatStarter,

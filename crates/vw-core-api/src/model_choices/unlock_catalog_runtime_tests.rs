@@ -392,9 +392,7 @@ async fn closed_catalog_then_networked_start(policy: &str) {
         "zai-glm-5-3-flash"
     );
     core.shutdown().await;
-    let endpoint = api.base.trim_start_matches("http://").to_owned();
-    api.task.abort();
-    let _ = api.task.await;
+    api.set_offline();
 
     let core = keyed_core(root.path(), &work, &keys).await;
     let offline = call(&core, "config/read", json!({})).await;
@@ -432,7 +430,8 @@ async fn closed_catalog_then_networked_start(policy: &str) {
             == "The saved model for this chat cannot be checked because Vibe Work has no model list from Mistral yet. If Vibe Work could not reach Mistral when it started, check the network or proxy settings and restart Vibe Work once the connection is back.",
         "{blocked:?}"
     );
-    let api = LocalModelApi::start_with_catalog_on(true, &endpoint).await;
+    api.set_catalog(Some((true, false)));
+    api.routes.lock().unwrap().clear();
     let same_process = call(&core, "config/read", json!({})).await;
     eprintln!(
         "DEFAULTPIN B port_reopened_same_process={} routes={:?} toml={}",

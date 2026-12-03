@@ -54,10 +54,15 @@ mod browser;
 pub(crate) mod callbacks;
 pub(crate) use callbacks::callback_handler;
 
+#[cfg(test)]
+#[path = "pump_generation_tests.rs"]
+mod generation_tests;
+
 /// Items of the lobby or of one session channel, as the forwarders deliver them. `key` is `None`
 /// for the lobby.
 struct Item {
     key: Option<ChannelKey>,
+    generation: u64,
     inbound: Option<Inbound>,
     lagged: bool,
 }
@@ -72,6 +77,8 @@ struct Resynced {
 struct Pump {
     weak: Weak<Shared>,
     generation: u64,
+    /// Boundaries already delivered. Different admissions can enqueue out of order after unlocking.
+    boundary_seen: BTreeSet<u64>,
     items: mpsc::Sender<Item>,
     resyncs: JoinSet<Resynced>,
     /// Browser releases after terminal turn updates; cancelled when the pump ends.
@@ -85,7 +92,7 @@ struct Pump {
 }
 
 /// Forwards one subscription into the pump's queue until it ends.
-fn forward(sub: Subscription, key: Option<ChannelKey>, items: mpsc::Sender<Item>) {
+fn forward(sub: Subscription, key: Option<ChannelKey>, generation: u64, items: mpsc::Sender<Item>) {
     tokio::spawn(async move {
         let mut sub = sub;
         loop {
@@ -93,6 +100,7 @@ fn forward(sub: Subscription, key: Option<ChannelKey>, items: mpsc::Sender<Item>
             let end = inbound.is_none();
             let item = Item {
                 key,
+                generation,
                 lagged: end && sub.was_dropped_for_lag(),
                 inbound,
             };
@@ -107,7 +115,7 @@ fn forward(sub: Subscription, key: Option<ChannelKey>, items: mpsc::Sender<Item>
 /// `loads` carries the store updates that commands made, `feeds` the subscriptions of new channels.
 pub(crate) async fn run(
     weak: Weak<Shared>,
-    first: Option<Subscription>,
+    first: Option<(Subscription, u64)>,
     mut loads: mpsc::Receiver<Applied>,
     mut feeds: mpsc::UnboundedReceiver<Feed>,
 ) {
@@ -122,12 +130,13 @@ pub(crate) async fn run(
         _ => 0,
     };
     let (items, mut queue) = mpsc::channel(4096);
-    if let Some(sub) = first {
-        forward(sub, None, items.clone());
+    if let Some((sub, generation)) = first {
+        forward(sub, None, generation, items.clone());
     }
     let mut pump = Pump {
         weak,
         generation,
+        boundary_seen: BTreeSet::new(),
         items,
         resyncs: JoinSet::new(),
         browser_releases: JoinSet::new(),
@@ -146,7 +155,13 @@ pub(crate) async fn run(
                     return;
                 }
             }
-            Some(feed) = feeds.recv() => forward(feed.sub, Some(feed.key), pump.items.clone()),
+            Some(feed) = feeds.recv() => match feed {
+                Feed::Channel { key, sub } => forward(sub, Some(key), key.0, pump.items.clone()),
+                Feed::Boundary(applied) => {
+                    let Some(shared) = pump.weak.upgrade() else { return; };
+                    pump.after_apply(&shared, &applied);
+                }
+            },
             changed = states.changed() => {
                 if changed.is_err() {
                     return;
@@ -194,6 +209,10 @@ impl Pump {
         let Some(shared) = self.weak.upgrade() else {
             return false;
         };
+        let Some(boundary) = shared.store.advance_generation(item.generation) else {
+            return true;
+        };
+        self.after_apply(&shared, &boundary);
         if let Some(key) = item.key {
             // A channel of a dead server. (A newer one is fine: a command can open a channel on the
             // new server before this loop has seen the generation change.)
@@ -261,7 +280,7 @@ impl Pump {
                     .as_ref()
                     .filter(|sid| completed.is_some() && shared.channels.switch_stale(sid))
                     .cloned();
-                let applied = warnings::apply(&shared.store, n, session);
+                let applied = warnings::apply_from(&shared.store, item.generation, n, session);
                 self.after_apply(&shared, &applied);
                 if let Some(params) = completed {
                     crate::model_choices::provider_completed(&shared, &params);
@@ -284,8 +303,8 @@ impl Pump {
         match (key, lagged) {
             (None, true) => {
                 warn!("lobby subscription lagged; resubscribing and resyncing");
-                if let Some(conn) = shared.supervisor.current() {
-                    forward(conn.subscribe(), None, self.items.clone());
+                if let Some((conn, generation)) = shared.supervisor.current_tagged() {
+                    forward(conn.subscribe(), None, generation, self.items.clone());
                 }
                 self.resync_all(shared);
             }
@@ -296,7 +315,7 @@ impl Pump {
                     "channel subscription lagged; resubscribing"
                 );
                 if let Some(sub) = shared.channels.resubscribe(key) {
-                    forward(sub, Some(key), self.items.clone());
+                    forward(sub, Some(key), key.0, self.items.clone());
                 }
                 self.resync_source(shared, Some(key));
             }
@@ -338,6 +357,11 @@ impl Pump {
         if !matches!(state, SupervisorState::Ready { .. }) {
             shared.keep_awake.working(false);
         }
+        if let SupervisorState::Ready { generation, .. } = state
+            && let Some(boundary) = shared.store.advance_generation(*generation)
+        {
+            self.after_apply(&shared, &boundary);
+        }
         shared.emit(CoreEvent::Server {
             status: ServerStatus::from(state),
         });
@@ -355,8 +379,8 @@ impl Pump {
                 shared.gate.session_closed(&view.session_id);
             }
             self.open_callbacks.clear();
-            if let Some(conn) = shared.supervisor.current() {
-                forward(conn.subscribe(), None, self.items.clone());
+            if let Some((conn, generation)) = shared.supervisor.current_tagged() {
+                forward(conn.subscribe(), None, generation, self.items.clone());
             }
             let reopen = shared.channels.reset(*generation);
             debug!(
@@ -364,7 +388,7 @@ impl Pump {
                 reopen = reopen.len(),
                 "pump follows a new server"
             );
-            let inflight = recovery::in_progress_turns(&shared, reopen);
+            let inflight = recovery::in_progress_turns(&shared, reopen, *generation);
             recovery::restore_detached(&shared, inflight);
         }
         true
@@ -372,6 +396,12 @@ impl Pump {
 
     /// Carries out the actions of one store update and keeps the callback book in step.
     fn after_apply(&mut self, shared: &Arc<Shared>, applied: &Applied) {
+        if let Some(generation) = applied.boundary_generation {
+            if !self.boundary_seen.insert(generation) {
+                return;
+            }
+            crate::stops::admit_generation(shared, generation);
+        }
         for change in &applied.changes {
             if let Change::Replaced { session_id } = change {
                 shared.history_loading.start(shared, session_id);
@@ -386,7 +416,12 @@ impl Pump {
             self.browser_changed(shared, change);
             crate::on_demand::observe(shared, change);
             crate::queue_return::observe(shared, change);
-            crate::stops::observe(shared, change);
+            crate::stops::observe_from(
+                shared,
+                change,
+                applied.producer_generation,
+                applied.boundary_generation,
+            );
             crate::resume_models::observe(shared, change);
             if let Change::CallbacksChanged {
                 session_id,

@@ -43,7 +43,7 @@ const GUARDS: [(&str, &str, usize); 9] = [
     (
         "vibe_resume_guard.py",
         include_str!("../src/vibe_resume_guard.py"),
-        2,
+        3,
     ),
     (
         "vibe_keychain_guard.py",

@@ -82,7 +82,11 @@ fn handle_line(shared: &Arc<Shared>, handlers: &mut JoinSet<()>, bytes: &[u8]) {
 /// process reader parsed the outer frame and hands over the inner message, `mux.rs`).
 pub(crate) fn dispatch_value(shared: &Arc<Shared>, handlers: &mut JoinSet<()>, value: Value) {
     match classify(value) {
-        Classified::Response { id, outcome } => shared.complete(&id, outcome),
+        Classified::Response {
+            id,
+            outcome,
+            ambiguous,
+        } => shared.complete(&id, outcome, ambiguous),
         Classified::Notification(notification) => {
             bump(&shared.counters.notifications);
             shared.fan_out(&Inbound::Notification(notification));

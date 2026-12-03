@@ -1,0 +1,12 @@
+{
+  "error": {
+    "code": "EXTENSION_UPDATE_REQUIRED",
+    "details": null,
+    "message": "This extension does not support typing into the focused field without a ref. Pass the field ref, or ask the user to update the Vibe Work extension and check chrome_status for page.type.focused before omitting ref."
+  },
+  "hostError": {
+    "code": "EXTENSION_UPDATE_REQUIRED",
+    "details": null,
+    "message": "This extension does not support typing into the focused field without a ref. Pass the field ref, or ask the user to update the Vibe Work extension and check chrome_status for page.type.focused before omitting ref."
+  }
+}

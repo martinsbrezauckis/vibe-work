@@ -186,9 +186,25 @@ def _require_scheduled_model(adapter):
         )
 
 
+def _configuration_landed(adapter):
+    """Whether the parent's written configuration has reached its Core and its child bindings.
+
+    A model write sets the session override at once, so the saved-model check passes, but the
+    derivation is only pushed (refreshing the inherited child bindings) when no turn runs. Until
+    then the write is parked, and while a push is in flight the flag is already clear but the
+    apply lock is held. The parked state is one flag with no record of what changed, so any parked
+    change counts, and a child tick waits until the parent's next turn boundary lands it.
+    Synchronous and lock-free: it only looks.
+    """
+    deferred = adapter._deferred
+    return not deferred.parked and not deferred._applying.locked()
+
+
 def install_scheduled_model_guard():
     require_guarded_vibe("scheduled-model guard")  # noqa: F821 - launcher prepends the version check
     from mistralai_vibe_local_harness.vibe._session import UnifiedHarnessSessionBackend
+    from mistralai_vibe_local_harness.vibe._host import UnifiedHarnessSessionBackendHost
+    from mistralai_vibe_local_harness.vibe._subagents._controller import ChildMessageResult
 
     async def start_scheduled_turn(self, params, loop_id):
         # Keep the native turn-start boundary: it lands parked configuration
@@ -199,3 +215,36 @@ def install_scheduled_model_guard():
             return await self._start_turn(params, scheduled_loop_id=loop_id)
 
     UnifiedHarnessSessionBackend.start_scheduled_turn = start_scheduled_turn
+
+    original_child = UnifiedHarnessSessionBackendHost.message_idle_child
+    if getattr(original_child, "_vw_saved_model_guard", False):
+        return
+
+    async def message_idle_child(self, root_session_id, child_session_id, message, *, content_meta=None):
+        root = self._live_session(root_session_id)
+        if root is not None:
+            # The pinned adapter calls this only for child schedules, inside its
+            # archive gate and about once a second, also while the parent runs a
+            # turn. Only the saved-model check runs here. It is synchronous, so it
+            # reads one state without an await, and it takes none of the parent's
+            # turn-start lock, settle or lifecycle lock: those belong to the
+            # parent's own turn starts, and a child tick holding them would delay
+            # the person's Stop and Send and land a parked folder change mid-step.
+            # A restore written while the parent is idle lands at once and refreshes
+            # the inherited child bindings; one parked behind a running turn lands
+            # at that turn's end, and until then the config shows the saved model
+            # while the child bindings still hold the old one.
+            adapter = getattr(root._settle_configuration, "__self__", None)
+            try:
+                _require_scheduled_model(adapter)
+            except ValueError:
+                # Native busy accounting keeps this occurrence due until restoration.
+                return ChildMessageResult(outcome="busy")
+            if not _configuration_landed(adapter):
+                return ChildMessageResult(outcome="busy")
+        return await original_child(
+            self, root_session_id, child_session_id, message, content_meta=content_meta,
+        )
+
+    message_idle_child._vw_saved_model_guard = True
+    UnifiedHarnessSessionBackendHost.message_idle_child = message_idle_child

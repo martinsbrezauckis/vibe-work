@@ -36,6 +36,7 @@ async fn terminal_turn(
         loop {
             if let Some(CoreEvent::Change {
                 change: SessionChange::TurnUpserted { turn, .. },
+                ..
             }) = events.next().await
                 && turn["id"] == expected_id
                 && turn["status"] == expected_status

@@ -14,11 +14,15 @@
  *   item). Before resending a `turn/start` / `turn/steer` the history is checked for our anchor
  *   id: if the message is there, the first send arrived and nothing is sent again. Any other failure
  *   drops the keys.
+ * - A message is steered only into a running turn this window read from the Vibe server that runs now. A
+ *   turn read before the server was replaced (`SessionEntry.staleTurn`) is not steered into: the message starts
+ *   a new turn, with the same restore and no-resend rules as any send.
  * - `!cmd` runs only from text typed in the box, by the user or a Debug API client (`model/message`
  *   `classify`; the Debug API acts as the user, and the core supplies its confirmation); a call the
  *   gate still wants confirmed (the window's own dialog) is asked for here, like the session delete flow.
  */
 import { syncPromptHistory } from "./promptHistory";
+import { BADGE_LABEL } from "./sessionSummary";
 import type { CommandResult, JsonValue } from "../protocol/core";
 import { type CoreCallError, toCallError } from "../protocol/client/types";
 import {
@@ -70,6 +74,7 @@ export type RetryAttempts = Map<string, { turnId: string; outcome: Promise<SendO
 export function createSendActions(deps: {
   core: CoreController;
   composer: ComposerStore;
+  origin: "ui" | "debug-api" | "window";
   runCommand: (sessionId: string, name: string, args: string) => Promise<SendOutcome>;
   /** Shared by the user's and the Debug API's action sets, so their sends of one session stay in order. */
   chains: Map<string, Promise<unknown>>;
@@ -281,12 +286,25 @@ export function createSendActions(deps: {
         composer.restore(sessionId, text, context, images, content.literal, content.by);
       return fail(sessionId, "documents", toCallError(error));
     }
-    const turnId = core.store.get().server.phase === "running" ? running(sessionId) : null;
-    // Separate button requests must not become a steer if the session started working meanwhile.
+    const shown = core.store.get().server.phase === "running" ? running(sessionId) : null;
+    // A list row is not a read of the running turn; keep the message until the chat is opened.
+    if (shown !== null && entry(sessionId)?.state === null && wanted !== "queue") {
+      const message = BADGE_LABEL.stuck;
+      if (content.restoreOnFailure !== false)
+        composer.restore(sessionId, text, context, images, content.literal, content.by);
+      composer.note(sessionId, message);
+      return { ok: false, kind: "busy", message };
+    }
+    // Only a turn read from the server that runs now is steered into. One read before the server was replaced
+    // may be dead (`staleTurn`): the message starts a new turn, and a queued one stays queued (it names no turn).
+    const turnId = shown !== null && shown === entry(sessionId)?.staleTurn ? null : shown;
+    // Separate button requests must not become a steer if a live turn started working meanwhile.
     if (content.restoreOnFailure === false && turnId !== null)
       return { ok: false, kind: "busy", message: "The agent is working; try when it is done" };
     const voice = content.voice === true;
-    const asked: SendMode = turnId === null ? "send" : wanted === "send" ? "steer" : wanted;
+    let asked: SendMode = "send";
+    if (turnId !== null) asked = wanted === "send" ? "steer" : wanted;
+    else if (shown !== null && wanted === "queue") asked = "queue";
     // A voice turn is a queued turn even when the session is idle: only `session/turn/enqueue` carries
     // a context entry, and Vibe starts an idle session's item at once. A steer carries no context.
     const waiting = waitingForInput(entry(sessionId)?.state ?? null, turnId);
@@ -467,9 +485,19 @@ export function createSendActions(deps: {
         );
         return false;
       }
+      const editId = heldEditId ?? crypto.randomUUID();
+      const restore = () => {
+        composer.restoreQueueEdit(sessionId, text, queueItemId, {
+          ...(heldEditId === undefined
+            ? { by: deps.origin === "debug-api" ? "debug-api" : "user" }
+            : {}),
+          keepEditor: heldEditId === undefined,
+          operation: editId,
+        });
+      };
       const old = queuedEntries(sessionId, queueItemId);
       if (!Array.isArray(old)) {
-        composer.restoreQueueEdit(sessionId, text, queueItemId);
+        restore();
         composer.note(
           sessionId,
           "This queued message is no longer waiting. Your edit is in the message box.",
@@ -486,7 +514,6 @@ export function createSendActions(deps: {
         );
         return { ...e, content: [{ type: "text", text }, ...rest] };
       });
-      const editId = heldEditId ?? crypto.randomUUID();
       const idempotencyKey = retryKey ?? crypto.randomUUID();
       let started = heldEditId !== undefined;
       // Route saves have no inline editor: claim the lock before its first server snapshot arrives.
@@ -503,39 +530,54 @@ export function createSendActions(deps: {
           idempotencyKey,
           entries,
         });
-        composer.clearEditing(sessionId);
+        if (heldEditId !== undefined) composer.clearEditing(sessionId);
         return true;
       } catch (thrown) {
+        const error = toCallError(thrown);
         let releaseFailed = false;
-        const uncertainStart = !started && MAYBE_DELIVERED.has(toCallError(thrown).error.code);
-        if (
-          heldEditId === undefined &&
-          (started || MAYBE_DELIVERED.has(toCallError(thrown).error.code))
-        ) {
+        const uncertainStart = !started && MAYBE_DELIVERED.has(error.error.code);
+        if (heldEditId === undefined && (started || uncertainStart)) {
           try {
-            await call("session/turn/queue/edit/cancel", { sessionId, queueItemId, editId });
+            // This is cleanup, not the person's Cancel: cancel can release the original item to run.
+            await call("session/turn/queue/edit/abandon", { sessionId, queueItemId, editId });
           } catch {
             releaseFailed = true;
           }
         }
         if (
-          toCallError(thrown).error.code === "notFound" ||
-          toCallError(thrown).error.serverCode === "not_found" ||
+          error.error.code === "notFound" ||
+          error.error.serverCode === "not_found" ||
           queuedEntries(sessionId, queueItemId) === null
         ) {
-          composer.restoreQueueEdit(sessionId, text, queueItemId);
+          restore();
           composer.note(
             sessionId,
             "This queued message is no longer waiting. Your edit is in the message box.",
           );
         } else if (heldEditId === undefined) {
-          if (releaseFailed || uncertainStart)
-            composer.note(sessionId, TEXT.queueEditReleaseUnknown);
-          else fail(sessionId, "queue", toCallError(thrown));
+          restore();
+          composer.note(
+            sessionId,
+            releaseFailed || uncertainStart
+              ? `${error.error.message} ${TEXT.queueEditReleaseUnknown}`
+              : error.error.message,
+          );
         }
         return false;
       } finally {
         composer.queueEditSaves.delete(editId);
+      }
+    },
+    /** Resumes a paused queue through the same Core work-admission path as every other caller. */
+    async resumeQueue(sessionId: string): Promise<boolean> {
+      try {
+        await call("session/turn/queue/resume", { sessionId });
+        composer.note(sessionId, null);
+        return true;
+      } catch (thrown) {
+        // A Resume button has no outcome row: keep the refusal visible, including key errors.
+        composer.note(sessionId, toCallError(thrown).error.message);
+        return false;
       }
     },
     /** Removes a queued turn before it starts. */

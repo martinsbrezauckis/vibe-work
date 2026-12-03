@@ -15,6 +15,7 @@
  */
 import type { JsonValue, SessionRowView } from "../protocol/core";
 import type { SessionEntry } from "./sessionSummary";
+import { withEffectiveMark } from "./staleTurn";
 
 /** Paging and loading state of the index. */
 export interface IndexState {
@@ -81,7 +82,7 @@ function mergeRow(row: SessionRowView, known: SessionEntry | undefined): Session
       ...(row.accessMode === undefined ? {} : { accessMode: row.accessMode }),
     };
   }
-  return {
+  return withEffectiveMark({
     id,
     session,
     state: null,
@@ -90,7 +91,10 @@ function mergeRow(row: SessionRowView, known: SessionEntry | undefined): Session
     ...(row.accessMode === undefined ? {} : { accessMode: row.accessMode }),
     openCallbackIds: known?.openCallbackIds ?? [],
     ...(known?.runtime === undefined ? {} : { runtime: known.runtime }),
-  };
+    ...(known?.deadTurns === undefined ? {} : { deadTurns: known.deadTurns }),
+    ...(known?.turnGenerations === undefined ? {} : { turnGenerations: known.turnGenerations }),
+    ...(known?.generation === undefined ? {} : { generation: known.generation }),
+  });
 }
 
 /** Merges `rows` into the sessions without removing anything (a page append, or a bare listing). */

@@ -238,6 +238,7 @@ async fn replay_read_it_to_me_calls_the_tool_for_the_previous_reply() {
                     },
                     Some(CoreEvent::Change {
                         change: vw_core_api::SessionChange::TurnUpserted { turn, .. },
+                        ..
                     }) if turn["status"] == "completed" => break,
                     _ => {}
                 }
@@ -330,7 +331,7 @@ async fn user_turn(core: &vw_core_api::Core, session: &str) {
                     execute(core, json!({"type":"answerCallback", "sessionId":session_id,
                         "callbackId":callback_id, "output":{"type":"approval", "decision":{"type":"deny"}}})).await;
                 }
-                Some(CoreEvent::Change { change: SessionChange::TurnUpserted { turn, .. } })
+                Some(CoreEvent::Change { change: SessionChange::TurnUpserted { turn, .. }, .. })
                     if turn["status"] == "completed" => break,
                 _ => {}
             }

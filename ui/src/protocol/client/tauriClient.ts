@@ -9,9 +9,11 @@
  */
 import { Channel, invoke } from "@tauri-apps/api/core";
 
+import { flushPreferences } from "../../state/persist";
 import type { Command, CommandResult, CoreEvent, PagesResult, SessionExportView } from "../core";
 import {
   type CliSharingView,
+  type ConfigFileOpened,
   type CoreClient,
   type DocumentsPicked,
   type PickedFile,
@@ -62,9 +64,11 @@ export function createTauriClient(): CoreClient {
         };
       },
       attention: (count) => call("desktop_attention", { count }),
+      preferences: (update) => call("desktop_preferences", { update: update ?? null }),
       settings: (enabled) => call("desktop_settings", { enabled: enabled ?? null }),
       startupAccessibilityNotice: () => call("desktop_startup_accessibility_notice", {}),
       async quit() {
+        await flushPreferences();
         await call<null>("app_quit", {});
       },
       focusApp: async () => {
@@ -108,9 +112,12 @@ export function createTauriClient(): CoreClient {
       call<PagesResult | null>("export_page", { sessionId, path }),
     exportSession: (sessionId: string) =>
       call<SessionExportView | null>("export_session", { sessionId }),
+    savePicture: (png: string) => call<string | null>("save_picture", { png }),
     async revealFolder(path) {
       await call<null>("reveal_folder", { path });
     },
+    // No argument: the core names the file.
+    openConfigFile: () => call<ConfigFileOpened>("open_config_file", {}),
     async openLink(url) {
       await call<null>("open_link", { url });
     },

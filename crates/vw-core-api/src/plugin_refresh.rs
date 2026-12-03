@@ -20,13 +20,14 @@ use crate::event::{AlertKind, CoreEvent};
 use crate::mcp_keys_config::ConfigEditError;
 
 #[cfg(test)]
+#[path = "plugin_refresh_admission_tests.rs"]
+mod admission_tests;
+#[cfg(test)]
 #[path = "plugin_refresh_barrier.rs"]
 pub(crate) mod barrier;
 
 #[path = "plugin_refresh_failure.rs"]
 mod failure;
-#[path = "plugin_refresh_instructions.rs"]
-mod instructions;
 
 pub(crate) const MCP_DISCOVERY_WITHHELD: &str = "pluginMcpDiscoveryWithheld";
 
@@ -46,12 +47,11 @@ async fn discovery_guard<'a>(
 struct Inner {
     locks: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
     pending: HashSet<String>,
-    /// Chats whose instructions must be refreshed before their next work or resume.
-    instructions: HashMap<String, Arc<()>>,
     /// Also covers cancellation/timeouts: no subsequent send may reuse a hookless channel.
     reopen: HashSet<String>,
-    /// Chats this core sent (or may have sent) work this run: a turn, a queue item, a shell command or context.
-    admitted: HashSet<String>,
+    /// Chats this core sent (or may have sent) work this run, including an authorized queue drain or loop run.
+    /// True means a successful operation proved promotion.
+    admitted: HashMap<String, bool>,
     /// Chats this core started (`session/start` answered) this run.
     created: HashSet<String>,
 }
@@ -88,14 +88,11 @@ impl Refresh {
         if inner.pending.remove(old) {
             inner.pending.insert(new.to_owned());
         }
-        if let Some(token) = inner.instructions.remove(old) {
-            inner.instructions.entry(new.to_owned()).or_insert(token);
-        }
         if inner.reopen.remove(old) {
             inner.reopen.insert(new.to_owned());
         }
-        if inner.admitted.remove(old) {
-            inner.admitted.insert(new.to_owned());
+        if let Some(promoted) = inner.admitted.remove(old) {
+            inner.admitted.insert(new.to_owned(), promoted);
         }
         // A handed-off conversation has run: never "unstarted".
         inner.created.remove(old);
@@ -104,7 +101,6 @@ impl Refresh {
     pub(crate) fn forget(&self, id: &str) {
         let mut inner = self.inner();
         inner.pending.remove(id);
-        inner.instructions.remove(id);
         inner.reopen.remove(id);
         inner.admitted.remove(id);
         inner.created.remove(id);
@@ -117,10 +113,15 @@ impl Refresh {
     pub(crate) fn admission(&self, method: &str, params: &Value) -> Admission<'_> {
         let id = params["sessionId"]
             .as_str()
-            .filter(|_| builds_runtime(method))
+            .filter(|_| builds_runtime(method) || method == "loops/create")
             .filter(|id| {
                 let mut inner = self.inner();
-                let first = inner.admitted.insert((*id).to_owned());
+                let first = if inner.admitted.contains_key(*id) {
+                    false
+                } else {
+                    inner.admitted.insert((*id).to_owned(), false);
+                    true
+                };
                 if first && inner.pending.contains(*id) {
                     inner.reopen.insert((*id).to_owned());
                 }
@@ -144,9 +145,19 @@ impl Refresh {
     pub(crate) fn unstarted(&self, shared: &crate::core::Shared, id: &str) -> bool {
         let known = {
             let inner = self.inner();
-            inner.created.contains(id) && !inner.admitted.contains(id)
+            inner.created.contains(id) && !inner.admitted.contains_key(id)
         };
         known && crate::recovery::never_ran(shared, id)
+    }
+
+    /// A successful context injection or loop creation promotes a turnless Vibe session durably.
+    pub(crate) fn promoted(&self, id: &str) {
+        self.inner().admitted.insert(id.to_owned(), true);
+    }
+
+    /// Promotion was positively confirmed by one of those operations during this run.
+    pub(crate) fn is_promoted(&self, id: &str) -> bool {
+        self.inner().admitted.get(id) == Some(&true)
     }
 
     pub(crate) fn needs_reopen(&self, id: &str) -> bool {
@@ -161,6 +172,14 @@ pub(crate) struct Admission<'a> {
 }
 
 impl Admission<'_> {
+    /// Undoes the mark for a request the core refused itself before sending it (the saved instructions changed after
+    /// the last check). `refused_by` treats a local transport error as possibly sent, so this is a separate undo.
+    pub(crate) fn not_sent(mut self) {
+        if let Some(id) = self.id.take() {
+            self.refresh.inner().admitted.remove(&id);
+        }
+    }
+
     /// Undoes the mark only when the request never left the core: the gate refused it before sending, or it could not
     /// be encoded. Every other outcome keeps it, Vibe's own error answer included (Vibe may have built the runtime
     /// before it failed, e.g. a subagent setup error after `promote`), as do a timeout, a dead server, an unreadable
@@ -174,8 +193,9 @@ impl Admission<'_> {
     }
 }
 
-/// The calls after which Vibe has built a never-run chat's runtime (vibe 3.0.x `_session.py`: every caller of
-/// `_runtime_for_turn_locked`: start, enqueue, queue replace, context inject, and the shell command's host effect).
+/// Calls that build a runtime or authorize deferred work that can build one. Queue resume schedules a drain and
+/// Run now makes a saved loop due on the next idle tick; mark them conservatively before sending. Queue replace,
+/// context inject and the shell command also need a current runtime or host binding.
 pub(crate) fn builds_runtime(method: &str) -> bool {
     crate::changes::starts_work(method)
         || matches!(
@@ -214,13 +234,19 @@ impl Core {
         let id = self.shared.channels.canonical(id);
         let held = loop {
             let held = self.shared.plugin_refresh.lock(&id).await;
+            if method == "session/turn/queue/edit/save" && !self.shared.channels.has_channel(&id) {
+                return Err(crate::instructions_refresh::not_applied(
+                    vw_vocabulary::texts::SAVED_INSTRUCTIONS_OTHER,
+                    method,
+                ));
+            }
             if continuation.is_none()
                 && matches!(method, "turn/start" | "turn/retry" | "session/resume")
             {
                 crate::interrupted_send::prepare(self, &id).await?;
             }
-            if (builds_runtime(method) || reopens(method))
-                && self.shared.plugin_refresh.instructions_pending(&id)
+            if (crate::instructions_refresh::sends_work(method) || reopens(method))
+                && crate::instructions_refresh::stale(&self.shared, &id)
                 && !self.shared.stuck.is_stuck(&id)
             {
                 // A refresh may attach the chat before ordinary forward admission. A continuation
@@ -244,7 +270,6 @@ impl Core {
         // Explicit deferred closure (instructions/key refresh) also applies to a viewed chat. The idle
         // reaper preserves viewed channels, so finish the refresh here before admitting its next work.
         if builds_runtime(method)
-            && !self.shared.plugin_refresh.instructions_pending(&id)
             && self.shared.channels.closing_when_quiet(&id)
             && crate::recovery::quiet(&self.shared, &id)
         {
@@ -335,6 +360,7 @@ impl Core {
 
     /// The sole internal plugin/reload sender. Vibe rebinds the old lock on reload failure.
     pub(crate) async fn refresh_plugins_held(&self, id: &str) -> Result<(), CoreError> {
+        // An early refusal (`channels_admit.rs` checks again before hand-off): before the reopen mark below.
         crate::project_mcp::admit(&self.shared, "plugin/reload", &json!({"sessionId": id})).await?;
         // A chat that ran is reattached after the reload, which binds Vibe Work's host hooks to it again. A chat
         // that never ran has no runtime yet: Vibe keeps the re-pin as its pending binding and builds the runtime at
@@ -454,6 +480,8 @@ impl Core {
                 return Ok(());
             }
         };
+        // An early refusal (`channels_admit.rs` checks again before hand-off): it also tells the person why
+        // the tools are missing, which the write's own refusal cannot, because nobody waits for this refresh.
         if let Err(error) = crate::project_mcp::admit(
             &self.shared,
             "mcp_catalog/refresh",
@@ -523,19 +551,10 @@ impl Core {
 
 #[cfg(test)]
 mod tests {
-    use super::{Refresh, discovery_guard};
+    use super::discovery_guard;
     use serde_json::json;
     use std::sync::Arc;
     use std::time::Duration;
-    use vw_gate::GateError;
-    use vw_rpc::RpcError;
-
-    fn remote() -> GateError {
-        GateError::Transport(RpcError::Remote {
-            method: "turn/start".into(),
-            error: serde_json::from_value(json!({"code":"conflict","message":"no"})).unwrap(),
-        })
-    }
 
     #[tokio::test]
     async fn internal_discovery_admits_disabled_row_in_both_switch_states() {
@@ -729,62 +748,5 @@ mod tests {
             "converge after plugin discovery in same OFF period must be deduplicated"
         );
         core.shutdown().await;
-    }
-
-    #[test]
-    fn work_is_started_before_it_is_sent_and_only_a_refusal_before_sending_undoes_it() {
-        let refresh = Refresh::default();
-        let params = json!({"sessionId": "s"});
-        let admitted = |r: &Refresh| r.inner().admitted.contains("s");
-        // A read never marks.
-        drop(refresh.admission("session/read", &params));
-        assert!(!admitted(&refresh));
-        // Our gate refused it before sending: nothing started.
-        refresh
-            .admission("turn/start", &params)
-            .refused_by(&GateError::Denied {
-                method: "turn/start".into(),
-                reason: vw_gate::DenyReason::Unclassified,
-            });
-        assert!(!admitted(&refresh));
-        // Vibe's own error answer: Vibe may have built the runtime first, so the chat stays started.
-        refresh
-            .admission("turn/start", &params)
-            .refused_by(&remote());
-        assert!(admitted(&refresh));
-        refresh.forget("s");
-        assert!(!admitted(&refresh));
-        // No answer (timeout): may have started.
-        refresh
-            .admission("turn/start", &params)
-            .refused_by(&GateError::Transport(RpcError::Timeout {
-                method: "turn/start".into(),
-                id: 3,
-                after: Duration::from_secs(30),
-            }));
-        assert!(admitted(&refresh));
-        refresh.forget("s");
-        // A cancelled caller drops the guard: started.
-        drop(refresh.admission("session/turn/enqueue", &params));
-        assert!(admitted(&refresh));
-        // A later refusal does not undo an earlier mark.
-        refresh
-            .admission("turn/start", &params)
-            .refused_by(&GateError::Denied {
-                method: "turn/start".into(),
-                reason: vw_gate::DenyReason::Unclassified,
-            });
-        assert!(admitted(&refresh));
-        // Context injection and a queue replace also build Vibe's runtime.
-        for method in ["session/context/inject", "session/turn/queue/replace"] {
-            refresh.forget("s");
-            drop(refresh.admission(method, &params));
-            assert!(admitted(&refresh), "{method}");
-        }
-        // Started while a re-pin is still pending: reattached before the next send.
-        refresh.forget("s");
-        refresh.request("s");
-        drop(refresh.admission("turn/start", &params));
-        assert!(refresh.needs_reopen("s"));
     }
 }

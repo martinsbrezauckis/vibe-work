@@ -9,6 +9,10 @@ use std::time::SystemTime;
 use std::time::{Duration, Instant};
 use vw_agent_tools::wire::{SERVER_NAME, tools as names};
 
+#[path = "explicit_rules_versions.rs"]
+mod versions;
+pub(crate) use versions::{Revision, Source};
+
 /// If Vibe has not reported a policy yet, examine both supported policy layers conservatively.
 pub(super) const UNKNOWN_POLICY: &str = "__unknown__";
 
@@ -31,7 +35,7 @@ pub(super) fn governing(tool: &str) -> Vec<String> {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) enum Rule {
+pub(crate) enum Rule {
     #[default]
     Unset,
     Ask,
@@ -52,9 +56,15 @@ impl Rule {
 pub(super) struct Rules {
     entries: BTreeMap<String, Rule>,
     mcp_servers: BTreeSet<String>,
+    revisions: Vec<Revision>,
 }
 
 impl Rules {
+    /// Source revisions sampled by this rule read.
+    pub(super) fn revisions(&self) -> Vec<Revision> {
+        self.revisions.clone()
+    }
+
     pub(super) fn for_names(&self, names: &[String]) -> Rule {
         names.iter().fold(Rule::Unset, |decision, name| {
             decision.stricter(self.entries.get(name).copied().unwrap_or_default())
@@ -141,8 +151,8 @@ fn problem(path: &Path) -> String {
     )
 }
 
-#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
-pub(super) struct Context {
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct Context {
     pub source: String,
     pub home: PathBuf,
     pub roots: Vec<PathBuf>,
@@ -153,6 +163,7 @@ pub(super) struct Context {
 #[derive(Default)]
 pub(super) struct Cache {
     entries: BTreeMap<Context, Entry>,
+    versions: versions::Versions,
 }
 
 struct Entry {
@@ -161,13 +172,14 @@ struct Entry {
 }
 
 /// File metadata catches an agent's config edit before its next call without reparsing unchanged files.
-#[derive(Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 struct Stamp {
     len: u64,
     modified: Option<SystemTime>,
     created: Option<SystemTime>,
     readonly: bool,
     readable: bool,
+    content: Option<blake3::Hash>,
     #[cfg(unix)]
     dev: u64,
     #[cfg(unix)]
@@ -176,16 +188,52 @@ struct Stamp {
     ctime: i64,
     #[cfg(unix)]
     ctime_nsec: i64,
+    #[cfg(windows)]
+    identity: Option<vw_platform::final_path::FileIdentity>,
+    #[cfg(windows)]
+    change_time: Option<i64>,
 }
 
 fn stamp(path: &Path) -> Option<Stamp> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => {
+            return Some(Stamp {
+                len: 0,
+                modified: None,
+                created: None,
+                readonly: false,
+                readable: false,
+                content: None,
+                #[cfg(unix)]
+                dev: 0,
+                #[cfg(unix)]
+                ino: 0,
+                #[cfg(unix)]
+                ctime: 0,
+                #[cfg(unix)]
+                ctime_nsec: 0,
+                #[cfg(windows)]
+                identity: None,
+                #[cfg(windows)]
+                change_time: None,
+            });
+        }
+    };
+    let text = crate::search_read_rules::read(path);
+    #[cfg(windows)]
+    let handle = vw_platform::final_path::open_metadata_no_follow(path).ok();
     Some(Stamp {
         len: meta.len(),
         modified: meta.modified().ok(),
         created: meta.created().ok(),
         readonly: meta.permissions().readonly(),
-        readable: std::fs::File::open(path).is_ok(),
+        readable: text.is_ok(),
+        content: text
+            .ok()
+            .flatten()
+            .map(|text| blake3::hash(text.as_bytes())),
         #[cfg(unix)]
         dev: meta.dev(),
         #[cfg(unix)]
@@ -194,6 +242,16 @@ fn stamp(path: &Path) -> Option<Stamp> {
         ctime: meta.ctime(),
         #[cfg(unix)]
         ctime_nsec: meta.ctime_nsec(),
+        #[cfg(windows)]
+        identity: handle.as_ref().and_then(|file| {
+            vw_platform::final_path::identity(file)
+                .ok()
+                .map(|(identity, _)| identity)
+        }),
+        #[cfg(windows)]
+        change_time: handle
+            .as_ref()
+            .and_then(|file| vw_platform::final_path::change_time(file).ok()),
     })
 }
 
@@ -202,14 +260,26 @@ impl Cache {
         self.entries.clear();
     }
 
+    #[cfg(test)]
     pub(super) fn rules(&mut self, context: &Context) -> Result<Rules, String> {
+        self.read(context).0
+    }
+
+    pub(super) fn read(&mut self, context: &Context) -> (Result<Rules, String>, Vec<Revision>) {
+        let bindings = logical_bindings(context);
+        self.versions.observe_bindings(&bindings);
+        let binding_revisions = self.versions.binding_revisions(&bindings);
+        if bindings.iter().any(|(_, target)| target.is_none()) {
+            return (
+                Err("Not run: cannot check this chat's tool rules.".into()),
+                binding_revisions,
+            );
+        }
+        let paths = resolved_paths(&bindings);
         if self.entries.len() >= 512 {
             self.clear();
         }
-        let stamps: Vec<_> = config_paths(context)?
-            .iter()
-            .map(|path| stamp(path))
-            .collect();
+        let stamps = self.versions.observe(&paths);
         if self
             .entries
             .get(context)
@@ -218,15 +288,31 @@ impl Cache {
             self.entries.insert(
                 context.clone(),
                 Entry {
-                    rules: load(context),
+                    rules: load(context, &paths),
                     stamps,
                 },
             );
         }
-        self.entries.get(context).map_or_else(
-            || Err("Not run: cannot check this chat's tool rules.".to_owned()),
-            |entry| entry.rules.clone(),
-        )
+        let mut revisions = self.versions.revisions(&paths);
+        revisions.extend(binding_revisions);
+        let result = self
+            .entries
+            .get(context)
+            .map_or_else(
+                || Err("Not run: cannot check this chat's tool rules.".to_owned()),
+                |entry| entry.rules.clone(),
+            )
+            .map(|mut rules| {
+                rules.revisions.clone_from(&revisions);
+                rules
+            });
+        (result, revisions)
+    }
+
+    pub(super) fn observe_sources(&mut self) -> Vec<Revision> {
+        let revisions = self.versions.observe_all();
+        self.clear();
+        revisions
     }
 }
 
@@ -234,18 +320,52 @@ fn valid_profile(name: &str) -> bool {
     !name.is_empty() && !name.contains(['/', '\\']) && !matches!(name, "." | "..")
 }
 
-fn config_paths(context: &Context) -> Result<Vec<PathBuf>, String> {
-    vw_agent_tools::folders::rule_sources::config_paths(
-        &context.home,
-        &context.roots,
-        &context.mode,
-        context.agent.as_deref(),
-        UNKNOWN_POLICY,
-    )
-    .map_err(|_| "Not run: cannot check this chat's tool rules.".to_owned())
+fn logical_bindings(context: &Context) -> Vec<(PathBuf, Option<PathBuf>)> {
+    let mut names = Vec::new();
+    for dir in vw_agent_tools::folders::rule_sources::directories(&context.home, &context.roots) {
+        names.push(dir.join("config.toml"));
+        if context.mode == UNKNOWN_POLICY {
+            for policy in ["accept-edits", "auto-approve"] {
+                names.push(dir.join("agents").join(format!("{policy}.toml")));
+            }
+        } else {
+            names.push(dir.join("agents").join(format!("{}.toml", context.mode)));
+        }
+        if let Some(agent) = context
+            .agent
+            .as_deref()
+            .filter(|agent| *agent != context.mode)
+        {
+            names.push(dir.join("agents").join(format!("{agent}.toml")));
+        }
+    }
+    names.sort();
+    names.dedup();
+    names.push(context.home.join("managed_config_cache.json"));
+    names
+        .into_iter()
+        .map(|name| {
+            let target = vw_agent_tools::folders::resolve(&name).ok();
+            (name, target)
+        })
+        .collect()
 }
 
-fn load(context: &Context) -> Result<Rules, String> {
+fn resolved_paths(bindings: &[(PathBuf, Option<PathBuf>)]) -> Vec<PathBuf> {
+    let Some((cache, rest)) = bindings.split_last() else {
+        return Vec::new();
+    };
+    let mut paths: Vec<_> = rest
+        .iter()
+        .filter_map(|(_, target)| target.clone())
+        .collect();
+    paths.sort();
+    paths.dedup();
+    paths.extend(cache.1.clone());
+    paths
+}
+
+fn load(context: &Context, paths: &[PathBuf]) -> Result<Rules, String> {
     if !valid_profile(&context.mode)
         || context
             .agent
@@ -255,7 +375,7 @@ fn load(context: &Context) -> Result<Rules, String> {
         return Err("Not run: cannot check this chat's tool rules.".into());
     }
     let deadline = Instant::now() + Duration::from_secs(2);
-    let mut paths = config_paths(context)?;
+    let mut paths = paths.to_vec();
     let cache = paths
         .pop()
         .ok_or_else(|| "Not run: cannot check this chat's tool rules.".to_owned())?;
@@ -292,6 +412,25 @@ fn load(context: &Context) -> Result<Rules, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_stamp_detects_change_time_only_difference() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "same bytes").unwrap();
+        let before = stamp(&path).unwrap();
+        assert!(
+            before.change_time.is_some(),
+            "the held handle provides ChangeTime"
+        );
+        let mut changed = before.clone();
+        changed.change_time = Some(before.change_time.unwrap().wrapping_add(1));
+        assert!(
+            before != changed,
+            "change time alone changes the revision fingerprint"
+        );
+    }
 
     #[test]
     fn next_call_sees_a_config_change_without_reload() {

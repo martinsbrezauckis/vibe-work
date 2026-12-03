@@ -112,6 +112,7 @@ fn rulecopy_vibe_never_push_is_plain_in_added_and_updated_events() {
     .unwrap();
     let CoreEvent::Change {
         change: SessionChange::EntryUpserted { entry: shown, .. },
+        ..
     } = event
     else {
         panic!("entry event")
@@ -127,6 +128,7 @@ fn rulecopy_vibe_never_push_is_plain_in_added_and_updated_events() {
     .unwrap();
     let CoreEvent::Change {
         change: SessionChange::EntryPatched { patch, .. },
+        ..
     } = event
     else {
         panic!("patch event")
@@ -250,6 +252,7 @@ async fn rulecopy_subscription_projects_live_refusals_and_replays_the_same_snaps
     while let Some(event) = sub.try_next() {
         if let CoreEvent::Change {
             change: SessionChange::EntryUpserted { entry, .. },
+            ..
         } = event
         {
             assert_plain(&entry);
@@ -269,6 +272,7 @@ async fn rulecopy_subscription_projects_live_refusals_and_replays_the_same_snaps
     while let Some(event) = sub.try_next() {
         if let CoreEvent::Change {
             change: SessionChange::EntryPatched { patch, .. },
+            ..
         } = event
         {
             assert_plain(&json!({"state":patch[0]["value"]}));
@@ -291,4 +295,53 @@ async fn rulecopy_subscription_projects_live_refusals_and_replays_the_same_snaps
     );
     assert_eq!(f.core.asks(), []);
     f.finish().await;
+}
+
+#[tokio::test]
+async fn every_own_tool_never_reply_uses_the_plain_sentence_in_both_modes() {
+    let f = crate::feature_test_core::Fixture::new().await;
+    let mut all_failures = Vec::new();
+    for mode in ["accept-edits", "auto-approve"] {
+        f.core.shared.access.observe_request(
+            "session/agent/update",
+            "chat",
+            &json!({"agentName":mode}),
+        );
+        let mut failures = Vec::new();
+        for tool in vw_agent_tools::wire::tools::SESSION_TOOLS {
+            let mut raw = push_receipt();
+            let upstream = format!("Tool 'vw_{tool}' is permanently disabled");
+            raw["detail"]["toolName"] = json!(format!("mcp_vw.{tool}"));
+            for pointer in [
+                "/state/error/message",
+                "/state/output/error/message",
+                "/state/display/message",
+            ] {
+                *raw.pointer_mut(pointer).unwrap() = json!(upstream);
+            }
+            let expected = format!("Not run: your rule for mcp_vw.{tool} says Never.");
+            let mut result = json!({"state":{"history":[raw]}});
+            crate::sessions::project_result(
+                &f.core.shared,
+                "session/read",
+                &json!({"sessionId":"chat"}),
+                &mut result,
+            );
+            let state = &result["state"]["history"][0]["state"];
+            if state["error"]["message"] != expected
+                || state["outputText"] != expected
+                || state["display"]["message"] != expected
+                || state["output"]["error"]["message"] != expected
+            {
+                failures.push(tool);
+            }
+            assert_eq!(state["status"], "failed");
+            assert_eq!(state["decision"], "skip");
+        }
+        if !failures.is_empty() {
+            all_failures.push(format!("{mode}: {failures:?}"));
+        }
+    }
+    f.finish().await;
+    assert!(all_failures.is_empty(), "{}", all_failures.join("\n"));
 }

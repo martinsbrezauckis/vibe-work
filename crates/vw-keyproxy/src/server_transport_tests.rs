@@ -95,6 +95,101 @@ fn accept_retry(
 }
 
 #[tokio::test]
+async fn an_attachment_send_error_does_not_claim_mistral_was_unreachable() {
+    let key = KeyCell::new(KeyState::Ready(Arc::new(zeroize::Zeroizing::new(
+        "old-synthetic-key".to_owned(),
+    ))));
+    let shared = shared(key);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let upstream = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut bytes = [0_u8; 4096];
+        assert!(stream.read(&mut bytes).await.unwrap() > 0);
+    });
+    let request = request(&shared, format!("http://{addr}/v1/chat/completions"));
+    let Err(answer) = request
+        .with_deadline(tokio::time::Instant::now() + Duration::from_secs(5), false)
+        .await
+    else {
+        panic!("closed upstream must interrupt the request");
+    };
+    upstream.await.unwrap();
+    assert_eq!(answer.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let bytes = axum::body::to_bytes(answer.into_body(), 8192)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"]["type"], "vibe_work_request_interrupted");
+    assert_eq!(
+        body["error"]["message"],
+        "Vibe Work could not complete this request. Your saved messages are kept. Try again. If it keeps happening, check your network and Settings > Network."
+    );
+}
+
+#[tokio::test]
+async fn a_send_interrupted_after_connect_has_a_neutral_diagnosis() {
+    let key = KeyCell::new(KeyState::Ready(Arc::new(zeroize::Zeroizing::new(
+        "old-synthetic-key".to_owned(),
+    ))));
+    let shared = shared(key);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut bytes = [0_u8; 4096];
+        assert!(stream.read(&mut bytes).await.unwrap() > 0);
+    });
+    let mut request = request(&shared, format!("http://{addr}/v1/chat/completions"));
+    request.via_proxy = true;
+    let Err(answer) = request.bounded().await else {
+        panic!("closed upstream must interrupt the request");
+    };
+    server.await.unwrap();
+    assert_eq!(answer.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let bytes = axum::body::to_bytes(answer.into_body(), 8192)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"]["type"], "vibe_work_request_interrupted");
+}
+
+#[tokio::test]
+async fn a_timeout_after_connect_through_a_proxy_is_not_a_proxy_connect_failure() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut bytes = [0_u8; 1024];
+        assert!(stream.read(&mut bytes).await.unwrap() > 0);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    });
+    let error = vw_mistral::tls_builder()
+        .no_proxy()
+        .timeout(Duration::from_millis(100))
+        .build()
+        .unwrap()
+        .get(format!("http://{addr}/v1/model-catalog"))
+        .send()
+        .await
+        .unwrap_err();
+    assert!(error.is_timeout());
+    assert!(!error.is_connect());
+    let response = answer_cause(cause(&error, true), Some("chat-a"));
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let bytes = axum::body::to_bytes(response.into_body(), 8192)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"]["type"], "vibe_work_request_interrupted");
+    assert_eq!(
+        body["error"]["message"],
+        "Vibe Work could not complete this request. Your saved messages are kept. Try again. If it keeps happening, check your network and Settings > Network."
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn refused_first_connection_then_lock_never_sends_retry() {
     let key = KeyCell::new(KeyState::Ready(Arc::new(zeroize::Zeroizing::new(
         "old-synthetic-key".to_owned(),
@@ -353,7 +448,7 @@ async fn model_header_timeout_receipt_names_the_delay() {
     let body = String::from_utf8(body.to_vec()).unwrap();
     assert!(body.contains("vibe_work_model_timeout"), "{body}");
     assert!(
-        body.contains("The request to Mistral timed out. Try again."),
+        body.contains("The request to Mistral timed out. Your saved messages are kept. Try again."),
         "{body}"
     );
     assert!(!body.contains("could not reach"), "{body}");

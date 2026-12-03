@@ -51,6 +51,30 @@ pub const CALL_TIMEOUT: Duration = Duration::from_secs(50);
 /// Prefix for a lost reply to a process mutation: the request may have run, so it is never a refusal.
 pub const UNKNOWN_OUTCOME: &str = "Outcome unknown:";
 
+/// Explicit failure starts retained verbatim. The reason, not this prefix alone, determines whether work ran.
+pub const NOT_DONE_STARTS: [&str; 2] = ["Not run", "Not done"];
+
+/// Explicit starts that say the action ran or may have run: check the current state before repeating it.
+pub const MAY_HAVE_RUN_STARTS: [&str; 4] = [
+    UNKNOWN_OUTCOME,
+    // Input was sent to the page before the act failed or was stopped (`vw_browser::POST_INPUT_FAILED`).
+    "Stopped or failed after native input was sent.",
+    // A page script that ran and whose result the browser withheld: it did run.
+    "Result withheld:",
+    // A page script that ran and failed (`vw_browser::PAGE_SCRIPT_FAILED`).
+    "Page JavaScript failed:",
+];
+
+/// Whether the MCP adapter leaves an explicit failure start as it is. Every other text gets a neutral "Error: "
+/// prefix: a start alone does not prove that the call never ran. Nothing else is decided from wording.
+#[must_use]
+pub fn keeps_its_start(reason: &str) -> bool {
+    NOT_DONE_STARTS
+        .iter()
+        .chain(MAY_HAVE_RUN_STARTS.iter())
+        .any(|start| reason.starts_with(start))
+}
+
 /// Plain refusal for a tool absent from this build.
 pub const CHROME_UNAVAILABLE: &str = vw_vocabulary::texts::CHROME_UNAVAILABLE;
 
@@ -390,6 +414,8 @@ fn read_answer_until(
     }
 }
 
+/// The text of a failure after the request was written: the core may have carried it out. Every tool the agent can
+/// call says "Outcome unknown:"; only the hook-only calls (which fail closed in the hook) keep the plain reason.
 fn unconfirmed_process(tool: &str, reason: String) -> String {
     if tool == tools::PUSH {
         format!(
@@ -402,6 +428,11 @@ fn unconfirmed_process(tool: &str, reason: String) -> String {
     } else if tools::CHROME_TOOLS.contains(&tool) {
         format!(
             "{UNKNOWN_OUTCOME} Chrome Control did not return a confirmed reply, so the action may have run in Chrome. Check Chrome before trying again. ({reason})"
+        )
+    } else if tools::SESSION_TOOLS.contains(&tool) {
+        // The request was sent and its answer is lost: the core may have carried it out, so never "Not run".
+        format!(
+            "{UNKNOWN_OUTCOME} could not confirm {tool}: {reason}. It may have run; check its state before repeating it."
         )
     } else {
         reason

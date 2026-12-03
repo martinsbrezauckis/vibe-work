@@ -48,6 +48,7 @@ mod bridge;
 pub mod cli_sharing;
 pub mod commit_signature;
 mod config_comments;
+mod config_file;
 mod confirm;
 mod debug_token;
 pub mod default_model;
@@ -96,6 +97,7 @@ mod update_view;
 pub mod updates;
 
 pub use bridge::{UiBridge, UiOutcome, UiReply, UiReplyError, UiRequest};
+pub use config_file::ConfigFileOpened;
 pub use confirm::{
     AGENT_LINE, ALLOW_ONCE, CLOSE, CONTINUE, DEBUG_API_LINE, DIALOG_PARAMS_MAX_CHARS, DIALOG_TITLE,
     DONT_ALLOW, MAX_PAGES, NEXT_PART, PAGE_CHARS, SHORT_HEAD, SHORT_TAIL, SHOW_FULL,

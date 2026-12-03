@@ -2,9 +2,10 @@
 //! Called inside the common action loop, retaining Stop, ownership and action logging.
 //! Depends on: browser navigation and download/dialog handlers.
 //! Called by: the common browser action loop.
+use crate::act_effect::{ActState, Effect};
 use crate::{ActError, Action, Actor, Browser, Navigate};
 use serde_json::Value;
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::Arc;
 
 impl Browser {
     pub(crate) async fn perform(
@@ -14,7 +15,7 @@ impl Browser {
         nav: &dyn Navigate,
         consent: Option<&Value>,
         by: Actor,
-        native_sent: Arc<AtomicBool>,
+        native_sent: Arc<ActState>,
     ) -> Result<Value, ActError> {
         let raw_read = match action {
             Action::PageScript(_) | Action::Storage(crate::site_storage::Request::Read { .. }) => {
@@ -40,6 +41,11 @@ impl Browser {
                 error.protected_values_withheld = Some(count);
                 return Err(error);
             }
+        }
+        // The pure reads above change nothing; from here a host control that can change something may have had an
+        // effect. Page acts mark their own first step (`perform_page`, `page_element_act`).
+        if action.effect() == Effect::Host {
+            native_sent.may_have_effect(action);
         }
         match action {
             Action::Recording(request) => self.recording(session, request, by).await,

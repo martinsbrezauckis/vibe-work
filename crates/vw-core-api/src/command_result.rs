@@ -109,6 +109,11 @@ pub enum CommandResult {
     },
     /// A one-way operation succeeded (nothing else is returned).
     Done {},
+    /// `savePicture` wrote the picture.
+    PictureSaved {
+        /// The path written.
+        path: String,
+    },
     /// Vault unlock succeeded, while saved-default confirmation remains pending.
     RecoveryNotice {
         /// Plain words to show with the unlock result.

@@ -9,6 +9,8 @@ impl Command {
             Self::Feedback { .. } => "feedback",
             Self::PromptHistory { .. } => "promptHistory",
             Self::CopyText { .. } => "copyText",
+            Self::CopyPicture { .. } => "copyPicture",
+            Self::SavePicture { .. } => "savePicture",
             Self::ListSessions { .. } => "listSessions",
             Self::ReadSession { .. } => "readSession",
             Self::CancelOrphanedQueueEdit { .. } => "cancelOrphanedQueueEdit",

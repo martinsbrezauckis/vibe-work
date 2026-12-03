@@ -16,6 +16,7 @@ import { toCallError } from "../protocol/client/types";
 import type { ProjectView, ProjectsRequest, ProjectsResult } from "../protocol/core";
 import type { CoreController } from "./coreStore";
 import { requestComposerFocus } from "./composerFocus";
+import { repairOf } from "./notifications";
 import { createStore } from "./createStore";
 import type { Shell } from "./shellStore";
 import type { Toasts } from "./toastStore";
@@ -74,7 +75,7 @@ export function createProjectGroups(deps: { core: CoreController; shell: Shell; 
   const fail = (thrown: unknown): void => {
     const error = toCallError(thrown).error;
     if (error.code === "confirmationDeclined") return;
-    toasts.push({ kind: "error", bellKind: "failure", text: error.message });
+    toasts.push({ kind: "error", bellKind: "failure", text: error.message, ...repairOf(error) });
   };
   const run = async (request: ProjectsRequest): Promise<ProjectsResult> => {
     const result = await core.run({ type: "projects", request });

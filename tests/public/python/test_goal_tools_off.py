@@ -55,6 +55,10 @@ class Hooks:
 class ContinuationProbe:
     def __init__(self, goal):
         self._goal = type("SavedGoal", (), {"goal": goal})()
+        self.turn_started = False
+
+    async def _start_goal_continuation(self, goal):
+        self.turn_started = True
 
     def _user_work_waiting(self):
         raise AssertionError("a paused goal must return before continuation checks")
@@ -101,9 +105,9 @@ async def restored_goal():
         await reopened.restore()
         assert reopened.goal.status.value == "paused"
         print("saved goal on reopen: paused")
-        await UnifiedHarnessBackendAdapter._continue_goal_if_idle(
-            ContinuationProbe(reopened.goal)
-        )
+        probe = ContinuationProbe(reopened.goal)
+        await UnifiedHarnessBackendAdapter._continue_goal_if_idle(probe)
+        assert not probe.turn_started, "a paused goal started a continuation"
         print("saved goal continuation: no turn started")
 
 

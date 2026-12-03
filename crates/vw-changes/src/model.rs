@@ -17,8 +17,7 @@ use serde::{Deserialize, Serialize};
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub enum FileStatus {
-    /// Not in the baseline: the file did not exist when the review started (untracked files that existed
-    /// then are part of the baseline).
+    /// Not in the baseline; it may have been ignored when the review started.
     Added,
     /// Content (or mode) changed.
     Modified,
@@ -147,6 +146,15 @@ pub struct FileChange {
     /// both names are one file, so a revert renames it back and deletes nothing.
     #[serde(default)]
     pub case_only: bool,
+    /// Revert keeps this new-looking file because it may have been present at the start.
+    #[serde(default)]
+    pub kept_on_revert: bool,
+    /// Whether git currently ignores this file; None means the check failed.
+    #[serde(default)]
+    pub ignored_now: Option<bool>,
+    /// Whether git currently tracks this path; None means the check failed.
+    #[serde(default)]
+    pub tracked_now: Option<bool>,
     /// The current path as git's bytes (`path` is its shown form; kept by the core, never sent).
     #[serde(skip)]
     #[cfg_attr(feature = "ts", ts(skip))]

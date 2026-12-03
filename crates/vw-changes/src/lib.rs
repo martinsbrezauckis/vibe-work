@@ -27,21 +27,31 @@ mod error;
 mod files;
 pub mod git;
 mod hooks;
+mod ignored_start;
 mod ignoresnap;
 mod line_anchor;
 mod line_comments;
 mod linediff;
 mod model;
 mod objects;
+mod origin;
 mod parse;
 mod paths;
 mod plain;
+mod read_fixed;
 mod repo;
 mod review;
 mod statcache;
 mod store;
 mod watch;
 mod worktree;
+
+#[cfg(all(test, target_os = "linux"))]
+mod git_fifo_timeout_tests;
+#[cfg(all(test, unix))]
+mod git_unix_controls_tests;
+#[cfg(all(test, unix))]
+mod variable_race_tests;
 
 pub use baseline::{Baseline, FULL_PASS, Loaded, against_head, diff_against_head};
 pub use diff::{MAX_CHANGED_LINES, MAX_COMPARE_BYTES, MAX_DIFF_BYTES, refresh};
@@ -65,7 +75,10 @@ pub use repo::{MIN_GIT, Repo, discover, head_tree};
 pub use review::{
     UserSaveUndo, keep, record_user_save, repository_relative, revert, undo_user_save,
 };
-pub use store::{BaselineState, STATE_VERSION, SessionDir, now_ms, prepare_root, valid_session_id};
+pub use store::{
+    BaselineState, CheckoutIdentity, STATE_VERSION, SessionDir, now_ms, prepare_root,
+    valid_session_id,
+};
 pub use watch::{Debounce, Watcher, watch};
 pub use worktree::{LARGE_UNTRACKED, LargeFile, MAX_UNTRACKED, ignored, watch_ignored};
 

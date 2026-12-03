@@ -227,7 +227,7 @@ async fn reusing_an_ended_id_as_active_is_not_replayed_or_claimed_not_run() {
     core.shutdown().await;
 }
 
-/// The app uses its real gate, channel transport and pump; the peer answers only Vibe's interrupt method.
+/// The real gate, channel transport and pump; the peer answers interrupt and the subsequent queue hand-back.
 pub(super) fn runtime(core: &crate::Core) -> Arc<Mutex<Vec<Value>>> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let calls = Arc::new(Mutex::new(Vec::new()));
@@ -245,6 +245,20 @@ pub(super) fn runtime(core: &crate::Core) -> Arc<Mutex<Vec<Value>>> {
             let mut lines = BufReader::new(read).lines();
             while let Some(line) = lines.next_line().await.unwrap() {
                 let request: Value = serde_json::from_str(&line).unwrap();
+                if request["method"] == "session/turn/queue/read" {
+                    // This read is caused by the paused queue announced after interrupt, never before it.
+                    assert_eq!(chat, "a");
+                    assert_eq!(request["params"]["sessionId"], "a");
+                    assert_eq!(calls.lock().unwrap().len(), 1);
+                    let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                        "queue":{"paused":true,"editing":null,"items":[{"id":"queued","message":[{"type":"text","text":"Next message"}]}]}
+                    }});
+                    write
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .await
+                        .unwrap();
+                    continue;
+                }
                 if request["method"] == "session/turn/queue/remove" {
                     assert_eq!(request["params"]["sessionId"], "a");
                     assert_eq!(request["params"]["queueItemId"], "queued");
@@ -276,10 +290,34 @@ pub(super) fn runtime(core: &crate::Core) -> Arc<Mutex<Vec<Value>>> {
     calls
 }
 
+fn assert_only_a_interrupted_once(
+    core: &crate::Core,
+    calls: &Mutex<Vec<Value>>,
+    other_generation: u64,
+) {
+    assert_eq!(
+        *calls.lock().unwrap(),
+        vec![json!({"sessionId":"a","expectedTurnId":"one"})]
+    );
+    assert_eq!(
+        crate::stops::generation(&core.shared, "b"),
+        other_generation
+    );
+    assert_eq!(
+        core.shared.store.view("b").unwrap().state["turns"][0]["status"],
+        "in_progress"
+    );
+}
+
 async fn interrupted_once(profile: &str, browser: &str) {
     let core = fixture(&format!("person-stop-{browser}"), profile).await;
     let mut events = core.subscribe(None);
+    // Both peers belong to producer zero. Admit it before measuring Stop, as the real attach path does.
+    let _ = core.shared.store.advance_generation(0);
     let calls = runtime(&core);
+    // Producer admission advances this logical counter even without a Stop. Compare with the bound peer's
+    // initial generation so this assertion measures only the effect of stopping the other chat.
+    let other_generation = crate::stops::generation(&core.shared, "b");
     for state in ["stopping", "stopped", "stopped"] {
         status(&core, state, Instant::now());
     }
@@ -290,15 +328,7 @@ async fn interrupted_once(profile: &str, browser: &str) {
     })
     .await
     .expect("browser Stop must reach Vibe and project its Interrupted turn");
-    assert_eq!(
-        *calls.lock().unwrap(),
-        vec![json!({"sessionId":"a","expectedTurnId":"one"})]
-    );
-    assert_eq!(crate::stops::generation(&core.shared, "b"), 0);
-    assert_eq!(
-        core.shared.store.view("b").unwrap().state["turns"][0]["status"],
-        "in_progress"
-    );
+    assert_only_a_interrupted_once(&core, &calls, other_generation);
     let notice = tokio::time::timeout(Duration::from_secs(1), async {
         let mut notice = None;
         let mut returned = false;
@@ -366,6 +396,7 @@ async fn interrupted_once(profile: &str, browser: &str) {
         opened["vwMcpResult"]["structuredContent"]["sessionId"],
         "new-task"
     );
+    assert_only_a_interrupted_once(&core, &calls, other_generation);
     core.shutdown().await;
 }
 

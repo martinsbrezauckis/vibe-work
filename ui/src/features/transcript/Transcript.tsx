@@ -18,6 +18,7 @@ import { Icon } from "../../components/Icon";
 import { VList, type VListHandle } from "virtua";
 
 import type { JsonValue } from "../../protocol/core";
+import { DiagramOpenerProvider } from "../diagram/OpenerProvider";
 import { FileRefsProvider } from "../files/FileRef";
 import { useApp } from "../shell/AppContext";
 import { useCoreState } from "../shell/hooks";
@@ -116,70 +117,72 @@ export function Transcript({ sessionId }: { sessionId: string }): ReactElement {
   }
   return (
     <FileRefsProvider sessionId={sessionId}>
-      <div
-        data-testid="transcript.view"
-        className="tx"
-        {...follow.intent}
-        onContextMenu={quote.onContextMenu}
-        onKeyDown={(event) => {
-          follow.intent.onKeyDown(event);
-          quote.onKeyDown(event);
-        }}
-      >
-        {quote.element}
-        {/* find in this conversation (Ctrl F, or a message result of the global search). */}
-        <FindBar sessionId={sessionId} rows={rows} listRef={listRef} />
-        {todos !== null && todos.length > 0 ? <TodoStrip todos={todos} /> : null}
-        <PausedLine sessionId={sessionId} />
-        <LocalNetworkAsk sessionId={sessionId} />
-        {rows.length === 0 ? (
-          <div className="tx-empty">
-            <p>No messages yet. Vibe&apos;s answers, steps and approvals appear here.</p>
-          </div>
-        ) : (
-          <VList
-            ref={listRef}
-            data={rows}
-            className="tx-list"
-            aria-label={term("workNames", "session").name}
-            role="list"
-            aria-live="off"
-            data-focus-region="transcript"
-            tabIndex={0}
-            onScroll={(offset) => {
-              follow.onScroll(offset);
-              rememberAnchor(offset);
-            }}
-            onResize={follow.onResize}
-          >
-            {(row: Row, index: number) => (
-              <div role="listitem" aria-posinset={index + 1} aria-setsize={rows.length}>
-                {index === 0 && entry.state?.["historyTruncated"] === true ? (
-                  <div className="tx-row">
-                    <div className="other-row">Older messages are not shown.</div>
-                  </div>
-                ) : null}
-                <RowView key={row.key} row={row} sessionId={sessionId} />
-              </div>
-            )}
-          </VList>
-        )}
-        {follow.pinned ? null : (
-          <button
-            data-testid="transcript.transcript-jump-latest"
-            type="button"
-            className="jump-latest"
-            title="Jump to latest message"
-            aria-label="Jump to latest message"
-            onClick={follow.jump}
-          >
-            <Icon name="arrow-down" size={14} />
-            Jump to latest
-          </button>
-        )}
-        {/* Not while a page covers the work view: the page shows its own content. */}
-        {!covered && <SourcesPanel />}
-      </div>
+      <DiagramOpenerProvider sessionId={sessionId}>
+        <div
+          data-testid="transcript.view"
+          className="tx"
+          {...follow.intent}
+          onContextMenu={quote.onContextMenu}
+          onKeyDown={(event) => {
+            follow.intent.onKeyDown(event);
+            quote.onKeyDown(event);
+          }}
+        >
+          {quote.element}
+          {/* find in this conversation (Ctrl F, or a message result of the global search). */}
+          <FindBar sessionId={sessionId} rows={rows} listRef={listRef} />
+          {todos !== null && todos.length > 0 ? <TodoStrip todos={todos} /> : null}
+          <PausedLine sessionId={sessionId} />
+          <LocalNetworkAsk sessionId={sessionId} />
+          {rows.length === 0 ? (
+            <div className="tx-empty">
+              <p>No messages yet. Vibe&apos;s answers, steps and approvals appear here.</p>
+            </div>
+          ) : (
+            <VList
+              ref={listRef}
+              data={rows}
+              className="tx-list"
+              aria-label={term("workNames", "session").name}
+              role="list"
+              aria-live="off"
+              data-focus-region="transcript"
+              tabIndex={0}
+              onScroll={(offset) => {
+                follow.onScroll(offset);
+                rememberAnchor(offset);
+              }}
+              onResize={follow.onResize}
+            >
+              {(row: Row, index: number) => (
+                <div role="listitem" aria-posinset={index + 1} aria-setsize={rows.length}>
+                  {index === 0 && entry.state?.["historyTruncated"] === true ? (
+                    <div className="tx-row">
+                      <div className="other-row">Older messages are not shown.</div>
+                    </div>
+                  ) : null}
+                  <RowView key={row.key} row={row} sessionId={sessionId} />
+                </div>
+              )}
+            </VList>
+          )}
+          {follow.pinned ? null : (
+            <button
+              data-testid="transcript.transcript-jump-latest"
+              type="button"
+              className="jump-latest"
+              title="Jump to latest message"
+              aria-label="Jump to latest message"
+              onClick={follow.jump}
+            >
+              <Icon name="arrow-down" size={14} />
+              Jump to latest
+            </button>
+          )}
+          {/* Not while a page covers the work view: the page shows its own content. */}
+          {!covered && <SourcesPanel />}
+        </div>
+      </DiagramOpenerProvider>
     </FileRefsProvider>
   );
 }

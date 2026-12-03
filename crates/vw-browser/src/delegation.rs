@@ -2,8 +2,23 @@
 //! Depends on serde and the session outcome; called by the core's native authorizer.
 
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 use crate::sessions::{Actor, Outcome};
+
+/// A current person-rule check retained by one pending native browser action.
+pub type PendingRuleCheck = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+
+/// The refusal when the person's rule for an agent act could not be checked.
+pub const RULE_CHECK_FAILED: &str =
+    "Not run: the browser tool rule could not be checked. Ask the user to try the action again.";
+
+/// A rule check that always refuses with [`RULE_CHECK_FAILED`]: what an authorizer returns when it cannot find the
+/// rule that applies, so the agent act fails closed before any effect instead of running unchecked.
+#[must_use]
+pub fn rule_check_unavailable() -> PendingRuleCheck {
+    Arc::new(|| Err(RULE_CHECK_FAILED.to_owned()))
+}
 
 /// Acts the agent may perform inside the user's delegated browser task.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +74,14 @@ pub trait DelegationAuthorizer: Send + Sync {
     /// Rechecks the concrete page's actor rights at the final native input boundary.
     fn page_authorized(&self, _page_key: &str, _actor: Actor) -> bool {
         true
+    }
+
+    /// Captures the current rule when an agent act starts (before its first attempt), then checks it when the act
+    /// is queued for a focus retry and before each retry. `None` means this authorizer has no person rules (test
+    /// authorizers) and keeps only the page check. An authorizer that has rules but cannot find the one that applies
+    /// must return [`rule_check_unavailable`], never `None`: the agent act then refuses before any effect.
+    fn pending_rule_check(&self, _page_key: &str) -> Option<PendingRuleCheck> {
+        None
     }
 
     /// Whether the page's chat still holds Full access during a recording. This never overrides

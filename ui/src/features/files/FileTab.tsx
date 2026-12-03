@@ -33,6 +33,7 @@ import { FileFindBar, useFileFindLine } from "./FileFindBar";
 import { BinaryView, ImageView, MarkdownView, TextView } from "./FileViews";
 import { sizeText } from "./model/kinds";
 import type { EditorHandle } from "../editor/CodeEditor";
+import { SelectedChatDiagramOpener } from "../diagram/OpenerProvider";
 import { EditorWorkspace } from "./EditorWorkspace";
 import { canPointFile, pointFile, POINT_FILE_KEYS } from "./point";
 import { useCodeMenu } from "./useCodeMenu";
@@ -118,7 +119,11 @@ function Body({
       />
     );
   if (content.kind === "markdown")
-    return <MarkdownView content={content} onOpenLink={onOpenLink} />;
+    return (
+      <SelectedChatDiagramOpener>
+        <MarkdownView content={content} onOpenLink={onOpenLink} />
+      </SelectedChatDiagramOpener>
+    );
   if (content.kind === "image") return <ImageView content={content} />;
   return <BinaryView content={content} />;
 }

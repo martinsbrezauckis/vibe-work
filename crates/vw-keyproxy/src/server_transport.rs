@@ -3,10 +3,9 @@
 //! Mistral's retry behavior. Relay answers use the normal one-use error receipt constructor.
 
 use super::Shared;
-use super::forward::{
-    error_for_session, key_unavailable, route_unreachable_for_session, timed_out,
-};
+use super::forward::{error_for_session, route_unreachable_for_session, timed_out};
 use super::model_route::{SendError, SendLease};
+use super::sentences;
 use crate::key::KeyState;
 use crate::routes::{RouteSpec, Upstream};
 use axum::http::{Method, StatusCode};
@@ -30,6 +29,7 @@ enum Cause {
     ProxyUnreachable,
     ProxyRouteFailed,
     UpstreamUnreachable,
+    RequestInterrupted,
 }
 
 impl Cause {
@@ -41,6 +41,7 @@ impl Cause {
             Self::ProxyUnreachable => "proxy_unreachable",
             Self::ProxyRouteFailed => "proxy_route_failed",
             Self::UpstreamUnreachable => "upstream_unreachable",
+            Self::RequestInterrupted => "request_interrupted",
         }
     }
 }
@@ -68,6 +69,10 @@ fn cause(error: &reqwest::Error, via_proxy: bool) -> Cause {
         }
         source = inner.source();
     }
+    // A failed read or request body after connecting does not diagnose a connection failure.
+    if !error.is_connect() {
+        return Cause::RequestInterrupted;
+    }
     // hyper-util discards a CONNECT refusal's numeric status and body before reqwest reports it.
     // Keep the diagnosis broad: the guard's lookup and an upstream proxy refusal look identical here.
     if error.is_connect() && format!("{error:?}").contains("TunnelUnsuccessful") {
@@ -91,30 +96,32 @@ fn retryable(first: &reqwest::Error, first_cause: Cause, empty_get: bool) -> boo
 }
 
 fn answer_cause(cause: Cause, session: Option<&str>) -> Response {
+    // Each sentence is the window's sentence for the same kind (`sentences.rs`): one text per cause.
     let (kind, message) = match cause {
         Cause::SettingsRejected => (
             "vibe_work_network_settings_rejected",
-            vw_mistral::network::REJECTED_SETTINGS_REASON,
+            sentences::NETWORK_SETTINGS_REJECTED,
         ),
         Cause::ManualInvalid => (
             "vibe_work_manual_proxy_invalid",
-            "The manual proxy address is not valid. Check Network settings.",
+            sentences::MANUAL_PROXY_INVALID,
         ),
         Cause::LookupFailed => (
             "vibe_work_proxy_lookup_failed",
-            "The system proxy could not be resolved. Check the system proxy settings.",
+            sentences::PROXY_LOOKUP_FAILED,
         ),
-        Cause::ProxyUnreachable => (
-            "vibe_work_proxy_unreachable",
-            "The proxy could not be reached. Check its address and try again.",
-        ),
+        Cause::ProxyUnreachable => ("vibe_work_proxy_unreachable", sentences::PROXY_UNREACHABLE),
         Cause::ProxyRouteFailed => (
             "vibe_work_proxy_route_failed",
-            "The connection through the proxy failed. The proxy may be unreachable, its address could not be resolved, or it may have refused the request. Check the proxy settings and try again.",
+            sentences::PROXY_ROUTE_FAILED,
         ),
         Cause::UpstreamUnreachable => (
             "vibe_work_upstream_unreachable",
-            "Vibe Work could not reach Mistral. Check the network or proxy settings.",
+            sentences::UPSTREAM_UNREACHABLE,
+        ),
+        Cause::RequestInterrupted => (
+            "vibe_work_request_interrupted",
+            sentences::REQUEST_INTERRUPTED,
         ),
     };
     error_for_session(StatusCode::UNPROCESSABLE_ENTITY, kind, message, session)
@@ -218,8 +225,7 @@ impl SendRequest<'_> {
     ) -> Result<(), Box<Response>> {
         let message = match shared.key.current() {
             KeyState::Ready(key) if Arc::ptr_eq(&key, captured_key) => return Ok(()),
-            KeyState::Ready(_) => "The Mistral API key changed. Run the turn again.",
-            KeyState::Missing(need) => key_unavailable(need),
+            KeyState::Ready(_) | KeyState::Missing(_) => sentences::KEY_UNAVAILABLE,
         };
         shared.stats.no_key.fetch_add(1, Ordering::Relaxed);
         Err(Box::new(error_for_session(
@@ -260,10 +266,13 @@ impl SendRequest<'_> {
         match tokio::time::timeout_at(deadline, sent).await {
             Ok(Ok(response)) => Ok(response),
             Ok(Err(SendError::Route)) => Err(Box::new(route_unreachable_for_session(self.session))),
+            Ok(Err(SendError::Request(error))) if !error.is_connect() => {
+                Err(boxed_cause(Cause::RequestInterrupted, self.session))
+            }
             Ok(Err(_)) => Err(Box::new(error_for_session(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "vibe_work_attachment_upstream_unreachable",
-                "The attachment or compaction request could not reach Mistral. The turn was stopped; try again later.",
+                sentences::ATTACHMENT_UPSTREAM_UNREACHABLE,
                 self.session,
             ))),
             Err(_) => Err(Box::new(timed_out(compaction, self.session))),
@@ -375,3 +384,7 @@ impl SendRequest<'_> {
 #[cfg(test)]
 #[path = "server_transport_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "server_wording_tests.rs"]
+mod wording_tests;

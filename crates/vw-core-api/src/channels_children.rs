@@ -1,5 +1,5 @@
 //! Child callback ownership and scoped interrupt routing. Uses the parent channel; called by `stop_tree` and `pump`.
-use super::{Channels, Connection, locked};
+use super::{ChannelKey, Channels, Connection, locked};
 
 pub(crate) struct Control<'a> {
     channels: &'a Channels,
@@ -40,10 +40,10 @@ impl Channels {
         }
     }
 
-    pub(super) fn child_control(&self, child: &str) -> Option<Connection> {
+    pub(super) fn child_control(&self, child: &str) -> Option<(Connection, ChannelKey)> {
         let parent = locked(&self.child_controls)
             .get(child)
             .map(|(parent, _)| parent.clone());
-        parent.and_then(|parent| self.bound(&parent))
+        parent.and_then(|parent| self.bound_with_key(&parent))
     }
 }

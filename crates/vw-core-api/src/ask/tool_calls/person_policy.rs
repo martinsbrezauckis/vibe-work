@@ -5,11 +5,28 @@ async fn person_rules(
     shared: &Arc<Shared>,
     owner: &str,
     source: &str,
-) -> Result<explicit_rules::Rules, String> {
+) -> Result<(explicit_rules::Rules, explicit_rules::Context), String> {
+    let context = person_context(shared, owner, source);
     let Some(tools) = shared.agent_tools.clone() else {
         // No hook or MCP bridge exists in this core (offline fixtures and unavailable tools).
-        return Ok(explicit_rules::Rules::default());
+        return Ok((explicit_rules::Rules::default(), context));
     };
+    let lookup = context.clone();
+    let (rules, revisions) =
+        tokio::task::spawn_blocking(move || tools.tool_asks.rules.lock_or_recover().read(&lookup))
+            .await
+            .map_err(|_| "Not run: cannot check this chat's tool rules.".to_owned())?;
+    if shared.ask_grants.advance_revisions(&revisions) {
+        shared.emit(super::super::grants::event(shared));
+    }
+    Ok((rules?, context))
+}
+
+pub(super) fn person_context(
+    shared: &Shared,
+    owner: &str,
+    source: &str,
+) -> explicit_rules::Context {
     let mode = shared
         .access
         .remembered(source)
@@ -47,31 +64,37 @@ async fn person_rules(
                         .map(str::to_owned)
                 })
         });
-    let context = explicit_rules::Context {
+    explicit_rules::Context {
         source: source.to_owned(),
         home: shared.instructions.own_home.clone(),
         roots,
         mode,
         agent,
-    };
-    tokio::task::spawn_blocking(move || tools.tool_asks.rules.lock_or_recover().rules(&context))
-        .await
-        .map_err(|_| "Not run: cannot check this chat's tool rules.".to_owned())?
+    }
 }
 
-async fn person_rule(
+async fn person_rule_with_context(
     shared: &Arc<Shared>,
     owner: &str,
     source: &str,
     tool: &str,
-) -> Result<(explicit_rules::Rule, bool), String> {
-    let rules = person_rules(shared, owner, source).await?;
+) -> Result<
+    (
+        explicit_rules::Rule,
+        bool,
+        explicit_rules::Context,
+        Vec<explicit_rules::Revision>,
+    ),
+    String,
+> {
+    let (rules, context) = person_rules(shared, owner, source).await?;
+    let revisions = rules.revisions();
     let runtime = shared
         .store
         .runtime(source)
         .or_else(|| shared.store.runtime(owner))
         .unwrap_or(Value::Null);
-    Ok(match mcp_names::resolve(tool, &runtime) {
+    let (rule, unmapped) = match mcp_names::resolve(tool, &runtime) {
         mcp_names::Resolution::Exact { config_key, .. } => (rules.for_names(&[config_key]), false),
         mcp_names::Resolution::Unmapped { servers } => {
             // A provided route without a unique raw config key cannot bypass a person's rule.
@@ -90,7 +113,61 @@ async fn person_rule(
         mcp_names::Resolution::NotProvided => {
             (rules.for_names(&explicit_rules::governing(tool)), false)
         }
+    };
+    Ok((rule, unmapped, context, revisions))
+}
+
+async fn person_rule(
+    shared: &Arc<Shared>,
+    owner: &str,
+    source: &str,
+    tool: &str,
+) -> Result<(explicit_rules::Rule, bool), String> {
+    person_rule_with_context(shared, owner, source, tool)
+        .await
+        .map(|(rule, unmapped, _, _)| (rule, unmapped))
+}
+
+/// Observe previously sampled sources after a Vibe-owned settings write.
+pub(crate) async fn observe_sources(shared: &Arc<Shared>) {
+    let Some(tools) = shared.agent_tools.clone() else {
+        return;
+    };
+    let revisions = tokio::task::spawn_blocking(move || {
+        tools.tool_asks.rules.lock_or_recover().observe_sources()
     })
+    .await;
+    match revisions {
+        Ok(revisions) if shared.ask_grants.advance_revisions(&revisions) => {
+            shared.emit(super::super::grants::event(shared));
+        }
+        Err(error) => {
+            tracing::warn!(%error, "could not observe rule sources after settings write");
+            if shared.ask_grants.end_tools(|_| true) {
+                shared.emit(super::super::grants::event(shared));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Remember the effective rule at the person's Session choice; an unreadable rule fails closed later.
+pub(super) async fn grant_rule(
+    shared: &Arc<Shared>,
+    pending: &crate::ask::grants::Pending,
+    source_override: Option<&str>,
+) -> Option<crate::ask::grants::RuleSnapshot> {
+    let (owner, source, tool) = pending.rule_target()?;
+    person_rule_with_context(shared, owner, source_override.unwrap_or(source), tool)
+        .await
+        .ok()
+        .map(
+            |(rule, _, context, revisions)| crate::ask::grants::RuleSnapshot {
+                was_ask: rule == explicit_rules::Rule::Ask,
+                context,
+                revisions,
+            },
+        )
 }
 
 fn never_reason(tool: &str, unmapped: bool) -> String {
@@ -107,22 +184,33 @@ fn never_reason(tool: &str, unmapped: bool) -> String {
 /// Display Vibe's own Never refusal with the same sentence as the app hook. The upstream
 /// approval source and exact denial identify this rule; status, code and decision stay refused.
 pub(crate) fn project_never(value: &mut Value) {
-    fn state(value: &mut Value) {
-        const UPSTREAM: &str = "Tool 'vw_push' is permanently disabled";
+    fn state(value: &mut Value, tool: Option<&str>) {
+        let Some(upstream) = value["error"]["message"].as_str() else {
+            return;
+        };
+        let Some(name) = upstream
+            .strip_prefix("Tool 'vw_")
+            .and_then(|text| text.strip_suffix("' is permanently disabled"))
+            .filter(|name| vw_agent_tools::wire::tools::SESSION_TOOLS.contains(name))
+        else {
+            return;
+        };
+        let configured = format!("mcp_vw.{name}");
         if value["approvalSource"] != "never"
             || value["error"]["code"] != "tool_denied"
-            || value["error"]["message"] != UPSTREAM
+            || tool.is_some_and(|tool| tool != configured)
         {
             return;
         }
-        let reason = never_reason("mcp_vw.push", false);
+        let upstream = upstream.to_owned();
+        let reason = never_reason(&configured, false);
         for pointer in [
             "/error/message",
             "/output/error/message",
             "/display/message",
         ] {
             if let Some(message) = value.pointer_mut(pointer)
-                && message == UPSTREAM
+                && message.as_str() == Some(upstream.as_str())
             {
                 *message = json!(reason);
             }
@@ -130,16 +218,17 @@ pub(crate) fn project_never(value: &mut Value) {
         value["outputText"] = json!(reason);
     }
     if value["type"] == "effect" {
-        if value["detail"]["toolName"] == "mcp_vw.push"
+        let tool = value["detail"]["toolName"].as_str().map(str::to_owned);
+        if let Some(tool) = tool.filter(|tool| tool.starts_with("mcp_vw."))
             && let Some(body) = value.get_mut("state")
         {
-            state(body);
+            state(body, Some(&tool));
         }
         return;
     }
     if value["path"] == "/state" {
         if let Some(body) = value.get_mut("value") {
-            state(body);
+            state(body, None);
         }
         return;
     }
@@ -198,6 +287,7 @@ fn person_rule_runtime_effect(tool: &str, input: &Value) -> Value {
     json!({"kind":"tool", "toolName":tool, "input":native})
 }
 
+#[cfg(test)]
 fn native_grant_covers_person_ask(
     shared: &Shared,
     session: &str,
@@ -259,6 +349,37 @@ pub(crate) async fn person_rule_in_hook(
     crate::stops::hook_ticket_still(shared, source, owner, ticket)?;
     decision
 }
+/// Match the same browser package scope as an ordinary app card, when one applies.
+fn grant_entry(tool: &str, args: &Value) -> Value {
+    let mut entry = json!({"detail":{"kind":"approval", "requiredPermissions":[],
+        "effect":{"kind":"tool", "toolName":tool, "input":args}}});
+    let tier = match tool {
+        "mcp_vw.browser_act" => crate::chrome_control::builtin_required(args),
+        "mcp_vw.chrome_execute" if args.get("steps").is_some() => {
+            crate::chrome_control::batch_steps(args)
+                .ok()
+                .and_then(|steps| {
+                    steps
+                        .iter()
+                        .map(|step| vw_ask::chrome::actions::required("chrome_execute", step))
+                        .collect::<Option<Vec<_>>>()
+                })
+                .and_then(|tiers| tiers.into_iter().max())
+        }
+        "mcp_vw.chrome_execute" => vw_ask::chrome::actions::required("chrome_execute", args),
+        _ => None,
+    };
+    if let Some(tier) = tier {
+        let mut package = entry.clone();
+        package["vwToolAsk"] = json!(true);
+        package["detail"]["vwBrowserTier"] = json!(tier as u8);
+        if super::super::grants::scope_of(&package).keeps() {
+            entry = package;
+        }
+    }
+    entry
+}
+
 /// Applies the person-set rule before the ordinary access-mode card.
 pub(super) async fn permission(
     shared: &Arc<Shared>,
@@ -269,7 +390,25 @@ pub(super) async fn permission(
     args: &Value,
 ) -> Result<bool, String> {
     let configured = format!("mcp_vw.{tool}");
-    let (explicit, _) = person_rule(shared, owner, source, &configured).await?;
+    let (explicit, _, context, _) =
+        person_rule_with_context(shared, owner, source, &configured).await?;
+    #[cfg(test)]
+    if source == "grant-race-fixture" {
+        super::race_tests::READY.notify_one();
+        super::race_tests::CONTINUE.notified().await;
+    }
+    let grant_covers = if explicit == explicit_rules::Rule::Unset {
+        false
+    } else {
+        let entry = grant_entry(&configured, args);
+        let (covered, removed) = shared
+            .ask_grants
+            .person_rule_match(owner, &entry, explicit, &context);
+        if removed {
+            shared.emit(super::super::grants::event(shared));
+        }
+        covered
+    };
     let explicit_approved = match explicit {
         explicit_rules::Rule::Unset => false,
         explicit_rules::Rule::Never => return Err(never_reason(&configured, false)),
@@ -278,7 +417,7 @@ pub(super) async fn permission(
                 ledger.card_yes_for_call(source, call, &configured, args)
                     || ledger.card_yes_for_call(owner, call, &configured, args)
             });
-            if !earlier_card && !native_grant_covers_person_ask(shared, owner, &configured, args) {
+            if !earlier_card && !grant_covers {
                 let detail = json!({"kind":"approval", "vwPersonToolRule":true,
                     "effect":{"kind":"tool", "toolName":configured,
                     "input":args}, "requiredPermissions":[]});

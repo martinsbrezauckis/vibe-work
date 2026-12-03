@@ -5,11 +5,15 @@ use super::*;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::unwrap_used)]
 async fn cancel_after_resume_success_does_not_claim_a_completed_retry() {
+    let serial = crate::stuck::tail_test_seam::serial().await;
     let rig = Rig::new("retry-success-cancel-tail").await;
     rig.release();
     rig.core.note_stuck("chat");
-    let (reached, release) =
-        crate::stuck::tail_test_seam::arm_completed(Arc::as_ptr(&rig.core) as usize, "chat");
+    let (reached, release) = crate::stuck::tail_test_seam::arm_completed(
+        &serial,
+        Arc::as_ptr(&rig.core) as usize,
+        "chat",
+    );
     let core = rig.core.clone();
     let retry = tokio::spawn(async move {
         core.execute(
@@ -20,7 +24,7 @@ async fn cancel_after_resume_success_does_not_claim_a_completed_retry() {
         )
         .await
     });
-    tokio::time::timeout(Duration::from_secs(10), reached)
+    tokio::time::timeout(WAIT_FOR_EVENT, reached)
         .await
         .expect("resume must reach its completed success tail")
         .unwrap();
@@ -50,18 +54,17 @@ async fn cancel_after_resume_success_does_not_claim_a_completed_retry() {
     let second_early = tokio::time::timeout(Duration::from_secs(2), &mut second).await;
     let answered_early = second_early.is_ok();
     release.send(()).unwrap();
-    let CommandResult::Reply { result: reopen, .. } =
-        tokio::time::timeout(Duration::from_secs(10), retry)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap()
+    let CommandResult::Reply { result: reopen, .. } = tokio::time::timeout(WAIT_FOR_EVENT, retry)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
     else {
         panic!("RetryReopen must answer with a reply")
     };
     let second_result = match second_early {
         Ok(joined) => joined.unwrap().unwrap(),
-        Err(_) => tokio::time::timeout(Duration::from_secs(10), second)
+        Err(_) => tokio::time::timeout(WAIT_FOR_EVENT, second)
             .await
             .unwrap()
             .unwrap()
@@ -92,11 +95,12 @@ async fn cancel_after_resume_success_does_not_claim_a_completed_retry() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::unwrap_used)]
 async fn cancel_after_native_resume_reply_preserves_recovery() {
+    let serial = crate::stuck::tail_test_seam::serial().await;
     let rig = Rig::new("retry-native-reply-cancel-tail").await;
     rig.release();
     rig.core.note_stuck("chat");
     let (reached, release) =
-        crate::stuck::tail_test_seam::arm_native(Arc::as_ptr(&rig.core) as usize, "chat");
+        crate::stuck::tail_test_seam::arm_native(&serial, Arc::as_ptr(&rig.core) as usize, "chat");
     let core = rig.core.clone();
     let retry = tokio::spawn(async move {
         core.execute(
@@ -107,7 +111,7 @@ async fn cancel_after_native_resume_reply_preserves_recovery() {
         )
         .await
     });
-    tokio::time::timeout(Duration::from_secs(10), reached)
+    tokio::time::timeout(WAIT_FOR_EVENT, reached)
         .await
         .expect("native session/resume must answer")
         .unwrap();
@@ -125,7 +129,7 @@ async fn cancel_after_native_resume_reply_preserves_recovery() {
         panic!("CancelReopen must answer with a reply")
     };
     release.send(()).unwrap();
-    let outcome = tokio::time::timeout(Duration::from_secs(10), retry)
+    let outcome = tokio::time::timeout(WAIT_FOR_EVENT, retry)
         .await
         .unwrap()
         .unwrap();
@@ -143,11 +147,15 @@ async fn cancel_after_native_resume_reply_preserves_recovery() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::unwrap_used)]
 async fn coalesced_retry_waits_for_failed_post_resume_work() {
+    let serial = crate::stuck::tail_test_seam::serial().await;
     let rig = Rig::new("retry-native-postwork-error").await;
     rig.release();
     rig.core.note_stuck("chat");
-    let (reached, release) =
-        crate::stuck::tail_test_seam::arm_native_failure(Arc::as_ptr(&rig.core) as usize, "chat");
+    let (reached, release) = crate::stuck::tail_test_seam::arm_native_failure(
+        &serial,
+        Arc::as_ptr(&rig.core) as usize,
+        "chat",
+    );
     let core = rig.core.clone();
     let first = tokio::spawn(async move {
         core.execute(
@@ -158,7 +166,7 @@ async fn coalesced_retry_waits_for_failed_post_resume_work() {
         )
         .await
     });
-    tokio::time::timeout(Duration::from_secs(10), reached)
+    tokio::time::timeout(WAIT_FOR_EVENT, reached)
         .await
         .expect("native session/resume must answer")
         .unwrap();
@@ -188,13 +196,13 @@ async fn coalesced_retry_waits_for_failed_post_resume_work() {
     let early = tokio::time::timeout(Duration::from_millis(300), &mut second).await;
     let answered_early = early.is_ok();
     release.send(()).unwrap();
-    let first_result = tokio::time::timeout(Duration::from_secs(10), first)
+    let first_result = tokio::time::timeout(WAIT_FOR_EVENT, first)
         .await
         .unwrap()
         .unwrap();
     let second_result = match early {
         Ok(joined) => joined.unwrap(),
-        Err(_) => tokio::time::timeout(Duration::from_secs(10), second)
+        Err(_) => tokio::time::timeout(WAIT_FOR_EVENT, second)
             .await
             .unwrap()
             .unwrap(),

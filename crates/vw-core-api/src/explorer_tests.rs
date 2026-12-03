@@ -1,8 +1,61 @@
 //! Files reader checks using generated repositories. No window or external service is needed.
+use crate::error::ErrorCode;
 use crate::explorer_view::ExplorerResult;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::SystemTime;
+
+#[cfg(unix)]
+#[test]
+fn plain_search_file_swapped_after_check_returns() {
+    use std::os::unix::fs::FileTypeExt as _;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let folder = Folder::plain();
+    let path = folder.0.join("notes.txt");
+    assert!(std::fs::write(&path, b"hello\n").is_ok());
+    let root = folder.0.clone();
+    let (send, receive) = mpsc::channel();
+    std::thread::spawn(move || {
+        crate::explorer_read::AFTER_SEARCH_CHECK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(|path| {
+                if path.file_name().is_none_or(|name| name != "notes.txt") {
+                    return;
+                }
+                assert!(std::fs::remove_file(path).is_ok());
+                assert!(
+                    vw_platform::process_command::hidden("mkfifo")
+                        .arg(path)
+                        .status()
+                        .is_ok_and(|status| status.success())
+                );
+            }));
+        });
+        let empty = crate::explorer_read::search(&root, "hello", None, None).is_ok_and(
+            |result| matches!(result, ExplorerResult::Search { hits, .. } if hits.is_empty()),
+        );
+        let _ = send.send(empty);
+    });
+    let finished = receive
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap_or(false);
+    let swapped = std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_fifo());
+    assert!(std::fs::remove_file(&path).is_ok());
+    assert!(std::fs::write(&path, b"hello\n").is_ok());
+    let normal = crate::explorer_read::search(&folder.0, "hello", None, None).is_ok_and(
+        |result| matches!(result, ExplorerResult::Search { hits, .. } if hits.len() == 1),
+    );
+    assert!(std::fs::remove_file(&path).is_ok());
+    let missing = crate::explorer_read::search(&folder.0, "hello", None, None).is_ok_and(
+        |result| matches!(result, ExplorerResult::Search { hits, .. } if hits.is_empty()),
+    );
+    assert!(
+        swapped && finished && normal && missing,
+        "search FIFO results: swapped={swapped} finished={finished} normal={normal} missing={missing}"
+    );
+}
 static NEXT: AtomicU64 = AtomicU64::new(0);
 struct Folder(PathBuf);
 impl Folder {
@@ -308,6 +361,51 @@ fn text_search_in_a_folder_counts_the_cap_there_and_refuses_paths_outside() {
 }
 
 #[test]
+fn folder_review_keeps_files_ignored_by_uncommitted_rules() {
+    let f = Folder::new();
+    f.init();
+    std::fs::write(f.0.join(".gitignore"), ".data/\n").unwrap();
+    f.git(&["add", ".gitignore"]);
+    f.git(&["commit", "-qm", "Start"]);
+    std::fs::write(f.0.join(".gitignore"), ".data/\n.env\n").unwrap();
+    std::fs::write(f.0.join(".env"), "PERSON=1\n").unwrap();
+    let scratch = f.0.join(".data");
+    let agent_file = f.0.join("agent.txt");
+    std::fs::write(&agent_file, "new\n").unwrap();
+    set_fixture_modified(&agent_file, SystemTime::now());
+    let (_, diff) = crate::explorer_history::review(&f.0, &scratch).unwrap();
+    assert!(
+        diff.file(".env").is_none(),
+        "currently ignored file must not be listed"
+    );
+    let agent = diff
+        .file("agent.txt")
+        .expect("review should list agent.txt");
+    assert!(
+        !agent.kept_on_revert,
+        "fresh agent.txt must require deletion confirmation"
+    );
+    let head =
+        String::from_utf8(crate::explorer_read::git(&f.0, &["rev-parse", "HEAD"], 256).unwrap())
+            .unwrap();
+    // Revert starts another review against HEAD. Refresh the age without changing the bytes.
+    set_fixture_modified(&agent_file, SystemTime::now());
+    crate::explorer_history::revert(
+        &f.0,
+        &scratch,
+        head.trim(),
+        &diff.fingerprint,
+        &["agent.txt".into()],
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(f.0.join(".env")).unwrap(),
+        "PERSON=1\n"
+    );
+    assert!(!agent_file.exists());
+}
+
+#[test]
 fn folder_review_rejects_changes_after_confirmation_and_deletes_only_named_new_files() {
     let f = Folder::new();
     f.init();
@@ -315,49 +413,103 @@ fn folder_review_rejects_changes_after_confirmation_and_deletes_only_named_new_f
     std::fs::write(f.0.join("notes.txt"), "before\n").unwrap();
     f.git(&["add", "."]);
     f.git(&["commit", "-qm", "Start"]);
-    std::fs::write(f.0.join("notes.txt"), "after\n").unwrap();
-    std::fs::write(f.0.join("new.txt"), "new\n").unwrap();
-    let (_, diff) = crate::explorer_history::review(&f.0, &f.0.join(".data")).unwrap();
-    assert_eq!(diff.files.len(), 2);
     let head =
         String::from_utf8(crate::explorer_read::git(&f.0, &["rev-parse", "HEAD"], 256).unwrap())
             .unwrap();
+    let scratch = f.0.join(".data");
+    let new_file = f.0.join("new.txt");
+    std::fs::write(f.0.join("notes.txt"), "after\n").unwrap();
+    std::fs::write(&new_file, "new\n").unwrap();
+
+    let review_recent = || {
+        set_fixture_modified(&new_file, SystemTime::now());
+        let (_, diff) = crate::explorer_history::review(&f.0, &scratch).unwrap();
+        let new = diff.file("new.txt").expect("review should list new.txt");
+        assert!(
+            !new.kept_on_revert,
+            "fresh new.txt must require deletion confirmation"
+        );
+        diff
+    };
+    let revert_recent = |diff: &vw_changes::Diff, delete_paths: &[String]| {
+        // Revert starts another review against HEAD. Refresh the age without changing the bytes.
+        set_fixture_modified(&new_file, SystemTime::now());
+        crate::explorer_history::revert(
+            &f.0,
+            &scratch,
+            head.trim(),
+            &diff.fingerprint,
+            delete_paths,
+        )
+    };
+
+    let diff = review_recent();
+    assert_eq!(diff.files.len(), 2);
     std::fs::write(f.0.join("notes.txt"), "arrived later\n").unwrap();
-    assert!(
-        crate::explorer_history::revert(
-            &f.0,
-            &f.0.join(".data"),
-            head.trim(),
-            &diff.fingerprint,
-            &["new.txt".into()]
-        )
-        .is_err()
+    let stale = revert_recent(&diff, &["new.txt".into()])
+        .expect_err("editing notes.txt after review must invalidate confirmation");
+    assert_eq!(stale.code, ErrorCode::Stale, "{stale:?}");
+    assert!(new_file.exists());
+
+    let diff = review_recent();
+    let unnamed =
+        revert_recent(&diff, &[]).expect_err("an empty list must not authorize deleting new.txt");
+    assert_eq!(unnamed.code, ErrorCode::ConfirmDeletes, "{unnamed:?}");
+    assert_eq!(unnamed.summary.as_deref(), Some("new.txt"));
+
+    let unchanged = review_recent();
+    assert_eq!(
+        unchanged.fingerprint, diff.fingerprint,
+        "rejecting the empty delete list must preserve the reviewed changes"
     );
-    assert!(f.0.join("new.txt").exists());
-    let (_, diff) = crate::explorer_history::review(&f.0, &f.0.join(".data")).unwrap();
-    assert!(
-        crate::explorer_history::revert(
-            &f.0,
-            &f.0.join(".data"),
-            head.trim(),
-            &diff.fingerprint,
-            &[]
-        )
-        .is_err()
-    );
-    crate::explorer_history::revert(
-        &f.0,
-        &f.0.join(".data"),
-        head.trim(),
-        &diff.fingerprint,
-        &["new.txt".into()],
-    )
-    .unwrap();
+    revert_recent(&unchanged, &["new.txt".into()]).expect("the named deletion should succeed");
     assert_eq!(
         std::fs::read_to_string(f.0.join("notes.txt")).unwrap(),
         "before\n"
     );
-    assert!(!f.0.join("new.txt").exists());
+    assert!(!new_file.exists());
+}
+
+fn set_fixture_modified(path: &Path, time: SystemTime) {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+}
+
+#[test]
+fn folder_review_keeps_an_old_untracked_file_without_delete_confirmation() {
+    let f = Folder::new();
+    f.init();
+    std::fs::write(f.0.join(".gitignore"), ".data/\n").unwrap();
+    let notes = f.0.join("notes.txt");
+    std::fs::write(&notes, "before\n").unwrap();
+    f.git(&["add", "."]);
+    f.git(&["commit", "-qm", "Start"]);
+    let head =
+        String::from_utf8(crate::explorer_read::git(&f.0, &["rev-parse", "HEAD"], 256).unwrap())
+            .unwrap();
+    std::fs::write(&notes, "after\n").unwrap();
+    let old_file = f.0.join("old.txt");
+    std::fs::write(&old_file, b"keep these bytes\n").unwrap();
+    set_fixture_modified(
+        &old_file,
+        SystemTime::now() - std::time::Duration::from_secs(60),
+    );
+    let scratch = f.0.join(".data");
+    let (_, diff) = crate::explorer_history::review(&f.0, &scratch).unwrap();
+    assert!(
+        diff.file("old.txt")
+            .expect("review should list old.txt")
+            .kept_on_revert,
+        "old.txt must be kept during revert"
+    );
+    crate::explorer_history::revert(&f.0, &scratch, head.trim(), &diff.fingerprint, &[])
+        .expect("revert should succeed without delete confirmation when old.txt is kept");
+    assert_eq!(std::fs::read_to_string(notes).unwrap(), "before\n");
+    assert_eq!(std::fs::read(old_file).unwrap(), b"keep these bytes\n");
 }
 
 #[test]

@@ -314,7 +314,11 @@ async fn a_later_switch_waits_for_the_prior_apply_budget_then_publishes() {
             Some(published + budget),
         ));
         assert_pending(apply.as_mut()).await;
-        until(|| count(&calls, None, "config/reload") >= 1).await;
+        // Admission can wait for file inspection before sending; keep polling this manually driven future.
+        tokio::select! {
+            result = apply.as_mut() => panic!("apply ended before the reload was observed: {result}"),
+            () = until(|| count(&calls, None, "config/reload") >= 1) => {}
+        }
         assert_eq!(count(&calls, None, "config/reload"), 1);
         let mut ownership = Box::pin(core.shared.developer_permissions.mutation_lock());
         assert_pending(ownership.as_mut()).await;

@@ -91,7 +91,7 @@ async fn opening_a_saved_chat_loads_the_earliest_prompt_once_in_order() {
         .into_iter()
         .filter_map(|d| match d {
             Delivery::Snapshot(v) => Some(v),
-            Delivery::Change(_) => None,
+            Delivery::Change(_) | Delivery::TaggedChange(_, _) => None,
         })
         .next_back()
         .unwrap();

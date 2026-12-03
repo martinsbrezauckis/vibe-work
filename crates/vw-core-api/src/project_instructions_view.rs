@@ -89,6 +89,20 @@ pub enum ProjectInstructionsRequest {
     },
 }
 
+/// What happened when the saved instructions were applied to open chats.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum ProjectInstructionApply {
+    /// Apply completed; some chats may still be busy.
+    Applied {
+        /// Open chats still waiting to switch.
+        waiting: u32,
+    },
+    /// The file is saved, but applying it did not finish.
+    Failed,
+}
+
 /// The result of a project instruction request.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -111,6 +125,17 @@ pub enum ProjectInstructionsResult {
         name: String,
         /// Current file state.
         doc: InstructionsDoc,
+        /// Present only after a successful write.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        apply: Option<ProjectInstructionApply>,
+    },
+    /// The file was committed, but reading it back failed; reload before editing again.
+    SavedUnreadable {
+        /// Relative allowlisted name.
+        name: String,
+        /// Outcome of attempting to apply the committed file.
+        apply: ProjectInstructionApply,
     },
     /// A reviewed AGENTS.md draft with a link change.
     LinkDraft {
@@ -123,5 +148,7 @@ pub enum ProjectInstructionsResult {
     Deleted {
         /// Relative allowlisted name.
         name: String,
+        /// Outcome of attempting to apply the deletion.
+        apply: ProjectInstructionApply,
     },
 }

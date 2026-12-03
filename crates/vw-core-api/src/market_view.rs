@@ -184,6 +184,37 @@ pub struct MarketEntryView {
     pub installable: bool,
     /// The merged session's view of the plugin (`null`: no session state was read).
     pub in_session: Option<SessionPluginView>,
+    /// Entries of kind `program` only: whether this computer is supported and whether the program was found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub program: Option<ProgramView>,
+}
+
+/// Where a `program` entry stands on this computer. The path never goes to the agent or into Vibe's text: only the
+/// window and the Debug API read this view.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct ProgramView {
+    /// This computer's system is one of the entry's `targets`.
+    pub supported: bool,
+    /// What looking in the entry's fixed places found.
+    pub find: ProgramFind,
+    /// The full path of the program, set only when `find` is `found`.
+    pub path: Option<String>,
+}
+
+/// The result of looking for a program in its fixed places.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub enum ProgramFind {
+    /// The app did not look: this system has no place listed (or the system is not supported).
+    Off,
+    /// It looked in every listed place and found no program file there.
+    Missing,
+    /// A program file is in one of the places.
+    Found,
 }
 
 /// An install.

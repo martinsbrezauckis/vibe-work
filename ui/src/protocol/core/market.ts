@@ -240,7 +240,27 @@ installable: boolean,
 /**
  * The merged session's view of the plugin (`null`: no session state was read).
  */
-inSession: SessionPluginView | null, };
+inSession: SessionPluginView | null,
+/**
+ * Entries of kind `program` only: whether this computer is supported and whether the program was found.
+ */
+program?: ProgramView, };
+
+export type ProgramView = {
+/**
+ * This computer's system is one of the entry's `targets`.
+ */
+supported: boolean,
+/**
+ * What looking in the entry's fixed places found.
+ */
+find: ProgramFind,
+/**
+ * The full path of the program, set only when `find` is `found`.
+ */
+path: string | null, };
+
+export type ProgramFind = "off" | "missing" | "found";
 
 export type InstalledView = {
 /**
@@ -412,9 +432,13 @@ server?: Server,
 /**
  * Kind `plugin`.
  */
-plugin?: PluginSpec, };
+plugin?: PluginSpec,
+/**
+ * Kind `program`.
+ */
+program?: ProgramSpec, };
 
-export type Kind = "pack" | "server" | "plugin";
+export type Kind = "pack" | "server" | "plugin" | "program";
 
 export type Pairing = {
 /**
@@ -683,3 +707,42 @@ what: string,
  * Longest it may run.
  */
 timeoutSecs: number, };
+
+export type ProgramSpec = {
+/**
+ * The name the server is added under.
+ */
+serverName: string,
+/**
+ * File names the program may have (used to recognise a server the person added by hand).
+ */
+programNames: Array<string>,
+/**
+ * The arguments the server is started with.
+ */
+args: Array<string>,
+/**
+ * The systems the app supports (platform keys, see [`REQUIRED_TARGETS`]).
+ */
+targets: Array<string>,
+/**
+ * Where the app looks for the program, per supported system, in order. A system without places is not looked at.
+ */
+places: Record<string, Array<ProgramPlace>>,
+/**
+ * Plain words shown under the Command field when the person types the program's path themselves: where the
+ * app shows it.
+ */
+pathHint?: string, };
+
+export type ProgramPlace = {
+/**
+ * Which folder `path` starts from.
+ */
+base: PlaceBase,
+/**
+ * The path: relative to the folder for the Windows bases, absolute for `absolute`; `/` separates the parts.
+ */
+path: string, };
+
+export type PlaceBase = "localAppData" | "programFiles" | "absolute";

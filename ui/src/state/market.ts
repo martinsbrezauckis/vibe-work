@@ -26,6 +26,7 @@ import type { CoreController } from "./coreStore";
 import { createStore } from "./createStore";
 import { createOfferFlow, isStaleOffer } from "./installOffers";
 import { watchMarket } from "./marketWatch";
+import { programActions } from "./marketProgram";
 import { createPluginNotices } from "./pluginNotices";
 import type { Toasts } from "./toastStore";
 import type { Shell } from "./shellStore";
@@ -48,6 +49,10 @@ export interface MarketState {
   installing: InstallProgress | null;
   /** A short outcome line ("Context7 is installed."). */
   note: string | null;
+  /** Check again on a program entry is reading the Marketplace. */
+  checking: boolean;
+  /** The id of the program entry being added (its system dialog is open or its save is running). */
+  adding: string | null;
 }
 
 /** The Tools page state before its first read, on the connectors tab. */
@@ -61,6 +66,8 @@ export const MARKET_INITIAL: MarketState = {
   selected: null,
   installing: null,
   note: null,
+  checking: false,
+  adding: null,
 };
 
 /** Creates the marketplace controller. */
@@ -205,7 +212,10 @@ export function createMarket(deps: {
     patch({ selected: id, note: null });
   };
 
+  const program = programActions({ store, patch, connectors, reload: (origin) => reload(origin) });
+
   const actions = (origin: "ui" | "debug-api") => ({
+    ...program(origin),
     /** Shows a tab of the Tools page (opens the page). */
     async showTab(tab: ToolsTab): Promise<void> {
       patch({ tab });
@@ -319,6 +329,8 @@ export function createMarket(deps: {
     /** Adds a catalog server through the Connectors flow (address check, dialog, sign-in in the browser). */
     async addServer(id: string): Promise<string | null> {
       const entry = store.get().view?.entries.find((e) => e.entry.id === id)?.entry;
+      // An app's program is added as a command server (the same dialog and rules as any local server).
+      if (entry?.program !== undefined) return program(origin).addProgram(id);
       const url = entry?.server?.url;
       if (entry === undefined || url === undefined) return null;
       const a = origin === "ui" ? connectors.actions : connectors.debugApi;

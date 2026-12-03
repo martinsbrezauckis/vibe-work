@@ -166,13 +166,14 @@ fn round_trips(bytes: &[u8], action: Action, is_base: impl FnOnce(&[u8]) -> bool
 }
 
 /// The file's bytes when it is (still) a regular file within [`MAX_NORMALIZED`].
-fn read_regular(full: &Path) -> Option<Vec<u8>> {
+pub(crate) fn read_regular(full: &Path) -> Option<Vec<u8>> {
     let meta = std::fs::symlink_metadata(full).ok()?;
     if !meta.is_file() || meta.len() > MAX_NORMALIZED {
         return None;
     }
-    let bytes = std::fs::read(full).ok()?;
-    (u64::try_from(bytes.len()).ok()? <= MAX_NORMALIZED).then_some(bytes)
+    #[cfg(test)]
+    crate::read_fixed::after_check(full);
+    crate::read_fixed::variable(full, Some(MAX_NORMALIZED)).ok()
 }
 
 /// `check-attr` values of [`ATTRIBUTES`] for every candidate, in candidate order.

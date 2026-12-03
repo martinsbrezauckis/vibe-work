@@ -58,11 +58,13 @@ pub(super) fn committed(entry: &mut Entry, label: &str, url: Url, document: Stri
     }
     if let Some(mount) = &mut entry.mount {
         mount.navigation.load_addresses.commit(&url);
+        mount.navigation.generation = mount.navigation.generation.wrapping_add(1);
     }
     entry.reset_console();
     entry.favicon = None;
     entry.title = None;
     entry.set_loading(true);
+    entry.load_failure.document_committed(&url);
     entry.url = Some(url);
 }
 

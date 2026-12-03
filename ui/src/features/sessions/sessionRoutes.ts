@@ -269,7 +269,22 @@ export function registerSessionRoutes(app: App): () => void {
         focusOverride: s.focusOverride,
         error: s.error,
         log: s.log,
-        bell: app.toasts.history.get(),
+        bell: app.toasts.history.get().map((notice) => ({
+          id: notice.id,
+          createdAt: notice.createdAt,
+          read: notice.read,
+          kind: notice.kind,
+          bellKind: notice.bellKind,
+          text: notice.text,
+          sessionId: notice.sessionId,
+          guardRefusal: notice.guardRefusal,
+          preserveSecurityText: notice.preserveSecurityText,
+          security: notice.security,
+          action: notice.action,
+          plugin: notice.plugin,
+          secretLeak: notice.secretLeak,
+          feedback: notice.feedback,
+        })),
       };
     }),
   ];

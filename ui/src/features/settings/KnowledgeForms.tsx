@@ -14,7 +14,6 @@ import { Selector } from "../../components/Selector";
 import { announce } from "../../state/announcer";
 import { type NewPlace, useKnowledge } from "../../state/useKnowledge";
 import { useApp } from "../shell/AppContext";
-import { toCallError } from "../../protocol/client/types";
 import { ACT_ADD, ACT_CANCEL, ACT_CHOOSE_FOLDER } from "./actionLabels";
 
 /** The `useKnowledge` result the Knowledge base forms read and act on. */
@@ -263,11 +262,11 @@ export function AddLocal({ knowledge, onDone }: { knowledge: Knowledge; onDone: 
                   .then((folder) => {
                     if (folder !== null) setLocation(folder);
                   })
-                  .catch((thrown: unknown) => {
+                  .catch(() => {
                     toasts.push({
                       kind: "error",
                       bellKind: "failure",
-                      text: `Folder could not be chosen: ${toCallError(thrown).error.message}`,
+                      text: "The folder picker did not open. The folder field is unchanged. Try Choose folder again, or type the folder's path.",
                     });
                   });
               }}

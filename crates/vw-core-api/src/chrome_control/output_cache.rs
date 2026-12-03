@@ -82,7 +82,17 @@ pub(super) fn for_model(
     {
         super::action_tracking::record(shared, chat, request, result);
     }
-    let mut result = super::content::for_model(answer);
+    let bound_profile = super::receipt::profile(shared, tool, request);
+    let bound_action = (tool == "chrome_execute")
+        .then(|| request["action"].as_str())
+        .flatten();
+    let mut result = super::content::for_model_with_context(
+        answer,
+        super::content::ReceiptContext {
+            profile: bound_profile.as_deref(),
+            action: bound_action,
+        },
+    );
     super::receipt::stamp(shared, tool, request, &mut result);
     if tool == "chrome_execute" {
         super::approval::observe(shared, chat, request, &result);

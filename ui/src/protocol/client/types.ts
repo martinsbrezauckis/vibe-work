@@ -17,6 +17,9 @@ import type {
   SessionExportView,
 } from "../core";
 
+/** How `openConfigFile` brought the file to the person (`vw_host::ConfigFileOpened`). */
+export type ConfigFileOpened = "shown";
+
 /** What a natively picked folder is for; Rust titles the picker by it (a project folder by default). */
 export type FolderPurpose = "work" | "knowledge";
 
@@ -234,8 +237,22 @@ export interface CoreClient {
    * API exports with `sessionTools {op: "export", destination}` instead).
    */
   exportSession(sessionId: string): Promise<SessionExportView | null>;
+  /**
+   * Saves a diagram picture: `png` is the PNG as base64 without a `data:` prefix. Rust checks it (a PNG of at most
+   * 4 MiB, each side 1 to 8192 pixels), opens the native save dialog (the webview never names a place) and writes
+   * the file there. Answers the path written, or `null` when the user cancelled. Unsupported in browser dev mode
+   * (the Debug API saves with `savePicture {png, destination}` instead). Copying the picture is the core command
+   * `copyPicture {png}`.
+   */
+  savePicture(png: string): Promise<string | null>;
   /** Shows a session's folder in the file manager (the host refuses other paths). */
   revealFolder(path: string): Promise<void>;
+  /**
+   * Opens the app's own Vibe config file with the system's app for it (the Open button of a config repair notice).
+   * It takes no path: the core names the file. Answers `"shown"` after dispatching its file manager. Unsupported in
+   * browser dev mode.
+   */
+  openConfigFile(): Promise<ConfigFileOpened>;
   /**
    * Opens a web link (http/https only) in the system browser, after the user confirmed it in the
    * link dialog. The host validates the URL again; the main window never navigates.
@@ -301,6 +318,8 @@ export function toCallError(thrown: unknown): CoreCallError {
       method: e.method ?? null,
       summary: e.summary ?? null,
       serverCode: e.serverCode ?? null,
+      // Only a name the window knows; anything else is dropped.
+      ...(e.repair === "appConfig" ? { repair: e.repair } : {}),
     });
   }
   const message = thrown instanceof Error ? thrown.message : String(thrown);
@@ -349,6 +368,8 @@ export interface DesktopClient {
   subscribeFocus?: (onFocus: (focused: boolean) => void) => Promise<() => void>;
   /** Waiting chats not yet opened; native hosts paint the Dock/taskbar and tray together. */
   attention?(count: number): Promise<void>;
+  /** Ordinary UI preferences, independent of browser sign-ins and sessions. */
+  preferences?: (update?: Record<string, string>) => Promise<Record<string, string>>;
   settings(enabled?: boolean): Promise<{ enabled: boolean; available: boolean }>;
   /** Linux's pre-window accessibility check; `null` when it found no problem. */
   startupAccessibilityNotice?: () => Promise<"off" | "unavailable" | null>;

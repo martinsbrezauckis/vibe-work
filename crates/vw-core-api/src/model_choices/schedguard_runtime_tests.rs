@@ -47,7 +47,6 @@ async fn run_case(manual_controls: bool, policy: &str) {
     const PROMPT: &str = "unsent-pending-glm-scheduled-control";
     const REFUSAL: &str = "Scheduled loop failed: The scheduled turn was not sent because the chat's saved model choice is not available yet.";
     let online = LocalModelApi::start_with_catalog(true).await;
-    let address = online.base.trim_start_matches("http://").to_owned();
     let root = tempfile::tempdir().unwrap();
     let work = root.path().join("work");
     std::fs::create_dir_all(&work).unwrap();
@@ -178,10 +177,9 @@ async fn run_case(manual_controls: bool, policy: &str) {
         .as_secs_f64();
     persisted["loops"][0]["next_fire_at"] = json!(now + 15.0);
     std::fs::write(&loop_file, serde_json::to_vec(&persisted).unwrap()).unwrap();
-    online.task.abort();
-    let _ = online.task.await;
-
-    let offline = LocalModelApi::start_with_catalog_on(false, &address).await;
+    online.set_catalog(None);
+    online.requests.lock().unwrap().clear();
+    let offline = online;
     let fresh_keys = unlocked_restarted_keys(root.path(), &offline).await;
     assert!(fresh_keys.speech_available());
     let after = keyed_core(root.path(), &work, &fresh_keys).await;
@@ -256,6 +254,7 @@ async fn run_case(manual_controls: bool, policy: &str) {
             crate::CoreEvent::Alert { message, .. } => observed_notices.push(message),
             crate::CoreEvent::Change {
                 change: crate::SessionChange::Notice { params, .. },
+                ..
             } => {
                 if let Some(message) = params.pointer("/warning/message").and_then(Value::as_str) {
                     observed_notices.push(message.to_owned());

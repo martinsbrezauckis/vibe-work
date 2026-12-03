@@ -425,8 +425,15 @@ pre.out.plain {
   color: var(--text-3);
   margin: 0 0 16px;
 }
-.notice-pill {
+.ui-badge.notice-pill {
   margin: 0 0 16px;
+  align-items: flex-start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  border-radius: var(--radius-lg);
+}
+.ui-badge.notice-pill > .px {
+  margin-top: calc((var(--leading-helper) * 1em - 9px) / 2);
 }
 .notice-pill.warning {
   color: var(--orange-3);
@@ -505,7 +512,10 @@ pre.out.plain {
 .protected-change .fh {
   flex-wrap: wrap;
 }
-.protected-change .fh-path {
+.protected-change .fh-path,
+.protected-change-files .fh-path {
+  overflow: visible;
+  text-overflow: clip;
   overflow-wrap: anywhere;
   white-space: normal;
   min-width: 0;
@@ -515,6 +525,9 @@ pre.out.plain {
   align-items: center;
   gap: var(--space-control-gap);
   padding: 0 14px;
+}
+.protected-file > .fh > .ui-badge {
+  flex-shrink: 0;
 }
 .protected-change .reason {
   white-space: pre-wrap;

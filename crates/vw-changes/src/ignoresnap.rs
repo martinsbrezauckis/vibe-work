@@ -14,6 +14,9 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
 use crate::error::ChangesError;
 use crate::git::{Call, Index};
 use crate::objects::{Entries, read_blobs};
@@ -26,6 +29,23 @@ use crate::store::SessionDir;
 pub(crate) struct IgnoreSnapshot {
     root: PathBuf,
     global: PathBuf,
+    manifest: PathBuf,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RuleManifest {
+    ignores: Vec<(Vec<u8>, String)>,
+    info: Option<String>,
+    config: Option<String>,
+    global: Option<String>,
+}
+
+fn digest(path: &Path) -> std::io::Result<Option<String>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(hex::encode(Sha256::digest(bytes)))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 fn is_gitignore(path: &[u8]) -> bool {
@@ -37,13 +57,31 @@ impl IgnoreSnapshot {
         Self {
             root: session.path().join("ignore"),
             global: session.path().join("ignore-global"),
+            manifest: session.path().join("ignore-manifest.json"),
         }
     }
 
     /// The stored snapshot, when there is one.
     pub(crate) fn load(session: &SessionDir) -> Option<Self> {
         let snapshot = Self::at(session);
-        (snapshot.root.join(".git").is_dir() && snapshot.global.is_file()).then_some(snapshot)
+        if !snapshot.root.join(".git").is_dir() || !snapshot.global.is_file() {
+            return None;
+        }
+        let manifest: RuleManifest =
+            serde_json::from_slice(&std::fs::read(&snapshot.manifest).ok()?).ok()?;
+        if digest(&snapshot.root.join(".git/info/exclude")).ok()? != manifest.info
+            || digest(&snapshot.root.join(".git/config")).ok()? != manifest.config
+            || digest(&snapshot.global).ok()? != manifest.global
+        {
+            return None;
+        }
+        for (path, expected) in manifest.ignores {
+            let full = paths::inside_bytes(&snapshot.root, &path).ok()?;
+            if digest(&full).ok()?.as_deref() != Some(expected.as_str()) {
+                return None;
+            }
+        }
+        Some(snapshot)
     }
 
     /// Records the rules of `base` (the baseline entries) and the repository's current exclude files.
@@ -70,14 +108,18 @@ impl IgnoreSnapshot {
             .collect();
         let ids: Vec<&str> = ignores.iter().map(|(_, id)| *id).collect();
         let blobs = read_blobs(repo, &session.current_index(), &ids)?;
+        let mut recorded = Vec::new();
         for (path, id) in ignores {
-            let Some(bytes) = blobs.get(id) else { continue };
+            let bytes = blobs.get(id).ok_or_else(|| {
+                ChangesError::BaselineLost(format!("ignore blob {id} is missing"))
+            })?;
             let target = paths::inside_bytes(&snapshot.root, path)?;
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| ChangesError::io("create", parent, e))?;
             }
             std::fs::write(&target, bytes).map_err(|e| ChangesError::io("write", &target, e))?;
+            recorded.push((path.clone(), hex::encode(Sha256::digest(bytes))));
         }
         if let Some(exclude) = read_exclude(repo)? {
             let info = snapshot.root.join(".git/info");
@@ -88,6 +130,17 @@ impl IgnoreSnapshot {
         let global = read_global(repo).unwrap_or_default();
         std::fs::write(&snapshot.global, global)
             .map_err(|e| ChangesError::io("write", &snapshot.global, e))?;
+        let checksum = |path: &Path| digest(path).map_err(|e| ChangesError::io("read", path, e));
+        let manifest = RuleManifest {
+            ignores: recorded,
+            info: checksum(&snapshot.root.join(".git/info/exclude"))?,
+            config: checksum(&snapshot.root.join(".git/config"))?,
+            global: checksum(&snapshot.global)?,
+        };
+        let bytes = serde_json::to_vec(&manifest)
+            .map_err(|e| ChangesError::Parse(format!("ignore manifest: {e}")))?;
+        std::fs::write(&snapshot.manifest, bytes)
+            .map_err(|e| ChangesError::io("write", &snapshot.manifest, e))?;
         Ok(snapshot)
     }
 
@@ -149,7 +202,7 @@ fn read_exclude(repo: &Repo) -> Result<Option<Vec<u8>>, ChangesError> {
     } else {
         repo.root.join(path)
     };
-    Ok(std::fs::read(path).ok())
+    Ok(crate::read_fixed::regular(&path).ok())
 }
 
 /// The effective `core.excludesFile` (repository and user config, or git's default location).
@@ -169,5 +222,9 @@ fn read_global(repo: &Repo) -> Option<Vec<u8>> {
                 std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/git/ignore"))
             })
     })?;
-    std::fs::read(path).ok()
+    crate::read_fixed::regular(&path).ok()
 }
+
+#[cfg(all(test, unix))]
+#[path = "ignoresnap_fifo_tests.rs"]
+mod fifo_tests;

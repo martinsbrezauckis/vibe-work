@@ -81,6 +81,113 @@ async fn document(webview: &Webview<Wry>) -> Option<String> {
     serde_json::to_string(&(native.as_str(), title, state, token)).ok()
 }
 
+#[cfg(any(target_os = "macos", test))]
+async fn reconcile<F: std::future::Future<Output = Option<String>>>(
+    stored: Option<Url>,
+    answers: &[vw_preview::FrameAnswer],
+    document: F,
+    mut apply: impl FnMut(Vec<PageEvent>) -> Option<bool>,
+) -> Result<(), vw_preview::EngineError> {
+    let mut main = answers.iter().filter(|answer| answer.main);
+    let Some(answer) = main.next() else {
+        return Ok(());
+    };
+    if main.next().is_some() {
+        return Ok(());
+    }
+    let Ok(observed) = Url::parse(&answer.url) else {
+        return Ok(());
+    };
+    if !matches!(observed.scheme(), "http" | "https")
+        || stored.is_some_and(|stored| stored.origin() == observed.origin())
+    {
+        return Ok(());
+    }
+    // This fresh read supplies its own native URL and private document token. An observation that
+    // raced another navigation cannot repair the registry for the answer we are about to return.
+    let Some(json) = document.await else {
+        return Ok(());
+    };
+    let Some((url, text, state, token)) = pair(&json).filter(|pair| pair.0 == observed) else {
+        return Ok(());
+    };
+    let mut events = vec![
+        PageEvent::NativeCommitted {
+            url: url.clone(),
+            document: token.clone(),
+        },
+        PageEvent::TitleAt {
+            url: url.clone(),
+            text,
+        },
+    ];
+    if state == "complete" {
+        events.push(PageEvent::NativeFinished {
+            url,
+            document: token,
+        });
+    }
+    if apply(events) == Some(false) {
+        return Err(vw_preview::EngineError::Platform(
+            "the native document was refused".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+async fn reconcile_with_hooks<F: std::future::Future<Output = Option<String>>>(
+    hooks: &dyn PreviewHooks,
+    label: &str,
+    generation: Option<u64>,
+    answers: &[vw_preview::FrameAnswer],
+    document: F,
+) -> Result<(), vw_preview::EngineError> {
+    if !hooks.native_document_events() {
+        return Ok(());
+    }
+    let Some(generation) = generation else {
+        return Ok(());
+    };
+    if hooks.navigation_generation(label) != Some(generation) {
+        return Ok(());
+    }
+    reconcile(hooks.current_url(label), answers, document, |events| {
+        hooks.page_events_at_generation(label, generation, events)
+    })
+    .await
+}
+
+/// Repair a missed WK load callback only after a native main-frame read sees a different origin.
+/// The registry's policy, retired-document tokens and the browser's final origin check still apply.
+#[cfg(target_os = "macos")]
+pub(super) async fn reconcile_read(
+    webview: &Webview<Wry>,
+    hooks: &Arc<dyn PreviewHooks>,
+    label: &str,
+    generation: Option<u64>,
+    answers: &[vw_preview::FrameAnswer],
+) -> Result<(), vw_preview::EngineError> {
+    let result = reconcile_with_hooks(
+        hooks.as_ref(),
+        label,
+        generation,
+        answers,
+        document(webview),
+    )
+    .await;
+    if result.is_err()
+        && let Ok(blank) = Url::parse("about:blank")
+    {
+        let _ = webview.navigate(blank);
+    }
+    result
+}
+
+#[cfg(test)]
+#[path = "native_document_reconcile_tests.rs"]
+mod reconcile_tests;
+
 /// Records one final native commit only when the main-frame address still matches the callback.
 pub(super) fn commit(
     webview: &Webview<Wry>,

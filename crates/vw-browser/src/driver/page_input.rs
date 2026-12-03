@@ -9,6 +9,15 @@ use std::sync::Arc;
 use std::time::Duration;
 const ACT_RETRY: Duration = Duration::from_secs(2);
 const MENU_OPEN: &str = "a menu or dropdown list is open in Vibe Work's window and only the user can use it, so nothing was sent. Ask the user to close the menu, then try again";
+
+fn page_act_error(text: String) -> ActError {
+    if text == PAGE_CLOSED || text.starts_with("Not run:") {
+        refused(text)
+    } else {
+        failed(text)
+    }
+}
+
 impl Browser {
     /// Runs the act script, polling moving targets and active entrance animations for at most [`ACT_RETRY`].
     pub(super) async fn page_act(
@@ -17,7 +26,7 @@ impl Browser {
         action: &Action,
         consent: Option<&Value>,
         by: Actor,
-        native_sent: Arc<std::sync::atomic::AtomicBool>,
+        native_sent: Arc<crate::act_effect::ActState>,
     ) -> Result<PageAnswer, ActError> {
         self.check_ref(session_id, action)?;
         if let Action::ClickAt { reference, x, y } = action.pointer_base() {
@@ -42,7 +51,7 @@ impl Browser {
         action: &Action,
         consent: Option<&Value>,
         by: Actor,
-        native_sent: Arc<std::sync::atomic::AtomicBool>,
+        native_sent: Arc<crate::act_effect::ActState>,
     ) -> Result<PageAnswer, ActError> {
         let mount = self.check_ref(session_id, action)?;
         let page = if mount.is_some() {
@@ -57,6 +66,11 @@ impl Browser {
         let allowed = self.dispatch_permission_check(session_id, by);
         self.refuse_select_with_menu_if(session_id, action).await?;
         let start = tokio::time::Instant::now();
+        // The act script is the first step that can change the page (a keyboard act focuses its field here), unless a
+        // native click does it: that has its own state, and its script only finds the point.
+        if request["nativeClick"] != true {
+            native_sent.may_have_effect(action);
+        }
         loop {
             let answer: PageAnswer = self
                 .run_act(
@@ -69,13 +83,7 @@ impl Browser {
                     request["nativeClick"] != true && action.is_input(),
                 )
                 .await
-                .map_err(|text| {
-                    if text == PAGE_CLOSED || text.starts_with("Not run:") {
-                        refused(text)
-                    } else {
-                        failed(text)
-                    }
-                })?;
+                .map_err(page_act_error)?;
             // Bound to the authorized document.
             self.reading_ref_allowed(session_id, &page, &answer.url, action.reference())
                 .map_err(refused)?;

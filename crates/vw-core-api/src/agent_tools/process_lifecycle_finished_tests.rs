@@ -120,3 +120,114 @@ fn handoff_merges_and_caps_history_then_deletion_clears_only_its_session() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows.front().unwrap().session_id, "other");
 }
+
+#[test]
+fn a_stop_says_what_is_still_running_and_a_finished_stop_is_unchanged() {
+    let target = ProcessRef {
+        pid: 4242,
+        start: StartToken(4242),
+    };
+    let outcome = |gone: bool, remaining: Vec<u32>| vw_procmon::StopOutcome {
+        target,
+        already_gone: false,
+        group: None,
+        members: vec![4242, 4243, 4244],
+        escalated: true,
+        gone,
+        remaining,
+        ports: vec![28104],
+        took_ms: 12,
+    };
+    // The named process survives: it is not "also stopped", the others that ended are.
+    let survives = super::stop_reply(target, &outcome(false, vec![4242]), false);
+    assert_eq!(survives["stopped"], false);
+    assert_eq!(survives["stillRunning"], serde_json::json!([4242]));
+    assert_eq!(survives["alsoStopped"], serde_json::json!([4243, 4244]));
+    assert_eq!(
+        survives["freedPorts"],
+        serde_json::json!([]),
+        "the pre-stop listener might still be running"
+    );
+    let sentence = survives["Outcome"].as_str().unwrap();
+    assert!(
+        sentence.starts_with("Process 4242 did not stop and is still running."),
+        "{sentence}"
+    );
+    assert!(sentence.contains("processes_list"), "{sentence}");
+    // The named process ended; a process of its group survived. The list is the whole group, so the sentence says
+    // "in its group", never "it started", and a survivor is never listed as also stopped.
+    let child = super::stop_reply(target, &outcome(false, vec![4243]), false);
+    assert_eq!(child["stopped"], false);
+    assert_eq!(child["stillRunning"], serde_json::json!([4243]));
+    assert_eq!(child["alsoStopped"], serde_json::json!([4244]));
+    assert_eq!(
+        child["freedPorts"],
+        serde_json::json!([]),
+        "a surviving group member might own the listener"
+    );
+    let sentence = child["Outcome"].as_str().unwrap();
+    assert!(
+        sentence.starts_with(
+            "Process 4242 is no longer running, but 1 other process in its group is still running (pid 4243)."
+        ),
+        "{sentence}"
+    );
+    assert!(!sentence.contains("it started"), "{sentence}");
+    assert!(!sentence.contains("did not stop"), "{sentence}");
+    let several = super::stop_reply(target, &outcome(false, vec![4243, 4244]), false);
+    assert!(
+        several["Outcome"].as_str().unwrap().starts_with(
+            "Process 4242 is no longer running, but 2 other processes in its group are still running (pids 4243, 4244)."
+        ),
+        "{several}"
+    );
+    assert_eq!(several["alsoStopped"], serde_json::json!([]));
+    // Everything it listed ended: the reply is the plain finished stop.
+    let done = super::stop_reply(target, &outcome(true, Vec::new()), false);
+    assert_eq!(done["stopped"], true);
+    assert_eq!(done["alsoStopped"], serde_json::json!([4243, 4244]));
+    assert!(done.get("Outcome").is_none(), "{done}");
+}
+
+/// A restart whose stop did not finish starts nothing and says so. The stop ran, so it is a result of its own (not
+/// a refusal that says nothing was done), whichever process of the group is still running.
+#[test]
+fn a_restart_that_could_not_finish_its_stop_says_nothing_new_was_started() {
+    let target = ProcessRef {
+        pid: 4242,
+        start: StartToken(4242),
+    };
+    let outcome = |remaining: Vec<u32>| vw_procmon::StopOutcome {
+        target,
+        already_gone: false,
+        group: None,
+        members: vec![4242, 4243],
+        escalated: true,
+        gone: false,
+        remaining,
+        ports: Vec::new(),
+        took_ms: 12,
+    };
+    let survives = super::not_restarted(super::stop_reply(target, &outcome(vec![4242]), true));
+    assert_eq!(survives["restarted"], false);
+    assert_eq!(survives["stopped"], false);
+    assert_eq!(survives["alsoStopped"], serde_json::json!([4243]));
+    let sentence = survives["Outcome"].as_str().unwrap();
+    assert!(
+        sentence.starts_with(
+            "Process 4242 did not stop and is still running. Nothing new was started."
+        ),
+        "{sentence}"
+    );
+    let others = super::not_restarted(super::stop_reply(target, &outcome(vec![4243]), true));
+    assert_eq!(others["restarted"], false);
+    assert_eq!(others["stillRunning"], serde_json::json!([4243]));
+    assert_eq!(others["alsoStopped"], serde_json::json!([]));
+    assert!(
+        others["Outcome"]
+            .as_str()
+            .unwrap()
+            .contains("in its group is still running (pid 4243). Nothing new was started."),
+        "{others}"
+    );
+}

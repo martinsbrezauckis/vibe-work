@@ -113,6 +113,11 @@ export function shortPrompt(prompt: string, max = 60): string {
   return line.length <= max ? line : `${line.slice(0, max - 1).trimEnd()}…`;
 }
 
+/** The short prompt with a name for empty or whitespace-only text. */
+export function loopPromptName(prompt: string, max = 60): string {
+  return shortPrompt(prompt, max) || "(no text)";
+}
+
 /**
  * The clause that says what a loop's turns may do: they run under the session's CURRENT access mode, like a message
  * the user typed. Full access gets a plain warning because nobody is there to approve anything.
@@ -128,10 +133,10 @@ export function modeClause(modeId: string | null, label: string | null): string 
 /** The note written after `/loop <interval> <prompt>` made a loop. */
 export function createdNote(row: LoopRow, nowSeconds: number, mode: string): string {
   return [
-    `Loop ${row.id} added: "${shortPrompt(row.prompt)}" ${everyText(row)}, next run ${nextText(row, nowSeconds)}.`,
+    `Loop added: “${shortPrompt(row.prompt) || "(no text)"}” ${everyText(row)}, next run ${nextText(row, nowSeconds)}.`,
     "It starts turns by itself while this chat is open and idle.",
     mode,
-    `Stop it with /loop cancel ${row.id} or Delete in the Loops list.`,
+    `Stop it with Delete in the Loops list, or type /loop cancel ${row.id}.`,
   ].join(" ");
 }
 

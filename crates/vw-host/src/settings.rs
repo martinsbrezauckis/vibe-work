@@ -1,11 +1,11 @@
-//! The few switches the host must know before any UI exists, persisted as `settings.json` in the
+//! Host startup switches and ordinary UI preferences, persisted as `settings.json` in the
 //! app's data directory. Today: the Debug API switch (on in development builds, off in
 //! user builds unless the user turns it on in Settings), the per-session terminal cap, and two
 //! user-build switches: sharing the Vibe CLI's sessions and downloading updates by itself, and whether the question
 //! about the right-click menus was answered.
 //!
-//! Depends on: serde. Called by: [`crate::Host`] (reads at start, writes when the UI flips the
-//! switch). Other settings live in the core and UI; this file only holds host startup settings.
+//! Depends on: serde and the core's atomic settings writer. Called by: [`crate::Host`] for startup
+//! switches and the desktop preference command for the UI allowlist, independent of browser profiles.
 //! Invariants:
 //! - A missing, unreadable or corrupt file means "defaults" and is logged; it never stops the app.
 //! - Writes go to a temporary file in the same folder and are renamed into place, so a crash
@@ -105,5 +105,129 @@ impl HostSettings {
             fields.entry(key).or_insert(serde_json::Value::Null);
         }
         vw_core_api::write_app_settings(path, fields)
+    }
+}
+
+/// Ordinary UI preferences stored outside browser profiles so sensitive cleanup can remove those profiles.
+/// Only these keys may survive; drafts, session identities, sign-ins and vault state never enter this record.
+pub const UI_PREFERENCE_KEYS: &[&str] = &[
+    "vw.theme",
+    "vw.panelWidths",
+    "vw.statusUsage",
+    "vw.openFilesIn",
+    "vw.showThinkingExpanded",
+    "vw.markVibeLines",
+    "vw.saveBeforeSend",
+    "vw.openHtmlMarkdownAs",
+    "vw.accessibility",
+    "vw.notifyLevel",
+    "vw.voice",
+    "vw.defaultReasoning",
+    "vw.errorDetail",
+];
+
+/// Reads or replaces the ordinary UI preference record through the existing atomic settings writer.
+///
+/// # Errors
+/// Refuses unknown keys, oversized values, damaged settings, and I/O failures without rewriting the file.
+pub fn ui_preferences(
+    path: &Path,
+    update: Option<std::collections::BTreeMap<String, String>>,
+) -> std::io::Result<std::collections::BTreeMap<String, String>> {
+    if let Some(update) = update {
+        if update
+            .iter()
+            .any(|(key, value)| !UI_PREFERENCE_KEYS.contains(&key.as_str()) || value.len() > 16_384)
+        {
+            return Err(std::io::Error::other("Invalid UI preference"));
+        }
+        let mut fields = serde_json::Map::new();
+        fields.insert(
+            "uiPreferences".into(),
+            serde_json::to_value(&update).map_err(std::io::Error::other)?,
+        );
+        vw_core_api::write_app_settings(path, fields)?;
+        return Ok(update);
+    }
+    let settings: serde_json::Value = match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(std::io::Error::other)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(std::collections::BTreeMap::new());
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(settings
+        .get("uiPreferences")
+        .and_then(serde_json::Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(key, value)| {
+            let value = value.as_str()?;
+            (UI_PREFERENCE_KEYS.contains(&key.as_str()) && value.len() <= 16_384)
+                .then(|| (key.clone(), value.to_owned()))
+        })
+        .collect())
+}
+
+#[cfg(test)]
+mod ui_preference_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn ordinary_preferences_survive_profile_removal_and_host_setting_writes() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        let profile = root.path().join("EBWebView");
+        std::fs::create_dir(&profile).unwrap();
+        std::fs::write(profile.join("private-draft"), "synthetic private chat").unwrap();
+        let values = BTreeMap::from([("vw.saveBeforeSend".into(), "off".into())]);
+        ui_preferences(&path, Some(values.clone())).unwrap();
+        HostSettings {
+            share_cli_sessions: Some(false),
+            ..HostSettings::default()
+        }
+        .save(&path)
+        .unwrap();
+        std::fs::remove_dir_all(&profile).unwrap();
+        assert_eq!(ui_preferences(&path, None).unwrap(), values);
+        assert!(!HostSettings::load(&path).share_cli_sessions());
+        // The ordinary-data choice removes settings.json too.
+        std::fs::remove_file(&path).unwrap();
+        assert!(ui_preferences(&path, None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unknown_keys_and_large_values_cannot_enter_the_retained_record() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        std::fs::write(&path, br#"{"autoDownload":false}"#).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        for values in [
+            BTreeMap::from([("vw.composerDrafts".into(), "private".into())]),
+            BTreeMap::from([("vw.saveBeforeSend".into(), "x".repeat(16_385))]),
+        ] {
+            assert!(ui_preferences(&path, Some(values)).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+        std::fs::write(
+            &path,
+            br#"{"uiPreferences":{"vw.saveBeforeSend":"off","vw.composerDrafts":"private"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            ui_preferences(&path, None).unwrap(),
+            BTreeMap::from([("vw.saveBeforeSend".into(), "off".into())])
+        );
+    }
+
+    #[test]
+    fn damaged_settings_are_reported_without_replacing_them() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        std::fs::write(&path, "{broken").unwrap();
+        assert!(ui_preferences(&path, None).is_err());
+        assert!(ui_preferences(&path, Some(BTreeMap::new())).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{broken");
     }
 }

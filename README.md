@@ -14,7 +14,7 @@ An independent open-source project, part of the ShellX family of apps
   <img src="docs/public/images/vibe-work-016-dark.webp" alt="Vibe Work with three projects, a pending one-line edit to approve, and the Changes panel." width="1920">
 </picture>
 
-Version 0.1.20 is built for Vibe 3.1.5 on Python 3.14.8.
+Version 0.1.21 is built for Vibe 3.1.5 on Python 3.14.8.
 Something specific you want Vibe Work to do? Post it in
 [Discussions](https://github.com/martinsbrezauckis/vibe-work/discussions). Changes per version: `CHANGELOG.md`.
 Questions and reports: `CONTRIBUTING.md`.
@@ -28,6 +28,8 @@ Questions and reports: `CONTRIBUTING.md`.
   with the Vibe CLI. The agent searches text and file names in the chat's folders, respecting ignored files.
   Settings > Models and agent > Compaction point sets when each model's chats are compacted. Temporary chats need no
   folder: without one they work in an empty folder of their own. They are deleted when you quit.
+- **Import setup.** Settings > General > Import from another agent lets you review and bring selected instructions,
+  skills and MCP servers from another coding agent's setup.
 - **Video review.** The agent can look at a local video on Windows, macOS and Linux through selected frames, scene
   changes and contact sheets shown in the chat, using the video support your computer already has.
 - **Needs you.** A badge on the app icon or a mark in the tray shows when a chat is waiting for you.

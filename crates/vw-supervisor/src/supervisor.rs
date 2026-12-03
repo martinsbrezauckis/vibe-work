@@ -53,7 +53,7 @@ struct Inner {
     selected_runtime: Mutex<Option<PathBuf>>,
     secrets: Arc<dyn SecretProvider>,
     state: watch::Sender<SupervisorState>,
-    conn: watch::Sender<Option<Connection>>,
+    conn: watch::Sender<Option<(Connection, u64)>>,
     /// The multiplexer of the running server and its generation (multiplex mode only).
     mux: watch::Sender<Option<(Multiplexer, u64, bool)>>,
     /// Commands already admitted finish their store effects before a controlled restart is chosen.
@@ -274,6 +274,12 @@ impl Supervisor {
     /// the lobby channel in multiplex mode.
     #[must_use]
     pub fn current(&self) -> Option<Connection> {
+        self.current_tagged().map(|(conn, _)| conn)
+    }
+
+    /// The current lobby and its producing server generation, captured together.
+    #[must_use]
+    pub fn current_tagged(&self) -> Option<(Connection, u64)> {
         self.inner.conn.borrow().clone()
     }
 
@@ -282,6 +288,17 @@ impl Supervisor {
     /// # Errors
     /// [`SupervisorError::NotReady`] when the supervisor stopped, failed, or the wait expired.
     pub async fn connection(&self, wait: Duration) -> Result<Connection, SupervisorError> {
+        self.connection_tagged(wait).await.map(|(conn, _)| conn)
+    }
+
+    /// Waits for the lobby and returns it with the generation of the process that owns it.
+    ///
+    /// # Errors
+    /// As [`Self::connection`].
+    pub async fn connection_tagged(
+        &self,
+        wait: Duration,
+    ) -> Result<(Connection, u64), SupervisorError> {
         let mut conn = self.inner.conn.subscribe();
         let mut state = self.inner.state.subscribe();
         let deadline = tokio::time::Instant::now() + wait;
@@ -529,7 +546,8 @@ impl Inner {
     }
 
     fn publish_ready(&self, running: &Running, generation: u64, needs_resume: Vec<String>) {
-        self.conn.send_replace(Some(running.conn.clone()));
+        self.conn
+            .send_replace(Some((running.conn.clone(), generation)));
         self.mux.send_replace(Some((
             running.mux.clone(),
             generation,

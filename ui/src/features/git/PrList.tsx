@@ -14,7 +14,6 @@ import type { PrCard } from "../../protocol/core";
 import { useStore } from "../../state/createStore";
 import { CARD_POLL_MS, type Git } from "../../state/git";
 import { useApp } from "../shell/AppContext";
-import { toCallError } from "../../protocol/client/types";
 import {
   checksText,
   fetchedText,
@@ -50,11 +49,11 @@ export function PrList({ git, sessionId }: { git: Git; sessionId: string }): Rea
   const visit = (card: PrCard) => {
     const link = httpsLink(card.url);
     if (link !== null)
-      void core?.client.openLink(link.url).catch((thrown: unknown) => {
+      void core?.client.openLink(link.url).catch(() => {
         toasts.push({
           kind: "error",
           bellKind: "failure",
-          text: `Link not opened: ${toCallError(thrown).error.message}`,
+          text: "Could not open the link in your browser. Nothing was changed. Try again, or open the pull request on GitHub yourself.",
         });
       });
   };

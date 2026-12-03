@@ -66,7 +66,7 @@ impl Browser {
         request: &serde_json::Value,
         point: vw_preview::NativeClickPoint,
         by: Actor,
-        sent: Arc<AtomicBool>,
+        sent: Arc<crate::act_effect::ActState>,
     ) -> Result<PageAnswer, ActError> {
         let seen = self
             .current_seen(session)
@@ -118,7 +118,7 @@ impl Browser {
         reference: &str,
         input: ((u32, u32), vw_preview::ClickOptions),
         by: Actor,
-        sent: Arc<AtomicBool>,
+        sent: Arc<crate::act_effect::ActState>,
         consent: Option<&serde_json::Value>,
     ) -> Result<PageAnswer, ActError> {
         let seen = self
@@ -252,7 +252,7 @@ impl Browser {
         reference: &str,
         input: ((u32, u32), vw_preview::ClickOptions),
         by: Actor,
-        sent: Arc<AtomicBool>,
+        sent: Arc<crate::act_effect::ActState>,
         consent: Option<&serde_json::Value>,
     ) -> Result<PageAnswer, ActError> {
         let (point, options) = input;
@@ -319,7 +319,7 @@ impl Browser {
                     viewport_height: f64::from(viewport.1),
                 },
                 validation,
-                sent.clone(),
+                sent.native_flag(),
                 self.dispatch_permission_check(session, by),
             )
             .await

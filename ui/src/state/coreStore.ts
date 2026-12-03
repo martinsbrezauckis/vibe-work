@@ -34,7 +34,7 @@ import {
   initialCore,
 } from "./coreModel";
 import { createStore } from "./createStore";
-import { type ToastSpec, notificationFor } from "./notifications";
+import { type ToastSpec, notificationFor, repairOf } from "./notifications";
 import {
   type ListingPass,
   applyListingPass,
@@ -162,7 +162,7 @@ export function createCore(
     if (notInstalled(error)) store.set((state) => applyNotInstalled(state, error));
     else if (error.code === "serverUnavailable")
       store.set((state) => applyUnavailable(state, error));
-    else notify({ kind: "error", bellKind: "failure", text: error.message });
+    else notify({ kind: "error", bellKind: "failure", text: error.message, ...repairOf(error) });
   };
 
   /** Fetches `pages` pages from `cursor` (undefined = the first). */

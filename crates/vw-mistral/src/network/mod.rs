@@ -486,8 +486,7 @@ static CURRENT: RwLock<Option<Arc<NetworkSettings>>> = RwLock::new(None);
 static ROUTE_VERIFIED: AtomicBool = AtomicBool::new(false);
 
 /// Fixed reason for refusing a key-bearing request after the saved route failed verification.
-pub const REJECTED_SETTINGS_REASON: &str =
-    "The saved Network settings could not be verified. Open Network settings and save them again.";
+pub const REJECTED_SETTINGS_REASON: &str = "Vibe Work could not verify the saved network settings. Open Settings > Network, save the settings again, then try again.";
 
 /// Sets the settings every client built from now on uses. Update checks wait for the key service
 /// to accept this snapshot as the user's route.
@@ -560,4 +559,16 @@ pub fn install_for_launch(saved: &NetworkSettings, environment: &NetworkSettings
     let effective = NetworkSettings::effective(saved, environment);
     tracing::info!(settings = ?effective, "network settings loaded");
     set_current(effective.clone());
+}
+
+#[cfg(test)]
+mod wording_tests {
+    /// Realtime and cleanup may have sent earlier chunks or attempts; the reason must not deny that.
+    #[test]
+    fn the_rejected_settings_reason_says_what_happened_and_what_to_do() {
+        assert_eq!(
+            super::REJECTED_SETTINGS_REASON,
+            "Vibe Work could not verify the saved network settings. Open Settings > Network, save the settings again, then try again."
+        );
+    }
 }

@@ -36,6 +36,10 @@ pub(super) struct Receipt {
     args: Value,
     prepared_args: Value,
     execution: Option<Execution>,
+    /// Whether this exact hook decision was authorized under the person's Ask rule.
+    explicit_ask_approved: bool,
+    /// A retained browser action, unlike a retained refusal or replay, needs the current rule checked.
+    check_execution: bool,
     stop: u64,
     /// Vibe's report of this receipt in a running call of its own source session (the first report counts), and when
     /// it arrived (`REPORTED_LIFETIME`).
@@ -78,8 +82,7 @@ fn whole_numbers(value: &mut Value) {
     }
 }
 
-/// Only the hook credential reaches this route; model arguments cannot supply the source or call.
-pub(crate) async fn issue(shared: &Arc<Shared>, payload: &Value) -> Result<Value, String> {
+fn hook_call_fields(payload: &Value) -> Result<(&str, &str, &str, &str), String> {
     let field = |key: &str| {
         payload[key]
             .as_str()
@@ -94,6 +97,12 @@ pub(crate) async fn issue(shared: &Arc<Shared>, payload: &Value) -> Result<Value
     let tool = field("tool_name")?
         .strip_prefix("mcp_vw.")
         .ok_or("Not a Vibe Work tool.")?;
+    Ok((source, call, owner, tool))
+}
+
+/// Only the hook credential reaches this route; model arguments cannot supply the source or call.
+pub(crate) async fn issue(shared: &Arc<Shared>, payload: &Value) -> Result<Value, String> {
+    let (source, call, owner, tool) = hook_call_fields(payload)?;
     let mut args = clean(&payload["tool_input"])?;
     let tools = shared
         .agent_tools
@@ -130,13 +139,24 @@ pub(crate) async fn issue(shared: &Arc<Shared>, payload: &Value) -> Result<Value
     // is such a refusal too: the hook answers with a decision whose tool call returns `vw_ask::DECLINED` and runs
     // nothing, and the turn goes on. A No that stopped the turn stays a denial with its own text.
     // A finished browser request replays its retained answer: no second card, no repeated input.
+    let mut explicit_ask_approved = false;
+    let mut check_execution = false;
     let (prepared, shown) = if let Some(answer) = replay {
         let replayed = Box::pin(std::future::ready(super::browser_requests::replay(answer)));
         (Ok(Some(replayed as Execution)), Observation::default())
     } else {
         crate::approval_notice::observe(async {
-            super::permission(shared, owner, source, call, tool, &prepared_args).await?;
-            crate::agent_tools::prepare(shared, owner, source, call, tool, &mut prepared_args).await
+            explicit_ask_approved =
+                super::permission_with_rule(shared, owner, source, call, tool, &prepared_args)
+                    .await?;
+            let action =
+                crate::agent_tools::prepare(shared, owner, source, call, tool, &mut prepared_args)
+                    .await?;
+            // A batch is already executed by prepare; its retained answer must not be reclassified afterward.
+            check_execution = tool == names::BROWSER_ACT
+                && prepared_args.get("steps").is_none()
+                && action.is_some();
+            Ok::<_, String>(action)
         })
         .await
     };
@@ -171,6 +191,8 @@ pub(crate) async fn issue(shared: &Arc<Shared>, payload: &Value) -> Result<Value
             args: args.clone(),
             prepared_args,
             execution,
+            explicit_ask_approved,
+            check_execution,
             stop,
             announced: None,
             issued: std::time::Instant::now(),
@@ -465,8 +487,36 @@ fn browser_execution(shared: &Arc<Shared>, receipt: Receipt) -> Result<Execution
         let shared = shared.upgrade().ok_or("Vibe Work closed.")?;
         // Cached receipts never preserve a mode that has since lost site-secret access.
         super::browser_requests::check_full(&shared, &receipt.owner, &receipt.tool, &receipt.args)?;
+        let check = (receipt.tool == names::BROWSER_ACT).then(|| {
+            super::receipt_browser_rule_check(
+                Arc::downgrade(&shared),
+                receipt.owner.clone(),
+                receipt.explicit_ask_approved,
+            )
+        });
         let answer = match receipt.execution {
+            Some(execution) if receipt.check_execution => {
+                if let Some(check) = &check {
+                    match crate::agent_tools::check_browser_receipt_rule(check).await {
+                        Ok(()) => execution.await,
+                        Err(reason) => Err(reason),
+                    }
+                } else {
+                    execution.await
+                }
+            }
             Some(execution) => execution.await,
+            None if receipt.tool == names::BROWSER_ACT => {
+                crate::agent_tools::call_prepared_with_rule(
+                    &shared,
+                    &tools,
+                    &receipt.owner,
+                    &receipt.tool,
+                    receipt.prepared_args,
+                    check,
+                )
+                .await
+            }
             None => {
                 crate::agent_tools::call_prepared(
                     &shared,
@@ -488,6 +538,10 @@ fn browser_execution(shared: &Arc<Shared>, receipt: Receipt) -> Result<Execution
 #[cfg(test)]
 #[path = "receipts_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "receipts_fresh_tests.rs"]
+mod fresh_tests;
 
 #[cfg(test)]
 mod decline_tests {
@@ -714,57 +768,6 @@ mod decline_tests {
         // This fixture's chat has no live channel, so no channel can be its own.
         assert_eq!(
             take(shared, "s", "search", &mut args).err().as_deref(),
-            Some(NOT_STARTED_BY_VIBE)
-        );
-        f.finish().await;
-    }
-
-    /// PREDICT: a report naming another session neither marks the receipt nor blocks Vibe's own later report; a
-    /// report older than Vibe's tool-call limit no longer lets the receipt run.
-    #[tokio::test]
-    async fn only_a_fresh_report_of_the_receipts_own_session_counts() {
-        let f = crate::feature_test_core::Fixture::new().await;
-        f.load("s", &f.root.join("project"), &[], false);
-        let shared = &f.core.shared;
-        shared
-            .agent_tools
-            .as_ref()
-            .unwrap()
-            .table
-            .for_session("s")
-            .unwrap();
-        shared
-            .access
-            .observe_runtime("s", &json!({"activeAgent":{"name":"auto-approve"}}));
-        let payload = |call: &str| {
-            json!({"session_id":"s", "tool_call_id":call,
-            "tool_name":"mcp_vw.search", "tool_input":{"query":"needle"}})
-        };
-        let calls = super::super::calls(shared).unwrap();
-        let mut args = issue(shared, &payload("call-1")).await.unwrap();
-        let key = args[names::RECEIPT_FIELD].as_str().unwrap().to_owned();
-        assert!(!mark(calls, &key, "search", "other", Origin::Fixture));
-        assert!(mark(calls, &key, "search", "s", Origin::Fixture));
-        assert!(take(shared, "s", "search", &mut args).is_ok());
-
-        let mut stale = issue(shared, &payload("call-2")).await.unwrap();
-        let key = stale[names::RECEIPT_FIELD].as_str().unwrap().to_owned();
-        for receipt in calls.transports.lock().unwrap().iter_mut() {
-            if receipt.key == key {
-                let long_ago = std::time::Instant::now()
-                    .checked_sub(REPORTED_LIFETIME + Duration::from_secs(1))
-                    .unwrap();
-                receipt.announced = Some((
-                    Announcement {
-                        session: "s".into(),
-                        origin: Origin::Fixture,
-                    },
-                    long_ago,
-                ));
-            }
-        }
-        assert_eq!(
-            take(shared, "s", "search", &mut stale).err().as_deref(),
             Some(NOT_STARTED_BY_VIBE)
         );
         f.finish().await;

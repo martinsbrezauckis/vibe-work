@@ -83,10 +83,12 @@ impl State {
             CoreEvent::Snapshot { snapshot } => {
                 self.project(&snapshot.session_id, &mut snapshot.state);
             }
-            CoreEvent::Change { change } => {
+            CoreEvent::Change { change, .. } => {
                 let old = self.0.lock_or_recover();
                 match change {
-                    SessionChange::TurnUpserted { session_id, turn } => {
+                    SessionChange::TurnUpserted {
+                        session_id, turn, ..
+                    } => {
                         if let Some(old) = old
                             .get(session_id)
                             .filter(|old| turn["id"] == old.turn["id"])
@@ -139,7 +141,8 @@ pub(crate) async fn prepare(core: &Core, id: &str) -> Result<(), CoreError> {
         {
             Ok(read) => read,
             Err(error) => {
-                let error = CoreError::from_gate("session/read", &error);
+                let error =
+                    crate::config_validation::from_gate(&core.shared, "session/read", &error);
                 // Vibe does not persist an empty chat, even after rejecting its first message.
                 // Only this core's known empty chat can have no saved old turn; other read errors fail closed.
                 if error.server_code.as_deref() == Some("not_found")
@@ -234,7 +237,7 @@ pub(crate) async fn stop_recovered(
             .gate
             .call("session/read", json!({"sessionId":id}), None)
             .await
-            .map_err(|e| CoreError::from_gate("session/read", &e))?;
+            .map_err(|e| crate::config_validation::from_gate(shared, "session/read", &e))?;
         let state = &reply.result["state"];
         crate::resume_models::state(shared, id, state);
         let old_running = state["turns"].as_array().is_some_and(|turns| {

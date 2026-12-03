@@ -124,6 +124,88 @@ async fn unavailable_account_choice(locked: bool, send: bool) {
     run.finish().await;
 }
 
+async fn run_now_waits_for_account(locked: bool) {
+    let name = if locked { "loop-locked" } else { "loop-no-key" };
+    let (run, _) = saved_catalog_run(name, locked).await;
+    only_large_4(&run, "local");
+    run.resumed().await;
+    let error = super::super::before(
+        &run.core.shared,
+        "loops/run",
+        &json!({"sessionId": CHAT, "loopId": "loop-1"}),
+    )
+    .await
+    .expect_err("the loop must not use an unchecked saved model");
+    assert_eq!(error.code, crate::ErrorCode::InvalidParams);
+    assert!(error.message.contains("Unlock the vault"), "{error}");
+    assert!(error.message.ends_with("then try again."), "{error}");
+    run.finish().await;
+}
+
+#[tokio::test]
+async fn run_now_locked_catalog_choice_waits() {
+    Box::pin(run_now_waits_for_account(true)).await;
+}
+
+#[tokio::test]
+async fn run_now_unset_catalog_key_waits() {
+    Box::pin(run_now_waits_for_account(false)).await;
+}
+
+async fn edit_release_waits_for_saved_model(name: &str, method: &str) {
+    let (run, _) = saved_catalog_run(name, true).await;
+    only_large_4(&run, "local");
+    run.resumed().await;
+    let error = super::super::before(&run.core.shared, method, &json!({"sessionId":CHAT}))
+        .await
+        .expect_err("release must check the saved model");
+    assert_eq!(error.code, crate::ErrorCode::InvalidParams);
+    assert!(error.message.contains("Unlock the vault"), "{error}");
+    run.finish().await;
+}
+
+#[tokio::test]
+async fn queue_edit_save_waits_for_the_saved_model() {
+    edit_release_waits_for_saved_model("edit-save-locked", "session/turn/queue/edit/save").await;
+}
+
+#[tokio::test]
+async fn queue_edit_cancel_waits_for_the_saved_model() {
+    edit_release_waits_for_saved_model("edit-cancel-locked", "session/turn/queue/edit/cancel")
+        .await;
+}
+
+async fn compact_waits_for_account(locked: bool) {
+    let name = if locked {
+        "compact-locked"
+    } else {
+        "compact-no-key"
+    };
+    let (run, _) = saved_catalog_run(name, locked).await;
+    only_large_4(&run, "local");
+    run.resumed().await;
+    let error = super::super::before(
+        &run.core.shared,
+        "session/compact",
+        &json!({"sessionId": CHAT}),
+    )
+    .await
+    .expect_err("compaction must not use an unchecked saved model");
+    assert_eq!(error.code, crate::ErrorCode::InvalidParams);
+    assert!(error.message.contains("Unlock the vault"), "{error}");
+    run.finish().await;
+}
+
+#[tokio::test]
+async fn model_compact_locked_catalog_choice_waits() {
+    Box::pin(compact_waits_for_account(true)).await;
+}
+
+#[tokio::test]
+async fn model_compact_unset_catalog_key_waits() {
+    Box::pin(compact_waits_for_account(false)).await;
+}
+
 #[tokio::test]
 async fn locked_catalog_choice_waits_on_reopen() {
     unavailable_account_choice(true, false).await;

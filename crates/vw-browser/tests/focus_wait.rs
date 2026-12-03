@@ -339,3 +339,110 @@ async fn permission_revoked_while_waiting_prevents_native_input() {
     assert_eq!(rig.engine.native_clicks.load(Ordering::Relaxed), 0);
     assert_eq!(rig.engine.eval("clicks").await, 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_rule_callback_is_rechecked_before_click_and_typing() {
+    use std::sync::{Arc, atomic::AtomicBool};
+    struct Rule(Arc<AtomicBool>);
+    impl vw_browser::delegation::DelegationAuthorizer for Rule {
+        fn pending_rule_check(&self, _: &str) -> Option<vw_browser::delegation::PendingRuleCheck> {
+            let allowed = self.0.clone();
+            Some(Arc::new(move || {
+                if allowed.load(Ordering::Relaxed) {
+                    Ok(())
+                } else {
+                    Err(
+                        "Not run: the user's browser rule changed. Ask the user to try again."
+                            .into(),
+                    )
+                }
+            }))
+        }
+    }
+    for action in ["click", "type", "insert_text"] {
+        let (rig, field, button) = page().await;
+        let allowed = Arc::new(AtomicBool::new(true));
+        rig.browser
+            .set_delegation_authorizer(Arc::new(Rule(allowed.clone())));
+        let request = if action == "click" {
+            json!({"action":action,"ref":button,"x":50,"y":100})
+        } else {
+            json!({"action":action,"ref":field,"text":"changed"})
+        };
+        queued(&rig, request).await;
+        allowed.store(false, Ordering::Relaxed);
+        rig.engine.focus_required.store(false, Ordering::Relaxed);
+        finished(&rig).await;
+        assert_eq!(
+            rig.engine.native_clicks.load(Ordering::Relaxed),
+            0,
+            "{action}"
+        );
+        assert_eq!(rig.engine.eval("clicks").await, 0, "{action}");
+        assert_eq!(rig.engine.eval("message.value").await, "abcd", "{action}");
+    }
+}
+
+/// The rule an act is authorized under is captured before its first attempt, once: a rule that changes from none to
+/// Ask while the first attempt runs must still be seen by the queued retry's check. Capturing only when the retry
+/// is queued (after the focus refusal) would take the new rule as the starting one and miss that change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_starting_rule_is_captured_before_the_first_attempt_and_only_once() {
+    use std::sync::{Arc, Mutex};
+    struct Rule {
+        engine: Arc<support::PageEngine>,
+        refusals_at_capture: Mutex<Vec<u64>>,
+    }
+    impl vw_browser::delegation::DelegationAuthorizer for Rule {
+        fn pending_rule_check(&self, _: &str) -> Option<vw_browser::delegation::PendingRuleCheck> {
+            self.refusals_at_capture
+                .lock()
+                .unwrap()
+                .push(self.engine.focus_refusals.load(Ordering::Relaxed));
+            None
+        }
+    }
+    for request in ["click", "type"] {
+        let (rig, field, button) = page().await;
+        let rule = Arc::new(Rule {
+            engine: rig.engine.clone(),
+            refusals_at_capture: Mutex::new(Vec::new()),
+        });
+        rig.browser.set_delegation_authorizer(rule.clone());
+        let request = if request == "click" {
+            json!({"action":"click","ref":button,"x":50,"y":100})
+        } else {
+            json!({"action":"type","ref":field,"text":"changed"})
+        };
+        queued(&rig, request).await;
+        assert_eq!(
+            *rule.refusals_at_capture.lock().unwrap(),
+            vec![0],
+            "the rule is captured once, before the window refused the first attempt"
+        );
+        rig.engine.focus_required.store(false, Ordering::Relaxed);
+        finished(&rig).await;
+    }
+}
+
+/// An authorizer that could not find the rule for the page hands back the failing check: the agent act is refused with
+/// the rule sentence before any effect, and the page is untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_act_whose_rule_cannot_be_found_is_refused_before_any_effect() {
+    use std::sync::Arc;
+    struct NoRule;
+    impl vw_browser::delegation::DelegationAuthorizer for NoRule {
+        fn pending_rule_check(&self, _: &str) -> Option<vw_browser::delegation::PendingRuleCheck> {
+            Some(vw_browser::delegation::rule_check_unavailable())
+        }
+    }
+    let (rig, _field, button) = page().await;
+    rig.engine.focus_required.store(false, Ordering::Relaxed);
+    rig.browser.set_delegation_authorizer(Arc::new(NoRule));
+    let reply = act(&rig, json!({"action":"click","ref":button,"x":50,"y":100})).await;
+    let error = reply.expect_err("the unchecked rule refuses the act");
+    assert_eq!(error.text, vw_browser::delegation::RULE_CHECK_FAILED);
+    assert!(error.text.starts_with("Not run:"));
+    assert_eq!(rig.engine.native_clicks.load(Ordering::Relaxed), 0);
+    assert_eq!(rig.engine.eval("clicks").await, 0);
+}

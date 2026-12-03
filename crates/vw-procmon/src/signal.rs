@@ -97,7 +97,8 @@ mod imp {
             }))
         }
 
-        fn signal(&self, signal: Signal) -> Result<(), StopError> {
+        /// True only when the OS accepted a signal for this pinned target.
+        fn signal(&self, signal: Signal) -> Result<bool, StopError> {
             let failed = |reason: String| StopError::Signal {
                 pid: self.target.pid,
                 reason,
@@ -110,42 +111,86 @@ mod imp {
                     rustix::process::Signal::TERM
                 };
                 return match rustix::process::pidfd_send_signal(fd, sig) {
-                    Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
+                    Ok(()) => Ok(true),
+                    Err(rustix::io::Errno::SRCH) => Ok(false),
                     Err(e) => Err(failed(e.to_string())),
                 };
             }
             let raw = i32::try_from(self.target.pid)
                 .map_err(|_| failed("pid out of range".to_owned()))?;
             match nix::sys::signal::kill(Pid::from_raw(raw), signal) {
-                Ok(()) | Err(nix::errno::Errno::ESRCH) => Ok(()),
+                Ok(()) => Ok(true),
+                Err(nix::errno::Errno::ESRCH) => Ok(false),
                 Err(e) => Err(failed(e.to_string())),
             }
         }
     }
 
-    /// Returns (escalated, remaining pids).
-    pub(crate) fn run(plan: &Plan, config: &StopConfig) -> Result<(bool, Vec<u32>), StopError> {
+    /// Returns (target signalled, escalated, remaining pids).
+    pub(crate) fn run(
+        plan: &Plan,
+        config: &StopConfig,
+    ) -> Result<(bool, bool, Vec<u32>), StopError> {
         let Some(pinned) = Pinned::open(plan.target)? else {
-            return Ok((false, Vec::new()));
+            // The target ended after the snapshot and before it could be pinned. Nothing was signalled, so the
+            // other members were not stopped by this call: those still alive are reported, not assumed gone.
+            return Ok((false, false, plan.alive_members()));
         };
-        pinned.signal(Signal::SIGTERM)?;
+        if !pinned.signal(Signal::SIGTERM)? {
+            // The OS delivered nothing: members that still run were not stopped by this call.
+            return Ok((false, false, plan.alive_members()));
+        }
         if let Some(group) = plan.group {
             send(group, Signal::SIGTERM)?;
         }
         let remaining = wait(&plan.members, config.term_grace, config);
         if remaining.is_empty() {
-            return Ok((false, remaining));
+            return Ok((true, false, remaining));
         }
         // Re-verify before KILL: only members that are still the same identities are waited for; while one
         // of them lives, the group id cannot have been reused.
         if !plan.members.iter().any(|m| os::is_alive(*m)) {
-            return Ok((false, Vec::new()));
+            return Ok((true, false, Vec::new()));
         }
-        pinned.signal(Signal::SIGKILL)?;
+        let _ = pinned.signal(Signal::SIGKILL)?;
         if let Some(group) = plan.group {
             send(group, Signal::SIGKILL)?;
         }
-        Ok((true, wait(&plan.members, config.kill_grace, config)))
+        Ok((true, true, wait(&plan.members, config.kill_grace, config)))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn exited_after_pin_reports_no_delivered_signal() {
+            let mut child = vw_platform::process_command::hidden("sleep")
+                .arg("600")
+                .spawn()
+                .unwrap();
+            let target = os::identity(child.id()).unwrap();
+            let pinned = Pinned::open(target).unwrap().unwrap();
+            child.kill().unwrap();
+            child.wait().unwrap();
+            assert!(!pinned.signal(Signal::SIGTERM).unwrap());
+        }
+
+        #[test]
+        fn live_pinned_target_reports_delivered_signal() {
+            let mut child = vw_platform::process_command::hidden("sleep")
+                .arg("600")
+                .spawn()
+                .unwrap();
+            let target = os::identity(child.id()).unwrap();
+            let pinned = Pinned::open(target).unwrap().unwrap();
+            let delivered = pinned.signal(Signal::SIGTERM).unwrap();
+            if !delivered {
+                child.kill().unwrap();
+            }
+            child.wait().unwrap();
+            assert!(delivered);
+        }
     }
 }
 
@@ -155,18 +200,36 @@ mod imp {
     //! cannot respawn children while they are terminated).
     use crate::os;
     use crate::stop::{Plan, StopConfig, StopError};
-    use vw_platform::{TerminateError, terminate_verified};
+    use vw_platform::{TerminateError, terminate_verified_outcome};
 
-    /// Returns (escalated = false: Windows has no TERM phase, remaining pids).
-    pub(crate) fn run(plan: &Plan, config: &StopConfig) -> Result<(bool, Vec<u32>), StopError> {
+    /// Returns (target signalled, escalated = false, remaining pids).
+    pub(crate) fn run(
+        plan: &Plan,
+        config: &StopConfig,
+    ) -> Result<(bool, bool, Vec<u32>), StopError> {
         debug_assert_eq!(plan.members.first(), Some(&plan.target));
         let mut remaining = Vec::new();
         for member in &plan.members {
-            match terminate_verified(member.pid, member.start.0, config.kill_grace) {
-                Ok(true) => {}
-                Ok(false) => remaining.push(member.pid),
+            match terminate_verified_outcome(member.pid, member.start.0, config.kill_grace) {
+                Ok(outcome) => {
+                    if *member == plan.target && !outcome.delivered {
+                        return Ok((false, false, plan.alive_members()));
+                    }
+                    if !outcome.exited {
+                        remaining.push(member.pid);
+                    }
+                }
                 // Gone already (cannot open / another process now) unless it still runs as itself.
                 Err(TerminateError::Open(_) | TerminateError::Reused { .. }) => {
+                    if *member == plan.target {
+                        if os::is_alive(*member) {
+                            return Err(StopError::Signal {
+                                pid: member.pid,
+                                reason: "could not terminate the verified target".to_owned(),
+                            });
+                        }
+                        return Ok((false, false, plan.alive_members()));
+                    }
                     if os::is_alive(*member) {
                         remaining.push(member.pid);
                     }
@@ -185,7 +248,7 @@ mod imp {
                 }
             }
         }
-        Ok((false, remaining))
+        Ok((true, false, remaining))
     }
 }
 
@@ -193,7 +256,10 @@ mod imp {
 mod imp {
     use crate::stop::{Plan, StopConfig, StopError};
 
-    pub(crate) fn run(plan: &Plan, _config: &StopConfig) -> Result<(bool, Vec<u32>), StopError> {
+    pub(crate) fn run(
+        plan: &Plan,
+        _config: &StopConfig,
+    ) -> Result<(bool, bool, Vec<u32>), StopError> {
         Err(StopError::Signal {
             pid: plan.target.pid,
             reason: "unsupported platform".to_owned(),
@@ -202,3 +268,46 @@ mod imp {
 }
 
 pub(crate) use imp::run;
+
+#[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod race_tests {
+    use super::imp::run;
+    use crate::os;
+    use crate::stop::{Plan, StopConfig};
+    use std::process::Stdio;
+
+    fn sleeper() -> std::process::Child {
+        vw_platform::process_command::hidden("sleep")
+            .arg("30")
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("sleep starts")
+    }
+
+    /// The target is gone before it can be pinned while another member of the plan still runs: no signal is sent,
+    /// and the live member is reported as remaining, so the reply cannot say that it stopped.
+    #[test]
+    fn a_member_that_still_runs_is_reported_when_the_target_ended_before_it_was_pinned() {
+        let mut gone = sleeper();
+        let target = os::identity(gone.id()).expect("the target runs");
+        gone.kill().unwrap();
+        gone.wait().unwrap();
+        let mut live = sleeper();
+        let member = os::identity(live.id()).expect("the member runs");
+        let plan = Plan {
+            group: None,
+            members: vec![target, member],
+            target,
+            names: std::collections::HashMap::new(),
+        };
+        let (delivered, escalated, remaining) = run(&plan, &StopConfig::default()).unwrap();
+        let still_alive = os::is_alive(member);
+        live.kill().unwrap();
+        live.wait().unwrap();
+        assert!(!delivered, "nothing was delivered to the gone target");
+        assert!(!escalated);
+        assert!(still_alive, "this call sent no signal to the member");
+        assert_eq!(remaining, vec![member.pid]);
+    }
+}

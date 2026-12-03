@@ -175,6 +175,22 @@ pub(crate) async fn prepare(
     prepare_with_grant(shared, session, args, consent, None).await
 }
 
+/// What every sign-in preparation checks first: the public arguments, the mode (its refusal comes first, as in the
+/// gateway: the agent learns which mode the action needs), the session, and, below Full access on Chrome or Edge, that
+/// the extension checks its target field (`login_targets`). `Some` is the finished refusal.
+async fn admitted(
+    shared: &Arc<Shared>,
+    session: &str,
+    args: &Value,
+    consent: Option<&super::read_consent::Consent>,
+) -> Result<Option<Execution>, String> {
+    let browser = super::agent_browser::selected(shared, session, "chrome_execute", args);
+    super::gateway::validate_public_args(args, browser)?;
+    let authority = super::check::authorize_read(shared, session, "chrome_execute", args, consent)?;
+    super::gateway::validate_session(shared, session, "chrome_execute", args)?;
+    Ok(super::login_targets::refused(shared, browser, authority, args).await)
+}
+
 pub(super) async fn prepare_with_grant(
     shared: &Arc<Shared>,
     session: &str,
@@ -182,11 +198,9 @@ pub(super) async fn prepare_with_grant(
     consent: Option<super::read_consent::Consent>,
     batch_grant_id: Option<&str>,
 ) -> Result<Execution, String> {
-    let browser = super::agent_browser::selected(shared, session, "chrome_execute", &args);
-    super::gateway::validate_public_args(&args, browser)?;
-    // The mode refusal comes first, as in the gateway: the agent learns which mode the action needs.
-    super::check::authorize_read(shared, session, "chrome_execute", &args, consent.as_ref())?;
-    super::gateway::validate_session(shared, session, "chrome_execute", &args)?;
+    if let Some(refused) = admitted(shared, session, &args, consent.as_ref()).await? {
+        return Ok(refused);
+    }
     let checked = escalation::send(
         shared,
         session,
@@ -280,6 +294,10 @@ pub(super) async fn prepare_with_grant(
         Ok(json!({"vwMcpResult":receipt}))
     }))
 }
+
+#[cfg(test)]
+#[path = "login_consent_tests.rs"]
+mod consent_tests;
 
 #[cfg(test)]
 mod tests {

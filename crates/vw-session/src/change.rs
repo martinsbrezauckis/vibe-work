@@ -5,6 +5,7 @@
 //! Depends on: `serde_json`, `anomaly`. Called by: `reducer`, `store`, `fanout`, the UI bridge.
 
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 use crate::anomaly::AnomalyCounts;
 
@@ -37,6 +38,8 @@ pub struct SessionView {
     pub session_id: String,
     /// The full `PublicSessionState` as wire JSON (camelCase), including fields we do not model.
     pub state: Value,
+    /// Store generation of this state, if observed from a tagged producer.
+    pub generation: Option<u64>,
     /// Highest event id applied (the watermark).
     pub last_event_id: u64,
     /// True for a session we created that the server's `session/list` does not show yet.
@@ -45,6 +48,8 @@ pub struct SessionView {
     pub resync_pending: bool,
     /// Turn ids that this store marked `interrupted` itself after a resume.
     pub interrupted_turns: Vec<String>,
+    /// Generations known from accepted replies or turn events, keyed by turn id.
+    pub turn_generations: BTreeMap<String, u64>,
     /// Anomaly counters.
     pub anomalies: AnomalyCounts,
 }
@@ -187,6 +192,10 @@ pub enum Action {
 #[must_use = "actions in the result (resync requests) must be carried out"]
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Applied {
+    /// Producer replacement whose terminal effects precede these changes, if any.
+    pub boundary_generation: Option<u64>,
+    /// Producer of the ordinary operation, if it came from a tagged connection.
+    pub producer_generation: Option<u64>,
     /// Changes in order, already sent to subscribers.
     pub changes: Vec<Change>,
     /// Follow-up work for the caller.

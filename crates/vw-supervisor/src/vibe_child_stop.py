@@ -307,6 +307,7 @@ def install():
     install_skill_cleanup_guard()  # noqa: F821 - launch.rs prepends vibe_skill_cleanup.py
     install_restored_turn_guard()  # noqa: F821 - launch.rs prepends vibe_resume_guard.py
     install_resumed_plugin_guard()  # noqa: F821 - launch.rs prepends vibe_resume_guard.py
+    install_settled_session_release()  # noqa: F821 - launch.rs prepends vibe_resume_guard.py
     install_macos_keychain_guard()  # noqa: F821 - launch.rs prepends vibe_keychain_guard.py
     install_windows_credential_guard()  # noqa: F821 - launch.rs prepends vibe_keychain_guard.py
     install_remote_cache_guard()  # noqa: F821 - launch.rs prepends vibe_remote_cache_guard.py

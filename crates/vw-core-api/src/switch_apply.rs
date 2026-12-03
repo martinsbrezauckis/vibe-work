@@ -137,8 +137,8 @@ fn refusal(shared: &Shared, id: &str, method: &str) -> CoreError {
     error
 }
 
-/// Under the chat's send lock, before work that builds its runtime is sent: a chat whose channel predates the
-/// last switch applies it first (module invariants), or the work is refused.
+/// Under the chat's send lock, before work that builds or schedules work on its runtime is sent: a chat whose
+/// channel predates the last switch applies it first (module invariants), or the request is refused.
 pub(crate) async fn before_work(
     shared: &Arc<Shared>,
     method: &str,
