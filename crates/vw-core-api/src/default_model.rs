@@ -119,7 +119,7 @@ pub(crate) async fn admit_start(shared: &Shared, params: &Value) -> Result<(), C
         }
     }
     Err(CoreError::new(ErrorCode::InvalidParams,
-        "Vibe Work could not confirm your saved default model yet. Choose a model for this chat, or restart Vibe Work. Your message is still here.")
+        "Vibe Work could not confirm your saved default model yet. Try again or choose a model for this chat. Your message is still here.")
         .with_method("session/start"))
 }
 

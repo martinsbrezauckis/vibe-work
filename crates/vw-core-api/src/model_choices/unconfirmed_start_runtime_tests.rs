@@ -2,7 +2,7 @@
 //! Uses the real pinned Vibe with a closed loopback catalog and synthetic credentials; no model request runs.
 use super::*;
 
-const REFUSAL: &str = "Vibe Work could not confirm your saved default model yet. Choose a model for this chat, or restart Vibe Work. Your message is still here.";
+const REFUSAL: &str = "Vibe Work could not confirm your saved default model yet. Try again or choose a model for this chat. Your message is still here.";
 
 #[tokio::test]
 async fn unnamed_external_starts_refuse_an_unconfirmed_default_without_a_chat_or_notice() {

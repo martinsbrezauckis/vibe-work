@@ -113,8 +113,7 @@ export function ModelSettings() {
       )}
       {unresolved !== null && (
         <p className="key-field-hint" role="status">
-          Vibe Work could not confirm your saved default model yet. Choose a model in each new chat,
-          or restart Vibe Work.
+          Vibe Work could not confirm your saved default model yet. Choose a model in each new chat.
           {list?.unfetched === true && key === null ? ` ${TEXT.offlineStartRestart}` : ""}
           {savedLevel === null
             ? ""

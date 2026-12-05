@@ -2,6 +2,13 @@
 
 All notable changes to Vibe Work. Versions follow [Semantic Versioning](https://semver.org/); dates are UTC.
 
+## 0.1.23 (2026-12-05)
+
+Built for Vibe 3.2.1 on Python 3.14.8.
+
+- **Security update** of the bundled Vibe runtime.
+- Smaller fixes.
+
 ## 0.1.22 (2026-12-04)
 
 Built for Vibe 3.2.1 on Python 3.14.8.

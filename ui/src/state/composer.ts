@@ -10,13 +10,8 @@
  * Invariants: without a core `actions` is `null`; inserted context is always a chip (never draft text),
  * so it can never become a command; a deleted session's draft and chips are dropped.
  */
-import { TEXT } from "../vocabulary";
 import type { ContextItem } from "../features/composer/model/message";
-import {
-  selectedModel,
-  unresolvedDefaultAlias,
-  unfetchedAccountModels,
-} from "../features/composer/model/models";
+import { selectedModel, unresolvedDefaultAlias } from "../features/composer/model/models";
 import type { ComposerActions } from "./composerImpl";
 import { liveTurnId } from "../features/composer/model/session";
 import { type SentContent, createComposerStore, takeContent } from "./composerStore";
@@ -295,10 +290,7 @@ export function createComposer(deps: {
           );
           return refuse(
             "model",
-            "Vibe Work could not confirm your saved default model yet. Choose a model for this chat, or restart Vibe Work. Your message is still here." +
-              (unfetchedAccountModels(composer.store.get().config ?? undefined)
-                ? ` ${TEXT.offlineStartRestart}`
-                : ""),
+            "Vibe Work could not confirm your saved default model yet. Try again or choose a model for this chat. Your message is still here.",
           );
         }
         newChatHandOver?.expectStart();

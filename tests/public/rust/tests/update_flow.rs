@@ -3,7 +3,11 @@
 
 mod common;
 
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use tokio::sync::Notify;
 
 use common::update_rig::{Key, PACKAGE, Rig, is_ready};
 use vw_host::update_flow::{InstallMode, Phase, Stage, UpdateError, UpdateNotice, UpdateRequester};
@@ -221,6 +225,63 @@ async fn opt_out_asks_before_downloading() {
     rig.manager.download(UpdateRequester::Window).await.unwrap();
     assert!(is_ready(&rig.phase(), "1.1.0"));
     assert_eq!(rig.installs(), 0);
+}
+
+#[tokio::test]
+async fn one_download_click_works_while_the_companion_check_is_pending() {
+    let rig = Rig::new("optout-companion");
+    rig.manager.set_auto_download(false).unwrap();
+    rig.announce("1.1.0", PACKAGE);
+
+    let companion_started = Arc::new(Notify::new());
+    let finish_companion = Arc::new(Notify::new());
+    rig.manager.set_companion_check(Arc::new({
+        let companion_started = companion_started.clone();
+        let finish_companion = finish_companion.clone();
+        move || {
+            let companion_started = companion_started.clone();
+            let finish_companion = finish_companion.clone();
+            Box::pin(async move {
+                companion_started.notify_one();
+                finish_companion.notified().await;
+            })
+        }
+    }));
+
+    let mut updates = rig.manager.subscribe();
+    let manager = rig.manager.clone();
+    let check = tokio::spawn(async move { manager.check().await });
+    let deadline = Duration::from_secs(5);
+    tokio::time::timeout(deadline, async {
+        companion_started.notified().await;
+        updates
+            .wait_for(|view| matches!(view.phase, Phase::Available { .. }))
+            .await
+            .unwrap();
+    })
+    .await
+    .expect("offer did not become available while the companion was pending");
+    assert_eq!(rig.script.downloads.load(Ordering::SeqCst), 0);
+
+    let result =
+        tokio::time::timeout(deadline, rig.manager.download(UpdateRequester::Window)).await;
+    assert_eq!(
+        result,
+        Ok(Ok(())),
+        "one Download click must transfer the update before the companion finishes (transfers: {})",
+        rig.script.downloads.load(Ordering::SeqCst)
+    );
+    assert_eq!(rig.script.downloads.load(Ordering::SeqCst), 1);
+    assert!(is_ready(&rig.phase(), "1.1.0"));
+    assert_eq!(rig.manager.check().await, Err(UpdateError::Busy));
+    assert!(!check.is_finished());
+
+    finish_companion.notify_one();
+    tokio::time::timeout(deadline, check)
+        .await
+        .expect("check did not finish")
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]

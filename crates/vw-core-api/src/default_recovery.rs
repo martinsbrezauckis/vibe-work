@@ -30,8 +30,9 @@ const RETRY_FOR: Duration = Duration::from_secs(600);
 const RETRY_ATTEMPTS: usize = 120;
 
 /// The same unresolved-default sentence used by Settings, with a retry bound only when retrying.
-const UNRESOLVED_NOTICE: &str = "Vibe Work could not confirm your saved default model yet. Choose a model in each new chat, or restart Vibe Work.";
-const DEFERRED_NOTICE: &str = "Vibe Work could not confirm your saved default model yet. Choose a model in each new chat, or restart Vibe Work. Vibe Work will retry when chats are quiet for up to 10 minutes.";
+const UNRESOLVED_NOTICE: &str =
+    "Vibe Work could not confirm your saved default model yet. Choose a model in each new chat.";
+const DEFERRED_NOTICE: &str = "Vibe Work could not confirm your saved default model yet. Choose a model in each new chat. Vibe Work will retry when chats are quiet for up to 10 minutes.";
 
 enum Attempt {
     Done,

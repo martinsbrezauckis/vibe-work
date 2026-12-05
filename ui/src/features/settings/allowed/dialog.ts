@@ -39,7 +39,7 @@ function wordsFor(
   if (leaf.key === "earlier")
     return {
       title: `Revoke ${all} earlier “Always allow” ${n === 1 ? "rule" : "rules"}?`,
-      body: "New chats use their access level unless a tool has its own Ask or Never rule. These earlier Always rules cannot be added back. Chats that are open now may keep them until they end.",
+      body: "New chats use their access mode unless a tool has its own Ask or Never rule. These earlier Always rules cannot be added back. Chats that are open now may keep them until they end.",
       confirm: `Revoke ${plural(n, "rule")}`,
     };
   if (leaf.key.startsWith("sessions/"))

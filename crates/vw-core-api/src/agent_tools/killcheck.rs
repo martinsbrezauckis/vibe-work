@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use vw_agent_tools::killparse::{KillScan, KillTarget, NameMatch, scan};
+use vw_agent_tools::killparse::{KillScan, KillTarget, NameMatch, interactive_shell_refusal, scan};
 use vw_gate::ConfirmationRequest;
 use vw_procmon::{Attribution, Inputs, ProcessInfo, Snapshot};
 
@@ -140,6 +140,9 @@ async fn decide(
     found: &KillScan,
     asked: Asked<'_>,
 ) -> Result<Result<(), String>, String> {
+    if let Some(reason) = interactive_shell_refusal(command) {
+        return Ok(Err(reason.to_owned()));
+    }
     if !found.mentions {
         return Ok(Ok(()));
     }
@@ -426,7 +429,117 @@ fn matches(process: &ProcessInfo, pattern: &str, how: NameMatch) -> bool {
 
 #[cfg(test)]
 mod kg1_tests {
-    use super::{hold_summary, not_attributed};
+    use super::{Asked, check, guard, hold_summary, not_attributed, scan};
+    use crate::feature_test_core::Fixture;
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+    use vw_gate::{Confirmation, ConfirmationRequest, Confirmer};
+
+    #[derive(Clone, Default)]
+    struct Decline(Arc<Mutex<Vec<serde_json::Value>>>);
+
+    impl Confirmer for Decline {
+        fn confirm(
+            &self,
+            request: &ConfirmationRequest,
+        ) -> impl std::future::Future<Output = Confirmation> + Send {
+            self.0
+                .lock()
+                .unwrap()
+                .push(request.params["command"].clone());
+            std::future::ready(Confirmation::Declined)
+        }
+    }
+
+    #[tokio::test]
+    async fn bare_shells_are_refused_without_a_dialog_in_each_access_mode() {
+        let prompts = Decline::default();
+        let fixture = Fixture::with_confirmer(prompts.clone()).await;
+        let shared = &fixture.core.shared;
+        let reason = "Not run: this only opens an interactive shell that waits for input. Run the command itself instead.";
+        let mut mismatches = Vec::new();
+        fixture.load("second", &fixture.root.join("second"), &[], false);
+        for (session, mode) in [
+            ("ask", "ask"),
+            ("edits", "accept-edits"),
+            ("full", "auto-approve"),
+        ] {
+            fixture.load(session, &fixture.root.join(session), &[], false);
+            shared.access.observe_request(
+                "session/agent/update",
+                session,
+                &json!({"agentName": mode}),
+            );
+            for command in [
+                "pwsh.exe -NoLogo -NoExit",
+                "powershell -NoExit",
+                "pwsh",
+                "cmd /k",
+            ] {
+                let found = scan(command);
+                let (hook, start) = tokio::join!(
+                    check(shared, json!({"sessionId": session, "command": command})),
+                    guard(shared, "second", command, &found, Asked::Card(true)),
+                );
+                let hook = hook.unwrap();
+                let start = start.unwrap();
+                if hook != json!({"decision": "deny", "reason": reason})
+                    || start.as_ref().map_err(String::as_str) != Err(reason)
+                {
+                    mismatches.push((mode, command, hook, start));
+                }
+            }
+        }
+        fixture.finish().await;
+        assert!(mismatches.is_empty(), "{mismatches:?}");
+        assert!(prompts.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn unreadable_shell_commands_still_ask() {
+        let prompts = Decline::default();
+        let fixture = Fixture::with_confirmer(prompts.clone()).await;
+        fixture.load("shell", &fixture.root.join("shell"), &[], false);
+        let commands = [
+            "Write-Output 'Get-Date' | pwsh -NoLogo -NoExit",
+            "pwsh < commands.ps1",
+            "pwsh -Command -",
+            "pwsh -Command",
+            "pwsh -NonInteractive",
+            "powershell -File -",
+            "pwsh -ServerMode",
+            "pwsh -EncodedCommand not*base64",
+            "pwsh -NoExit; Get-Date",
+        ];
+        for command in commands {
+            let reply = check(
+                &fixture.core.shared,
+                json!({"sessionId":"shell", "command": command}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(reply["decision"], "deny", "{command}");
+            assert_eq!(
+                reply["reason"],
+                vw_agent_tools::hook::PROCESS_DECLINED,
+                "{command}"
+            );
+        }
+        for command in ["", "pwsh -NoExit -Command Get-Date", "pwsh -File build.ps1"] {
+            let reply = check(
+                &fixture.core.shared,
+                json!({"sessionId":"shell", "command": command}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(reply["decision"], "allow", "{command}");
+        }
+        fixture.finish().await;
+        assert_eq!(
+            *prompts.0.lock().unwrap(),
+            commands.map(serde_json::Value::from)
+        );
+    }
 
     /// PREDICT (written before the fix): a process two chats share (same folder, started detached) and the
     /// agent's own Firefox window (started by the app's browser helper, no chat owns it) were both "belongs to

@@ -3,7 +3,7 @@
 use super::*;
 
 const GLM: &str = "zai-glm-5-3-flash";
-const REFUSAL: &str = "Vibe Work could not confirm your saved default model yet. Choose a model for this chat, or restart Vibe Work. Your message is still here.";
+const REFUSAL: &str = "Vibe Work could not confirm your saved default model yet. Try again or choose a model for this chat. Your message is still here.";
 
 #[tokio::test]
 async fn recovered_catalog_without_saved_alias_keeps_default_unconfirmed() {

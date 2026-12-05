@@ -59,7 +59,7 @@ rcgen = { workspace = true, features = ["ring", "pem"] }
 
 [target.'cfg(not(target_os = "linux"))'.dev-dependencies]
 # Pure-Rust fixture signing; cross-building rustls still needs the target C SDK.
-rsa = { version = "0.9", default-features = false, features = ["std", "u64_digit", "getrandom", "sha2"] }
+rsa = { version = "0.10.0", default-features = false, features = ["std", "encoding", "getrandom", "pkcs1v15"] }
 # The test server uses rustls on every OS; the product client still uses native TLS here.
 rustls = { workspace = true, features = ["ring", "std", "tls12", "logging"] }
 tokio-rustls = { workspace = true, features = ["logging", "tls12"] }

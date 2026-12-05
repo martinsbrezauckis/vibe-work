@@ -19,15 +19,17 @@ pub fn generate() -> KeyPair {
 #[cfg(not(target_os = "linux"))]
 mod native {
     use rcgen::{PublicKeyData, SignatureAlgorithm, SigningKey};
-    use rsa::sha2::{Digest as _, Sha256};
-    use rsa::{RsaPrivateKey, pkcs1::EncodeRsaPublicKey as _, pkcs8::EncodePrivateKey as _};
+    use rsa::{
+        Generate as _, PrivateKey, pkcs1::EncodeRsaPublicKey as _, pkcs8::EncodePrivateKey as _,
+        sha2::Sha256,
+    };
 
     pub struct KeyPair {
-        private: RsaPrivateKey,
+        private: PrivateKey,
         public: Vec<u8>,
     }
     pub fn generate() -> KeyPair {
-        let private = RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap();
+        let private = PrivateKey::generate();
         let public = private
             .to_public_key()
             .to_pkcs1_der()
@@ -52,7 +54,7 @@ mod native {
     impl SigningKey for KeyPair {
         fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
             self.private
-                .sign(rsa::Pkcs1v15Sign::new::<Sha256>(), &Sha256::digest(message))
+                .pkcs1v15_sign::<Sha256>(message)
                 .map_err(|_| rcgen::Error::RemoteKeyError)
         }
     }

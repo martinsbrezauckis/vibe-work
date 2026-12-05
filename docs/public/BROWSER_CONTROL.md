@@ -24,7 +24,7 @@ Vibe Work offers Accept edits and Full access. Ask is retired in 0.1.20; chats s
 
 | Chat mode | Browser actions |
 | --- | --- |
-| Accept edits | Read, browse, type, fill and submit forms, choose options, answer page dialogs, drag/drop, save PDFs and manage this chat's tabs. Cloud OCR, headless browser start, file uploads and closing a browser show their existing cards. Typing into password and sensitive fields is refused. |
+| Accept edits | Read, browse, type, fill and submit forms, choose options, answer page dialogs, drag/drop, save PDFs and manage this chat's tabs. Cloud OCR, starting the background browser, file uploads and closing a browser show their existing cards. Typing into password and sensitive fields is refused. |
 | Full access | Also cookie values, site-storage values, clipboard text, captured network response bodies and unredacted diagnostic headers, site-data changes, page scripts, WebMCP tools, bookmark removal and history deletion. |
 
 Form submissions run without a send confirmation in both modes. Vault sign-in works in both modes with its separate vault and site permissions.

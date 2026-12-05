@@ -668,6 +668,9 @@ fn decide_kill(payload: &str, endpoint_file: &Path) -> Option<String> {
     let command = payload
         .pointer("/tool_input/command")
         .and_then(Value::as_str)?;
+    if let Some(reason) = crate::killparse::interactive_shell_refusal(command) {
+        return Some(deny(reason));
+    }
     let found = scan(command);
     // Understood with no target (`grep -r kill src`, `kill -l`): nothing to check.
     if !found.mentions || (found.understood() && found.targets.is_empty()) {

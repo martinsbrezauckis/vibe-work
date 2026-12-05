@@ -107,14 +107,14 @@ export function sessionKind(grant: GrantShape): string {
 export const REVOKED_ONE = {
   session:
     "Revoked. Future actions follow this chat's access mode unless a tool has an Ask or Never rule.",
-  rule: "Revoked. New chats use their access level unless you set this tool to Ask or Never. A chat that is open now may keep using it until it ends.",
+  rule: "Revoked. New chats use their access mode unless you set this tool to Ask or Never. A chat that is open now may keep using it until it ends.",
   vault: "Revoked.",
 } as const;
 
 /** The status line after a group's bulk revoke. */
 export function revokedMany(kind: "session" | "rule" | "vault", n: number): string {
   if (kind === "rule")
-    return `Revoked ${String(n)}. New chats use their access level unless a tool has its own Ask or Never rule.`;
+    return `Revoked ${String(n)}. New chats use their access mode unless a tool has its own Ask or Never rule.`;
   if (kind === "session")
     return `Revoked ${String(n)}. Future actions follow this chat's access mode unless a tool has an Ask or Never rule.`;
   return `Revoked ${String(n)}.`;

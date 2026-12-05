@@ -52,9 +52,9 @@ export function AllowedPage(): ReactElement {
   return (
     <div className="allow-page">
       <p className="key-line">
-        Saved permissions beyond your access level. A tool rule you set to Ask or Never applies in
+        Saved permissions beyond your access mode. A tool rule you set to Ask or Never applies in
         both {term("accessModes", "accept-edits").name} and{" "}
-        {term("accessModes", "auto-approve").name}. With no tool rule, the access level decides.
+        {term("accessModes", "auto-approve").name}. With no tool rule, the access mode decides.
       </p>
       {view.state === "reading" ? (
         <p className="key-line" role="status">

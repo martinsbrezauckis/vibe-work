@@ -7,7 +7,7 @@ use std::time::Instant;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 
-const REFUSAL: &str = "Vibe Work could not confirm your saved default model yet. Choose a model for this chat, or restart Vibe Work. Your message is still here.";
+const REFUSAL: &str = "Vibe Work could not confirm your saved default model yet. Try again or choose a model for this chat. Your message is still here.";
 /// What an external start may wait for its refusal: the cap on the refreshing read plus the reads around it.
 const FEW_SECONDS: Duration = Duration::from_millis(3500);
 

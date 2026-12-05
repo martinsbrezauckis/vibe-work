@@ -201,7 +201,9 @@ async fn admission_timeout_tells_the_person_and_retries_after_the_command_drains
         serde_json::to_value(&result)
             .unwrap()
             .to_string()
-            .contains("saved default model"),
+            .contains(
+                "Vibe Work could not confirm your saved default model yet. Choose a model in each new chat. Vibe Work will retry when chats are quiet for up to 10 minutes."
+            ),
         "{result:?}"
     );
     assert_eq!(generation(&core), Some(1));

@@ -85,6 +85,36 @@ pub(crate) fn command_name(word: &str) -> String {
     lower.strip_suffix(".exe").unwrap_or(&lower).to_owned()
 }
 
+/// Gives the agent a refusal for a standalone interactive shell with no command or input.
+/// Only recognize literal invocations here. Everything else goes through the normal scan.
+#[must_use]
+pub fn interactive_shell_refusal(command: &str) -> Option<&'static str> {
+    let command = command.trim_matches([' ', '\t', '\r', '\n']);
+    if command.contains([
+        '\r', '\n', '|', '&', ';', '<', '>', '(', ')', '$', '`', '^', '%', '!', '*', '?', '[',
+    ]) {
+        return None;
+    }
+    let segments = crate::killparse_shell::windows_segments(command);
+    let [segment] = segments.as_slice() else {
+        return None;
+    };
+    let (program, args) = segment.words.split_first()?;
+    let args: Vec<_> = args.iter().map(|arg| arg.text.as_str()).collect();
+    let name = command_name(&program.text);
+    let bare = match name.as_str() {
+        "cmd" => {
+            matches!(args.as_slice(), [flag] if flag.eq_ignore_ascii_case("/k") || flag.eq_ignore_ascii_case("//k"))
+        }
+        "bash" | "sh" => args == ["-i"],
+        "pwsh" | "powershell" => crate::windows_shell::bare_interactive(&name, &args),
+        _ => false,
+    };
+    bare.then_some(
+        "Not run: this only opens an interactive shell that waits for input. Run the command itself instead.",
+    )
+}
+
 /// Reads command starts after assignments and transparent wrappers in the unquoted literal, Bash and Windows readings
 /// (`gitparse::readings`): a quoted program name or a quoted argument with a space is read like the shell reads
 /// it, and every target or reason any reading finds counts. An `osascript` that quits an app counts as a stop of

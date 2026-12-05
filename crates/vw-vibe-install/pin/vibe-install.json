@@ -9,7 +9,7 @@
     "docs": "https://github.com/mistralai/mistral-vibe#readme",
     "license": "Apache-2.0",
     "requirements": "vibe.requirements.txt",
-    "requirementsSha256": "01460ab8b94ce1bbbcc025096c9cd0436d9aa4eafb5f21ea58d69cb787619463",
+    "requirementsSha256": "52c7514e93c5a0299b1aa3f30b76191c170fe5320bb575d19275f73ff53aabd8",
     "packages": 103,
     "wheels": {
       "x86_64-unknown-linux-gnu": {

@@ -15,16 +15,46 @@ fn secret_looking(title: &str) -> bool {
     if crate::command_secret::looks_like_secret(None, title) {
         return true;
     }
+    let punctuation = |c: char| !c.is_alphanumeric() && c != '-' && c != '_';
     let words: Vec<&str> = title.split_whitespace().collect();
-    words.iter().enumerate().any(|(index, word)| {
-        let word = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_');
+    words.iter().enumerate().any(|(index, raw_word)| {
+        let unwrapped = raw_word.trim_start_matches(punctuation);
+        let word = unwrapped.trim_end_matches(punctuation);
+        let before = &words[..index];
+        let after = &words[index + 1..];
+        let name = match before {
+            [before @ .., name, "=" | ":"] => Some((before, *name)),
+            [before @ .., name] => name.strip_suffix(':').map(|name| (before, name)),
+            [] => None,
+        };
+        let named_secret = |before: &[&str], name: &str, word: &str, first_value: &str| {
+            let name = if name.eq_ignore_ascii_case("key")
+                && before
+                    .last()
+                    .is_some_and(|word| word.eq_ignore_ascii_case("api"))
+            {
+                "api_key"
+            } else {
+                name
+            };
+            // The single-word check also catches values whose entropy is obscured by trailing words.
+            crate::command_secret::looks_like_secret(Some(name), word)
+                || crate::command_secret::looks_like_secret(
+                    Some(name),
+                    &std::iter::once(first_value)
+                        .filter(|value| !value.is_empty())
+                        .chain(after.iter().copied())
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                )
+        };
         crate::command_secret::looks_like_secret(None, word)
-            || word.split_once(['=', ':']).is_some_and(|(name, value)| {
-                crate::command_secret::looks_like_secret(Some(name), value)
-            })
-            || index > 0
-                && words[index - 1].ends_with(':')
-                && crate::command_secret::looks_like_secret(Some(words[index - 1]), word)
+            || unwrapped
+                .split_once(['=', ':'])
+                .is_some_and(|(name, value)| {
+                    named_secret(before, name, value.trim_end_matches(punctuation), value)
+                })
+            || name.is_some_and(|(before, name)| named_secret(before, name, word, raw_word))
     })
 }
 
@@ -80,4 +110,73 @@ pub(super) async fn call(
         .and_then(Value::as_str)
         .unwrap_or(title);
     Ok(json!({"title":current}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::secret_looking;
+
+    #[test]
+    fn spaced_named_secrets_are_recognized() {
+        let cases = [
+            "password = hunter2secret",
+            "token = abcdefgh12345678",
+            "password : hunter2secret",
+            "api key: abcdefgh12345678",
+            "API KEY = abcdefgh12345678",
+            "password = 12345678",
+        ];
+        let missed: Vec<_> = cases
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, title)| (!secret_looking(title)).then_some(index))
+            .collect();
+        assert!(
+            missed.is_empty(),
+            "secret title fixture indices missed: {missed:?}"
+        );
+    }
+
+    #[test]
+    fn multiword_named_secrets_are_recognized() {
+        let cases = [
+            "password = hunter2 secret123",
+            "Password: hunter2 secret123",
+            "token = abc def ghi jkl",
+            "API KEY = abcd efgh",
+            "password= abcd efgh",
+            "password=abcd efgh",
+            "api key:abcd efgh",
+            "password : abcd\t efgh",
+        ];
+        let missed: Vec<_> = cases
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, title)| (!secret_looking(title)).then_some(index))
+            .collect();
+        assert!(
+            missed.is_empty(),
+            "multiword secret title fixture indices missed: {missed:?}"
+        );
+    }
+
+    #[test]
+    fn ordinary_titles_and_short_named_values_are_allowed() {
+        for title in [
+            "Fix login page = done",
+            "Password reset flow",
+            "Notes: meeting",
+            "Notes: meeting tomorrow",
+            "Release check",
+            "Meeting 10:30 notes",
+            "password = short",
+            "password = hunter2",
+            "api key: guide",
+            "API key rotation",
+            "password =",
+            "",
+        ] {
+            assert!(!secret_looking(title), "{title}");
+        }
+    }
 }

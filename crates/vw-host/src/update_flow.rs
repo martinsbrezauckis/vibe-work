@@ -17,14 +17,15 @@
 //! - `ready` is reached only after our own signature check of the package ([`crate::update_verify`]); the package
 //!   is verified again when it is read back for the install.
 //! - The app never installs or restarts without that consent.
-//! - Operations are exclusive: a second action while one runs gets [`UpdateError::Busy`].
-//! - Locks are never held across an await.
+//! - App update operations are exclusive: a second action while one runs gets [`UpdateError::Busy`].
+//! - State locks are never held across an await.
 //!
 //! The consent and install half is in [`crate::update_consent`] (same type, a second `impl`).
 //!
 //! **Companion check.** The app can attach one more check ([`UpdateManager::set_companion_check`]: the
 //! signed supported-Vibe manifest on the same channel). It runs inside [`UpdateManager::check`], concurrently with
-//! the app's own check, and never on its own: there is no network beyond the update check.
+//! the app's own check. Checks remain exclusive with each other, while app update actions can proceed
+//! after the app's own check finishes.
 //!
 //! Depends on: tokio (`watch`), [`crate::settings`],
 //! [`crate::updates`] (status file), [`crate::update_store`], [`crate::update_view`], [`crate::update_verify`].
@@ -123,6 +124,7 @@ pub type CompanionCheck = Arc<dyn Fn() -> BoxFuture<()> + Send + Sync>;
 pub(crate) struct Inner {
     pub(crate) cfg: UpdateConfig,
     pub(crate) companion: Mutex<Option<CompanionCheck>>,
+    check_in_flight: tokio::sync::Mutex<()>,
     pub(crate) backend: Arc<dyn UpdateBackend>,
     pub(crate) hooks: Arc<dyn UpdateHooks>,
     pub(crate) store: UpdateStore,
@@ -201,6 +203,7 @@ impl UpdateManager {
         Self(Arc::new(Inner {
             cfg,
             companion: Mutex::new(None),
+            check_in_flight: tokio::sync::Mutex::new(()),
             backend,
             hooks,
             store,
@@ -325,13 +328,18 @@ impl UpdateManager {
     }
 
     /// Asks the server for a newer version and acts on the answer: link-only stops at `available`; in-app
-    /// downloads at once when "download automatically" is on, otherwise waits at `available`. Returns when the
-    /// download (if any) has finished.
+    /// downloads at once when "download automatically" is on, otherwise waits at `available`. Returns when
+    /// the companion check and any automatic download have finished.
     ///
     /// # Errors
-    /// [`UpdateError::Busy`] when another step is running. A failed check is not an error: it becomes the
-    /// `failed` phase.
+    /// [`UpdateError::Busy`] when another check or app update step is running. A failed check is not an error:
+    /// it becomes the `failed` phase.
     pub async fn check(&self) -> Result<(), UpdateError> {
+        let _check = self
+            .0
+            .check_in_flight
+            .try_lock()
+            .map_err(|_| UpdateError::Busy)?;
         self.acquire()?;
         let companion = self.0.companion.lock_or_recover().clone();
         let also = async move {
@@ -339,12 +347,11 @@ impl UpdateManager {
                 check().await;
             }
         };
-        let (result, ()) = tokio::join!(self.check_inner(), also);
-        self.release();
-        result
+        tokio::join!(self.check_inner(), also);
+        Ok(())
     }
 
-    async fn check_inner(&self) -> Result<(), UpdateError> {
+    async fn check_inner(&self) {
         let kept_ready = self.with(|s| {
             let ready = matches!(s.phase, Phase::Ready { .. });
             if !ready {
@@ -355,14 +362,14 @@ impl UpdateManager {
         let answer = self.0.backend.check().await;
         let stamp = now();
         self.with(|s| s.last_checked = Some(stamp));
-        match answer {
+        let available = match answer {
             Err(error) => {
                 tracing::info!(%error, "update check failed");
-                if kept_ready {
-                    // A failed announcement check leaves the verified package on disk available.
-                    return Ok(());
+                // A failed announcement check leaves the verified package on disk available.
+                if !kept_ready {
+                    self.fail(Stage::Check, error, None);
                 }
-                self.fail(Stage::Check, error, None);
+                None
             }
             Ok(None) => {
                 self.0.store.clear();
@@ -373,10 +380,18 @@ impl UpdateManager {
                     s.consent = None;
                 });
                 self.save_status("upToDate", None, None);
+                None
             }
             Ok(Some(offer)) => self.apply_offer(offer).await,
-        }
-        Ok(())
+        };
+        // Finish the app check before the companion comes back. An offer with a Download
+        // button must become visible in the same state change that allows the download.
+        self.with(|s| {
+            s.busy = false;
+            if let Some(offer) = available {
+                Self::show_available(s, offer);
+            }
+        });
     }
 
     pub(crate) fn fail(&self, stage: Stage, error: String, version: Option<String>) {
@@ -391,14 +406,15 @@ impl UpdateManager {
         });
     }
 
-    async fn apply_offer(&self, offer: Offer) {
+    /// Returns an offer to publish when the check releases the app update flag.
+    async fn apply_offer(&self, offer: Offer) -> Option<Offer> {
         if !is_newer(&offer.version, &self.0.cfg.current) {
             let error = format!(
                 "the update server offered version {}, which is not newer than {}; ignored",
                 offer.version, self.0.cfg.current
             );
             self.fail(Stage::Check, error, Some(offer.version));
-            return;
+            return None;
         }
         if let Some(need) = offer.os_too_old.clone() {
             // Before anything is downloaded: a package this system cannot open is never fetched (no notification;
@@ -418,7 +434,7 @@ impl UpdateManager {
                 };
             });
             self.save_status("osTooOld", Some(&offer.version), None);
-            return;
+            return None;
         }
         let same_as_pending = self.with(|s| {
             s.pending
@@ -437,22 +453,19 @@ impl UpdateManager {
                 };
             });
             self.save_status("ready", Some(&version), None);
-            return;
+            return None;
         }
         // A different (newer) announcement makes any stored package stale.
         self.0.store.clear();
-        let (auto, mode) = self.with(|s| {
-            s.pending = None;
-            s.consent = None;
-            s.offer = Some(offer.clone());
-            s.phase = Phase::Available {
-                version: offer.version.clone(),
-                notes: offer.notes.clone(),
-            };
-            (s.auto_download, self.0.cfg.mode)
+        let mode = self.0.cfg.mode;
+        let downloading = self.with(|s| {
+            let downloading = s.auto_download && mode == InstallMode::InApp;
+            if downloading {
+                Self::show_available(s, offer.clone());
+            }
+            downloading
         });
         self.save_status("available", Some(&offer.version), None);
-        let downloading = auto && mode == InstallMode::InApp;
         let notice = match mode {
             InstallMode::MacosTranslocated => UpdateNotice::MoveToApplications {
                 version: offer.version.clone(),
@@ -469,7 +482,20 @@ impl UpdateManager {
         self.notify_once(notice);
         if downloading {
             self.download_inner(offer).await;
+            None
+        } else {
+            Some(offer)
         }
+    }
+
+    fn show_available(s: &mut State, offer: Offer) {
+        s.pending = None;
+        s.consent = None;
+        s.phase = Phase::Available {
+            version: offer.version.clone(),
+            notes: offer.notes.clone(),
+        };
+        s.offer = Some(offer);
     }
 
     /// Sets "Download updates automatically" and saves it in `settings.json`.

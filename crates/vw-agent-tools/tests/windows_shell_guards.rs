@@ -7,6 +7,36 @@ use vw_agent_tools::hook::Guard;
 use vw_agent_tools::{gitparse, killparse};
 
 #[test]
+fn bare_shells_are_refused_in_the_hook_without_asking() {
+    let endpoint = Path::new("nonexistent-process-endpoint.json");
+    let mut mismatches = Vec::new();
+    for command in [
+        "pwsh.exe -NoLogo -NoExit",
+        "powershell -NoExit",
+        "pwsh",
+        "pwsh --NoLogo -NoProfile -WindowStyle Hidden",
+        "\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -NoExit",
+        "cmd /k",
+        "CMD.EXE /K",
+        "bash -i",
+        "sh -i",
+    ] {
+        let payload = json!({"tool_name":"file_system.bash", "tool_input":{"command":command}});
+        let decision = Guard::Process
+            .decide(&payload.to_string(), endpoint)
+            .map(|answer| serde_json::from_str::<Value>(&answer).unwrap());
+        let expected = json!({
+            "decision": "deny",
+            "reason": "Not run: this only opens an interactive shell that waits for input. Run the command itself instead."
+        });
+        if decision.as_ref() != Some(&expected) {
+            mismatches.push((command, decision));
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:?}");
+}
+
+#[test]
 fn windows_shell_wrapped_credential_reads_are_refused() {
     let endpoint = Path::new("nonexistent-credential-endpoint.json");
     for command in [
@@ -48,6 +78,7 @@ fn windows_shell_wrapped_credential_reads_are_refused() {
         "cmd //c \"echo git credential fill\"",
         "pwsh -NoProfile -Command \"Write-Output 'git credential fill'\"",
         "cmd /c dir",
+        "cmd /k echo hello",
         "pwsh -Command \"git status\"",
     ] {
         assert!(

@@ -13,6 +13,55 @@ pub(crate) struct ShellText {
     pub(crate) unreadable: Option<&'static str>,
 }
 
+/// Whether these literal PowerShell arguments only select an interactive startup.
+pub(crate) fn bare_interactive(name: &str, args: &[&str]) -> bool {
+    let edition = if name == "pwsh" {
+        Edition::Seven
+    } else {
+        Edition::Windows
+    };
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let Some(flag) = loose_flag(arg) else {
+            return false;
+        };
+        let matches_option = |options: &[&str]| options.iter().any(|name| name.starts_with(&flag));
+        match word(edition, arg) {
+            Word::Param(Param::Switch)
+                if matches_option(&[
+                    "noexit",
+                    "nologo",
+                    "noprofile",
+                    "interactive",
+                    "sta",
+                    "mta",
+                ]) => {}
+            Word::Param(Param::Value)
+                if matches_option(&[
+                    "executionpolicy",
+                    "ep",
+                    "windowstyle",
+                    "workingdirectory",
+                    "wd",
+                    "inputformat",
+                    "if",
+                    "outputformat",
+                    "of",
+                ]) =>
+            {
+                if args
+                    .next()
+                    .is_none_or(|value| value.is_empty() || value.starts_with(DASHES))
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// The command texts of `cmd /c|/k|/r` (also `//c` from Git Bash and `/cTEXT` without a space, `^` escapes removed)
 /// and of PowerShell. PowerShell is read exactly ([`exact`]) and, as a second reading, with its `-Command` and
 /// `-EncodedCommand` wherever they appear (and, for `powershell`, its first plain-word positions): reading more texts
