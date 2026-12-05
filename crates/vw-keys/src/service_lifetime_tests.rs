@@ -172,6 +172,71 @@ async fn missing_key_and_locked_saved_proxy_have_distinct_update_readiness() {
     service.shutdown().await;
 }
 
+#[tokio::test]
+async fn first_child_proxy_snapshot_uses_the_switch_verified_at_unlock() {
+    use vw_mistral::network::{NetworkSettings, prepare_settings};
+
+    if NetworkSettings::from_environment().has_proxy() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args([
+            "--exact",
+            "service::lifetime_tests::first_child_proxy_snapshot_uses_the_switch_verified_at_unlock",
+        ]);
+        for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+            child.env_remove(key).env_remove(key.to_ascii_lowercase());
+        }
+        assert!(child.status().unwrap().success());
+        return;
+    }
+
+    let _serial = LIFETIME_TEST.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = vw_mistral::network::settings_file(dir.path());
+    let dotenv = config(dir.path()).existing.dotenv;
+    let start = || KeyService::start_with_network(config(dir.path()), Some(file.clone()));
+    let password = || vw_vault::SecretString::new("test vault password");
+    let written = start().await.unwrap();
+    written
+        .create_vault_with_unlock(password(), Some(crate::UnlockMethod::Password))
+        .await
+        .unwrap();
+    written.set_lock_on_quit(true).unwrap();
+    let original = written.proxy_env();
+    let wildcard = |values: &[(String, OsString)], key: &str| {
+        values
+            .iter()
+            .any(|(name, value)| name == key && value == "*")
+    };
+    assert!(!wildcard(&original, "NO_PROXY"));
+    let off = prepare_settings(&NetworkSettings::default().with_proxy_enabled(false)).unwrap();
+    written
+        .persist_network_settings(file.clone(), off)
+        .await
+        .unwrap();
+    written
+        .network_saved(file.clone(), dotenv.clone(), vec![])
+        .await
+        .unwrap();
+    assert!(written.child_proxy_restart_needed(false));
+    written.shutdown().await;
+    drop(written);
+
+    let reopened = start().await.unwrap();
+    assert_eq!(
+        reopened.network_settings_wait(),
+        Some(crate::NetworkWait::LockAtQuit)
+    );
+    reopened.unlock(password(), None).await.unwrap();
+    assert_eq!(reopened.network_settings_wait(), None);
+    let launched = reopened.proxy_env();
+    assert!(wildcard(&launched, "NO_PROXY") && wildcard(&launched, "no_proxy"));
+    assert!(
+        !reopened.child_proxy_restart_needed(false),
+        "the first child uses the verified Off mode"
+    );
+    reopened.shutdown().await;
+}
+
 async fn http_models_fixture() -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -300,4 +365,274 @@ async fn confirmed_save_reports_a_failed_client_rebuild_and_recovers_on_retry() 
     assert_eq!(seen.load(Ordering::SeqCst), 2);
     service.shutdown().await;
     server.abort();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn live_proxy_save_routes_batch_dictation_and_closed_proxy_never_goes_direct() {
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+    use vw_mistral::{SpeechError, network::NetworkSettings};
+
+    let _serial = LIFETIME_TEST.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = vw_mistral::network::settings_file(dir.path());
+    let mut config = config(dir.path());
+    let dotenv = config.existing.dotenv.clone();
+    // Linux routes the entire /8 locally, but the client only exempts the standard loopback literals.
+    let direct = TcpListener::bind("127.0.0.2:0").await.unwrap();
+    let target = direct.local_addr().unwrap();
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_address = proxy.local_addr().unwrap();
+    config.test_api_base = format!("https://{target}");
+    let service = KeyService::start_with_network(config, Some(file.clone()))
+        .await
+        .unwrap();
+    service
+        .create_vault(vw_vault::SecretString::new("synthetic passphrase"))
+        .await
+        .unwrap();
+    service.key.set_key(Zeroizing::new("synthetic-key".into()));
+    assert!(!service.network_settings_rejected());
+
+    let batch = || service.transcribe(b"synthetic audio", None);
+    let (_, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(batch(), async { drop(direct.accept().await.unwrap()) })
+    })
+    .await
+    .unwrap();
+
+    let proxy_url = format!("http://{proxy_address}");
+    let settings = NetworkSettings::default()
+        .with("HTTP_PROXY", Some(proxy_url.clone()))
+        .with("HTTPS_PROXY", Some(proxy_url));
+    service
+        .persist_network_settings(
+            file.clone(),
+            vw_mistral::network::prepare_settings(&settings).unwrap(),
+        )
+        .await
+        .unwrap();
+    service.network_saved(file, dotenv, vec![]).await.unwrap();
+
+    let observe_first = async {
+        tokio::select! {
+            accepted = direct.accept() => {
+                drop(accepted.unwrap());
+                false
+            }
+            accepted = proxy.accept() => {
+                let (mut socket, _) = accepted.unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(socket.read_u8().await.unwrap());
+                }
+                assert!(head.starts_with(format!("CONNECT {target} HTTP/1.1\r\n").as_bytes()));
+                socket.write_all(b"HTTP/1.1 502 Refused\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+                true
+            }
+        }
+    };
+    let (_, first_proxied) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(batch(), observe_first)
+    })
+    .await
+    .unwrap();
+    drop(proxy);
+    assert_eq!(
+        tokio::net::TcpStream::connect(proxy_address)
+            .await
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::ConnectionRefused
+    );
+    let keep_direct_closed = async {
+        if let Ok(accepted) =
+            tokio::time::timeout(Duration::from_millis(250), direct.accept()).await
+        {
+            drop(accepted.unwrap());
+            true
+        } else {
+            false
+        }
+    };
+    let (closed_result, direct_hit) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(batch(), keep_direct_closed)
+    })
+    .await
+    .unwrap();
+    service.shutdown().await;
+    assert_eq!(
+        (first_proxied, direct_hit, closed_result),
+        (
+            true,
+            false,
+            Err(crate::SpeechFailure::Speech(SpeechError::ProxyUnreachable))
+        ),
+        "the new batch route must use the live proxy and report refusal after it closes"
+    );
+}
+
+#[cfg(target_os = "linux")]
+async fn direct_model_listener() -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    // Linux keeps 127.0.0.2 on loopback without treating it as an automatic proxy exception.
+    let direct = tokio::net::TcpListener::bind("127.0.0.2:0").await.unwrap();
+    let base = format!("http://{}", direct.local_addr().unwrap());
+    let direct_bytes = Arc::new(AtomicUsize::new(0));
+    let observed = direct_bytes.clone();
+    let upstream = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = direct.accept().await {
+            let mut request = [0; 4096];
+            if let Ok(bytes) = stream.read(&mut request).await {
+                observed.fetch_add(bytes, Ordering::SeqCst);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 14\r\nConnection: close\r\n\r\ndata: [DONE]\n\n",
+                ).await;
+            }
+        }
+    });
+    (base, direct_bytes, upstream)
+}
+
+#[cfg(target_os = "linux")]
+async fn start_direct_model_service(
+    mut config: KeyServiceConfig,
+    file: &std::path::Path,
+    upstream: &str,
+) -> Arc<KeyService> {
+    use vw_mistral::network::{self, NetworkSettings};
+
+    config.proxy.upstreams.api = upstream.into();
+    let dotenv = config.existing.dotenv.clone();
+    let service = KeyService::start_with_network(config, Some(file.to_path_buf()))
+        .await
+        .unwrap();
+    service
+        .create_vault(vw_vault::SecretString::new("synthetic passphrase"))
+        .await
+        .unwrap();
+    let direct_settings = NetworkSettings::default().with_proxy_enabled(false);
+    service
+        .persist_network_settings(
+            file.to_path_buf(),
+            network::prepare_settings(&direct_settings).unwrap(),
+        )
+        .await
+        .unwrap();
+    service
+        .network_saved(file.to_path_buf(), dotenv, vec![])
+        .await
+        .unwrap();
+    service.key.set_key(Zeroizing::new("synthetic-key".into()));
+    service
+}
+
+#[cfg(target_os = "linux")]
+async fn model_response(response: reqwest::Response) -> (u16, Option<String>) {
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap();
+    let kind = serde_json::from_str::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|json| json["error"]["type"].as_str().map(str::to_owned));
+    (status, kind)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn model_requests_cannot_send_direct_while_saved_proxy_is_activating() {
+    use std::time::Duration;
+    use tokio::net::{TcpListener, TcpStream};
+    use vw_mistral::network::{self, NetworkSettings, PROXY_UNREACHABLE_CODE};
+
+    let _serial = LIFETIME_TEST.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = network::settings_file(dir.path());
+    let config = config(dir.path());
+    let dotenv = config.existing.dotenv.clone();
+    let (upstream_base, direct_bytes, upstream) = direct_model_listener().await;
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_address = closed.local_addr().unwrap();
+    let service = start_direct_model_service(config, &file, &upstream_base).await;
+    let token = service.tokens.rotate().unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let post = |streamed| {
+        client
+            .post(format!("{}/v1/chat/completions", service.proxy_base()))
+            .bearer_auth(token.as_str())
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(if streamed {
+                r#"{"stream":true}"#
+            } else {
+                r#"{"stream":false}"#
+            })
+            .send()
+    };
+    let control = post(true).await.unwrap();
+    assert_eq!(control.status(), reqwest::StatusCode::OK);
+    let _ = control.bytes().await.unwrap();
+    assert!(direct_bytes.swap(0, Ordering::SeqCst) > 0);
+
+    let settings =
+        NetworkSettings::default().with("HTTP_PROXY", Some(format!("http://{proxy_address}")));
+    service
+        .persist_network_settings(file.clone(), network::prepare_settings(&settings).unwrap())
+        .await
+        .unwrap();
+    drop(closed);
+    assert_eq!(
+        TcpStream::connect(proxy_address).await.unwrap_err().kind(),
+        std::io::ErrorKind::ConnectionRefused
+    );
+
+    // Save publishes before taking this mutex to rebuild the model client.
+    let rebuild_barrier = service.proxy.lock().await;
+    let slot = rebuild_barrier.as_ref().unwrap().client().clone();
+    let old_route = slot.settings();
+    let old_client = slot.get();
+    let save = service.network_saved(file, dotenv, vec![]);
+    let in_gap = async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !network::current().configured_proxy_for_scheme("http") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(Arc::ptr_eq(&old_route, &slot.settings()));
+        let (streamed, unstreamed) = tokio::join!(post(true), post(false));
+        let streamed = model_response(streamed.unwrap()).await;
+        let unstreamed = model_response(unstreamed.unwrap()).await;
+        let old_refused = tokio::time::timeout(
+            Duration::from_secs(5),
+            old_client.get(&upstream_base).send(),
+        )
+        .await
+        .is_ok_and(|result| result.is_err());
+        let bytes = direct_bytes.swap(0, Ordering::SeqCst);
+        drop(rebuild_barrier);
+        (streamed, unstreamed, old_refused, bytes)
+    };
+    let (saved, (streamed, unstreamed, old_refused, gap_bytes)) = tokio::join!(save, in_gap);
+    saved.unwrap();
+    let after = model_response(post(true).await.unwrap()).await;
+    let after_bytes = direct_bytes.load(Ordering::SeqCst);
+    service.shutdown().await;
+    upstream.abort();
+
+    println!(
+        "model save route: streamed={streamed:?} unstreamed={unstreamed:?} direct_bytes={gap_bytes} old_client_refused={old_refused}; after_save={after:?} direct_bytes={after_bytes}"
+    );
+    let expected = (422, Some(PROXY_UNREACHABLE_CODE.to_owned()));
+    assert_eq!(streamed, expected);
+    assert_eq!(unstreamed, expected);
+    assert_eq!(after, expected);
+    assert!(old_refused);
+    assert_eq!((gap_bytes, after_bytes), (0, 0));
 }

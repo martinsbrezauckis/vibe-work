@@ -1,0 +1,19 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "envVar": {
+      "title": "Envvar",
+      "type": "string"
+    },
+    "provider": {
+      "title": "Provider",
+      "type": "string"
+    }
+  },
+  "required": [
+    "provider",
+    "envVar"
+  ],
+  "title": "MissingApiKeyView",
+  "type": "object"
+}

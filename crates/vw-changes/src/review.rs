@@ -26,7 +26,14 @@ use crate::error::ChangesError;
 use crate::files;
 use crate::linediff::{splice, split_lines};
 use crate::model::{ContentKind, Diff, FileChange, FileStatus, Hunk, Target};
-use crate::objects::{Entry, hash_bytes, read_blobs, update_index};
+use crate::objects::{
+    Entry, MAX_RESTORE_BLOB_BYTES, hash_bytes, read_blobs, read_blobs_bounded, update_index,
+};
+
+#[path = "revert_confirmation.rs"]
+mod confirmation;
+pub(crate) use confirmation::MAX_LARGE_REVERT_BYTES;
+pub use confirmation::{RevertConfirmation, prepare_revert};
 
 /// Attributes an editor save to the user by moving only its edits into the review baseline.
 /// When a user edit overlaps an agent edit, the saved file becomes the baseline: this protects
@@ -312,9 +319,32 @@ fn revert_with_case(
     delete_paths: &[String],
     insensitive: bool,
 ) -> Result<Diff, ChangesError> {
-    revert_hooked(baseline, target, delete_paths, insensitive, || {})
+    revert_inner(baseline, target, delete_paths, insensitive, None, || {})
 }
 
+/// Applies the exact deletions from a confirmation. Consumes the confirmation even on failure.
+///
+/// # Errors
+/// Returns stale for mismatched confirmation, target or bytes, or the usual Revert errors.
+pub fn revert_confirmed(
+    baseline: &Baseline,
+    target: &Target,
+    delete_paths: &[String],
+    prepared: RevertConfirmation,
+) -> Result<Diff, ChangesError> {
+    let result = revert_inner(
+        baseline,
+        target,
+        delete_paths,
+        crate::worktree::case_insensitive_or_unknown(&baseline.repo().root),
+        Some(&prepared),
+        || {},
+    );
+    drop(prepared);
+    result
+}
+
+#[cfg(test)]
 fn revert_hooked(
     baseline: &Baseline,
     target: &Target,
@@ -322,16 +352,40 @@ fn revert_hooked(
     insensitive: bool,
     after_compute: impl FnOnce(),
 ) -> Result<Diff, ChangesError> {
+    revert_inner(
+        baseline,
+        target,
+        delete_paths,
+        insensitive,
+        None,
+        after_compute,
+    )
+}
+
+fn revert_inner(
+    baseline: &Baseline,
+    target: &Target,
+    delete_paths: &[String],
+    insensitive: bool,
+    prepared: Option<&RevertConfirmation>,
+    after_compute: impl FnOnce(),
+) -> Result<Diff, ChangesError> {
+    if let Some(prepared) = prepared {
+        prepared.check(baseline, target, delete_paths)?;
+    }
     baseline.verify_checkout()?;
+    let hold_conflicts = crate::hold_recovery::recover_for_baseline(baseline);
     let root = files::CheckedRoot::open(&baseline.repo().root, baseline.root_identity())?;
     let started = std::time::SystemTime::now();
-    // Every action reads and hashes every file again: it never relies on the stat cache.
-    let (fresh, _) = compute(baseline, false)?;
+    // A Revert refreshes without the stat cache and uses the prepared digest for each large deletion.
+    let (mut fresh, _) = compute(baseline, false)?;
+    let named: BTreeSet<&str> = delete_paths.iter().map(String::as_str).collect();
+    confirmation::bind_large_digests(&mut fresh.files, target, &named, prepared)?;
     after_compute();
     // compute() looked at the checkout by its path: the folder must still be the one opened above.
     root.verify(baseline.root_identity())?;
     baseline.verify_checkout()?;
-    let named: BTreeSet<&str> = delete_paths.iter().map(String::as_str).collect();
+    let kept = |file: &FileChange| prepared.is_some_and(|plan| plan.keeps(file));
     match target {
         Target::All { fingerprint } => {
             if *fingerprint != fresh.fingerprint {
@@ -340,34 +394,34 @@ fn revert_hooked(
             let chosen: Vec<&FileChange> = fresh
                 .files
                 .iter()
-                .filter(|f| f.content != ContentKind::Submodule && !f.kept_on_revert)
+                .filter(|f| f.content != ContentKind::Submodule && !f.kept_on_revert && !kept(f))
                 .collect();
             let deletes: BTreeSet<&str> =
                 chosen.iter().filter_map(|f| deleted_by_revert(f)).collect();
             if deletes != named {
+                if prepared.is_some() {
+                    return Err(ChangesError::Stale { path: "*".into() });
+                }
                 return Err(ChangesError::ConfirmDeletes {
                     paths: deletes.iter().map(|p| (*p).to_owned()).collect(),
                 });
             }
-            // Refusals come before the first write: a revert never stops half done for them.
-            #[cfg(not(unix))]
-            refuse_links(&chosen)?;
-            refuse_aliases(baseline, &root, &fresh, &chosen, insensitive)?;
-            for file in &chosen {
-                refuse_folder_case(file)?;
-            }
-            let watch = watch_files(&root, started, &chosen)?;
-            for file in &chosen {
-                restore(baseline, &root, &watch, file)?;
-            }
-            for file in chosen.iter().filter(|f| deleted_by_revert(f).is_some()) {
-                watch.check(&root, &file.raw_path)?;
-                verify_content(baseline, &root, file)?;
-                files::delete(&root, &file.raw_path)?;
-            }
+            apply_files(
+                baseline,
+                &root,
+                &fresh,
+                &chosen,
+                started,
+                insensitive,
+                &hold_conflicts,
+            )?;
         }
         Target::File { path, blob } => {
             let file = checked_file(&fresh, path, blob.as_deref())?;
+            crate::hold_recovery::refuse_conflict(&hold_conflicts, file)?;
+            if kept(file) {
+                return refresh(baseline);
+            }
             refuse_kept(file)?;
             if file.content == ContentKind::Submodule {
                 return Err(ChangesError::Refused(
@@ -381,17 +435,15 @@ fn revert_hooked(
                     paths: vec![gone.to_owned()],
                 });
             }
-            #[cfg(not(unix))]
-            refuse_links(&[file])?;
-            refuse_aliases(baseline, &root, &fresh, &[file], insensitive)?;
-            refuse_folder_case(file)?;
-            let watch = watch_files(&root, started, &[file])?;
-            restore(baseline, &root, &watch, file)?;
-            if deleted_by_revert(file).is_some() {
-                watch.check(&root, &file.raw_path)?;
-                verify_content(baseline, &root, file)?;
-                files::delete(&root, &file.raw_path)?;
-            }
+            apply_files(
+                baseline,
+                &root,
+                &fresh,
+                &[file],
+                started,
+                insensitive,
+                &hold_conflicts,
+            )?;
         }
         Target::Hunk {
             path,
@@ -399,29 +451,80 @@ fn revert_hooked(
             hunk_id,
         } => {
             let file = checked_file(&fresh, path, blob.as_deref())?;
+            crate::hold_recovery::refuse_conflict(&hold_conflicts, file)?;
             refuse_kept(file)?;
-            let hunk = hunk_of(file, hunk_id)?;
-            let (base_bytes, work_bytes) = both_sides(baseline, file)?;
-            let (old, new) = (split_lines(&base_bytes), split_lines(&work_bytes));
-            let (old_at, new_at) = (hunk.old_at as usize, hunk.new_at as usize);
-            let back = splice(
-                &new,
-                new_at,
-                hunk.new_lines as usize,
-                &old[old_at..old_at + hunk.old_lines as usize],
-            );
-            let mode = file.mode.clone().unwrap_or_else(|| "100644".into());
-            watch_files(&root, started, &[file])?.check(&root, &file.raw_path)?;
-            verify_content(baseline, &root, file)?;
-            files::write(&root, &file.raw_path, &back, &mode)?;
+            revert_hunk(baseline, &root, file, hunk_id, started)?;
         }
     }
     refresh(baseline)
 }
 
+fn revert_hunk(
+    baseline: &Baseline,
+    root: &files::CheckedRoot,
+    file: &FileChange,
+    hunk_id: &str,
+    started: std::time::SystemTime,
+) -> Result<(), ChangesError> {
+    let hunk = hunk_of(file, hunk_id)?;
+    let (base_bytes, work_bytes) = both_sides(baseline, file)?;
+    let (old, new) = (split_lines(&base_bytes), split_lines(&work_bytes));
+    let (old_at, new_at) = (hunk.old_at as usize, hunk.new_at as usize);
+    let back = splice(
+        &new,
+        new_at,
+        hunk.new_lines as usize,
+        &old[old_at..old_at + hunk.old_lines as usize],
+    );
+    let mode = file.mode.clone().unwrap_or_else(|| "100644".into());
+    let watch = files::Watch::for_files(root, started, &[file])?;
+    watch.check(root, &file.raw_path)?;
+    verify_content(baseline, root, file)?;
+    let expected = files::Expected::for_baseline(&watch, baseline, file);
+    files::write_verified(root, &file.raw_path, &back, &mode, &expected)
+}
+
 #[cfg(test)]
 thread_local! {
     pub(crate) static AFTER_CASE_RENAME: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+}
+
+fn apply_files(
+    baseline: &Baseline,
+    root: &files::CheckedRoot,
+    fresh: &Diff,
+    chosen: &[&FileChange],
+    started: std::time::SystemTime,
+    insensitive: bool,
+    hold_conflicts: &[crate::hold_recovery::ConflictNotice],
+) -> Result<(), ChangesError> {
+    // Refusals come before the first write: a revert never stops half done for them.
+    refuse_aliases(baseline, root, fresh, chosen, insensitive)?;
+    for file in chosen {
+        crate::hold_recovery::refuse_conflict(hold_conflicts, file)?;
+        refuse_folder_case(file)?;
+    }
+    #[cfg(not(unix))]
+    files::check_links(baseline, root, chosen)?;
+    let watch = files::Watch::for_files(root, started, chosen)?;
+    for file in chosen
+        .iter()
+        .filter(|file| file.content == ContentKind::LargeUntracked)
+    {
+        watch.check(root, &file.raw_path)?;
+        verify_content(baseline, root, file)?;
+    }
+    let mut changed = false;
+    for file in chosen {
+        restore(baseline, root, &watch, file, &mut changed)
+            .map_err(|error| files::partial_error(error, changed))?;
+    }
+    for file in chosen.iter().filter(|f| deleted_by_revert(f).is_some()) {
+        delete_reverted(baseline, root, &watch, file)
+            .map_err(|error| files::partial_error(error, changed))?;
+        changed = true;
+    }
+    Ok(())
 }
 
 /// Writes the baseline version of `file` back (nothing for a file the baseline does not have). A case-only
@@ -432,6 +535,7 @@ fn restore(
     root: &files::CheckedRoot,
     watch: &files::Watch,
     file: &FileChange,
+    changed: &mut bool,
 ) -> Result<(), ChangesError> {
     let mut renamed_back = false;
     if file.case_only
@@ -440,7 +544,9 @@ fn restore(
         verify_content(baseline, root, file)?;
         watch.check(root, &file.raw_path)?;
         watch.check(root, old)?;
-        files::rename_back(root, &file.raw_path, old)?;
+        let expected = files::Expected::for_baseline(watch, baseline, file);
+        files::rename_back_verified(root, &file.raw_path, old, &expected)?;
+        *changed = true;
         #[cfg(test)]
         AFTER_CASE_RENAME.with(|hook| {
             if let Some(hook) = hook.borrow_mut().take() {
@@ -457,20 +563,23 @@ fn restore(
     {
         return Ok(());
     }
-    let blobs = read_blobs(
+    let blobs = read_blobs_bounded(
         baseline.repo(),
         &baseline.dir().current_index(),
         &[id.as_str()],
+        MAX_RESTORE_BLOB_BYTES,
     )?;
     let bytes = blobs
         .get(id)
         .ok_or_else(|| ChangesError::BaselineLost(format!("blob {id} is missing")))?;
     let path = file.raw_old_path.as_deref().unwrap_or(&file.raw_path);
+    let mut moved = None;
     if renamed_back {
-        let mut moved = file.clone();
-        moved.raw_path = path.to_vec();
-        verify_content(baseline, root, &moved)?;
+        let mut copy = file.clone();
+        copy.raw_path = path.to_vec();
+        verify_content(baseline, root, &copy)?;
         watch.check(root, path)?;
+        moved = Some(copy);
     } else {
         watch.check(root, path)?;
         if writes_a_missing_file(file) {
@@ -484,51 +593,43 @@ fn restore(
             verify_content(baseline, root, file)?;
         }
     }
-    files::write(root, path, bytes, mode)
+    if !renamed_back && writes_a_missing_file(file) {
+        files::write_no_replace(root, path, bytes, mode)?;
+    } else {
+        let target_file = moved.as_ref().unwrap_or(file);
+        let expected = files::Expected::for_baseline(watch, baseline, target_file);
+        files::write_verified(root, path, bytes, mode, &expected)?;
+    }
+    *changed = true;
+    Ok(())
+}
+
+fn delete_reverted(
+    baseline: &Baseline,
+    root: &files::CheckedRoot,
+    watch: &files::Watch,
+    file: &FileChange,
+) -> Result<(), ChangesError> {
+    watch.check(root, &file.raw_path)?;
+    if file.content != ContentKind::LargeUntracked {
+        verify_content(baseline, root, file)?;
+    }
+    crate::worktree::check_delete(baseline.repo(), &file.raw_path)?;
+    let expected = files::Expected::for_baseline(watch, baseline, file);
+    files::delete_verified(root, &file.raw_path, &expected, || {
+        crate::worktree::check_delete(baseline.repo(), &file.raw_path)
+    })
 }
 
 /// A text or binary file is still the very version the diff showed: it is read again in full through the
 /// anchored parent just before a write or delete, whatever its length or modification time say. Too-large
-/// rows with blob IDs are streamed; large untracked and submodule rows use the `Watch` instead.
+/// rows with blob IDs and large untracked rows with a reviewed digest are streamed.
 fn verify_content(
     baseline: &Baseline,
     root: &files::CheckedRoot,
     file: &FileChange,
 ) -> Result<(), ChangesError> {
-    let (limit, Some(blob)) = (
-        match file.content {
-            ContentKind::Text | ContentKind::Binary => crate::MAX_COMPARE_BYTES as u64,
-            ContentKind::TooLarge => u64::MAX,
-            _ => return Ok(()),
-        },
-        &file.blob,
-    ) else {
-        return Ok(());
-    };
-    match files::content_id(root, &file.raw_path, &baseline.repo().object_format, limit)? {
-        files::Content::Id(now) if now == *blob => Ok(()),
-        // A text or binary row exists only when both of its blobs were read, and blobs are read only up to the
-        // limit (`diff::describe`): a file longer than it now is not the file the diff showed.
-        _ => Err(ChangesError::Stale {
-            path: file.path.clone(),
-        }),
-    }
-}
-
-/// The paths a revert of `files` is about to write or delete, as they are now.
-fn watch_files(
-    root: &files::CheckedRoot,
-    started: std::time::SystemTime,
-    files: &[&FileChange],
-) -> Result<files::Watch, ChangesError> {
-    let mut paths: Vec<&[u8]> = Vec::new();
-    for file in files {
-        paths.push(&file.raw_path);
-        if let Some(old) = &file.raw_old_path {
-            paths.push(old);
-        }
-    }
-    files::Watch::new(root, started, &paths)
+    files::verify_content(root, &baseline.repo().object_format, file)
 }
 
 /// The baseline and current bytes of a text file (from the blobs the diff was made of).
@@ -607,154 +708,19 @@ mod case_tests;
 #[path = "review_rename_tests.rs"]
 mod rename_tests;
 
-#[cfg(not(unix))]
-fn refuse_links(files: &[&FileChange]) -> Result<(), ChangesError> {
-    let paths: Vec<&str> = files
-        .iter()
-        .filter(|file| {
-            file.base_mode.as_deref() == Some("120000") || file.mode.as_deref() == Some("120000")
-        })
-        .map(|file| file.path.as_str())
-        .collect();
-    if paths.is_empty() {
-        return Ok(());
-    }
-    Err(ChangesError::Refused(format!(
-        "{}: symbolic links cannot be reverted on Windows yet. Nothing was changed; revert the other files one at a time.",
-        paths.join(", ")
-    )))
-}
+#[cfg(test)]
+#[path = "strong_hash_tests.rs"]
+mod strong_hash_tests;
 
-/// A deletion must not name the same file as another baseline path, even if a case-only
-/// rename with edits appeared as separate added and deleted rows. A restore must not write over a file
-/// whose name differs from its own only in case.
-fn refuse_aliases(
-    baseline: &Baseline,
-    root: &files::CheckedRoot,
-    fresh: &Diff,
-    chosen: &[&FileChange],
-    insensitive: bool,
-) -> Result<(), ChangesError> {
-    let entries = baseline.entries();
-    let parent = |p: &[u8]| p.iter().rposition(|b| *b == b'/');
-    let folders: std::collections::HashSet<&[u8]> = chosen
-        .iter()
-        .filter(|f| deleted_by_revert(f).is_some())
-        .map(|f| &f.raw_path[..parent(&f.raw_path).unwrap_or(0)])
-        .collect();
-    let mut originals: Vec<&[u8]> = fresh
-        .files
-        .iter()
-        .filter(|f| f.base_id.is_some())
-        .map(|f| f.raw_old_path.as_deref().unwrap_or(&f.raw_path))
-        .collect();
-    originals.extend(
-        entries
-            .keys()
-            .filter(|p| folders.contains(&p[..parent(p).unwrap_or(0)]))
-            .map(Vec::as_slice),
-    );
-    let folded: std::collections::HashSet<String> = if insensitive {
-        originals
-            .iter()
-            .map(|p| String::from_utf8_lossy(p).to_lowercase())
-            .collect()
-    } else {
-        std::collections::HashSet::new()
-    };
-    // Whatever the root's case rules: a file that is the very same file as another baseline path (one folder
-    // of the checkout may compare without case) is never deleted.
-    let mut same_as: std::collections::HashMap<(u64, u64), Vec<&[u8]>> =
-        std::collections::HashMap::new();
-    for old in &originals {
-        if let Some((identity, _)) = files::identity(root, old)? {
-            same_as.entry(identity.components()).or_default().push(old);
-        }
-    }
-    let refuse = |file: &FileChange| {
-        Err(ChangesError::Refused(format!(
-            "{} may be the same file as another changed path. Rename the files in your file manager before reverting.",
-            file.path
-        )))
-    };
-    for file in chosen.iter().filter(|f| deleted_by_revert(f).is_some()) {
-        let ambiguous_case =
-            insensitive && folded.contains(&String::from_utf8_lossy(&file.raw_path).to_lowercase());
-        let hard_link = files::identity(root, &file.raw_path)?.is_some_and(|(identity, _)| {
-            same_as
-                .get(&identity.components())
-                .is_some_and(|others| others.iter().any(|old| *old != file.raw_path.as_slice()))
-        });
-        if ambiguous_case || hard_link {
-            return refuse(file);
-        }
-    }
-    // A restore that creates a file needs the exact name to be free on any root: the file system itself says
-    // what "the same name" is (case, Unicode form, a casefold folder). The listing only backs it up.
-    for file in chosen.iter().filter(|f| writes_a_missing_file(f)) {
-        let target = file.raw_old_path.as_deref().unwrap_or(&file.raw_path);
-        if !files::leaf_absent(root, target)?
-            || (insensitive && files::has_case_twin(root, target)?)
-        {
-            return refuse(file);
-        }
-    }
-    Ok(())
-}
+#[cfg(test)]
+#[path = "revert_followup_tests.rs"]
+mod followup_tests;
 
-/// A restore that creates a file the working tree does not have (a deleted file, or the old name of a
-/// rename): anything standing under that name, in any case, is another file.
-fn writes_a_missing_file(file: &FileChange) -> bool {
-    !file.case_only
-        && file.content != ContentKind::LargeUntracked
-        && file.base_id.is_some()
-        && file.base_mode.is_some()
-        && matches!(file.status, FileStatus::Deleted | FileStatus::Renamed)
-}
-
-fn refuse_kept(file: &FileChange) -> Result<(), ChangesError> {
-    if file.ignored_now == Some(true) {
-        Err(ChangesError::Refused(
-            "Revert keeps this file because git ignores it.".into(),
-        ))
-    } else if file.tracked_now == Some(true) {
-        Err(ChangesError::Refused(
-            "Revert keeps this file because git tracks it.".into(),
-        ))
-    } else if file.kept_on_revert {
-        Err(ChangesError::Refused(
-            "Revert keeps this file: it may have been here before the chat.".into(),
-        ))
-    } else {
-        Ok(())
-    }
-}
-
-/// The path a revert deletes: an added file, or the new path of a rename (not of a case-only rename on a
-/// case-insensitive file system: that is renamed back).
-fn deleted_by_revert(file: &FileChange) -> Option<&str> {
-    match file.status {
-        FileStatus::Added => Some(file.path.as_str()),
-        FileStatus::Renamed if !file.case_only => Some(file.path.as_str()),
-        _ => None,
-    }
-}
-
-/// Refuses to revert a case-only rename of a folder (`Docs/a.txt` -> `docs/a.txt`): renaming the file back
-/// cannot change its folder's name, and renaming the folder would touch every file in it.
-fn refuse_folder_case(file: &FileChange) -> Result<(), ChangesError> {
-    let parent = |p: &[u8]| p.iter().rposition(|b| *b == b'/').map(|i| p[..i].to_vec());
-    match &file.raw_old_path {
-        Some(old) if file.case_only && parent(old) != parent(&file.raw_path) => {
-            Err(ChangesError::Refused(format!(
-                "{} -> {}: a folder's name changed only in case; rename the folder back in your file manager (the Changes tab never renames folders)",
-                crate::paths::display(old),
-                file.path
-            )))
-        }
-        _ => Ok(()),
-    }
-}
+#[path = "review_preflight.rs"]
+mod preflight;
+use preflight::{
+    deleted_by_revert, refuse_aliases, refuse_folder_case, refuse_kept, writes_a_missing_file,
+};
 
 /// True when the user saw this file's change in full (a text diff with its hunks, or a mode-only change).
 fn shown_in_full(file: &FileChange) -> bool {

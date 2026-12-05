@@ -6,7 +6,9 @@
 //! start.
 
 use std::ffi::OsString;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,6 +20,16 @@ use crate::env::{EnvError, SecretError};
 use crate::handshake::default_initialize_params;
 
 type LaunchCheck = dyn Fn(&Path) -> Result<(), String> + Send + Sync;
+type DeferredProxyEnvironment =
+    dyn Fn() -> Pin<Box<dyn Future<Output = ProxyLaunchEnvironment> + Send>> + Send + Sync;
+
+/// A checked child proxy environment and its exact owned relay capabilities.
+pub struct ProxyLaunchEnvironment {
+    /// Proxy and bypass variables for the child.
+    pub variables: Vec<(String, OsString)>,
+    /// Exact owned capabilities permitted in the proxy variables.
+    pub relay_urls: Vec<OsString>,
+}
 
 /// Everything needed to run and restart one `vibe-app-server`.
 pub struct SupervisorConfig {
@@ -46,6 +58,9 @@ pub struct SupervisorConfig {
     /// Exact current key-service relay capabilities allowed in proxy variables only.
     /// Never populate this from inherited or user-configured proxy values; never log it.
     pub proxy_relays: Vec<OsString>,
+    /// Obtains the first launch's checked proxy environment after the vault can verify it.
+    /// The supervisor holds that same environment for later child restarts.
+    pub deferred_proxy_environment: Option<Arc<DeferredProxyEnvironment>>,
     /// Parent environment to filter; `None` reads this process's environment at each start.
     pub parent_env: Option<Vec<(OsString, OsString)>>,
     /// Our `initialize` params.
@@ -97,6 +112,7 @@ impl SupervisorConfig {
             cwd,
             extra_env: Vec::new(),
             proxy_relays: Vec::new(),
+            deferred_proxy_environment: None,
             parent_env: None,
             initialize: default_initialize_params(),
             connection: ConnectionConfig::default(),
@@ -139,6 +155,8 @@ pub struct Recovering {
 /// What the supervisor is doing; observe it through `Supervisor::state`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SupervisorState {
+    /// An installed server is waiting for the vault to check the saved network settings.
+    WaitingForVault,
     /// First start in progress.
     Starting,
     /// No server to start yet: Vibe is not installed. The user installs it at setup; the

@@ -39,6 +39,8 @@ pub(crate) async fn reset(
 impl crate::Core {
     /// Hides native children left by the main documents before load `generation` without closing their pages.
     pub async fn reset_native_views(&self, generation: u64) {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        self.shared.cut_install.discard_stale(generation).await;
         reset(
             generation,
             self.shared.preview.as_ref().map(|hub| &hub.service),

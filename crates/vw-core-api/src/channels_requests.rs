@@ -42,6 +42,7 @@ impl Channels {
         mut params: Value,
         check: Option<vw_rpc::CommitCheck<'_>>,
     ) -> Result<(Value, Option<u64>), RpcError> {
+        let check = self.with_steer_check(method, &params, check)?;
         if loads_plugins(method, &params) {
             self.sweep_plugins()
                 .await
@@ -99,10 +100,7 @@ impl Channels {
                 // A finished backend can delete its own live session and release its lease. Closing
                 // first can park that backend while it still holds the lease, blocking lobby delete.
                 // A late turn may make Vibe refuse deletion; keep its channel on that failure.
-                if self.history_loading.completed_idle(&id)
-                    && !self.is_restoring(&id)
-                    && let Some((conn, key)) = self.bound_with_key(&id)
-                {
+                if let Some((conn, key)) = self.attached_delete_channel(&id) {
                     self.admit_generation(key.0, method)?;
                     let result = conn.request(method, params).await;
                     if result.is_ok() {
@@ -110,7 +108,12 @@ impl Channels {
                     }
                     result.map(|value| (value, Some(key.0)))
                 } else {
-                    self.close(&id).await;
+                    if self.key_of(&id).is_some() {
+                        let shared = self
+                            .admission_core()
+                            .ok_or_else(crate::worktrees_deleted::refusal)?;
+                        crate::worktrees_deleted::close_uncertain(&shared, &id).await?;
+                    }
                     self.lobby_request(method, params, None).await
                 }
             }
@@ -177,6 +180,22 @@ impl Channels {
                 Ok((result, Some(key.0)))
             }
         }
+    }
+
+    /// A finished idle chat may delete on its own channel without a preceding close.
+    pub(crate) fn attached_delete_channel(&self, id: &str) -> Option<(Connection, ChannelKey)> {
+        if self.history_loading.completed_idle(id) && !self.is_restoring(id) {
+            self.bound_with_key(id)
+        } else {
+            None
+        }
+    }
+
+    /// Snapshot a peer's binding for Delete without refreshing its idle timer.
+    pub(crate) fn delete_peer_binding(&self, id: &str) -> Option<(ChannelKey, Connection)> {
+        let inner = locked(&self.inner);
+        let slot = inner.slots.get(id).filter(|slot| slot.alive())?;
+        Some((slot.key, slot.conn.clone()))
     }
 
     async fn lobby_request(
@@ -352,6 +371,7 @@ impl Channels {
             self.forget_lock(id, &lock);
             return false;
         };
+        self.queue_returns.retire_prompt_channel(id, slot.key);
         slot.conn.close_input().await;
         if tokio::time::timeout(Duration::from_secs(10), slot.conn.closed())
             .await

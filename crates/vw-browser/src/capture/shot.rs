@@ -96,22 +96,22 @@ fn px(v: f64) -> u32 {
 }
 
 /// One helper step (`metrics`, `scroll`, `eager`, `pin`, `unpin`), its answer bound to the authorized document.
-pub(crate) async fn step(
+pub(crate) async fn step_typed(
     browser: &Browser,
     session_id: &str,
     op: &str,
     y: f64,
-) -> Result<Metrics, String> {
+) -> Result<Metrics, crate::page::PageError> {
     let page = browser.page_of(session_id).await?;
     let answer: Metrics = browser
-        .run_script(session_id, scripts::fullpage(&page, op, y))
+        .run_script_typed(session_id, scripts::fullpage(&page, op, y))
         .await?;
-    browser.check_answer(session_id, &page, &answer.url)?;
+    browser.check_answer_typed(session_id, &page, &answer.url)?;
     Ok(answer)
 }
 
 /// The lazy pass: eager images, one scroll through the page, a bounded wait for pending images, back to the top.
-async fn lazy_pass(page: &CapturePage, first: &Metrics) -> Result<(), String> {
+async fn lazy_pass(page: &CapturePage, first: &Metrics) -> Result<(), crate::page::PageError> {
     page.step("eager", 0.0).await?;
     let view = first.viewport_height.max(200.0);
     let bottom = first.height.min(f64::from(MAX_CSS_HEIGHT));
@@ -144,6 +144,16 @@ pub async fn full_page(
     session_id: &str,
     prefer: Option<Method>,
 ) -> Result<FullShot, String> {
+    full_page_typed(browser, session_id, prefer)
+        .await
+        .map_err(|error| error.text)
+}
+
+pub(super) async fn full_page_typed(
+    browser: &Browser,
+    session_id: &str,
+    prefer: Option<Method>,
+) -> Result<FullShot, crate::page::PageError> {
     browser.admit_capture(session_id).await?;
     let page = CapturePage::new(browser, session_id).await?;
     let restore = Restore::start(page.clone());
@@ -161,13 +171,14 @@ pub async fn full_page(
                 Ok(Some(png)) => {
                     let limit = usize::try_from(MAX_PIXELS * 4 * 2).unwrap_or(usize::MAX);
                     let image = shot::decode_limited(&png, limit)?;
-                    return finish(image, (css_w, css_h), cut, Method::Native, 1, 0, None);
+                    return finish(image, (css_w, css_h), cut, Method::Native, 1, 0, None)
+                        .map_err(Into::into);
                 }
                 Ok(None) => fallback = Some("this platform has no one-render capture".to_owned()),
                 Err(e) => fallback = Some(format!("the one-render capture failed: {e}")),
             }
             if prefer == Some(Method::Native) {
-                return Err(fallback.unwrap_or_default());
+                return Err(fallback.unwrap_or_default().into());
             }
         }
         // The stitch is bounded by its own canvas (`stitch_canvas`): only the CSS height limit applies here, not the
@@ -300,7 +311,7 @@ async fn stitch(
     fallback: Option<String>,
     plain: bool,
     scaled: bool,
-) -> Result<FullShot, String> {
+) -> Result<FullShot, crate::page::PageError> {
     let view_h = m.viewport_height.max(1.0);
     let mut canvas: Option<Rgba> = None;
     let mut scale = 1.0;
@@ -323,7 +334,7 @@ async fn stitch(
         let slice = shot::decode(&png)?;
         let size = (slice.width, slice.height);
         if slice_size.is_some_and(|previous| previous != size) {
-            return Err("the viewport size changed between capture slices".to_owned());
+            return Err("the viewport size changed between capture slices".into());
         }
         slice_size = Some(size);
         if canvas.is_none() {
@@ -367,6 +378,7 @@ async fn stitch(
         pinned,
         fallback,
     )
+    .map_err(Into::into)
 }
 
 /// Pastes `slice` into `target` at row `top` (rows past the target's bottom are dropped).

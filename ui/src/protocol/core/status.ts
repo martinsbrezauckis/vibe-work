@@ -191,7 +191,11 @@ pid: number | null,
  */
 stderrTail: Array<string>, };
 
-export type ServerStatus = { "state": "starting", } | { "state": "notInstalled",
+export type ServerStatus = { "state": "waitingForVault",
+/**
+ * Why the first start is waiting.
+ */
+reason: string, } | { "state": "starting", } | { "state": "notInstalled",
 /**
  * Why, in plain words.
  */

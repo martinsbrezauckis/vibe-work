@@ -18,7 +18,7 @@ def install_macos_keychain_guard():
     current = keyring._set_password
     original = vars(current).get("_vw_macos_keychain_original", current)
 
-    def set_password(service, username, password):
+    def set_password(service, username, password, *, allow_any_app=True):
         size = len(password.encode("utf-8", errors="surrogatepass"))
         kind = username.rsplit(":", 1)[-1] if username.startswith("mcp-oauth:") else "other"
         if kind not in {"tokens", "client_info", "fingerprint"}:
@@ -39,8 +39,9 @@ def install_macos_keychain_guard():
             if any(char in "\"'\\" or ord(char) < 32 or ord(char) == 127
                    for value in (service, username) for char in value):
                 raise ValueError()
+            acl = " -A" if allow_any_app else ""
             command = (f'add-generic-password -s "{service}" -a "{username}" '
-                       f'-X "{data.hex()}" -A\n')
+                       f'-X "{data.hex()}"{acl}\n')
             reason = "oversize"
             # Apple's 4096-byte buffer also needs its NUL terminator. The newline
             # must fit in this read: max bytes = floor((4095 - empty-command bytes)/2).
@@ -79,7 +80,8 @@ def install_macos_keychain_guard():
         # The original is captured before installation, never recursively wrapped.
         # Every guarded failure takes this route exactly once, including timeouts.
         try:
-            original(service, username, password)
+            options = {} if allow_any_app else {"allow_any_app": False}
+            original(service, username, password, **options)
         except Exception as error:
             report(False)
             if isinstance(error, (subprocess.TimeoutExpired, keyring._KeychainTimeoutError)):
@@ -160,19 +162,20 @@ def install_windows_credential_guard():
                 # A part that is already gone needs no cleanup; the marker no longer names it.
                 pass
 
-    def set_password(service, username, password):
+    def set_password(service, username, password, *, allow_any_app=True):
+        options = {} if allow_any_app else {"allow_any_app": False}
         before = stored_parts(service, username)
         if units(password) <= limit:
             remove_parts(service, username, 0, before)
-            set_original(service, username, password)
+            set_original(service, username, password, **options)
             return
         parts = split(password)
-        set_original(service, username, f"{prefix}{max(len(parts), before)}:")
+        set_original(service, username, f"{prefix}{max(len(parts), before)}:", **options)
         for index, part in enumerate(parts):
-            set_original(part_service(service, username, index), username, part)
+            set_original(part_service(service, username, index), username, part, **options)
         remove_parts(service, username, len(parts), before)
         digest = hashlib.sha256(password.encode("utf-8", errors="surrogatepass")).hexdigest()
-        set_original(service, username, f"{prefix}{len(parts)}:{digest}")
+        set_original(service, username, f"{prefix}{len(parts)}:{digest}", **options)
 
     def get_password(service, username):
         head = get_original(service, username)

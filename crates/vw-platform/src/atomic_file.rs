@@ -31,6 +31,28 @@ pub fn replace_file(target: &Path, bytes: &[u8], metadata: MetadataPolicy) -> io
     })
 }
 
+/// Writes and syncs a whole file, then publishes it only if the destination is vacant.
+/// Returns `false` when an existing directory entry prevented publication.
+/// # Errors
+/// An I/O error from creation, writing, sync or publication.
+#[cfg(target_os = "linux")]
+pub fn publish_new_file(target: &Path, bytes: &[u8]) -> io::Result<bool> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    use rustix::io::Errno;
+
+    write_with(
+        target,
+        MetadataPolicy::NewFile,
+        random_suffix,
+        |file| file.write_all(bytes),
+        |temporary| match renameat_with(CWD, temporary, CWD, target, RenameFlags::NOREPLACE) {
+            Ok(()) => Ok(true),
+            Err(Errno::EXIST) => Ok(false),
+            Err(error) => Err(error.into()),
+        },
+    )
+}
+
 fn random_suffix() -> io::Result<u64> {
     let mut bytes = [0_u8; 8];
     getrandom::fill(&mut bytes)
@@ -91,6 +113,19 @@ fn replace_with(
     suffix: impl FnMut() -> io::Result<u64>,
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<()> {
+    write_with(target, metadata, suffix, write, |temp| {
+        fs::rename(temp, target).map(|()| true)
+    })
+    .map(|_| ())
+}
+
+fn write_with(
+    target: &Path,
+    metadata: MetadataPolicy,
+    suffix: impl FnMut() -> io::Result<u64>,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+    publish: impl FnOnce(&Path) -> io::Result<bool>,
+) -> io::Result<bool> {
     let original = original_file(target, metadata)?;
     let (temp, mut file) = create_temp(target, suffix)?;
     let result = (|| {
@@ -101,15 +136,16 @@ fn replace_with(
         }
         write(&mut file)?;
         file.sync_all()?;
-        fs::rename(&temp, target)
+        publish(&temp)
     })();
-    if result.is_err() {
+    let published = matches!(&result, Ok(true));
+    if !published {
         // Read-only is an attribute on Windows; clear it only on our owned handle for cleanup.
         #[cfg(windows)]
         windows::allow_cleanup(&file);
     }
     drop(file);
-    if result.is_err() {
+    if !published {
         let _ = fs::remove_file(&temp);
     }
     result

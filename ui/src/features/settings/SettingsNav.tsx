@@ -12,7 +12,7 @@
  */
 import { type KeyboardEvent, type ReactElement, useRef } from "react";
 import { openHit } from "./openHit";
-
+import "../../styles/settings-navigation.css";
 import { Highlight } from "../../components/Highlight";
 import { Icon } from "../../components/Icon";
 import { useApp } from "../shell/AppContext";

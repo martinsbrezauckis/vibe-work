@@ -41,9 +41,12 @@ const EMPTY: Form = {
 /** What the screen needs. */
 export function useNetwork() {
   const { core, toasts, sessionTools } = useApp();
-  const running = useCoreState((s) => s.server.phase === "running");
+  const server = useCoreState((s) => s.server);
+  const running = server.phase === "running";
+  const vaultWait = server.phase === "waitingForVault" ? server.reason : null;
   const [view, setView] = useState<NetworkView | null>(null);
   const [form, setForm] = useState<Form>(EMPTY);
+  const [proxyDraft, setProxyDraft] = useState<boolean | null>(null);
   const [busy, setBusy] = useState<Busy>(null);
   const [problems, setProblems] = useState<Partial<Record<FieldName, string>>>({});
   const [error, setError] = useState<string | null>(null);
@@ -65,6 +68,7 @@ export function useNetwork() {
       if (result.kind !== "settings") throw new Error("unexpected answer");
       setView(result.view);
       setForm(formOf(result.view));
+      setProxyDraft(null);
       leftover(result.leftoverSessionId);
     },
     [leftover],
@@ -85,8 +89,7 @@ export function useNetwork() {
       });
   }, [core, show]);
 
-  // The first read (the effect only starts the call; the answer sets the state). What is shown is the core's own file,
-  // so no running Vibe is needed to see it; only saving needs Vibe.
+  // Read the saved file on entry and again when unlock allows the core to verify it. Vibe only needs to run for Save.
   useEffect(() => {
     if (core === null) return;
     let live = true;
@@ -100,7 +103,7 @@ export function useNetwork() {
     return () => {
       live = false;
     };
-  }, [core, show]);
+  }, [core, show, vaultWait]);
 
   const edit = useCallback((name: FieldName, text: string) => {
     setForm((current) => ({ ...current, [name]: text }));
@@ -109,17 +112,32 @@ export function useNetwork() {
     setNote(null);
   }, []);
 
-  const dirty = view !== null && changedFields(form, view).length > 0;
+  const proxyEnabled = view?.proxyForced === true || (proxyDraft ?? view?.proxyEnabled ?? true);
+  const proxyChanged =
+    view !== null && view.proxyForced !== true && proxyEnabled !== (view.proxyEnabled ?? true);
+  const fieldsChanged = view !== null && changedFields(form, view).length > 0;
+  const dirty = proxyChanged || fieldsChanged;
+  const editProxy = (enabled: boolean) => {
+    setProxyDraft(enabled);
+    setOutcome(null);
+    setNote(null);
+  };
 
   const run = useCallback(
     (op: "test" | "save") => {
-      if (core === null || view === null) return;
+      if (core === null || view === null || (op === "test" && proxyChanged)) return;
       setBusy(op);
       setError(null);
       setNote(null);
       setProblems({});
       if (op === "test") setOutcome(null);
-      networkCall(core, { op, changes: changesOf(form, view) })
+      networkCall(core, {
+        op,
+        changes: {
+          ...changesOf(form, view),
+          ...(proxyChanged ? { proxyEnabled } : {}),
+        },
+      })
         .then((result) => {
           if (result.kind === "refused") {
             const next: Partial<Record<FieldName, string>> = {};
@@ -133,7 +151,14 @@ export function useNetwork() {
           } else {
             setView(result.view);
             setForm(formOf(result.view));
-            setNote(result.saved ? "Saved · Restart required" : "Already saved");
+            setProxyDraft(null);
+            setNote(
+              result.saved
+                ? result.view.restartNeeded
+                  ? "Saved · Restart required"
+                  : "Saved"
+                : "Already saved",
+            );
             leftover(result.leftoverSessionId);
           }
         })
@@ -146,7 +171,7 @@ export function useNetwork() {
           setBusy(null);
         });
     },
-    [core, view, form, leftover],
+    [core, view, form, leftover, proxyChanged, proxyEnabled],
   );
 
   const chooseCertificate = useCallback(() => {
@@ -164,6 +189,7 @@ export function useNetwork() {
   return {
     core,
     running,
+    vaultWait,
     view,
     form,
     busy,
@@ -172,6 +198,9 @@ export function useNetwork() {
     outcome,
     note,
     dirty,
+    proxyEnabled,
+    proxyChanged,
+    editProxy,
     edit,
     read,
     chooseCertificate,

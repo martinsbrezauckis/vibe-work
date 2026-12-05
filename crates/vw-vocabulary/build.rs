@@ -61,6 +61,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(Value::as_object)
         .ok_or_else(|| invalid("vocabulary texts must be an object"))?;
     required_string(&root["texts"], "agentPausedRefusal")?;
+    let own_tools = object
+        .get("ownTools")
+        .and_then(Value::as_object)
+        .ok_or_else(|| invalid("vocabulary ownTools must be an object"))?;
     let mut output = String::from(
         "pub(crate) fn generated_term(group: &str, id: &str) -> Option<Term> {\n    match (group, id) {\n",
     );
@@ -71,18 +75,50 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?;
     }
     output.push_str("        _ => None,\n    }\n}\n");
-    output.push_str(
-        "// One arm per distinct text: its length follows the vocabulary, not a design choice.\n#[allow(clippy::too_many_lines)]\npub(crate) fn generated_text(id: &str) -> Option<&'static str> {\n    match id {\n",
+    emit_string_map(
+        &mut output,
+        texts,
+        "generated_text",
+        "texts",
+        "Shared sentences and headings for static Rust call sites.",
+        "vocabulary text",
+    )?;
+    emit_string_map(
+        &mut output,
+        own_tools,
+        "generated_own_tool",
+        "own_tools",
+        "Plain display names for Vibe Work own tools (`mcp_vw.*`).",
+        "vocabulary own tool",
+    )?;
+    let path = PathBuf::from(
+        std::env::var_os("OUT_DIR").ok_or_else(|| invalid("Cargo must set OUT_DIR"))?,
     );
-    let mut text_ids: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for (id, value) in texts {
+    fs::write(path.join("vocabulary.rs"), output)?;
+    Ok(())
+}
+
+fn emit_string_map(
+    output: &mut String,
+    entries: &serde_json::Map<String, Value>,
+    fn_name: &str,
+    mod_name: &str,
+    mod_doc: &str,
+    kind_label: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    writeln!(
+        output,
+        "// One arm per distinct string: its length follows the vocabulary, not a design choice.\n#[allow(clippy::too_many_lines)]\npub(crate) fn {fn_name}(id: &str) -> Option<&'static str> {{\n    match id {{"
+    )?;
+    let mut grouped: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (id, value) in entries {
         let text = value
             .as_str()
             .filter(|value| !value.is_empty())
-            .ok_or_else(|| invalid(format!("vocabulary text {id} must be a nonempty string")))?;
-        text_ids.entry(text).or_default().push(id);
+            .ok_or_else(|| invalid(format!("{kind_label} {id} must be a nonempty string")))?;
+        grouped.entry(text).or_default().push(id);
     }
-    for (text, ids) in text_ids {
+    for (text, ids) in grouped {
         let patterns = ids
             .iter()
             .map(|id| format!("{id:?}"))
@@ -91,23 +127,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         writeln!(output, "        {patterns} => Some({text:?}),")?;
     }
     output.push_str("        _ => None,\n    }\n}\n");
-    text_constants(&mut output, texts)?;
-    let path = PathBuf::from(
-        std::env::var_os("OUT_DIR").ok_or_else(|| invalid("Cargo must set OUT_DIR"))?,
-    );
-    fs::write(path.join("vocabulary.rs"), output)?;
-    Ok(())
-}
-
-fn text_constants(
-    output: &mut String,
-    texts: &serde_json::Map<String, Value>,
-) -> Result<(), std::fmt::Error> {
     // Constants let callers share copy in fixed protocol tables and static error messages too.
-    output.push_str(
-        "/// Shared sentences and headings for static Rust call sites.\npub mod texts {\n",
-    );
-    for (id, value) in texts {
+    writeln!(output, "/// {mod_doc}\npub mod {mod_name} {{")?;
+    for (id, value) in entries {
         let name: String = id
             .chars()
             .flat_map(|ch| {
@@ -123,7 +145,7 @@ fn text_constants(
         };
         writeln!(
             output,
-            "    /// Shared vocabulary text `{id}`.\n    pub const {name}: &str = {text:?};"
+            "    /// Shared vocabulary {kind_label} `{id}`.\n    pub const {name}: &str = {text:?};"
         )?;
     }
     output.push_str("}\n");

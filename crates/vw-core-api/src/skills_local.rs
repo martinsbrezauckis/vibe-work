@@ -321,14 +321,32 @@ impl Core {
                     reserved_names: reserved.into_iter().collect(),
                 })
             }
-            SkillsLocalRequest::Read { name, .. } => Ok(SkillsLocalResult::Skill {
-                skill: self
+            SkillsLocalRequest::Read { name, .. } => {
+                if files::single_segment(&name) {
+                    let read_roots: Vec<&PathBuf> = if root.is_some() && roots.len() >= 2 {
+                        vec![&roots[1], &roots[0]]
+                    } else {
+                        roots.iter().collect()
+                    };
+                    if let Some(candidate) = read_roots
+                        .into_iter()
+                        .map(|dir| dir.join(&name))
+                        .find(|candidate| files::skill_candidate(candidate))
+                    {
+                        files::read_review(&candidate)?;
+                    }
+                }
+                let skill = self
                     .local_read(origin, &name, root.as_deref(), &roots)
-                    .await?,
-                applied: None,
-                loaded: None,
-                load_note: None,
-            }),
+                    .await?;
+                files::read_review(Path::new(&skill.path))?;
+                Ok(SkillsLocalResult::Skill {
+                    skill,
+                    applied: None,
+                    loaded: None,
+                    load_note: None,
+                })
+            }
             SkillsLocalRequest::Write {
                 name,
                 description,

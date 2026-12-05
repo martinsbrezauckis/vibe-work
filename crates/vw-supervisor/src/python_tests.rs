@@ -97,7 +97,7 @@ fn an_unrecognized_windows_launcher_cannot_prove_a_python() {
 }
 #[test]
 fn uv_resource_and_distlib_overlay_resolve_the_named_interpreter() {
-    let path = "C:\\Users\\Mārtiņš\\vibe env\\Scripts\\python.exe";
+    let path = "C:\\Users\\Vārtiņš\\vibe env\\Scripts\\python.exe";
     assert_eq!(interpreter(&uv(path)), Some(PathBuf::from(path)));
     assert_eq!(interpreter(&distlib(path)), Some(PathBuf::from(path)));
     let mut bytes = uv(path);

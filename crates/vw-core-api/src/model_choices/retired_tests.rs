@@ -2,11 +2,7 @@
 //! thinking level, whatever the Settings default is, without a notice; a model that is really gone still tells the
 //! person. Uses a Python stdio stand-in for Vibe (config/read, runtime/read, config/model/write) and real private
 //! record files; no network, desktop or model.
-//!
-//! PREDICT (written before the change): Vibe resumes the chat on the Settings default (Medium here) and keeps its own
-//! "Model 'large-4' is not available" warning. Core then reads the saved `large-4` choice as unavailable, applies the
-//! Settings default (Medium) and raises the "unavailable right now, so this chat now uses your default model" alert;
-//! the saved choice becomes `mistral-medium-latest`, so the next plain Send runs on Medium too.
+//! An alias still offered by a different backend keeps its independent configuration warnings.
 
 // Test fixtures: a failed setup step is a failed test.
 #![allow(clippy::unwrap_used)]
@@ -285,6 +281,7 @@ async fn backend_change_case(send: bool) {
         super::restore(&run.core.shared, CHAT, run.resumed().await, pin).await
     };
     assert_eq!(active(&reopened).0, "mistral-medium-latest", "{reopened}");
+    assert!(reopened["modelChoiceFallbackAlias"].is_null(), "{reopened}");
     let seen = alerts(&mut events).await;
     assert_eq!(
         seen.len(),
@@ -376,6 +373,7 @@ async fn a_chat_pinned_to_retired_large_4_keeps_catalog_large_4_over_a_different
         json!([]),
         "Vibe's own missing-model warning is cleared by the resolved pin"
     );
+    assert!(reopened.get("modelChoiceFallbackAlias").is_none());
     let reopen_alerts = alerts(&mut events).await;
     assert!(
         reopen_alerts.is_empty(),
@@ -450,6 +448,7 @@ async fn a_really_removed_model_still_takes_the_settings_fallback_with_its_notic
         ("mistral-medium-latest".into(), "high".into()),
         "{reopened}"
     );
+    assert_eq!(reopened["modelChoiceFallbackAlias"], "retired-flash");
     let seen = alerts(&mut events).await;
     assert_eq!(seen.len(), 1, "{seen:?}");
     assert!(

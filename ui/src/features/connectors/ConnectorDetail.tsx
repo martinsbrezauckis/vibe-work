@@ -13,6 +13,7 @@ import { Badge, Button } from "../../components/Controls";
 import { Fragment, type ReactElement, type ReactNode } from "react";
 
 import type { ServerView, ToolView } from "../../protocol/core";
+import { pluginAttribution } from "../../state/pluginText";
 import { useApp } from "../shell/AppContext";
 import { KeyNotice, useKeyReadiness } from "../shell/KeyNotice";
 import { CategoryIcon } from "./CategoryIcon";
@@ -22,13 +23,26 @@ import { CATEGORIES } from "./model/meta";
 import { type Tile, serverStatusText, serverTone, tileOf } from "./model/view";
 import { TEXT } from "../../vocabulary";
 
-function Tools({ tools, empty }: { tools: readonly ToolView[]; empty: string }): ReactElement {
+function Tools({
+  tools,
+  empty,
+  plugin = "",
+}: {
+  tools: readonly ToolView[];
+  empty: string;
+  plugin?: string;
+}): ReactElement {
   if (tools.length === 0) return <p className="cmuted">{empty}</p>;
   return (
     <ul className="ctools">
       {tools.map((t) => (
-        <li key={t.name} className={t.enabled === false ? "off" : ""}>
+        <li
+          key={t.name}
+          className={t.enabled === false ? "off" : ""}
+          aria-label={plugin === "" ? undefined : t.name + plugin}
+        >
           <span className="mono">{t.name}</span>
+          {plugin === "" ? null : <span className="cmuted">{plugin}</span>}
           {t.description === null ? null : <span className="cmuted"> {t.description}</span>}
         </li>
       ))}
@@ -239,7 +253,11 @@ function ServerPart({ server }: { server: ServerView }): ReactElement {
         </>
       ) : null}
       <h3>What it can do</h3>
-      <Tools tools={server.tools} empty="Its tools show once a chat has connected to it." />
+      <Tools
+        tools={server.tools}
+        empty="Its tools show once a chat has connected to it."
+        plugin={pluginAttribution(server.plugin)}
+      />
       {server.transport === "stdio" && server.configured ? (
         <CommandServerPart server={server} />
       ) : null}
@@ -311,16 +329,16 @@ function ServerPart({ server }: { server: ServerView }): ReactElement {
 }
 
 /** The panel for the selected tile or server, or nothing. */
-export function ConnectorDetail(): ReactElement | null {
+export function ConnectorDetail({ program }: { program?: ReactNode }): ReactElement | null {
   const selected = useConnectors((s) => s.selected);
   const view = useConnectors((s) => s.view);
   const actions = useConnectorActions();
-  if (selected === null || view === null) return null;
+  if (selected === null) return null;
   const kind = selected.slice(0, 2);
   const id = selected.slice(2);
-  const connector = kind === "c:" ? view.connectors.find((c) => c.alias === id) : undefined;
-  const server = kind === "s:" ? view.servers.find((s) => s.name === id) : undefined;
-  if (connector === undefined && server === undefined) return null;
+  const connector = kind === "c:" ? view?.connectors.find((c) => c.alias === id) : undefined;
+  const server = kind === "s:" ? view?.servers.find((s) => s.name === id) : undefined;
+  if (connector === undefined && server === undefined && program === undefined) return null;
   return (
     <aside className="cdetail" aria-label="Details">
       <Button
@@ -331,11 +349,12 @@ export function ConnectorDetail(): ReactElement | null {
       >
         Close
       </Button>
-      {connector !== undefined ? (
-        <ConnectorPart tile={tileOf(connector)} manageUrl={view.manageUrl} />
-      ) : server !== undefined ? (
-        <ServerPart server={server} />
-      ) : null}
+      {program ??
+        (connector !== undefined ? (
+          <ConnectorPart tile={tileOf(connector)} manageUrl={view?.manageUrl ?? null} />
+        ) : server !== undefined ? (
+          <ServerPart server={server} />
+        ) : null)}
     </aside>
   );
 }

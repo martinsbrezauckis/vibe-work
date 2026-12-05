@@ -47,7 +47,9 @@ impl StoredKeyTest {
                     TestCallError::Forbidden => Some(403),
                     TestCallError::RateLimited => Some(429),
                     TestCallError::Server(code) | TestCallError::Unexpected(code) => Some(*code),
-                    TestCallError::Network(_) | TestCallError::MalformedKey => None,
+                    TestCallError::Network(_)
+                    | TestCallError::ProxyUnreachable
+                    | TestCallError::MalformedKey => None,
                 },
                 text: Some(error.to_string()),
             },

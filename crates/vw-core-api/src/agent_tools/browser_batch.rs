@@ -21,7 +21,7 @@ pub(super) async fn prepare(
             return (Err(crate::stops::APPROVAL_ENDED.into()), Duration::ZERO);
         }
         let mut step = step.clone();
-        let approved = match tool_calls::permission_with_rule(
+        let rule = match tool_calls::permission_with_rule(
             shared,
             owner,
             source,
@@ -31,13 +31,20 @@ pub(super) async fn prepare(
         )
         .await
         {
-            Ok(approved) => approved,
+            Ok(Some(rule)) => rule,
+            Ok(None) => {
+                return (
+                    Err(vw_vocabulary::texts::AGENT_TOOLS_UNAVAILABLE.into()),
+                    Duration::ZERO,
+                );
+            }
             Err(reason) => return (Err(reason), Duration::ZERO),
         };
         let check = tool_calls::receipt_browser_rule_check(
             Arc::downgrade(shared),
             owner.to_owned(),
-            approved,
+            source.to_owned(),
+            rule,
         );
         let prepared =
             super::prepare(shared, owner, source, call, names::BROWSER_ACT, &mut step).await;

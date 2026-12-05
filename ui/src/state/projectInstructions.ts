@@ -9,6 +9,7 @@ import { toCallError } from "../protocol/client/types";
 import type { CoreController } from "./coreStore";
 import { createStore } from "./createStore";
 import { type DocView, isDirty, savedNotice } from "./instructions";
+import { parseTrustStatus } from "./sessionActions";
 import { TEXT } from "../vocabulary";
 
 const emptyView = (): DocView => ({
@@ -39,6 +40,7 @@ function createProjectInstructions(core: CoreController, projectId: string, fold
     files: [] as ProjectInstructionFile[],
     loading: false,
     trust: null as string | null,
+    trustable: true,
     error: null as string | null,
     name: null as string | null,
     view: emptyView(),
@@ -46,10 +48,11 @@ function createProjectInstructions(core: CoreController, projectId: string, fold
   const patchView = (fields: Partial<DocView>) => {
     store.set((s) => ({ ...s, view: { ...s.view, ...fields } }));
   };
-  const setTrust = (trust: string | null) => {
+  const setTrust = (trust: string | null, trustable: boolean) => {
     store.set((s) => ({
       ...s,
       trust,
+      trustable,
       view: s.trust === trust ? s.view : { ...s.view, notice: null },
     }));
   };
@@ -85,14 +88,14 @@ function createProjectInstructions(core: CoreController, projectId: string, fold
           method: "workspace/trust/status",
           params: { cwd: folder },
         });
-        const result = reply.type === "reply" ? reply.result : null;
-        const status =
-          typeof result === "object" && result !== null && !Array.isArray(result)
-            ? result["status"]
-            : null;
-        setTrust(typeof status === "string" ? status : null);
+        if (reply.type !== "reply") {
+          setTrust(null, true);
+          return;
+        }
+        const parsed = parseTrustStatus(reply.result);
+        setTrust(parsed.status, parsed.canTrust);
       } catch {
-        setTrust(null);
+        setTrust(null, true);
       }
     },
     async refresh() {

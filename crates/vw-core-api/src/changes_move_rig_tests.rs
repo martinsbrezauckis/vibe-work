@@ -207,6 +207,8 @@ pub(super) fn git(dir: &Path, args: &[&str]) -> String {
         .env("GIT_COMMITTER_NAME", "Test")
         .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
         .args(["-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"])
+        // Detached Git housekeeping can change the fixture while snapshot() walks it.
+        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
         .args(args)
         .output()
         .unwrap();

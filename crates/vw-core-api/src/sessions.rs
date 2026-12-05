@@ -26,10 +26,33 @@ use crate::view::SessionSnapshot;
 /// never leave the core; a send-time recovery keeps the old Interrupted row while Stop settles.
 pub(crate) fn project_client(shared: &Shared, method: &str, params: &Value, result: &mut Value) {
     *result = crate::secret_scrub::git_listing(method, std::mem::take(result));
+    if matches!(effect(method), Effect::Load(_))
+        && let Some(state) = result.get_mut("state")
+    {
+        shared.store.project_archive(state);
+    }
     if let Some(id) = params["sessionId"].as_str()
         && let Some(state) = result.get_mut("state")
     {
         shared.interrupted_send.project(id, state);
+    }
+    if let Some(state) = result.get_mut("state") {
+        let session = state
+            .pointer("/session/id")
+            .and_then(Value::as_str)
+            .filter(|id| method != "session/read" || params["sessionId"].as_str() == Some(*id))
+            .map(str::to_owned);
+        crate::browser_receipt_projection::snapshot(shared, session.as_deref(), state);
+        if matches!(effect(method), Effect::Load(_))
+            && let Some(id) = session
+        {
+            shared.store.project_subagent_stop(&id, state);
+        }
+    }
+    if method == "session/history/list"
+        && let Some(items) = result.get_mut("items")
+    {
+        crate::browser_receipt_projection::items(shared, params["sessionId"].as_str(), items);
     }
 }
 
@@ -124,6 +147,17 @@ pub(crate) async fn observe_fenced_from(
     match effect(method) {
         Effect::None => Ok(None),
         Effect::Archive => {
+            if let Some(id) = params["sessionId"].as_str().filter(|id| !id.is_empty()) {
+                match (params["archived"].as_bool(), result.get("archivedAt")) {
+                    (Some(true), Some(at)) if at.as_i64().is_some() => {
+                        shared.store.confirm_archive(id, at.as_i64(), generation);
+                    }
+                    (Some(false), Some(Value::Null)) => {
+                        shared.store.confirm_archive(id, None, generation);
+                    }
+                    _ => {}
+                }
+            }
             crate::session_end::archive_decision(shared, params).await;
             crate::worktrees_restore::unarchived(shared, params).await?;
             Ok(None)
@@ -279,6 +313,7 @@ pub(crate) fn snapshot(shared: &Shared, id: &str) -> Result<SessionSnapshot, Cor
             snapshot.access_mode =
                 crate::restore::display_mode(shared, id, &snapshot.state["session"]);
             shared.interrupted_send.project(id, &mut snapshot.state);
+            crate::browser_receipt_projection::snapshot(shared, Some(id), &mut snapshot.state);
             snapshot
         })
         .ok_or_else(|| CoreError::not_loaded(id))

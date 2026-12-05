@@ -8,6 +8,8 @@ import source from "../../crates/vw-vocabulary/vocabulary.json";
 export const vocabulary = source;
 /** Common headings and notices, also available to Rust. */
 export const TEXT = vocabulary.texts;
+/** Plain names for all Vibe Work own tools (`mcp_vw.*`). */
+export const OWN_TOOLS = vocabulary.ownTools;
 
 /** One user-facing concept; the ID used by the protocol is kept separate. */
 export interface Term {
@@ -16,7 +18,7 @@ export interface Term {
   tooltip: string;
 }
 
-type Group = Exclude<keyof typeof vocabulary, "texts">;
+type Group = Exclude<keyof typeof vocabulary, "texts" | "ownTools">;
 
 /** Resolves a known value; custom values retain their actual configured name. */
 export function term(group: Group, id: string): Term {

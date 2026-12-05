@@ -651,7 +651,6 @@ impl Core {
         catalog_error = pause_error.or(catalog_error);
         let mut servers = configured_servers(&self.shared.instructions.own_home);
         drop(mutation);
-        // key servers show their key's name, header and grant, and the address the key goes to.
         crate::mcp_keys::merge_views(&self.shared, &mut servers).await;
         // A chat that has not applied the last Developer permissions switch yet shows what its next work will
         // use (the config), not its old runtime (`switch_apply.rs`).
@@ -694,14 +693,10 @@ impl Core {
         }
         crate::connectors_errors::merge_key_problems(&self.shared, &mut servers).await;
         self.explain_direct_failures(&mut servers).await;
-        if let Some(id) = &open
-            && self
-                .shared
-                .agent_tools
-                .as_ref()
-                .is_some_and(|tools| tools.table.has_session(id))
-        {
-            crate::connectors_project::mark_injected_server(&mut servers);
+        if let Some(id) = open.as_deref() {
+            crate::connectors_project::mark_app_tools(&self.shared, id, &mut servers);
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            crate::connectors_project::mark_verified_cut(&self.shared, id, &mut servers).await;
         }
         crate::command_pause::project(&self.shared, &mut servers);
         if repaused {

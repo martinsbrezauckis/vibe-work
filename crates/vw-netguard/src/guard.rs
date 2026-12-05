@@ -192,6 +192,8 @@ pub(crate) struct Inner {
     #[cfg(feature = "proxy-transports")]
     pub(crate) system_client_mode: bool,
     #[cfg(feature = "proxy-transports")]
+    proxy_disabled: std::sync::atomic::AtomicBool,
+    #[cfg(feature = "proxy-transports")]
     route_state: Mutex<route::RouteState>,
     #[cfg(feature = "proxy-transports")]
     system_proxy_fingerprint: Arc<Mutex<Option<vw_platform::proxy::ProxyFingerprint>>>,
@@ -418,6 +420,8 @@ impl NetGuard {
                 upstream: std::sync::RwLock::new(Arc::new(crate::Upstream::system())),
                 #[cfg(feature = "proxy-transports")]
                 system_client_mode,
+                #[cfg(feature = "proxy-transports")]
+                proxy_disabled: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "proxy-transports")]
                 route_state: Mutex::new(route::RouteState::default()),
                 #[cfg(feature = "proxy-transports")]

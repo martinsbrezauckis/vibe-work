@@ -43,6 +43,9 @@ pub enum FetchError {
         /// The client's short reason.
         detail: String,
     },
+    /// The selected proxy did not answer the connection attempt.
+    #[error("{}", vw_mistral::network::PROXY_UNREACHABLE_REASON)]
+    ProxyUnreachable,
     /// The address is not one of the download servers ([`crate::download_hosts`]): nothing was requested from it.
     #[error("{}", refused_text(host, *redirected))]
     Refused {
@@ -123,6 +126,9 @@ fn host_of(url: &str) -> String {
 }
 
 fn network(url: &str, error: &reqwest::Error) -> FetchError {
+    if vw_mistral::network::proxy_dial_failed(error) {
+        return FetchError::ProxyUnreachable;
+    }
     // The innermost cause is the useful one (DNS, refused, TLS); never the URL's query (there is none here).
     let mut detail = error.to_string();
     let mut source = std::error::Error::source(error);

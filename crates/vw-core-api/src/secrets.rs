@@ -151,9 +151,25 @@ pub(crate) async fn execute(
             }
         }
         SecretsRequest::Remove { id } => {
-            keys()?.remove_secret(id.clone()).await.map_err(map)?;
-            let servers = crate::mcp_keys::revoke_secret(shared, &id).await;
-            tracing::info!(servers, "project secret removed with its grants");
+            let service = keys()?.clone();
+            let removed = id.clone();
+            let ((), mut outcome) = crate::mcp_keys::stop_command_keys_after(
+                shared,
+                crate::mcp_keys::RevokedCommandKey::Secret(id.clone()),
+                async move { service.remove_secret(removed).await.map_err(map) },
+            )
+            .await?;
+            let (servers, bindings_outcome) = crate::mcp_keys::revoke_secret(shared, &id).await;
+            outcome = crate::mcp_keys::combine_stop_receipts(outcome, bindings_outcome);
+            if servers > 0 || crate::mcp_keys::stop_needs_warning(outcome) {
+                crate::connectors::refresh_servers(shared).await;
+            }
+            tracing::info!(
+                servers,
+                stop_receipt = crate::mcp_keys::stop_receipt_description(outcome),
+                "project secret removed with its grants"
+            );
+            crate::mcp_keys::report_command_stop(shared, outcome)?;
             SecretsResult::Done {}
         }
         SecretsRequest::Rename { id, name } => {
@@ -206,6 +222,7 @@ pub(crate) async fn execute(
 async fn revoke_grants(shared: &Shared, ids: &[String]) -> Result<(), CoreError> {
     let mut revoked = 0usize;
     let mut servers = false;
+    let mut outcome = None;
     let mut first_error = None;
     for id in ids {
         // Only site and MCP grants remain; entry permission is edited directly.
@@ -218,17 +235,19 @@ async fn revoke_grants(shared: &Shared, ids: &[String]) -> Result<(), CoreError>
                 }
             }
         } else if vw_vault::mcp_binding::is_binding_id(id) {
-            let done = crate::mcp_keys::revoke(shared, id).await?;
+            let (done, stop_outcome) = crate::mcp_keys::revoke(shared, id).await?;
             servers |= done;
+            outcome = crate::mcp_keys::combine_stop_receipts(outcome, stop_outcome);
             done
         } else {
             false
         };
         revoked += usize::from(done);
     }
-    if servers {
+    if servers || crate::mcp_keys::stop_needs_warning(outcome) {
         crate::connectors::refresh_servers(shared).await;
     }
+    crate::mcp_keys::report_command_stop(shared, outcome)?;
     if let Some(error) = first_error {
         shared.emit(CoreEvent::SecretsChanged {});
         return Err(error);

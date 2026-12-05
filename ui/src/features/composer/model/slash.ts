@@ -8,7 +8,7 @@
  * (table order inside a rank). Skills Vibe marks `userInvocable: false` or disabled are not offered.
  */
 import type { JsonValue } from "../../../protocol/core";
-import { TEXT } from "../../../vocabulary";
+import { OWN_TOOLS, TEXT } from "../../../vocabulary";
 import type { ClientCommand } from "./slashNames";
 
 /** One GUI command row. */
@@ -32,7 +32,7 @@ const ALL_COMMANDS: readonly SlashCommandRow[] = [
     description: "Start a new chat",
     runs: "session/history/clear",
   },
-  { name: "rename", description: "Rename this chat", runs: "session/rename" },
+  { name: "rename", description: OWN_TOOLS.rename_chat, runs: "session/rename" },
   {
     name: "rewind",
     description: "Go back to your last message, restoring files",

@@ -1,7 +1,7 @@
 //! Working-tree writes and deletes for Revert, through anchored directory handles.
 //!
 //! Parents are opened one component at a time without following links. Temporary files are created
-//! exclusively next to the target; an existing name is never removed or reused.
+//! exclusively next to the target. Name-based placement and cleanup are best effort against concurrent writes.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -15,7 +15,7 @@ use cap_std::fs::{Dir, OpenOptions};
 use crate::error::ChangesError;
 use crate::paths;
 
-static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+pub(super) static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 /// A checkout root opened and identified once for a review action.
 pub(crate) struct CheckedRoot {
@@ -53,7 +53,11 @@ impl CheckedRoot {
 }
 
 /// Opens the already-validated path's parent beneath the repository's open directory handle.
-fn parent(root: &CheckedRoot, rel: &[u8], create: bool) -> Result<(Dir, OsString), ChangesError> {
+pub(super) fn parent(
+    root: &CheckedRoot,
+    rel: &[u8],
+    create: bool,
+) -> Result<(Dir, OsString), ChangesError> {
     let full = paths::inside_bytes(&root.path, rel)?;
     let relative = full
         .strip_prefix(&root.path)
@@ -126,6 +130,24 @@ pub(crate) fn identity(
         .map_err(|error| ChangesError::io("identify", &full, error))
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static NON_UNIQUE_IDENTITIES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The file identity used for conservative alias checks across paths.
+pub(crate) fn identity_key(
+    root: &CheckedRoot,
+    rel: &[u8],
+) -> Result<Option<(u64, u64)>, ChangesError> {
+    let found = identity(root, rel)?.map(|(id, _)| id.components());
+    #[cfg(test)]
+    if NON_UNIQUE_IDENTITIES.with(std::cell::Cell::get) {
+        return Ok(found.map(|_| (1, 1)));
+    }
+    Ok(found)
+}
+
 /// Whether nothing at all answers to the exact name `rel` (a missing parent counts). The file system decides
 /// what "the same name" means (case, Unicode form, 8.3 names, a casefold folder), so no listing is needed.
 pub(crate) fn leaf_absent(root: &CheckedRoot, rel: &[u8]) -> Result<bool, ChangesError> {
@@ -156,12 +178,87 @@ pub(crate) enum Content {
     TooLong,
 }
 
+#[derive(Clone, Copy)]
+enum ContentHash<'a> {
+    GitBlob(&'a str),
+    WorkingSha256,
+}
+
+/// SHA-256 hex digest of an in-memory working-tree byte slice or symlink target.
+pub(crate) fn sha256_bytes(bytes: &[u8]) -> String {
+    use sha1::Digest as _;
+    hex::encode(sha2::Sha256::digest(bytes))
+}
+
+/// SHA-256 hex digest of a regular file streamed from one non-following handle.
+pub(crate) fn file_sha256(path: &Path) -> std::io::Result<String> {
+    let mut file = crate::read_fixed::open_nofollow_regular(path)?;
+    stream_sha256(&mut file)
+}
+
+/// Verifies that the working-tree content of `file` still matches the digest from the reviewed diff.
+pub(crate) fn verify_content(
+    root: &CheckedRoot,
+    object_format: &str,
+    file: &crate::model::FileChange,
+) -> Result<(), ChangesError> {
+    let limit = match file.content {
+        crate::model::ContentKind::Text | crate::model::ContentKind::Binary => {
+            crate::MAX_COMPARE_BYTES as u64
+        }
+        crate::model::ContentKind::TooLarge => u64::MAX,
+        crate::model::ContentKind::LargeUntracked => crate::review::MAX_LARGE_REVERT_BYTES,
+        crate::model::ContentKind::Submodule => return Ok(()),
+    };
+    if file.content == crate::model::ContentKind::LargeUntracked && file.content_sha256.is_none() {
+        return Err(ChangesError::Stale {
+            path: file.path.clone(),
+        });
+    }
+    if let Some(expected_sha256) = &file.content_sha256 {
+        return match content_sha256(root, &file.raw_path, limit)? {
+            Content::Id(now) if now == *expected_sha256 => Ok(()),
+            _ => Err(ChangesError::Stale {
+                path: file.path.clone(),
+            }),
+        };
+    }
+    let Some(blob) = &file.blob else {
+        return Ok(());
+    };
+    match content_id(root, &file.raw_path, object_format, limit)? {
+        Content::Id(now) if now == *blob => Ok(()),
+        _ => Err(ChangesError::Stale {
+            path: file.path.clone(),
+        }),
+    }
+}
+
+/// The SHA-256 digest of the file or link at `rel` as it is right now, read through the anchored parent;
+/// a file longer than `limit` bytes is not read (unless `limit == u64::MAX`, which streams cleanly).
+pub(crate) fn content_sha256(
+    root: &CheckedRoot,
+    rel: &[u8],
+    limit: u64,
+) -> Result<Content, ChangesError> {
+    content_hash(root, rel, ContentHash::WorkingSha256, limit)
+}
+
 /// The blob id of the file or link at `rel` as it is right now, read through the anchored parent. `format`
 /// is the repository's object format; a file longer than `limit` bytes is not read.
 pub(crate) fn content_id(
     root: &CheckedRoot,
     rel: &[u8],
     format: &str,
+    limit: u64,
+) -> Result<Content, ChangesError> {
+    content_hash(root, rel, ContentHash::GitBlob(format), limit)
+}
+
+fn content_hash(
+    root: &CheckedRoot,
+    rel: &[u8],
+    kind: ContentHash<'_>,
     limit: u64,
 ) -> Result<Content, ChangesError> {
     use std::io::Read as _;
@@ -181,16 +278,14 @@ pub(crate) fn content_id(
         Err(error) => return Err(ChangesError::io("inspect", &full, error)),
     };
     let bytes = if meta.file_type().is_symlink() {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
-            use std::os::unix::ffi::OsStrExt;
-            dir.read_link_contents(&leaf)
-                .map_err(|error| ChangesError::io("read", &full, error))?
-                .as_os_str()
-                .as_bytes()
-                .to_vec()
+            let link = dir
+                .read_link_contents(&leaf)
+                .map_err(|error| ChangesError::io("read", &full, error))?;
+            crate::worktree::link_bytes(&link)
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             return Ok(Content::Absent);
         }
@@ -210,9 +305,20 @@ pub(crate) fn content_id(
             .into_std();
         crate::read_fixed::validate_regular(&file)
             .map_err(|error| ChangesError::io("open", &full, error))?;
-        if limit == u64::MAX {
-            return stream_id(&mut file, meta.len(), format)
-                .map_err(|error| ChangesError::io("read", &full, error));
+        match kind {
+            ContentHash::WorkingSha256 => {
+                return stream_sha256_bounded(&mut file, limit)
+                    .map_err(|error| ChangesError::io("read", &full, error));
+            }
+            ContentHash::GitBlob(format) if limit == u64::MAX => {
+                let held_len = file
+                    .metadata()
+                    .map_err(|error| ChangesError::io("inspect", &full, error))?
+                    .len();
+                return stream_id(&mut file, held_len, format)
+                    .map_err(|error| ChangesError::io("read", &full, error));
+            }
+            ContentHash::GitBlob(_) => {}
         }
         let mut bytes = Vec::new();
         (&mut file)
@@ -226,11 +332,52 @@ pub(crate) fn content_id(
     } else {
         return Ok(Content::Absent);
     };
-    Ok(Content::Id(crate::objects::blob_id(format, &bytes)))
+    let hashed = match kind {
+        ContentHash::GitBlob(format) => crate::objects::blob_id(format, &bytes),
+        ContentHash::WorkingSha256 => sha256_bytes(&bytes),
+    };
+    Ok(Content::Id(hashed))
+}
+
+pub(super) fn stream_sha256(file: &mut std::fs::File) -> std::io::Result<String> {
+    hash_sha256(file).map(|(_, digest)| digest)
+}
+
+pub(super) fn stream_sha256_bounded(
+    file: &mut std::fs::File,
+    limit: u64,
+) -> std::io::Result<Content> {
+    use std::io::Read as _;
+    let (read, digest) = hash_sha256(file.take(limit.saturating_add(1)))?;
+    Ok(if read <= limit {
+        Content::Id(digest)
+    } else {
+        Content::TooLong
+    })
+}
+
+fn hash_sha256(mut reader: impl std::io::Read) -> std::io::Result<(u64, String)> {
+    use sha1::Digest as _;
+    let mut digest = sha2::Sha256::new();
+    let mut buf = [0_u8; 16384];
+    let mut read = 0;
+    loop {
+        let count = reader.read(&mut buf)?;
+        if count == 0 {
+            break;
+        }
+        read += count as u64;
+        digest.update(&buf[..count]);
+    }
+    Ok((read, hex::encode(digest.finalize())))
 }
 
 // Hash the anchored file without holding its contents in memory. A size change during the read is stale.
-fn stream_id(file: &mut std::fs::File, len: u64, format: &str) -> std::io::Result<Content> {
+pub(super) fn stream_id(
+    file: &mut std::fs::File,
+    len: u64,
+    format: &str,
+) -> std::io::Result<Content> {
     use sha1::Digest as _;
     use std::io::Read as _;
     let mut digest: Box<dyn sha1::digest::DynDigest> = if format == "sha256" {
@@ -255,41 +402,75 @@ fn stream_id(file: &mut std::fs::File, len: u64, format: &str) -> std::io::Resul
     if read != len {
         return Ok(Content::TooLong);
     }
+    #[cfg(test)]
+    if format != "sha256"
+        && let Some(colliding) =
+            crate::objects::TEST_STREAM_COLLISION_ID.with(|slot| slot.borrow().clone())
+    {
+        return Ok(Content::Id(colliding));
+    }
     Ok(Content::Id(hex::encode(digest.finalize())))
 }
 
-/// Whether the folder of `rel` holds an entry whose name equals the leaf when case is ignored (the leaf's
-/// own spelling included). On a case-insensitive file system writing `rel` would replace such an entry.
-pub(crate) fn has_case_twin(root: &CheckedRoot, rel: &[u8]) -> Result<bool, ChangesError> {
-    let full = paths::inside_bytes(&root.path, rel)?;
-    let (dir, leaf) = match parent(root, rel, false) {
-        Ok(found) => found,
-        Err(ChangesError::Io { ref source, .. })
-            if source.kind() == std::io::ErrorKind::NotFound =>
-        {
-            return Ok(false);
-        }
-        Err(error) => return Err(error),
-    };
-    let want = leaf.to_string_lossy().to_lowercase();
-    for entry in dir
-        .entries()
-        .map_err(|error| ChangesError::io("list", &full, error))?
-    {
-        let entry = entry.map_err(|error| ChangesError::io("list", &full, error))?;
-        if entry.file_name().to_string_lossy().to_lowercase() == want {
-            return Ok(true);
-        }
+/// Cached lowercase folder listings so bulk case-twin checks list each parent folder once.
+#[derive(Default)]
+pub(crate) struct CaseTwinCache {
+    folders: std::collections::HashMap<String, std::collections::HashSet<String>>,
+    #[cfg(test)]
+    pub(crate) dir_reads: usize,
+}
+
+impl CaseTwinCache {
+    /// Whether the folder of `rel` holds an entry whose name equals the leaf when case is ignored (the
+    /// leaf's own spelling included). On a case-insensitive file system writing `rel` would replace such an
+    /// entry.
+    pub(crate) fn has_case_twin(
+        &mut self,
+        root: &CheckedRoot,
+        rel: &[u8],
+    ) -> Result<bool, ChangesError> {
+        let full = paths::inside_bytes(&root.path, rel)?;
+        let (dir, leaf) = match parent(root, rel, false) {
+            Ok(found) => found,
+            Err(ChangesError::Io { ref source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+        let parent_rel = match rel.iter().rposition(|b| *b == b'/') {
+            Some(at) => String::from_utf8_lossy(&rel[..at]).to_lowercase(),
+            None => String::new(),
+        };
+        let entries = match self.folders.entry(parent_rel) {
+            std::collections::hash_map::Entry::Occupied(hit) => hit.into_mut(),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                #[cfg(test)]
+                {
+                    self.dir_reads += 1;
+                }
+                let mut names = std::collections::HashSet::new();
+                for entry in dir
+                    .entries()
+                    .map_err(|error| ChangesError::io("list", &full, error))?
+                {
+                    let entry = entry.map_err(|error| ChangesError::io("list", &full, error))?;
+                    names.insert(entry.file_name().to_string_lossy().to_lowercase());
+                }
+                slot.insert(names)
+            }
+        };
+        Ok(entries.contains(&leaf.to_string_lossy().to_lowercase()))
     }
-    Ok(false)
 }
 
 /// What an action saw of one path: its file identity, length and modification time.
 #[derive(Debug, PartialEq, Eq)]
-struct Stamp {
-    identity: Option<(u64, u64)>,
-    len: u64,
-    modified: Option<std::time::SystemTime>,
+pub(super) struct Stamp {
+    pub(super) identity: Option<(u64, u64)>,
+    pub(super) len: u64,
+    pub(super) modified: Option<std::time::SystemTime>,
 }
 
 fn stamp(root: &CheckedRoot, rel: &[u8]) -> Result<Option<Stamp>, ChangesError> {
@@ -310,6 +491,10 @@ fn stamp(root: &CheckedRoot, rel: &[u8]) -> Result<Option<Stamp>, ChangesError> 
     };
     let identity = if meta.is_file() {
         identity(root, rel)?.map(|(id, _)| id.components())
+    } else if meta.file_type().is_symlink() {
+        let stat = vw_platform::fs_no_replace::stat_entry(&dir, &leaf)
+            .map_err(|error| ChangesError::io("identify", &full, error))?;
+        crate::hold_recovery::symlink_identity(stat)
     } else {
         None
     };
@@ -323,15 +508,32 @@ fn stamp(root: &CheckedRoot, rel: &[u8]) -> Result<Option<Stamp>, ChangesError> 
     }))
 }
 
-/// The paths an action is about to change, as they were when it had decided what to do. A path that is
-/// different by the time of the write or delete, or that was modified since the action began, is `Stale`:
-/// the person's newer edit is never written over or deleted.
+/// The paths an action is about to change, as they were when it decided what to do. A change visible
+/// at the watch check is `Stale`. On Linux and macOS, final name-based operations are best effort
+/// against a writer acting between entry verification and the final call. Windows verified placement
+/// and deletion use the checked handle.
 pub(crate) struct Watch {
     started: std::time::SystemTime,
     seen: std::collections::HashMap<Vec<u8>, Option<Stamp>>,
 }
 
 impl Watch {
+    /// `started` is read before the action looked at the working tree.
+    pub(crate) fn for_files(
+        root: &CheckedRoot,
+        started: std::time::SystemTime,
+        files: &[&crate::model::FileChange],
+    ) -> Result<Self, ChangesError> {
+        let mut paths: Vec<&[u8]> = Vec::new();
+        for file in files {
+            paths.push(&file.raw_path);
+            if let Some(old) = &file.raw_old_path {
+                paths.push(old);
+            }
+        }
+        Self::new(root, started, &paths)
+    }
+
     /// `started` is read before the action looked at the working tree.
     pub(crate) fn new(
         root: &CheckedRoot,
@@ -348,6 +550,14 @@ impl Watch {
     /// Nothing answered to `rel` when the snapshot was taken.
     pub(crate) fn absent_at_start(&self, rel: &[u8]) -> bool {
         matches!(self.seen.get(rel), Some(None))
+    }
+
+    pub(super) fn started(&self) -> std::time::SystemTime {
+        self.started
+    }
+
+    pub(super) fn stamp_for(&self, rel: &[u8]) -> Option<&Option<Stamp>> {
+        self.seen.get(rel)
     }
 
     pub(crate) fn check(&self, root: &CheckedRoot, rel: &[u8]) -> Result<(), ChangesError> {
@@ -369,14 +579,32 @@ impl Watch {
     }
 }
 
-/// Writes a baseline file through a directory handle, atomically replacing its leaf.
-pub(crate) fn write(
+#[path = "files/link_preflight.rs"]
+mod link_preflight;
+
+#[cfg(not(unix))]
+pub(crate) use link_preflight::check_links;
+#[cfg(all(test, windows))]
+pub(crate) use link_preflight::{LINK_CLEANUP_FAIL, LINK_PROBE_DENY};
+use link_preflight::{link_create_error, make_symlink};
+
+#[path = "files_mutate.rs"]
+mod mutate;
+
+#[cfg(test)]
+pub(crate) use mutate::{AFTER_HOLD_CHECK, AFTER_VERIFY_CHECK, FAIL_NEXT_HOLD_UNLINK};
+pub(crate) use mutate::{Expected, delete_verified, rename_back_verified, write_verified};
+
+/// Places a baseline file in an unoccupied destination within an opened parent.
+/// On Linux and macOS, temporary-file placement and cleanup are best effort against concurrent
+/// changes to the name.
+pub(crate) fn write_no_replace(
     root: &CheckedRoot,
     rel: &[u8],
     bytes: &[u8],
     mode: &str,
 ) -> Result<(), ChangesError> {
-    write_after_check(root, rel, bytes, mode, || {})
+    write_after_check(root, rel, bytes, mode, true, || {})
 }
 
 fn write_after_check(
@@ -384,6 +612,7 @@ fn write_after_check(
     rel: &[u8],
     bytes: &[u8],
     mode: &str,
+    no_replace: bool,
     after_check: impl FnOnce(),
 ) -> Result<(), ChangesError> {
     let full = paths::inside_bytes(&root.path, rel)?;
@@ -394,6 +623,12 @@ fn write_after_check(
             paths::display(rel)
         )));
     }
+    #[cfg(test)]
+    AFTER_WRITE_CHECK.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().take() {
+            hook(&full);
+        }
+    });
     after_check();
     for _ in 0..1000 {
         let tmp = format!(
@@ -402,21 +637,35 @@ fn write_after_check(
             NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
         );
         let created = if mode == "120000" {
-            make_symlink(&dir, bytes, &tmp)
+            make_symlink(&dir, &full, bytes, &tmp)
         } else {
-            write_new(&dir, &tmp, bytes, mode == "100755")
+            write_new(&dir, &tmp, bytes, mode == "100755").map(|()| None)
         };
         match created {
-            Ok(()) => {
-                // The name was created here, exclusively, a moment ago: on failure remove exactly that entry
-                // through the same folder handle, never by guessing at a path.
-                return dir.rename(&tmp, &dir, &leaf).map_err(|e| {
+            Ok(Some(link)) => {
+                return link_preflight::place_created_link(&dir, &link, &tmp, &leaf, &full, rel);
+            }
+            Ok(None) => {
+                // Placement and error cleanup use the temporary name in the opened parent.
+                // A concurrent writer can change that name before the final call.
+                let placed = if no_replace {
+                    vw_platform::fs_no_replace::rename(&dir, std::ffi::OsStr::new(&tmp), &leaf)
+                } else {
+                    dir.rename(&tmp, &dir, &leaf)
+                };
+                return placed.map_err(|e| {
                     let _ = dir.remove_file(&tmp);
-                    ChangesError::io("replace", &full, e)
+                    if no_replace && e.kind() == std::io::ErrorKind::AlreadyExists {
+                        ChangesError::Stale {
+                            path: paths::display(rel),
+                        }
+                    } else {
+                        ChangesError::io("replace", &full, e)
+                    }
                 });
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(ChangesError::io("create", &full, error)),
+            Err(error) => return Err(link_create_error(&tmp, &full, error)),
         }
     }
     Err(ChangesError::Refused(format!(
@@ -425,13 +674,26 @@ fn write_after_check(
     )))
 }
 
+// Seam for tests: runs after the pre-write checks and before the temporary file is placed.
+#[cfg(test)]
+pub(super) type WriteCheckHook = std::cell::RefCell<Option<Box<dyn FnOnce(&Path)>>>;
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AFTER_WRITE_CHECK: WriteCheckHook = const { std::cell::RefCell::new(None) };
+}
+
 // Seam for tests: makes the step after the exclusive create fail (a full disk, a refused permission change).
 #[cfg(test)]
 thread_local! {
     pub(crate) static FAIL_FILL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn write_new(dir: &Dir, name: &str, bytes: &[u8], executable: bool) -> std::io::Result<()> {
+pub(super) fn write_new(
+    dir: &Dir,
+    name: &str,
+    bytes: &[u8],
+    executable: bool,
+) -> std::io::Result<()> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     let file = dir.open_with(name, &options)?;
@@ -466,22 +728,13 @@ fn fill_new(mut file: cap_std::fs::File, bytes: &[u8], executable: bool) -> std:
     Ok(())
 }
 
-#[cfg(unix)]
-fn make_symlink(dir: &Dir, target: &[u8], name: &str) -> std::io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    dir.symlink_contents(std::ffi::OsStr::from_bytes(target), name)
+// Seam for tests: runs after the pre-delete checks and before the leaf is mutated.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AFTER_DELETE_CHECK: WriteCheckHook = const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(not(unix))]
-fn make_symlink(dir: &Dir, target: &[u8], name: &str) -> std::io::Result<()> {
-    write_new(dir, name, target, false)
-}
-
-/// Deletes the named file or link, never a directory.
-pub(crate) fn delete(root: &CheckedRoot, rel: &[u8]) -> Result<(), ChangesError> {
-    delete_after_check(root, rel, || {})
-}
-
+#[cfg(all(test, unix))]
 fn delete_after_check(
     root: &CheckedRoot,
     rel: &[u8],
@@ -497,6 +750,12 @@ fn delete_after_check(
         }
         Err(error) => return Err(error),
     };
+    #[cfg(test)]
+    AFTER_DELETE_CHECK.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().take() {
+            hook(&full);
+        }
+    });
     after_check();
     match dir.symlink_metadata(&leaf) {
         Ok(meta) if meta.is_dir() => Err(ChangesError::Refused(format!(
@@ -515,21 +774,26 @@ fn delete_after_check(
 #[path = "files_race_tests.rs"]
 mod race_tests;
 
-/// Renames a case-only file back within its anchored parent.
-pub(crate) fn rename_back(root: &CheckedRoot, from: &[u8], to: &[u8]) -> Result<(), ChangesError> {
-    let source = paths::inside_bytes(&root.path, from)?;
-    let target = paths::inside_bytes(&root.path, to)?;
-    if source.parent() != target.parent() {
-        return Err(ChangesError::Refused(format!(
-            "{} and {} are in different folders: not renamed",
-            paths::display(from),
-            paths::display(to)
-        )));
+/// Reports a partially applied revert without hiding a hold-recovery notice or retained-file refusal.
+pub(crate) fn partial_error(error: ChangesError, changed: bool) -> ChangesError {
+    if changed
+        && !matches!(
+            &error,
+            ChangesError::Refused(message)
+                if message.starts_with("Revert stopped:")
+                    || message.contains("Both were kept; the previous item is at ")
+                    || message.contains("The previous item is kept at ")
+                    || message.starts_with("Revert could not verify the previous copy of ")
+                    || message.starts_with("Revert found a different item at ")
+                    || message.starts_with("Revert could not read its recovery information at ")
+                    || message.starts_with("Revert could not remove recovery information at ")
+        )
+    {
+        ChangesError::Refused(
+            "Revert stopped after changing some files. The other files were not changed. Open Changes again to see what remains."
+                .into(),
+        )
+    } else {
+        error
     }
-    let (dir, from_name) = parent(root, from, false)?;
-    let to_name = target
-        .file_name()
-        .ok_or_else(|| ChangesError::Refused("path has no file name".into()))?;
-    dir.rename(&from_name, &dir, to_name)
-        .map_err(|e| ChangesError::io("rename", &source, e))
 }

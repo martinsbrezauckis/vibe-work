@@ -107,6 +107,9 @@ fn route_ready_for(settings: &NetworkSettings, verified: bool, relay: bool) -> b
     if !verified {
         return false;
     }
+    if !settings.proxy_enabled() {
+        return true;
+    }
     if settings.https_proxy.is_some() || settings.all_proxy.is_some() {
         return manual_route_for(settings, "https");
     }
@@ -178,7 +181,7 @@ fn apply_relay_mode(
     native: bool,
     pooled: bool,
 ) -> reqwest::ClientBuilder {
-    if !native {
+    if !native || !settings.proxy_enabled() {
         return settings.apply_values(builder);
     }
     let Some(relay) = relay.filter(|_| {
@@ -248,7 +251,7 @@ fn direct_or_manual(settings: &NetworkSettings, request: &impl std::fmt::Debug) 
 
 fn project(settings: &NetworkSettings, endpoint: &str, native: bool) -> NetworkSettings {
     let mut projected = settings.clone();
-    if !native || settings.all_proxy.is_some() {
+    if !native || !settings.proxy_enabled() || settings.all_proxy.is_some() {
         return projected;
     }
     let mut filled = false;

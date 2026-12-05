@@ -185,7 +185,12 @@ impl Browser {
                     error.text = if reason.is_empty() {
                         format!("{POST_INPUT_FAILED} {POST_INPUT_ADVICE}")
                     } else {
-                        format!("{POST_INPUT_FAILED} {reason} {POST_INPUT_ADVICE}")
+                        let boundary = if reason.ends_with(['.', '!', '?', '…']) {
+                            ""
+                        } else {
+                            "."
+                        };
+                        format!("{POST_INPUT_FAILED} {reason}{boundary} {POST_INPUT_ADVICE}")
                     };
                 }
             }
@@ -246,6 +251,39 @@ fn canceled_text(stopped: bool, state: &crate::act_effect::ActState) -> String {
 mod canceled_tests {
     use super::*;
     use crate::act_effect::ActState;
+
+    #[test]
+    fn navigating_enter_receipt_separates_the_reason_and_uncertainty() {
+        let reason = "the page moved; read the page again";
+        let error = refused(format!("Not run: {reason}"));
+        let error = Browser::finish_native_action(Err(error), true).unwrap_err();
+        assert_eq!(error.outcome, Outcome::Failed);
+        assert_eq!(
+            error.text,
+            format!("{POST_INPUT_FAILED} {reason}. {POST_INPUT_ADVICE}")
+        );
+    }
+
+    #[test]
+    fn receipt_preserves_completed_sentences_and_refusals_before_input() {
+        let reason = "The field changed before confirmation.";
+        let error = Browser::finish_native_action(Err(refused(reason)), true).unwrap_err();
+        assert_eq!(
+            error.text,
+            format!("{POST_INPUT_FAILED} {reason} {POST_INPUT_ADVICE}")
+        );
+        let error = Browser::finish_native_action(Err(refused(" ")), true).unwrap_err();
+        assert_eq!(
+            error.text,
+            format!("{POST_INPUT_FAILED} {POST_INPUT_ADVICE}")
+        );
+        let reason = "Not run: the capture folder is outside this chat's folder.";
+        let error = Browser::finish_native_action(Err(refused(reason)), false).unwrap_err();
+        assert_eq!(
+            (error.outcome, error.text.as_str()),
+            (Outcome::Refused, reason)
+        );
+    }
 
     /// Every combination of Stop or ended turn, an effect and native input: what the agent reads after
     /// `finish_native_action` says "Not run" only when nothing could have happened.

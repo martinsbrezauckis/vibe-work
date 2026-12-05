@@ -5,9 +5,12 @@
   "webviews": ["main"],
   "permissions": [
     "allow-core-execute",
+    "allow-desktop-shellx-cut",
+    "allow-desktop-shellx-cut-connector",
     "allow-desktop-settings",
     "allow-desktop-preferences",
     "allow-desktop-startup-accessibility-notice",
+    "allow-proxy-lookup-notice",
     "allow-desktop-attention",
     "allow-desktop-subscribe",
     "allow-desktop-focus-subscribe",

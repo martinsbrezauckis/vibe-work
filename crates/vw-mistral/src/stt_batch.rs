@@ -105,17 +105,7 @@ pub async fn transcribe(
         .timeout(timeout)
         .send()
         .await
-        .map_err(|e| {
-            // Only the transport's proxy-dial cause proves this is a proxy failure. A configured
-            // proxy alone cannot: NO_PROXY, a refused tunnel or target TLS can fail differently.
-            if crate::network::classify_request_error(&e, false)
-                == crate::network::ProbeKind::ProxyUnreachable
-            {
-                SpeechError::ProxyUnreachable
-            } else {
-                network(&e)
-            }
-        })?;
+        .map_err(|e| network(&e))?;
     let status = response.status().as_u16();
     if !(200..300).contains(&status) {
         return Err(status_error(status));

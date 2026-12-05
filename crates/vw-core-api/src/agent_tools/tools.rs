@@ -17,19 +17,34 @@ use vw_agent_tools::wire::tools as names;
 
 use super::AgentTools;
 use super::start::{StartRequest, process_start};
+use crate::browser_receipt_projection::Ticket;
 use crate::core::Shared;
 
 /// Runs one tool for `session_id`.
+#[cfg(test)]
 pub(crate) async fn call(
     shared: &Arc<Shared>,
     tools: &Arc<AgentTools>,
     session_id: &str,
     tool: &str,
+    args: Value,
+) -> Result<Value, String> {
+    call_with_display(shared, tools, session_id, tool, args, &mut None).await
+}
+
+/// Runs the tool and returns its display ticket through the socket that consumed the decision.
+pub(crate) async fn call_with_display(
+    shared: &Arc<Shared>,
+    tools: &Arc<AgentTools>,
+    session_id: &str,
+    tool: &str,
     mut args: Value,
+    browser_ticket: &mut Option<Ticket>,
 ) -> Result<Value, String> {
     vw_agent_tools::video::check_tool(tool)?;
     crate::ask::tool_calls::receipts::await_vibe_call(shared, session_id, &args).await;
     let prepared = crate::ask::tool_calls::receipts::take(shared, session_id, tool, &mut args)?;
+    *browser_ticket = prepared.display;
     let outcome = match prepared.execution {
         // A prepared browser action (fill, window, close tab) waits for a pause that started after its receipt too.
         Some(execution) if crate::paused_tools_gate::browser_call(tool, &args) => {

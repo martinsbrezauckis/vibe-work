@@ -1,6 +1,6 @@
-"""Keep system-trust TLS on the OS roots in both Vibe 3.1.4 HTTP stacks.
+"""Keep system-trust TLS on the OS roots in both Vibe HTTP stacks.
 
-Prepended to the launcher before app-server imports. Vibe 3.1.4 adds certifi roots to
+Prepended to the launcher before app-server imports. Vibe adds certifi roots to
 its system context; Vibe Work's existing setting promises OS roots alone. The
 person's explicit false choice still uses Vibe's original builder, and custom
 SSL_CERT_FILE/SSL_CERT_DIR roots remain additive in either mode.
@@ -16,6 +16,10 @@ def install_system_trust_guard():
 
     from vibe.utils import http as vibe_http
     from mistralai_vibe_local_harness.vibe import _ssl as harness_ssl
+
+    if hasattr(harness_ssl, "clear_ssl_context_cache"):
+        _install_os_only_tls_factories(vibe_http, harness_ssl)
+        return
 
     if getattr(vibe_http.build_ssl_context, "_vw_os_only", False):
         return
@@ -62,3 +66,31 @@ def install_system_trust_guard():
             module.build_ssl_context = harness_context
         elif getattr(module, "build_ssl_context", None) is old_http:
             module.build_ssl_context = http_context
+
+
+def _install_os_only_tls_factories(vibe_http, harness_ssl):
+    original_http = vibe_http._trusting_ssl_context
+    original_harness = harness_ssl._trusting_context
+    if getattr(original_http, "_vw_os_only", False):
+        return
+
+    def http_context():
+        if not vibe_http.system_trust_store_enabled():
+            return original_http()
+        from vibe.utils._truststore_anchors import install
+
+        install()
+        return harness_ssl._add_custom_roots(vibe_http._system_trust_store_context())
+
+    def harness_context(*, use_system_trust_store):
+        if not use_system_trust_store:
+            return original_harness(use_system_trust_store=False)
+        return harness_ssl._add_custom_roots(harness_ssl._system_trust_store_context())
+
+    # Existing public builders and bound aliases keep their cache keys and
+    # client certificate arguments. Change only how they choose trust roots.
+    http_context._vw_os_only = True
+    vibe_http._trusting_ssl_context = http_context
+    harness_ssl._trusting_context = harness_context
+    vibe_http.build_ssl_context.cache_clear()
+    harness_ssl.clear_ssl_context_cache()

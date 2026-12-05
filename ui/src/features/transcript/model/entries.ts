@@ -10,7 +10,7 @@
  * Vibe's typed MCP authorization failure is shown as a sign-in state.
  */
 import { toolText } from "./toolLabels";
-import { connectorToolLabel } from "../../connectors/model/meta";
+import { connectorToolParts } from "../../connectors/model/meta";
 import { TEXT } from "../../../vocabulary";
 import type { JsonValue } from "../../../protocol/core";
 import type { CodeRef } from "../../files/model/context";
@@ -181,6 +181,26 @@ function settledLabel(call: Obj, settled: Obj | null): Label {
   return { verb, target };
 }
 
+/** The provider's typed failure, using the same connector name as the step label. */
+function connectorFailure(name: string | undefined, error: Obj | null): string | null {
+  if (!name || error === null) return null;
+  switch (error["code"]) {
+    case "connector_gateway_failed":
+      return `The ${name} connector could not finish this action. Your chat is kept. Trying again is unlikely to help. Check the connection in Tools.`;
+    case "connector_rate_limited": {
+      const delay = num(obj(error["details"])?.["retry_after_s"]);
+      if (delay === null || !Number.isSafeInteger(delay) || delay <= 0) {
+        return `The ${name} connector is busy. Your chat is kept. Try again a little later.`;
+      }
+      return `The ${name} connector is busy. Your chat is kept. Try again in about ${String(delay)} ${delay === 1 ? "second" : "seconds"}.`;
+    }
+    case "connector_authorization_required":
+      return `The ${name} connector needs access again. Your chat is kept. Sign in to the connector again in Tools.`;
+    default:
+      return null;
+  }
+}
+
 /** Builds the step view of an effect entry. */
 export function effectView(entry: Obj): EffectView {
   const detail = detailOf(entry);
@@ -214,19 +234,26 @@ export function effectView(entry: Obj): EffectView {
   // unified Vibe labels connector tool steps with the raw name (`connector_linear.list_issues`);
   // show "Linear: list issues" instead.
   const { verb } = label;
+  const connector = connectorToolParts(toolName);
   const target =
-    connectorToolLabel(toolName) ??
-    toolText(toolName, label.target, str(obj(detail["input"])?.["command"]));
+    connector === null
+      ? toolText(toolName, label.target, str(obj(detail["input"])?.["command"]))
+      : `${connector.name}: ${connector.action}`;
   const success = ["declined", "skipped"].includes(status)
     ? false
     : settled === null
       ? null
       : settled["success"] === true;
   const errorObj = obj(state["error"]);
+  const connectorError = status === "failed" ? connectorFailure(connector?.name, errorObj) : null;
   const error = mcpSignInRequired(entry)
     ? TEXT.connectorSignInRequired
     : status === "failed" || status === "cancelled"
-      ? (str(errorObj?.["message"]) ?? str(state["reason"]) ?? str(settled?.["message"]) ?? status)
+      ? (connectorError ??
+        str(errorObj?.["message"]) ??
+        str(state["reason"]) ??
+        str(settled?.["message"]) ??
+        status)
       : null;
   return {
     kind: str(detail["kind"]) ?? "",

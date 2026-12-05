@@ -2,12 +2,13 @@
 //! Depends on the OS resolver in vw-platform, hyper-util matching and TLS/SOCKS transports. Settings win;
 //! only an explicit DIRECT permits direct fallback. No destination hostname is sent in a proxy handshake.
 mod error;
+pub mod lookup_notice;
 mod route;
 mod socks;
 mod transport;
 
 use crate::stream::Stream;
-pub use error::Error;
+pub use error::{Error, PROXY_LOOKUP_FAILED};
 use hyper_util::client::proxy::matcher::Matcher;
 pub use route::pac_routes;
 pub(crate) use route::{Kind, Route};
@@ -43,6 +44,69 @@ impl ProxyResolver for System {
     }
 }
 
+fn system_resolver() -> &'static Arc<dyn ProxyResolver> {
+    static SYSTEM: std::sync::OnceLock<Arc<dyn ProxyResolver>> = std::sync::OnceLock::new();
+    SYSTEM.get_or_init(|| Arc::new(System))
+}
+
+async fn lookup_routes(
+    resolver: Arc<dyn ProxyResolver>,
+    target: url::Url,
+    generation: Option<u64>,
+) -> Result<Vec<Option<Route>>, Error> {
+    let routes = resolve_routes(resolver, target.clone()).await;
+    if let Some(generation) = generation {
+        lookup_notice::observe(
+            generation,
+            target,
+            routes.as_ref().map(|_| ()).map_err(|error| *error),
+        );
+    }
+    routes
+}
+
+async fn resolve_routes(
+    resolver: Arc<dyn ProxyResolver>,
+    target: url::Url,
+) -> Result<Vec<Option<Route>>, Error> {
+    // Existing guard connection slots bound the async waiters. A normal page can need more than four
+    // lookups, so wait within the same deadline instead of rejecting its fifth connection. Timed-out native
+    // work retains its permit; repeated bad PAC requests cannot grow an unbounded blocking queue.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let slots = LOOKUPS.get_or_init(|| Arc::new(Semaphore::new(4))).clone();
+    let permit = tokio::time::timeout_at(deadline, slots.acquire_owned())
+        .await
+        .map_err(|_| Error::Discovery)?
+        .map_err(|_| Error::Discovery)?;
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    // A native library may not support cancellation. Detached, bounded OS workers let runtime shutdown
+    // finish even if a bad PAC never returns; the worker keeps its permit until it actually exits.
+    std::thread::Builder::new()
+        .name("system-proxy".to_owned())
+        .spawn(move || {
+            let _permit = permit;
+            let _ = sender.send(resolver.resolve(target.as_str()));
+        })
+        .map_err(|_| Error::Discovery)?;
+    let values = tokio::time::timeout_at(deadline, receiver)
+        .await
+        .map_err(|_| Error::Discovery)?
+        .map_err(|_| Error::Discovery)??;
+    if values.is_empty() || values.len() > 32 {
+        return Err(Error::Configuration);
+    }
+    values
+        .iter()
+        .map(|value| {
+            if value == "direct://" {
+                Ok(None)
+            } else {
+                Route::parse(value).map(Some)
+            }
+        })
+        .collect()
+}
+
 /// Upstream settings; Debug never exposes endpoints or credentials.
 pub struct Upstream {
     http: Option<String>,
@@ -50,6 +114,7 @@ pub struct Upstream {
     all: Option<String>,
     bypass: Matcher,
     bypass_value: String,
+    proxy_disabled: bool,
     resolver: Option<Arc<dyn ProxyResolver>>,
     roots: Vec<Vec<u8>>,
     proxy_roots: std::collections::BTreeMap<String, Vec<Vec<u8>>>,
@@ -67,6 +132,7 @@ impl Upstream {
             && self.https == other.https
             && self.all == other.all
             && self.bypass_value == other.bypass_value
+            && self.proxy_disabled == other.proxy_disabled
             && self.roots == other.roots
             && self.proxy_roots == other.proxy_roots
             && match (&self.resolver, &other.resolver) {
@@ -93,7 +159,7 @@ impl Upstream {
     }
 
     pub(crate) fn uses_system_for(&self, scheme: &str) -> bool {
-        if self.resolver.is_none() || self.all.is_some() {
+        if self.proxy_disabled || self.resolver.is_none() || self.all.is_some() {
             return false;
         }
         match scheme {
@@ -147,6 +213,7 @@ impl Upstream {
                 .no(no.unwrap_or_default())
                 .build(),
             bypass_value: no.unwrap_or_default().to_owned(),
+            proxy_disabled: false,
             resolver: None,
             roots: Vec::new(),
             proxy_roots: std::collections::BTreeMap::new(),
@@ -175,6 +242,20 @@ impl Upstream {
     pub fn none() -> Self {
         Self::from_values(None, None, None, None)
     }
+    /// The person disabled both configured and automatic proxies in Settings.
+    /// Checked destination and listener policies still apply.
+    #[must_use]
+    pub fn without_proxy() -> Self {
+        Self {
+            proxy_disabled: true,
+            ..Self::none()
+        }
+    }
+
+    pub(crate) fn proxy_disabled(&self) -> bool {
+        self.proxy_disabled
+    }
+
     /// Native resolver (or a deterministic test stub), consulted only when Settings have no applicable proxy.
     #[must_use]
     pub fn with_resolver(mut self, resolver: Arc<dyn ProxyResolver>) -> Self {
@@ -184,8 +265,7 @@ impl Upstream {
     /// Use the native resolver for schemes with no Settings proxy.
     #[must_use]
     pub fn with_system_resolver(self) -> Self {
-        static SYSTEM: std::sync::OnceLock<Arc<dyn ProxyResolver>> = std::sync::OnceLock::new();
-        self.with_resolver(SYSTEM.get_or_init(|| Arc::new(System)).clone())
+        self.with_resolver(system_resolver().clone())
     }
     /// Extra trusted DER certificates from verified Settings snapshots; never rereads saved paths.
     #[must_use]
@@ -215,7 +295,7 @@ impl Upstream {
         native_lookup_url: &url::Url,
     ) -> Result<Vec<Option<Route>>, Error> {
         let uri = url.as_str().parse().map_err(|_| Error::Configuration)?;
-        if self.bypass.intercept(&uri).is_none() {
+        if self.proxy_disabled || self.bypass.intercept(&uri).is_none() {
             return Ok(vec![None]);
         }
         let configured = if url.scheme() == "https" {
@@ -241,47 +321,12 @@ impl Upstream {
         let Some(resolver) = &self.resolver else {
             return Ok(vec![None]);
         };
-        // Existing guard connection slots bound the async waiters. A normal page can need more than four
-        // lookups, so wait within the same deadline instead of rejecting its fifth connection. Timed-out native
-        // work retains its permit; repeated bad PAC requests cannot grow an unbounded blocking queue.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-        let slots = LOOKUPS.get_or_init(|| Arc::new(Semaphore::new(4))).clone();
-        let permit = tokio::time::timeout_at(deadline, slots.acquire_owned())
-            .await
-            .map_err(|_| Error::Timeout)?
-            .map_err(|_| Error::Timeout)?;
-        let resolver = resolver.clone();
         let mut target = native_lookup_url.clone();
         let _ = target.set_username("");
         let _ = target.set_password(None);
         target.set_fragment(None);
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        // A native library may not support cancellation. Detached, bounded OS workers let runtime shutdown
-        // finish even if a bad PAC never returns; the worker keeps its permit until it actually exits.
-        std::thread::Builder::new()
-            .name("system-proxy".to_owned())
-            .spawn(move || {
-                let _permit = permit;
-                let _ = sender.send(resolver.resolve(target.as_str()));
-            })
-            .map_err(|_| Error::Discovery)?;
-        let values = tokio::time::timeout_at(deadline, receiver)
-            .await
-            .map_err(|_| Error::Timeout)?
-            .map_err(|_| Error::Discovery)??;
-        if values.is_empty() || values.len() > 32 {
-            return Err(Error::Configuration);
-        }
-        values
-            .iter()
-            .map(|v| {
-                if v == "direct://" {
-                    Ok(None)
-                } else {
-                    Route::parse(v).map(Some)
-                }
-            })
-            .collect()
+        let generation = Arc::ptr_eq(resolver, system_resolver()).then(lookup_notice::generation);
+        lookup_routes(resolver.clone(), target, generation).await
     }
 
     #[cfg(test)]

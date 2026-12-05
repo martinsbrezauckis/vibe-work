@@ -110,6 +110,74 @@ pub(super) fn native(text: &str, native_windows: bool) -> std::borrow::Cow<'_, s
     std::borrow::Cow::Borrowed(text)
 }
 
+/// A display-only interpretation of the command. The conservative raw scan remains the refusal authority.
+pub(super) fn display_mentions(text: &str, root: &str, native_windows: bool) -> Vec<String> {
+    let mut result = Vec::new();
+    let mut word = String::new();
+    let mut escaped_spaces = Vec::new();
+    let mut quote = None;
+    let mut chars = text.chars().peekable();
+    let mut flush = |word: &mut String, escaped: &mut Vec<usize>| {
+        for (at, _) in word.char_indices() {
+            let tail = &word[at..];
+            let matches = if cfg!(windows) {
+                starts_with_windows_path(tail, root)
+            } else {
+                tail.starts_with(root)
+            };
+            if !matches || root.is_empty() {
+                continue;
+            }
+            let root_end = tail
+                .char_indices()
+                .nth(root.chars().count())
+                .map_or(tail.len(), |(i, _)| i);
+            let end = tail.len();
+            let whole = &tail[..end];
+            // Display is an estimate: a nonexistent multiword name has no provable boundary in shell text.
+            let shown_end = if std::path::Path::new(&*native(whole, native_windows)).exists() {
+                end
+            } else {
+                tail[root_end..end]
+                    .char_indices()
+                    .find_map(|(i, c)| {
+                        (c.is_whitespace() && !escaped.contains(&(at + root_end + i)))
+                            .then_some(root_end + i)
+                    })
+                    .unwrap_or(end)
+            };
+            result.push(tail[..shown_end].to_owned());
+        }
+        word.clear();
+        escaped.clear();
+    };
+    while let Some(c) = chars.next() {
+        if c == '\\'
+            && quote.is_none()
+            && chars
+                .peek()
+                .is_some_and(|c| c.is_whitespace() || matches!(c, '\'' | '"'))
+        {
+            if let Some(next) = chars.next() {
+                if next.is_whitespace() {
+                    escaped_spaces.push(word.len());
+                }
+                word.push(next);
+            }
+        } else if matches!(c, '\'' | '"') && (quote.is_none() || quote == Some(c)) {
+            quote = if quote.is_none() { Some(c) } else { None };
+        } else if quote.is_none()
+            && (c.is_whitespace() || matches!(c, ';' | '|' | '&' | ')' | '(' | '<' | '>' | '`'))
+        {
+            flush(&mut word, &mut escaped_spaces);
+        } else {
+            word.push(c);
+        }
+    }
+    flush(&mut word, &mut escaped_spaces);
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::windows_path_before_quote;

@@ -255,7 +255,7 @@ mod tests {
             .await;
             assert_eq!(
                 result.err().unwrap().to_string(),
-                "Vibe Work could not reach the proxy."
+                crate::network::PROXY_UNREACHABLE_REASON
             );
         }
     }

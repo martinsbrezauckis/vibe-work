@@ -37,7 +37,7 @@ use vw_platform::sync::LockRecover;
 
 use serde_json::{Value, json};
 
-use crate::command::Origin;
+use crate::{ask::tool_calls::ToolRule, command::Origin};
 
 /// Most remembered items of each kind.
 pub(crate) const MAX: usize = 256;
@@ -101,6 +101,7 @@ struct Card {
     callback_id: String,
     tool: String,
     input: Value,
+    rule: Option<ToolRule>,
 }
 
 struct CardYes {
@@ -112,6 +113,7 @@ struct CardYes {
     by: Origin,
     /// The native card can stand in for one person-rule card for this call.
     person_rule_used: bool,
+    rule: Option<ToolRule>,
 }
 
 struct PersonYes {
@@ -322,6 +324,10 @@ impl Ledger {
     /// Remembers an approval card shown to the user (its session, id, tool and arguments), so the user's answer can
     /// be matched to the call it was about ([`Self::card_answered`]).
     pub(crate) fn card_opened(&self, callback: &Value) {
+        self.card_opened_with_rule(callback, None);
+    }
+
+    pub(crate) fn card_opened_with_rule(&self, callback: &Value, rule: Option<ToolRule>) {
         let Some((session, id, effect)) = approval_parts(callback) else {
             return;
         };
@@ -334,6 +340,7 @@ impl Ledger {
             callback_id: id.to_owned(),
             tool: tool.to_owned(),
             input: effect.get("input").cloned().unwrap_or(Value::Null),
+            rule,
         });
         while inner.cards.len() > MAX {
             inner.cards.pop_front();
@@ -382,6 +389,7 @@ impl Ledger {
                 input: card.input,
                 by,
                 person_rule_used: false,
+                rule: card.rule,
             });
             while inner.card_yes.len() > MAX {
                 inner.card_yes.pop_front();
@@ -408,9 +416,20 @@ impl Ledger {
     /// does not (giving a vault secret to a program, an MCP key, filling a vault login: `secret_run`'s consent,
     /// `mcp_keys`, `browser_fill`, the confirmer's native-only methods) never reads this: it is always the user's own
     /// answer in the native dialog, also when the card was answered (from the window or the Debug API).
-    /// A Vibe card already answered the explicit tool Ask for this exact source call.
-    /// This entitlement is consumed once; the record remains for a guard inside the tool.
-    /// Leave the answer available to a later guard inside the same MCP tool.
+    /// The rule sampled before the person answered this exact native card. It can stand in for one
+    /// person-rule approval, and the same record remains available to a guard inside its tool.
+    pub(crate) fn card_rule_for_call(
+        &self,
+        session: &str,
+        call: &str,
+        tool: &str,
+        args: &Value,
+    ) -> Option<ToolRule> {
+        self.use_card_for_rule(session, call, tool, args, |yes| yes.rule.clone())
+            .flatten()
+    }
+
+    #[cfg(test)]
     pub(crate) fn card_yes_for_call(
         &self,
         session: &str,
@@ -418,20 +437,30 @@ impl Ledger {
         tool: &str,
         args: &Value,
     ) -> bool {
+        self.use_card_for_rule(session, call, tool, args, |_| ())
+            .is_some()
+    }
+
+    fn use_card_for_rule<T>(
+        &self,
+        session: &str,
+        call: &str,
+        tool: &str,
+        args: &Value,
+        read: impl FnOnce(&CardYes) -> T,
+    ) -> Option<T> {
         let mut inner = self.lock();
-        let Some(yes) = inner.card_yes.iter_mut().find(|yes| {
+        let yes = inner.card_yes.iter_mut().find(|yes| {
             yes.session == session
                 && yes.tool == tool
                 && &yes.input == args
                 && callback_matches_call(&yes.callback_id, call)
-        }) else {
-            return false;
-        };
+        })?;
         if yes.person_rule_used {
-            return false;
+            return None;
         }
         yes.person_rule_used = true;
-        true
+        Some(read(yes))
     }
 
     pub(crate) fn card_said_yes(&self, session: &str, tool: &str, args: &Value) -> bool {

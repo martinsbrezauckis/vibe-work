@@ -6,8 +6,8 @@
  * offered. Once the core's ask closes, the card is replaced by its audit row.
  * Depends on: AskCard, AuditRow, model.ts, the transcript model (callbacks, diff, entries), DiffView, ShowAll, the
  * transcript store and the core store. Called by: RowView.
- * Invariants: answerable only while the core holds the callback open (`openCallbackIds`, or a subagent's card in
- * `subagentCards`); "Stop the turn" and Vibe's "Always allow" are never offered; "Allow for this session" shows
+ * Invariants: answerable only while the core holds the callback open (a history callback, subagent card or
+ * active approval from the snapshot with a matching live ask); "Stop the turn" and Vibe's "Always allow" are never offered; "Allow for this session" shows
  * only with its covers line; the session answer's path scope is
  * never chosen here (the core keeps exactly the permission Vibe sent).
  */
@@ -17,12 +17,13 @@ import type { JsonValue } from "../../protocol/core";
 import { TEXT, wording } from "../../vocabulary";
 import { Button } from "../../components/Controls";
 import { createStore, useStore } from "../../state/createStore";
+import { effectPluginAttribution } from "../../state/pluginText";
 import type { VoicePromptState } from "../../state/voiceTypes";
 import { useApp } from "../shell/AppContext";
 import { useCoreState } from "../shell/hooks";
 import { useHeldBy } from "../sessions/SessionHeldNote";
 import { useTranscriptUi } from "../transcript/hooks";
-import { approvalEffect, approvalOutput } from "../transcript/model/callbacks";
+import { approvalEffect, approvalOutput, liveApprovalsOf } from "../transcript/model/callbacks";
 import { editDiff, writeDiff } from "../transcript/model/diff";
 import { editPreview } from "../transcript/model/editPreview";
 import { type Obj, detailOf, entryId, obj, str, turnIdOf } from "../transcript/model/entries";
@@ -154,7 +155,10 @@ export function ApprovalAsk({
     (s) =>
       (entry["vwToolAsk"] === true && s.asks[askId] !== undefined) ||
       s.sessions[sessionId]?.openCallbackIds.includes(callbackId) === true ||
-      s.subagentCards[callbackId]?.sessionId === sessionId,
+      s.subagentCards[callbackId]?.sessionId === sessionId ||
+      liveApprovalsOf(s.sessions[sessionId]?.state?.["activeCallbacks"], s.asks, sessionId).has(
+        callbackId,
+      ),
   );
   const sending = useTranscriptUi((s) => s.sending[callbackId] === true);
   const problem = useTranscriptUi((s) => s.problems[callbackId]);
@@ -216,6 +220,9 @@ export function ApprovalAsk({
       who={browserName === null ? who.text : who.text.replace("your Chrome", browserName)}
       whoTitle={who.title}
       summary={summary}
+      attribution={
+        entry["vwToolAsk"] === true ? "" : effectPluginAttribution(approvalEffect(entry))
+      }
       reason={str(detailOf(entry)["reason"])}
       covers={choices.includes("session") ? (covers ?? null) : null}
       buttons={buttons}

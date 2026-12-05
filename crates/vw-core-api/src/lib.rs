@@ -59,6 +59,7 @@ mod browser_input_block;
 mod browser_local;
 mod browser_outcomes;
 mod browser_popups;
+mod browser_receipt_projection;
 mod browser_recording;
 mod browser_ref_origins;
 mod browser_secret;
@@ -123,6 +124,10 @@ mod context_composition;
 mod core;
 mod core_config;
 mod core_viewers;
+mod cut_connector;
+pub use cut_connector::{CutConnectorAction, CutConnectorReply};
+mod cut_install;
+pub use cut_install::{CutInstallAction, CutInstallReply};
 mod default_access_config;
 mod default_model;
 mod default_recovery;
@@ -274,6 +279,37 @@ mod protected_changes_view;
 pub use protected_changes_view::{
     ProtectedChangeProblem, ProtectedChangeStatus, ProtectedChangeView, ProtectedFileView,
 };
+
+/// The destructive action shown when an agent proposes a change to protected files.
+/// These internal methods use the person-only native fallback in the ask service.
+#[derive(Clone, Copy)]
+pub enum ProtectedFileDialog {
+    /// Replace existing file contents.
+    Overwrite,
+    /// Remove existing files.
+    Remove,
+    /// Replace some files and remove others.
+    OverwriteAndRemove,
+}
+
+impl ProtectedFileDialog {
+    pub(crate) const fn method(self) -> &'static str {
+        match self {
+            Self::Overwrite => "vibe-work/protectedFileOverwrite",
+            Self::Remove => "vibe-work/protectedFileRemove",
+            Self::OverwriteAndRemove => "vibe-work/protectedFileOverwriteAndRemove",
+        }
+    }
+
+    /// Identify an internal protected-file confirmation for native presentation.
+    #[must_use]
+    pub fn from_method(method: &str) -> Option<Self> {
+        [Self::Overwrite, Self::Remove, Self::OverwriteAndRemove]
+            .into_iter()
+            .find(|kind| kind.method() == method)
+    }
+}
+
 mod desktop_chats;
 #[cfg(test)]
 mod feature_test_core;
@@ -290,6 +326,7 @@ mod offline_core;
 mod own_server;
 mod panel_read;
 mod panel_view;
+mod project_hooks;
 mod project_instruction_files;
 mod project_instruction_links;
 mod project_instruction_ops;
@@ -406,7 +443,7 @@ mod worktrees_view;
 pub mod ts;
 
 pub use agent_tools::AgentToolsConfig;
-pub use app_settings::write_app_settings;
+pub use app_settings::{read_app_settings, write_app_settings};
 pub use browser_view::{
     BrowserRequest, BrowserResult, BrowserShot, LocalNetworkSite, UnansweredSite,
 };
@@ -414,7 +451,7 @@ pub use changes_facts::path_key;
 pub use changes_slots::ChangesTestHooks;
 pub use changes_view::{
     ChangesMode, ChangesRequest, ChangesResult, ChangesSubagent, ChangesView, FolderSession,
-    TurnChanges, TurnFile, UndoPreview,
+    RevertPrompt, TurnChanges, TurnFile, UndoPreview,
 };
 pub use command::{Command, CommandResult, Origin};
 pub use command_decode::invalid_command;
@@ -484,6 +521,7 @@ pub use project_instructions_view::{
 pub use projects_view::{ProjectView, ProjectsRequest, ProjectsResult};
 pub use resync_budget::{Budget, ResyncBudget};
 pub use safety_view::{CustomRuleView, SafetyRequest, SafetyResult, SafetyRuleView};
+pub use save_file::SaveDestination;
 pub use search_view::{FileHit, IndexStatus, MessageHit, SearchRequest, SearchResult};
 pub use secret_scan_view::{
     SecretLeakFinding, SecretLeakName, SecretLeakState, SecretScanRequest, SecretScanSettings,

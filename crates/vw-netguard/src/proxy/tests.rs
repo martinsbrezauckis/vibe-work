@@ -266,10 +266,9 @@ async fn parallel_page_requests_wait_for_a_bounded_native_worker() {
     assert!(resolver.peak.load(Ordering::SeqCst) <= 4);
 }
 
-/// PREDICT: every agent instruction below asked "the person"; the agent-facing actor word is "the user", so each
-/// exact text differs until the outcomes say "Ask the user".
+/// Proxy refusals leave changes to the user. An unanswered lookup gives the window's recovery options once.
 #[test]
-fn every_proxy_outcome_tells_the_agent_to_ask_the_user() {
+fn proxy_outcomes_give_the_user_the_recovery_action() {
     assert_eq!(Error::ProxyUnreachable.state(), Error::Unreachable.state());
     let expected = [
         (
@@ -278,7 +277,7 @@ fn every_proxy_outcome_tells_the_agent_to_ask_the_user() {
         ),
         (
             Error::Discovery,
-            "The OS proxy/PAC resolver failed or is unavailable. Ask the user to check the system proxy; on Linux install libproxy with the desktop/PAC backend or set a manual proxy in Settings > Network. Do not retry directly.",
+            "The proxy did not answer. Your saved messages are kept. Turn the proxy off in Settings or retry in the app window.",
         ),
         (
             Error::Unreachable,
@@ -316,4 +315,9 @@ fn every_proxy_outcome_tells_the_agent_to_ask_the_user() {
     for (error, text) in expected {
         assert_eq!(error.outcome(), text, "{error:?}");
     }
+}
+
+#[test]
+fn discovery_failure_explains_the_app_recovery_to_the_agent() {
+    assert!(Error::Discovery.outcome().contains("retry in the app"));
 }

@@ -45,7 +45,7 @@ static EDIT: Mutex<()> = Mutex::new(());
 /// The places saved in `settings` (the app's `settings.json`); entries that are not valid places are left out.
 #[must_use]
 pub(crate) fn load(settings: &Path) -> Vec<KnowledgePlace> {
-    let Some(list) = std::fs::read(settings)
+    let Some(list) = crate::read_app_settings(settings)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .and_then(|mut value| value.get_mut(SETTINGS_KEY).map(Value::take))

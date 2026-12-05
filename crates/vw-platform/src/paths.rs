@@ -130,15 +130,14 @@ impl FolderFold {
 /// path-key rule of the repository (used by Changes and project folders).
 #[must_use]
 pub fn windows_key(text: &str) -> String {
-    let text = text.replace('/', "\\");
-    let plain = if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+    let text = text.replace('/', "\\").to_lowercase();
+    if let Some(rest) = text.strip_prefix(r"\\?\unc\") {
         format!(r"\\{rest}")
     } else if let Some(rest) = text.strip_prefix(r"\\?\") {
         rest.to_owned()
     } else {
         text
-    };
-    plain.to_lowercase()
+    }
 }
 
 /// The form in which two spellings of one folder compare equal under `fold` (`C:\Dev\app`,
@@ -167,4 +166,46 @@ pub fn folder_key_for(text: &str, fold: FolderFold) -> String {
 #[must_use]
 pub fn folder_key(text: &str) -> String {
     folder_key_for(text, FolderFold::current())
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::{FolderFold, folder_key_for, windows_key};
+
+    #[test]
+    fn windows_key_folds_verbatim_unc_marker_case() {
+        let ordinary = r"\\server\share\folder";
+        for spelling in [
+            ordinary,
+            r"\\?\UNC\Server\Share\Folder",
+            r"\\?\unc\SERVER\SHARE\FOLDER",
+            r"//?/uNc/Server/Share/Folder",
+        ] {
+            assert_eq!(windows_key(spelling), ordinary, "{spelling}");
+        }
+    }
+
+    #[test]
+    fn folder_keys_keep_drive_roots_and_platform_specific_folding() {
+        for spelling in [
+            r"C:\Work\Folder",
+            r"\\?\c:\Work\Folder",
+            "//?/C:/Work/Folder/",
+        ] {
+            assert_eq!(
+                folder_key_for(spelling, FolderFold::Windows),
+                r"c:\work\folder"
+            );
+        }
+        assert_eq!(folder_key_for("//?/C:/", FolderFold::Windows), "c:\\");
+        assert_eq!(folder_key_for("", FolderFold::Windows), "");
+        assert_eq!(
+            folder_key_for("/Users/Me/App/", FolderFold::Mac),
+            "/users/me/app"
+        );
+        assert_eq!(
+            folder_key_for("/Users/Me/App/", FolderFold::Exact),
+            "/Users/Me/App"
+        );
+    }
 }

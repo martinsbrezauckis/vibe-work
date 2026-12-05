@@ -12,7 +12,7 @@
 import { useVibeUi } from "../setup/VibeInstallStep";
 import { vibeCovers } from "../../state/vibeInstall";
 import { TEXT } from "../../vocabulary";
-import { useMemo, useRef } from "react";
+import { lazy, Suspense, useMemo, useRef } from "react";
 import { EmptyState } from "../../components/EmptyState";
 import { Badge, Button, IconButton } from "../../components/Controls";
 
@@ -45,6 +45,11 @@ import { badgeText, badgeTitle } from "../sessions/newChatText";
 import { NO_NEW_CHAT } from "../../state/newChatDraft";
 import { useStore } from "../../state/createStore";
 import { CopiesButton } from "../worktrees/CopiesButton";
+
+// The optional notice waits until Chats is ready and quietly falls away if the chunk is unavailable.
+const LazyInactiveChatHint = lazy(() =>
+  import("./InactiveChatHint").catch(() => ({ default: () => null })),
+);
 
 /** The list column. */
 export function SessionList() {
@@ -208,6 +213,17 @@ export function SessionList() {
           </div>
         </div>
         <div className="col-scroll" ref={scroller} {...drop}>
+          {!settings &&
+            ready &&
+            !needsInstall &&
+            !loading &&
+            error === null &&
+            core?.client.inactiveChatHint !== undefined &&
+            core.client.kind !== "debug-api" && (
+              <Suspense fallback={null}>
+                <LazyInactiveChatHint />
+              </Suspense>
+            )}
           <div className="pj-skeleton" hidden={!loading}>
             {loading && <SessionListSkeleton ready={ready} />}
           </div>

@@ -70,7 +70,7 @@ pub fn tool_list(chrome_package: bool) -> Value {
         },
         {
             "name":tools::RENAME_CHAT,
-            "description":"Rename this chat when its topic is clear and its current title is generic. The change is visible in the chat list and window title. Only the calling chat can be renamed. Secret-looking titles are refused. The latest rename wins, including a later rename by the user.",
+            "description": format!("{} when its topic is clear and its current title is generic. The change is visible in the chat list and window title. Only the calling chat can be renamed. Secret-looking titles are refused. The latest rename wins, including a later rename by the user.", vw_vocabulary::own_tools::RENAME_CHAT),
             "inputSchema":{"type":"object","required":["title"],"additionalProperties":false,"properties":{
                 "title":{"type":"string","minLength":1,"maxLength":200,"description":"A clear title for this chat, with no secret or credential text."}
             }}
@@ -507,6 +507,15 @@ mod rename_chat_tests {
         assert_eq!(spec["inputSchema"]["additionalProperties"], false);
         assert_eq!(spec["inputSchema"]["properties"]["title"]["maxLength"], 200);
         assert!(tools::SESSION_TOOLS.contains(&"rename_chat"));
+    }
+
+    #[test]
+    fn every_session_tool_has_one_plain_name_in_shared_vocabulary() {
+        for tool in tools::SESSION_TOOLS {
+            let label = vw_vocabulary::own_tool(tool)
+                .unwrap_or_else(|| panic!("missing shared plain name for own tool {tool}"));
+            assert!(!label.is_empty(), "empty plain name for {tool}");
+        }
     }
 }
 

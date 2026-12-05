@@ -93,23 +93,19 @@ async fn probe_with_timeouts(
 
 fn proxy_for_request(settings: &NetworkSettings, url: &str) -> bool {
     let Ok(parsed) = reqwest::Url::parse(url) else {
-        return settings.has_proxy();
+        return settings.has_active_proxy();
     };
     if parsed.host_str().is_some_and(|host| {
         host.eq_ignore_ascii_case("localhost") || matches!(host, "127.0.0.1" | "[::1]")
     }) {
         return false;
     }
-    match parsed.scheme() {
-        "http" => settings.http_proxy.is_some() || settings.all_proxy.is_some(),
-        "https" => settings.https_proxy.is_some() || settings.all_proxy.is_some(),
-        _ => settings.has_proxy(),
-    }
+    settings.configured_proxy_for_scheme(parsed.scheme())
 }
 
-/// The lower-case text of an error and everything under it.
+/// The lower-case text of the request's causes. The outer error display includes the requested URL.
 fn chain_text(error: &reqwest::Error) -> String {
-    let mut text = error.to_string();
+    let mut text = String::new();
     let mut source = error.source();
     while let Some(inner) = source {
         text.push_str(" | ");
@@ -119,11 +115,18 @@ fn chain_text(error: &reqwest::Error) -> String {
     text.to_ascii_lowercase()
 }
 
+/// Whether this request's own transport error proves it could not connect to a proxy.
+/// A configured proxy alone is insufficient because bypasses, TLS errors and refused tunnels differ.
+#[must_use]
+pub fn proxy_dial_failed(error: &reqwest::Error) -> bool {
+    classify_request_error(error, false) == ProbeKind::ProxyUnreachable
+}
+
 /// Sorts a failed request into a [`ProbeKind`] (shared with the MCP forwarder, which reports the same causes).
 #[must_use]
 pub fn classify_request_error(error: &reqwest::Error, via_proxy: bool) -> ProbeKind {
     // A connect that runs out of time through a configured proxy is the proxy not answering. Every other
-    // timeout stays a timeout before the text is read (reqwest's text repeats the address).
+    // timeout stays a timeout before classifying its cause.
     if error.is_timeout() && !(via_proxy && error.is_connect()) {
         return ProbeKind::TimedOut;
     }
@@ -324,9 +327,87 @@ mod lookup_failure_tests {
 
 #[cfg(test)]
 mod timeout_tests {
-    use super::{NetworkSettings, ProbeKind, probe_with_timeouts, proxy_for_request};
+    use super::{NetworkSettings, ProbeKind, probe, probe_with_timeouts, proxy_for_request};
     use std::time::Duration;
-    use tokio::io::AsyncReadExt as _;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    #[tokio::test]
+    async fn configured_address_keeps_its_request_target_without_following_redirects() {
+        for path in ["/", "/mcp/sample%2Dvalue?fixture=1"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(stream.read_u8().await.unwrap());
+                }
+                let request = String::from_utf8(head).unwrap();
+                let mut lines = request.lines();
+                assert_eq!(lines.next().unwrap(), format!("GET {path} HTTP/1.1"));
+                for line in lines {
+                    let line = line.to_ascii_lowercase();
+                    assert!(!line.starts_with("authorization:"));
+                    assert!(!line.starts_with("cookie:"));
+                }
+                if path == "/" {
+                    stream
+                        .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                        .await
+                        .unwrap();
+                } else {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 302 Found\r\nLocation: /other\r\nContent-Length: 0\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                }
+            };
+            let settings = NetworkSettings::default();
+            let url = format!("http://{address}{path}#local-fragment");
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(probe(&settings, &url), server)
+            })
+            .await
+            .unwrap();
+            assert_eq!(result.kind, ProbeKind::Reached);
+            assert_eq!(result.status, Some(if path == "/" { 401 } else { 302 }));
+        }
+    }
+
+    #[tokio::test]
+    async fn configured_address_words_do_not_change_a_direct_connection_failure() {
+        let settings = NetworkSettings::default();
+        for path in ["/mcp", "/mcp/certificate-status"] {
+            let address = 'closed_port: {
+                for _ in 0..3 {
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let address = listener.local_addr().unwrap();
+                    // A bound socket can time out on macOS. Close it before testing refusal.
+                    drop(listener);
+                    // Windows can take about two seconds to refuse a closed loopback port.
+                    let connection = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        tokio::net::TcpStream::connect(address),
+                    )
+                    .await
+                    .expect(
+                        "closed loopback port did not refuse the connection within five seconds",
+                    );
+                    if let Err(error) = connection {
+                        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
+                        break 'closed_port address;
+                    }
+                    // A listener took the port after it was released. Try a new port.
+                }
+                panic!("could not find a refused loopback port for {path}");
+            };
+            let result = probe(&settings, &format!("http://{address}{path}")).await;
+            assert_eq!(result.kind, ProbeKind::ConnectFailed, "{path}");
+            assert_eq!(result.status, None, "{path}");
+        }
+    }
 
     #[tokio::test]
     async fn configured_proxy_connect_timeout_reports_proxy_unreachable() {

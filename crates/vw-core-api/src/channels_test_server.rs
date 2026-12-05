@@ -18,6 +18,7 @@ pub(crate) const SERVER: &str = r"#!/usr/bin/env python3
 import json, os, pathlib, sys, threading, time
 home = pathlib.Path(os.environ['VIBE_HOME'])
 output = threading.Lock()
+attached = {}
 def emit(frame):
     with output:
         print(json.dumps(frame), flush=True)
@@ -26,6 +27,8 @@ def log(name, value):
         out.write(json.dumps(value) + '\n')
 def state(sid):
     turns = [{'id':'old-turn','status':'interrupted'}] if (home / 'old-turn').exists() else []
+    if (home / 'completed-turn').exists():
+        turns = [{'id':'old-turn','status':'completed'}]
     return {'state':{'session':{'id':sid,'cwd':str(home.parent),'status':{'type':'idle'}},
         'turns':turns, 'history':[], 'eventId':0}}
 def answer(frame, message, result):
@@ -41,6 +44,7 @@ for line in sys.stdin:
     frame = json.loads(line)
     message = frame['message']
     if message is None:
+        attached.pop(frame.get('channelId'), None)
         log('closes', {'channel': str(frame.get('channelId'))})
         emit(frame)
         continue
@@ -59,6 +63,7 @@ for line in sys.stdin:
             continue
     elif method in ('session/start', 'session/continue'):
         result = state('started')
+        attached[frame.get('channelId')] = 'started'
     elif method in ('session/read', 'session/resume'):
         if method == 'session/read' and (home / 'unknown-read-fails').exists() and sid not in ('chat', 'started', 'imported'):
             frame = dict(frame)
@@ -67,6 +72,16 @@ for line in sys.stdin:
             emit(frame)
             continue
         result = state(sid)
+        if method == 'session/resume':
+            attached[frame.get('channelId')] = sid
+    elif method in ('plugin/info', 'plugin/reload') and (home / 'strict-plugin-channel').exists():
+        if attached.get(frame.get('channelId')) != sid:
+            frame = dict(frame)
+            frame['message'] = {'jsonrpc':'2.0', 'id':message['id'],
+                'error':{'code':'conflict', 'message':'Start, resume, or continue a session before using this method'}}
+            emit(frame)
+            continue
+        result = {'info': {'components': []}} if method == 'plugin/info' else {}
     elif method == 'session/list':
         result = {'items':[], 'nextCursor':None}
     elif method == 'session/lease/subscribe':
@@ -100,6 +115,14 @@ fn fixture<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
 impl Rig {
     pub(crate) async fn new(name: &str) -> Self {
         Self::with_secrets(name, Arc::new(vw_supervisor::NoSecret)).await
+    }
+
+    pub(crate) fn require_plugin_channel(&self) {
+        fixture(std::fs::write(self.home.join("strict-plugin-channel"), ""));
+    }
+
+    pub(crate) fn completed_turn(&self) {
+        fixture(std::fs::write(self.home.join("completed-turn"), ""));
     }
 
     pub(crate) async fn with_secrets(

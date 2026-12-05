@@ -394,10 +394,14 @@ fn redirect_policy(origins: Arc<PackageOrigins>) -> reqwest::redirect::Policy {
     })
 }
 
-/// A plugin failure in plain words: a refused address is [`REFUSED`], anything else the plugin's own text.
+/// A plugin failure in plain words, including the shared diagnosis for a failed proxy connection.
 fn plain(error: &tauri_plugin_updater::Error) -> String {
     if is_refusal(error) {
         REFUSED.to_owned()
+    } else if let tauri_plugin_updater::Error::Reqwest(error) = error
+        && vw_mistral::network::proxy_dial_failed(error)
+    {
+        vw_mistral::network::PROXY_UNREACHABLE_REASON.to_owned()
     } else {
         error.to_string()
     }

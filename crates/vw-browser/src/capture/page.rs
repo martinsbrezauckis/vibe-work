@@ -75,6 +75,16 @@ pub async fn read(
     session_id: &str,
     format: Format,
 ) -> Result<(String, bool), String> {
+    read_typed(browser, session_id, format)
+        .await
+        .map_err(|error| error.text)
+}
+
+pub(super) async fn read_typed(
+    browser: &Browser,
+    session_id: &str,
+    format: Format,
+) -> Result<(String, bool), crate::page::PageError> {
     let page = browser.page_of(session_id).await?;
     let token = format!("{:x}", crate::now_ms());
     let max = if format == Format::SingleHtml {
@@ -86,9 +96,9 @@ pub async fn read(
     };
     let request = json!({"op": "start", "format": format.script_name(), "token": token, "maxChars": max, "chunk": CHUNK});
     let first: Answer = browser
-        .run_script(session_id, scripts::page_text(&page, &request))
+        .run_script_typed(session_id, scripts::page_text(&page, &request))
         .await?;
-    browser.check_answer(session_id, &page, &first.url)?;
+    browser.check_answer_typed(session_id, &page, &first.url)?;
     let mut text = first.chunk;
     let mut cut = first.cut;
     // Lengths are in UTF-16 units on the page side; chunks are sliced the same way, so counting chunks' units ends it.
@@ -96,11 +106,11 @@ pub async fn read(
     while first.held && received < first.length {
         let request = json!({"op": "chunk", "token": token, "offset": received, "chunk": CHUNK});
         let next: Answer = browser
-            .run_script(session_id, scripts::page_text(&page, &request))
+            .run_script_typed(session_id, scripts::page_text(&page, &request))
             .await?;
-        browser.check_answer(session_id, &page, &next.url)?;
+        browser.check_answer_typed(session_id, &page, &next.url)?;
         if next.error.is_some() || next.chunk.is_empty() {
-            return Err("the page changed while it was read: capture again".to_owned());
+            return Err("the page changed while it was read: capture again".into());
         }
         received += next.chunk.encode_utf16().count();
         text.push_str(&next.chunk);

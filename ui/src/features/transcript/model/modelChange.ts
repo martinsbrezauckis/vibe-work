@@ -50,22 +50,29 @@ const inConversation = (entry: Obj): boolean => {
  * has used yet. Those entries are true to Vibe's journal and stay in the raw history; the transcript shows
  * "Model changed" only when a turn runs on a different model than the turn before it:
  * - of a run of model changes with no conversation entry between them only the last one counts (its net result);
- * - that net result is dropped when it names the model the last shown line already named;
+ * - a checkpoint confirmed against the previous turn's pin leaves no line;
+ * - a provisional change waits for a new conversation entry or an exact restore;
+ * - otherwise the net result is dropped when it names the model already shown;
  * - a change whose model cannot be read is always shown, and nothing is compared across it.
- * The first line of a chat is always shown: the model its first turn ran on is not recorded in the history.
+ * The first line without a confirmed baseline is shown, including in older histories.
  */
 export function collapseModelChanges(entries: readonly Obj[]): Obj[] {
   const hidden = new Set<Obj>();
   let shown: string | null = null;
   let run: Obj[] = [];
-  const settle = (): void => {
+  const settle = (followedByConversation: boolean): void => {
     let segment: Obj[] = [];
     const close = (): void => {
       const last = segment[segment.length - 1];
       if (last === undefined) return;
       const model = changedTo(last);
-      if (model === shown) segment.forEach((entry) => hidden.add(entry));
-      else {
+      const details = obj(last["details"]);
+      const previousEffort = details?.["previousReasoningEffort"];
+      const provisional =
+        !followedByConversation && typeof previousEffort === "string" && previousEffort !== "";
+      if (details?.["matchesPreviousChoice"] === true || provisional || model === shown) {
+        segment.forEach((entry) => hidden.add(entry));
+      } else {
         segment.slice(0, -1).forEach((entry) => hidden.add(entry));
         shown = model;
       }
@@ -82,8 +89,8 @@ export function collapseModelChanges(entries: readonly Obj[]): Obj[] {
   };
   for (const entry of entries) {
     if (isModelChange(entry)) run.push(entry);
-    else if (inConversation(entry)) settle();
+    else if (inConversation(entry)) settle(true);
   }
-  settle();
+  settle(false);
   return hidden.size === 0 ? [...entries] : entries.filter((entry) => !hidden.has(entry));
 }

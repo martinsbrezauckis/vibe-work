@@ -1,5 +1,5 @@
 //! Protected-folder proposals, captured without writes for future review clients.
-//! Depends on standard paths, SHA-256, similar and tempfile; has no app dependency.
+//! Depends on standard paths, cap-std handles, SHA-256, similar and vw-platform; has no app dependency.
 //! Callers provide the user decision and persist the returned record, including errors.
 //! Approval preflights all paths and bases before writing; I/O failure stops without rollback.
 
@@ -19,11 +19,13 @@ pub use types::{
 
 use std::collections::HashSet;
 use std::fmt;
-use std::fs::{self, Permissions};
+use std::fs::Permissions;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
+use vw_platform::final_path::FileIdentity;
 
 struct Snapshot {
     path: PathBuf,
@@ -31,6 +33,8 @@ struct Snapshot {
     base: Option<Vec<u8>>,
     base_hash: Option<[u8; 32]>,
     permissions: Option<Permissions>,
+    base_identity: Option<FileIdentity>,
+    parent_identities: Vec<FileIdentity>,
     content: Option<Vec<u8>>,
 }
 
@@ -43,7 +47,7 @@ pub struct Proposal {
     created_at_ms: u64,
     reason: String,
     root: PathBuf,
-    canonical_root: PathBuf,
+    root_identity: FileIdentity,
     create_parents: bool,
     files: Vec<Snapshot>,
 }
@@ -83,7 +87,7 @@ impl Proposal {
     fn capture(root: &Path, changes: Request, create_parents: bool) -> Result<Self, Error> {
         validate_request(&changes)?;
         let root = paths::absolute_root(root)?;
-        let canonical_root = paths::validate_root(&root)?;
+        let root_dir = paths::open_root(&root)?;
         let mut seen = HashSet::new();
         let mut files = Vec::with_capacity(changes.changes.len());
         for change in changes.changes {
@@ -91,32 +95,47 @@ impl Proposal {
             if !seen.insert(path.clone()) {
                 return Err(Error::DuplicatePath { path });
             }
-            let target =
-                paths::validate_target_with_parents(&canonical_root, &path, create_parents)?;
+            let target = paths::inspect_target(&root_dir.opened().dir, &path, create_parents)?;
             let kind = change.kind();
-            match (kind, &target.metadata) {
-                (Kind::Add, Some(_)) => return Err(Error::AlreadyExists { path }),
-                (Kind::Edit | Kind::Remove, None) => return Err(Error::MissingFile { path }),
-                (_, Some(metadata)) if !metadata.is_file() => {
+            let (base, permissions, base_identity) = match (kind, target.leaf_state) {
+                (Kind::Add, paths::LeafState::Missing) => (None, None, None),
+                (Kind::Add, _) => return Err(Error::AlreadyExists { path }),
+                (Kind::Edit | Kind::Remove, paths::LeafState::Missing) => {
+                    return Err(Error::MissingFile { path });
+                }
+                (Kind::Edit | Kind::Remove, paths::LeafState::Other) => {
                     return Err(Error::WrongType {
                         path,
                         expected: "regular file",
                     });
                 }
-                _ => {}
-            }
-            let base = target
-                .metadata
-                .as_ref()
-                .map(|_| fs::read(&target.absolute).map_err(|error| Error::io(&path, error)))
-                .transpose()?;
+                (
+                    Kind::Edit | Kind::Remove,
+                    paths::LeafState::Regular {
+                        mut file,
+                        permissions,
+                        identity,
+                    },
+                ) => {
+                    let mut bytes = Vec::new();
+                    file.read_to_end(&mut bytes)
+                        .map_err(|error| Error::io(&path, error))?;
+                    (Some(bytes), Some(permissions), Some(identity))
+                }
+            };
             let base_hash = base.as_deref().map(hash);
             files.push(Snapshot {
                 path,
                 kind,
                 base,
                 base_hash,
-                permissions: target.metadata.map(|metadata| metadata.permissions()),
+                permissions,
+                base_identity,
+                parent_identities: target
+                    .existing_parents
+                    .iter()
+                    .map(|step| step.opened.identity)
+                    .collect(),
                 content: change.into_content(),
             });
         }
@@ -128,7 +147,7 @@ impl Proposal {
             created_at_ms: now_ms(),
             reason: changes.reason,
             root,
-            canonical_root,
+            root_identity: root_dir.opened().identity,
             create_parents,
             files,
         })

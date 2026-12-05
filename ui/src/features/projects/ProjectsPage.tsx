@@ -15,7 +15,7 @@
 import { Button } from "../../components/Controls";
 import { type ReactElement, useEffect, useMemo, useState } from "react";
 import { EmptyState } from "../../components/EmptyState";
-
+import "../../styles/projects.css";
 import { Icon } from "../../components/Icon";
 import { Selector } from "../../components/Selector";
 import { useStore } from "../../state/createStore";

@@ -22,13 +22,20 @@ import type {
   FileChange,
   Hunk,
   InitPlan,
+  RevertPrompt,
   Target,
   UndoPreview,
 } from "../../protocol/core";
 import type { CoreController } from "../../state/coreStore";
 import { createStore } from "../../state/createStore";
 import { pruneSessions } from "../../state/prune";
-import { bulkDeletes, bulkRestores, deletedByRevert, shownInFull } from "./model";
+import {
+  bulkDeletes,
+  bulkRestores,
+  deletedByRevert,
+  shownInFull,
+  STALE_REVERT_NOTICE,
+} from "./model";
 import { restoreRewindReply, type RewindDestination } from "../../state/composerRewind";
 import { validIdentity } from "../../state/gitIdentity";
 import { summarize } from "../../state/sessionSummary";
@@ -56,6 +63,7 @@ export type Confirm =
       sessionId: string;
       file: FileChange;
       deletes: string[];
+      confirmationId?: string;
       reviewId: string | null;
     }
   | {
@@ -70,6 +78,8 @@ export type Confirm =
       sessionId: string;
       fingerprint: string;
       deletes: string[];
+      confirmationId?: string;
+      keptLarge?: RevertPrompt["kept"];
       restores: string[];
       kept: string[];
       ignored: string[];
@@ -118,6 +128,7 @@ export function createChanges(core: CoreController, rewind: RewindDestination) {
   const store = createStore<ChangesUi>(initial);
   const repositories: Record<string, string | undefined> = {};
   const queueRead = createReadQueue();
+  let revertRequest = 0;
 
   const run = async (request: ChangesRequest): Promise<ChangesResult> => {
     if (
@@ -191,7 +202,7 @@ export function createChanges(core: CoreController, rewind: RewindDestination) {
         await controller.load(sessionId);
         store.set((s) => ({
           ...s,
-          error: put(s.error, sessionId, "File changed. Refreshed: check again."),
+          error: put(s.error, sessionId, STALE_REVERT_NOTICE),
         }));
       }
       return;
@@ -201,7 +212,7 @@ export function createChanges(core: CoreController, rewind: RewindDestination) {
     const pending = error.message.includes("Runtime work is pending");
     const message =
       error.code === "stale"
-        ? "File changed. Refreshed: check again."
+        ? STALE_REVERT_NOTICE
         : pending
           ? "Vibe is still finishing the last turn. Try Undo again in a few seconds."
           : error.message;
@@ -231,6 +242,30 @@ export function createChanges(core: CoreController, rewind: RewindDestination) {
       }
     } catch (thrown) {
       await fail(sessionId, thrown, request, reviewId);
+    } finally {
+      setBusy(sessionId, false);
+    }
+  };
+  const prepareRevert = async (
+    sessionId: string,
+    target: Target,
+    reviewId: string | null | undefined,
+  ): Promise<RevertPrompt | undefined> => {
+    if (typeof reviewId !== "string") return undefined;
+    const request = ++revertRequest;
+    setBusy(sessionId, true);
+    try {
+      const answer = await run({ op: "prepareRevert", sessionId, target, reviewId });
+      if (
+        answer.kind === "confirmDeletes" &&
+        request === revertRequest &&
+        shown(sessionId) === reviewId
+      )
+        return answer.prompt;
+      return undefined;
+    } catch (thrown) {
+      if (request === revertRequest) await fail(sessionId, thrown);
+      return undefined;
     } finally {
       setBusy(sessionId, false);
     }
@@ -354,9 +389,29 @@ export function createChanges(core: CoreController, rewind: RewindDestination) {
       if (file.keptOnRevert) return;
       const deletes = [deletedByRevert(file)].filter((p): p is string => p !== null);
       if (!confirmed) {
+        if (store.get().busy[sessionId]) return;
+        let prepared: RevertPrompt | undefined;
+        if (file.content === "largeUntracked" && deletes.length > 0) {
+          prepared = await prepareRevert(sessionId, fileTarget(file), reviewId);
+          if (prepared === undefined) return;
+          const notice = prepared.kept[0]?.[1];
+          if (notice !== undefined) {
+            store.set((s) => ({ ...s, error: put(s.error, sessionId, notice) }));
+            return;
+          }
+        } else {
+          revertRequest++;
+        }
         store.set((s) => ({
           ...s,
-          confirm: { kind: "revertFile", sessionId, file, deletes, reviewId: reviewId ?? null },
+          confirm: {
+            kind: "revertFile",
+            sessionId,
+            file,
+            deletes: prepared?.deletePaths ?? deletes,
+            ...(prepared === undefined ? {} : { confirmationId: prepared.confirmationId }),
+            reviewId: reviewId ?? null,
+          },
         }));
         return;
       }
@@ -376,16 +431,34 @@ export function createChanges(core: CoreController, rewind: RewindDestination) {
       });
     },
     /** Asks before reverting everything (naming every file it deletes). */
-    askRevertAll(sessionId: string): void {
+    async askRevertAll(sessionId: string): Promise<void> {
       const view = store.get().views[sessionId];
-      if (view === undefined || view.files.length === 0) return;
+      if (view === undefined || view.files.length === 0 || store.get().busy[sessionId]) return;
+      let prepared: RevertPrompt | undefined;
+      if (view.files.some((f) => f.content === "largeUntracked" && deletedByRevert(f) !== null)) {
+        const target: Target = { kind: "all", fingerprint: view.fingerprint };
+        prepared = await prepareRevert(sessionId, target, view.reviewId);
+        if (
+          prepared === undefined ||
+          store.get().views[sessionId]?.fingerprint !== view.fingerprint
+        )
+          return;
+      } else {
+        revertRequest++;
+      }
       store.set((s) => ({
         ...s,
         confirm: {
           kind: "revertAll",
           sessionId,
           fingerprint: view.fingerprint,
-          deletes: bulkDeletes(view),
+          deletes: prepared?.deletePaths ?? bulkDeletes(view),
+          ...(prepared === undefined
+            ? {}
+            : {
+                confirmationId: prepared.confirmationId,
+                keptLarge: prepared.kept,
+              }),
           restores: bulkRestores(view),
           ...keptOnRevert(view),
           files: view.files.length,
@@ -438,6 +511,7 @@ export function createChanges(core: CoreController, rewind: RewindDestination) {
     },
     /** The user accepted the pending confirmation. */
     async accept(): Promise<void> {
+      revertRequest++;
       const pending = store.get().confirm;
       if (pending?.kind === "history" && !validIdentity(pending.identity)) return;
       store.set((s) => ({ ...s, confirm: null }));
@@ -447,7 +521,19 @@ export function createChanges(core: CoreController, rewind: RewindDestination) {
         case "keepUnseen":
           return controller.keepFile(id, pending.file, true, pending.reviewId);
         case "revertFile":
-          return controller.revertFile(id, pending.file, true, pending.reviewId);
+          return act(
+            id,
+            {
+              op: "revert",
+              sessionId: id,
+              target: fileTarget(pending.file),
+              deletePaths: pending.deletes,
+              ...(pending.confirmationId === undefined
+                ? {}
+                : { confirmationId: pending.confirmationId }),
+            },
+            pending.reviewId,
+          );
         case "revertHunk":
           return controller.revertHunk(id, pending.file, pending.hunk, true, pending.reviewId);
         case "revertAll":
@@ -458,6 +544,9 @@ export function createChanges(core: CoreController, rewind: RewindDestination) {
               sessionId: id,
               target: { kind: "all", fingerprint: pending.fingerprint },
               deletePaths: pending.deletes,
+              ...(pending.confirmationId === undefined
+                ? {}
+                : { confirmationId: pending.confirmationId }),
             },
             pending.reviewId,
           );
@@ -494,6 +583,7 @@ export function createChanges(core: CoreController, rewind: RewindDestination) {
     },
     /** The user declined the pending confirmation. */
     cancel(): void {
+      revertRequest++;
       store.set((s) => ({ ...s, confirm: null }));
     },
     select(sessionId: string, path: string): void {

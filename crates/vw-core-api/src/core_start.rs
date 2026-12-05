@@ -139,6 +139,15 @@ fn agents_skills_root_uses_child_environment_over_parent() {
     );
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+async fn prepare_cut(
+    supervisor: &mut SupervisorConfig,
+    config: &CoreConfig,
+) -> Option<Arc<crate::cut_connector::CutConnector>> {
+    crate::cut_connector::CutConnector::configure(supervisor, config.secret_scan_data.as_deref())
+        .await
+}
+
 /// The supervisor: started with its server, or waiting with no server (nothing spawned) when Vibe is
 /// not installed yet; the install's `on_ready` hook launches it later ([`connect_vibe_install`]).
 async fn start_supervisor(
@@ -147,6 +156,10 @@ async fn start_supervisor(
     config: &CoreConfig,
 ) -> Result<Arc<Supervisor>, SupervisorError> {
     configure_scheduled_model_guard(&mut supervisor, config);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if let Some(data) = config.secret_scan_data.as_deref() {
+        crate::cut_install::recover(data);
+    }
     crate::model_choices::retire_kept_medium(&supervisor.vibe_home, config.sessions_dir.as_deref());
     crate::mcp_keys::prepare_config(&supervisor.vibe_home, config.keys.as_ref()); // Use this run's port.
     // Command servers (also older or brought ones) are paused before Vibe can start them, unless Developer permissions is on.
@@ -172,6 +185,16 @@ async fn start_supervisor(
         if let Some(server) = installer.server() {
             supervisor.program = server;
         }
+    }
+    if supervisor.deferred_proxy_environment.is_some()
+        && config
+            .vibe_install
+            .as_ref()
+            .is_none_or(|installer| installer.server().is_some())
+    {
+        return Ok(Arc::new(Supervisor::start_waiting_for_unlock(
+            supervisor, secrets,
+        )));
     }
     Ok(match config.vibe_install.as_ref() {
         Some(installer) if installer.server().is_none() => Arc::new(Supervisor::start_pending(
@@ -201,6 +224,39 @@ async fn start_supervisor(
         }
         None => Arc::new(Supervisor::start(supervisor, secrets).await?),
     })
+}
+
+/// Once the vault has checked the startup record, launch the installed server for the first time.
+pub(crate) async fn start_vibe_after_network_check(shared: &Arc<Shared>) {
+    let supervisor = &shared.supervisor;
+    if !matches!(
+        *supervisor.state().borrow(),
+        vw_supervisor::SupervisorState::WaitingForVault
+    ) || shared
+        .config
+        .keys
+        .as_ref()
+        .is_some_and(|keys| keys.child_proxy_waits_for_unlock())
+    {
+        return;
+    }
+    let _admission = supervisor.hold_admission().await;
+    match supervisor.launch_installed(&supervisor.program()).await {
+        Ok(()) => {
+            crate::processes::record_server(shared).await;
+            Box::pin(sweep_startup_sessions(shared)).await;
+        }
+        Err(SupervisorError::Unsupported(_)) if supervisor.current().is_some() => {}
+        Err(error) => {
+            tracing::warn!(%error, "Vibe did not start after the vault unlock");
+            if let Some(installer) = &shared.config.vibe_install {
+                installer.start_failed(
+                    vw_supervisor::start_failure_message(&error),
+                    vw_supervisor::start_failure_stderr(&error).join("\n"),
+                );
+            }
+        }
+    }
 }
 
 /// lets the installer start the first server when Vibe is installed (or an existing install is
@@ -300,6 +356,10 @@ fn spawn_owned_tasks(shared: &Arc<Shared>) {
     shared.changes.spawn(shared);
     *shared.procmon_tick.lock_or_recover() = Some(crate::processes::spawn_tick(shared));
     crate::session_holder::start_poll(shared);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if let Some(connector) = &shared.cut_connector {
+        connector.start(shared);
+    }
 }
 
 /// Makes the core the `callback/call` handler of `supervisor` (any existing one is replaced: the core owns
@@ -318,6 +378,8 @@ fn own_callbacks(supervisor: &mut SupervisorConfig) -> Arc<OnceLock<Weak<Shared>
 
 /// Services prepared in startup order, then moved into the shared state without spawning its tasks.
 struct Startup {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    cut_connector: Option<Arc<crate::cut_connector::CutConnector>>,
     default_cwd: std::path::PathBuf,
     agents_skills_root: Option<std::path::PathBuf>,
     model_requests: Option<Arc<dyn vw_supervisor::ModelRequests>>,
@@ -410,6 +472,10 @@ fn build_shared(state: Startup) -> Shared {
         ask_grants: crate::ask::grants::Grants::default(),
         chrome_control: state.chrome_control,
         install_offers: crate::install_offers::Offers::default(),
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        cut_install: crate::cut_install::State::default(),
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        cut_connector: state.cut_connector,
         guard_asks: crate::ask::guards::Calls::default(),
         identity_asks: crate::git_identity_ask::IdentityAsks::new(config.git_global_config.clone()),
         guard_refusals: crate::guard_refusals::Refusals::default(),
@@ -519,6 +585,19 @@ fn configure_scheduled_model_guard(supervisor: &mut SupervisorConfig, config: &C
     }
 }
 
+fn startup_instructions(
+    supervisor: &SupervisorConfig,
+    config: &CoreConfig,
+) -> crate::instructions::InstructionsPaths {
+    crate::instructions::InstructionsPaths {
+        own_home: supervisor.vibe_home.clone(),
+        cli_home: config.instructions.cli_home.clone(),
+        managed_hooks: crate::project_hooks::ManagedHookAuthority::from_launcher(
+            &supervisor.extra_env,
+        ),
+    }
+}
+
 impl Core {
     /// Starts the server under supervision, builds the store and the gate, and starts the pump.
     ///
@@ -549,10 +628,7 @@ impl Core {
         let sweep = crate::processes::startup_sweep(&procmon).await;
         let vibe_processes =
             crate::vibe_processes::VibeProcesses::start(&mut supervisor, &procmon).await?;
-        let instructions = crate::instructions::InstructionsPaths {
-            own_home: supervisor.vibe_home.clone(),
-            cli_home: config.instructions.cli_home.clone(),
-        };
+        let instructions = startup_instructions(&supervisor, &config);
         let leases = session_leases(&instructions, &config)?;
         let (plugin_approvals, plugin_roots) =
             prepare_plugins(&instructions, &mut supervisor, &config)?;
@@ -570,6 +646,8 @@ impl Core {
         let mistral_proxy_route = mistral_proxy_route(&supervisor.extra_env);
         let default_cwd = supervisor.cwd.clone();
         let agents_skills_root = agents_skills_root(&supervisor);
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let cut_connector = prepare_cut(&mut supervisor, &config).await;
         let supervisor = start_supervisor(supervisor, secrets, &config).await?;
         let first = initial_subscription(&supervisor);
         let (feeds, feeds_rx) = mpsc::unbounded_channel();
@@ -597,8 +675,9 @@ impl Core {
         let terminals = crate::terminals::manager(&config, &procmon, &events);
         let (loads, loads_rx) = mpsc::channel(256);
         let (preview, pages, files) = crate::core_viewers::open(&config);
-        let plan_profile = crate::plan_profile::PlanProfile::new();
         let shared = Arc::new(build_shared(Startup {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            cut_connector,
             default_cwd,
             agents_skills_root,
             model_requests,
@@ -627,7 +706,7 @@ impl Core {
             preview,
             pages,
             files,
-            plan_profile,
+            plan_profile: crate::plan_profile::PlanProfile::new(),
             confirmer,
             sweep,
             plugin_roots,
@@ -662,6 +741,10 @@ async fn start_tasks(
     loads_rx: mpsc::Receiver<vw_session::Applied>,
     feeds_rx: mpsc::UnboundedReceiver<crate::channels::Feed>,
 ) {
+    let waits_for_vault = matches!(
+        *shared.supervisor.state().borrow(),
+        vw_supervisor::SupervisorState::WaitingForVault
+    );
     // Before any notification is applied: an open vault's values withhold titles from the first listing on.
     crate::title_guard::refresh(shared).await;
     // The registry checks a project's command servers at its writes against this core (`channels_admit.rs`).
@@ -679,22 +762,9 @@ async fn start_tasks(
     crate::processes::record_server(shared).await;
     // Session-list clients cannot run until startup returns after both cleanup sweeps.
     spawn_owned_tasks(shared);
-    Box::pin(
-        Core {
-            shared: shared.clone(),
-        }
-        .delete_temporary_all(true),
-    )
-    .await;
-    Box::pin(crate::session_delete::sweep(&Core {
-        shared: shared.clone(),
-    }))
-    .await;
-    // A chat Vibe never saved leaves no route to its browser storage: clear it now.
-    Box::pin(crate::unsaved_stores::sweep(&Core {
-        shared: shared.clone(),
-    }))
-    .await;
+    if !waits_for_vault {
+        Box::pin(sweep_startup_sessions(shared)).await;
+    }
     crate::recovery_schedules::start(shared);
     crate::keep_awake::publish(shared);
     crate::paused_tools::publish_changes(shared);
@@ -704,4 +774,15 @@ async fn start_tasks(
     tokio::spawn(async move { crate::chrome_control::startup(&refreshing).await });
     crate::chrome_control::start_owner(shared).await;
     info!("core started");
+}
+
+/// Cleans up saved session records before normal commands can use the first server.
+async fn sweep_startup_sessions(shared: &Arc<Shared>) {
+    let core = Core {
+        shared: shared.clone(),
+    };
+    Box::pin(core.delete_temporary_all(true)).await;
+    Box::pin(crate::session_delete::sweep(&core)).await;
+    // A chat Vibe never saved leaves no route to its browser storage: clear it now.
+    Box::pin(crate::unsaved_stores::sweep(&core)).await;
 }

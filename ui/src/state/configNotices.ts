@@ -11,8 +11,8 @@
  * - Each problem is one bell entry, shown once per run, that stays until the person dismisses it (Dismiss or Clear
  *   all); a dismissed problem (kind, file, message) is remembered and, when the app persists settings, never shown
  *   again, also in later runs. Closing its toast is not dismissing it. A changed message is a new problem.
- * - One alert per model: a warning about a model that a model-fallback alert of this run names is not shown, and
- *   leaves the bell (without counting as dismissed) when that alert arrives after it.
+ * - A Core fallback for a missing alias supersedes Vibe's missing-pin and orphan-settings warnings for that alias.
+ *   Earlier matches leave the bell without counting as dismissed.
  * - Core removes the retired app seed's stale warning only after proving its migration. Remaining warnings about
  *   `large-4` stay visible: an alias and an offered catalog model do not prove who owned the missing choice.
  * - A Core-marked Mistral catalog choice keeps its offline explanation in the composer instead of a false fallback bell.
@@ -37,11 +37,23 @@ const KEY = "vw.config.problems.dismissed";
 /** Vibe's warnings about an unavailable or excluded model (`vibe_schema.py`), which name its alias. */
 const MODEL_WARNING = /^(?:Active model|Model) '([^']+)'/;
 
-/** True when `message` names `name` as a whole word. */
-function names(message: string, name: string): boolean {
-  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`(?:^|[^\\p{L}\\p{N}])${escaped}(?=$|[^\\p{L}\\p{N}])`, "u").test(message);
+/** Vibe gives the bell warning strings. Match its missing-pin format with the exact alias. */
+function missingPinWarning(warning: string, alias: string): boolean {
+  const start = `Model '${alias}' is not available — running '`;
+  const end = "'. Pick another model to stop this notice.";
+  return (
+    warning.startsWith(start) && warning.endsWith(end) && warning.length > start.length + end.length
+  );
 }
+
+function supersededWarning(warning: string | undefined, alias: string): boolean {
+  return (
+    warning !== undefined &&
+    (missingPinWarning(warning, alias) ||
+      warning === `Settings for model '${alias}' are ignored: no such model is available.`)
+  );
+}
+
 /** Dismissed problems remembered at most (the oldest are forgotten first). */
 const MAX_DISMISSED = 500;
 
@@ -50,8 +62,10 @@ export interface ConfigProblem {
   /** Stable identity: kind, file and message. */
   id: string;
   text: string;
-  /** For a warning about a model: the model's alias and display name (the fallback alert may name either). */
-  models?: readonly string[];
+  /** A model warning that waits for the account catalog to be checked. */
+  modelWarning?: true;
+  /** Vibe's original config warning, when this problem came from validationWarnings. */
+  warning?: string;
 }
 
 type Obj = Readonly<Record<string, JsonValue | undefined>>;
@@ -146,7 +160,7 @@ export function runtimeProblems(runtime: JsonValue | undefined, keyUsable = true
     ];
   });
   const config = obj(root?.["config"]);
-  const warnings = list(config?.["validationWarnings"]).flatMap((warning) => {
+  const warnings = list(config?.["validationWarnings"]).flatMap<ConfigProblem>((warning) => {
     if (typeof warning !== "string" || warning.trim() === "") return [];
     const shown = problem(
       "warning",
@@ -154,26 +168,20 @@ export function runtimeProblems(runtime: JsonValue | undefined, keyUsable = true
       warning,
       wording(TEXT.configWarning, { message: warning }),
     );
+    shown.warning = warning;
     const alias = MODEL_WARNING.exec(warning)?.[1];
     if (alias === undefined) return [shown];
     const unconfirmed = obj(root?.["modelChoiceUnconfirmed"]);
-    const fallbackStart = `Model '${alias}' is not available — running '`;
-    const fallbackEnd = "'. Pick another model to stop this notice.";
     if (
       alias === unconfirmed?.["alias"] &&
       unconfirmed["provider"] === "mistral" &&
       missingAccountModelRows(runtime) &&
       !offeredModelAlias(runtime, alias) &&
-      warning.startsWith(fallbackStart) &&
-      warning.endsWith(fallbackEnd) &&
-      warning.length > fallbackStart.length + fallbackEnd.length
+      missingPinWarning(warning, alias)
     )
       return [];
     if (!keyUsable) return [];
     if (settledModelWarning(runtime, warning)) return [];
-    const display = list(config?.["models"])
-      .map(obj)
-      .find((model) => model?.["alias"] === alias)?.["displayName"];
     return [
       {
         ...shown,
@@ -181,7 +189,7 @@ export function runtimeProblems(runtime: JsonValue | undefined, keyUsable = true
           warning.includes("' is not available") && unfetchedAccountModels(runtime)
             ? `${TEXT.offlineStartRestart} ${shown.text}`
             : shown.text,
-        models: typeof display === "string" && display !== "" ? [alias, display] : [alias],
+        modelWarning: true,
       },
     ];
   });
@@ -228,11 +236,7 @@ export function createConfigNotices(deps: {
   const dismissed = new Set(loadDismissed(deps.persist));
   // Shown in this run: problem id by bell entry id.
   const shown = new Map<number, ConfigProblem>();
-  // Messages of the model-fallback alerts in this run: one alert per model, so a warning about a model one of
-  // them names is not shown, and leaves the bell when such an alert arrives after it.
   const fallbacks: string[] = [];
-  const alerted = (p: ConfigProblem): boolean =>
-    p.models?.some((model) => fallbacks.some((message) => names(message, model))) === true;
   const shownIds = new Set<string>();
   const folders = new Set<string>();
   let adminRead = false;
@@ -245,7 +249,8 @@ export function createConfigNotices(deps: {
 
   const show = (problems: readonly ConfigProblem[]): void => {
     for (const p of problems) {
-      if (dismissed.has(p.id) || shownIds.has(p.id) || alerted(p)) continue;
+      if (dismissed.has(p.id) || shownIds.has(p.id)) continue;
+      if (fallbacks.some((alias) => supersededWarning(p.warning, alias))) continue;
       shownIds.add(p.id);
       shown.set(deps.toasts.push({ kind: "warn", bellKind: "failure", text: p.text }), p);
     }
@@ -303,6 +308,16 @@ export function createConfigNotices(deps: {
       }
       if (read.has(runtime)) continue;
       read.add(runtime);
+      const fallback = obj(runtime)?.["modelChoiceFallbackAlias"];
+      if (typeof fallback === "string" && !fallbacks.includes(fallback)) {
+        fallbacks.push(fallback);
+        for (const [id, problem] of shown) {
+          if (!supersededWarning(problem.warning, fallback)) continue;
+          // This replacement does not count as a dismissal.
+          shown.delete(id);
+          deps.toasts.forget(id);
+        }
+      }
       show(
         runtimeProblems(
           runtime,
@@ -369,16 +384,6 @@ export function createConfigNotices(deps: {
     start(): () => void {
       let wasUsable = keyUsable();
       const stopDismissed = deps.toasts.onDismissed(remember);
-      const stopAlerts = deps.core.listen((event) => {
-        if (event.type !== "alert" || event.kind !== "modelChoiceNotRestored") return;
-        fallbacks.push(event.message);
-        for (const [entry, problem] of [...shown]) {
-          if (!alerted(problem)) continue;
-          // Not the person's dismissal: taken out of `shown` first, so it is not remembered as dismissed.
-          shown.delete(entry);
-          deps.toasts.forget(entry);
-        }
-      });
       scan();
       const stopScan = deps.core.store.subscribe(scan);
       const stopKeys = deps.keys?.store.subscribe(() => {
@@ -392,7 +397,7 @@ export function createConfigNotices(deps: {
         }
         awaiting.clear();
         for (const [entry, problem] of shown) {
-          if (problem.models === undefined) continue;
+          if (problem.modelWarning !== true) continue;
           // A lock is not dismissal. A fresh runtime can report this problem again after unlock.
           shown.delete(entry);
           shownIds.delete(problem.id);
@@ -402,7 +407,6 @@ export function createConfigNotices(deps: {
       return () => {
         keyEpoch += 1;
         stopDismissed();
-        stopAlerts();
         stopScan();
         stopKeys?.();
       };

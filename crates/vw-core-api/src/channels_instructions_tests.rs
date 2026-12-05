@@ -298,6 +298,32 @@ fn case_variant_project_saves_make_the_chat_stale() {
     assert!(state.stale("chat", true, Some(variant)));
 }
 
+#[cfg(windows)]
+#[test]
+fn unc_project_saves_make_only_chats_in_that_folder_stale() {
+    let mut state = State::default();
+    open(&mut state, "in-project", key(1, 1));
+    open(&mut state, "neighbor", key(1, 2));
+
+    state.saved(Some(Path::new(r"\\?\unc\Server\Share\Project")));
+
+    for folder in [
+        r"\\server\share\project",
+        r"\\?\UNC\SERVER\SHARE\PROJECT\nested",
+        r"\\?\uNc\Server\Share\Project\nested",
+    ] {
+        assert!(
+            state.stale("in-project", true, Some(Path::new(folder))),
+            "{folder}"
+        );
+    }
+    assert!(!state.stale(
+        "neighbor",
+        true,
+        Some(Path::new(r"\\server\share\project-other")),
+    ));
+}
+
 #[test]
 fn folder_containment_obeys_each_platform_fold() {
     use super::folder_is_or_under;

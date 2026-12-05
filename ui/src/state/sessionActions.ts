@@ -33,6 +33,42 @@ import type { Toasts } from "./toastStore";
 const FILE_IN_USE =
   "This chat could not be deleted because Windows still has one of its files open. Try again in a moment.";
 
+/** Guidance shown when the user tries to trust a folder without picking it natively first. */
+export const TRUST_PICK_GUIDANCE = "To trust this folder, pick it with “Choose folder…” first.";
+
+/** Plain reason shown when a folder has no project config, skills or instructions to trust. */
+export const NO_PROJECT_SETTINGS_TO_TRUST =
+  "This folder has no project settings, skills or instructions to trust yet.";
+
+/** Parsed answer from `workspace/trust/status`. */
+export interface TrustStatus {
+  status: string | null;
+  files: string[];
+  canTrust: boolean;
+}
+
+const strings = (value: JsonValue | undefined): string[] =>
+  Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
+
+/** Extracts trust status, detected files and whether Vibe accepts a trust decision for the folder. */
+export function parseTrustStatus(result: JsonValue | undefined): TrustStatus {
+  const reply =
+    typeof result === "object" && result !== null && !Array.isArray(result) ? result : null;
+  const details = reply?.["details"];
+  const detailObj =
+    typeof details === "object" && details !== null && !Array.isArray(details) ? details : null;
+  const detected = strings(detailObj?.["detectedFiles"]);
+  const decisions = detailObj?.["availableDecisions"];
+  return {
+    status: typeof reply?.["status"] === "string" ? reply["status"] : null,
+    files: detected.length > 0 ? detected : strings(detailObj?.["repoDetectedFiles"]),
+    canTrust:
+      details === undefined
+        ? true
+        : detailObj !== null && (!Array.isArray(decisions) || decisions.length > 0),
+  };
+}
+
 /** The actions, bound to one app's stores. */
 export function createSessionActions(deps: {
   core: CoreController;
@@ -446,21 +482,17 @@ export function createSessionActions(deps: {
       }
     },
 
-    /** What Vibe says about trust for `cwd` (status and the files that would load). */
-    async trustStatus(cwd: string): Promise<{ status: string; files: string[] } | null> {
+    /** What Vibe says about trust for `cwd` (status, files that would load, and whether it can be trusted). */
+    async trustStatus(
+      cwd: string,
+    ): Promise<{ status: string; files: string[]; canTrust: boolean } | null> {
       try {
         const result = await call("workspace/trust/status", { cwd });
-        const reply = (result as { result?: Record<string, JsonValue> }).result;
-        const details = reply?.["details"];
-        const files =
-          typeof details === "object" && details !== null && !Array.isArray(details)
-            ? details["detectedFiles"]
-            : undefined;
+        const parsed = parseTrustStatus((result as { result?: JsonValue }).result);
         return {
-          status: typeof reply?.["status"] === "string" ? reply["status"] : "untrusted",
-          files: Array.isArray(files)
-            ? files.filter((f): f is string => typeof f === "string")
-            : [],
+          status: parsed.status ?? "untrusted",
+          files: parsed.files,
+          canTrust: parsed.canTrust,
         };
       } catch (thrown) {
         fail(thrown);
@@ -476,9 +508,13 @@ export function createSessionActions(deps: {
         return true;
       } catch (thrown) {
         if (thrown instanceof CoreCallError && thrown.error.code === "denied") {
-          trustGuidance.set(
-            "Only a folder you chose with Choose folder can be trusted. Choose it first.",
-          );
+          trustGuidance.set(TRUST_PICK_GUIDANCE);
+        } else if (
+          thrown instanceof CoreCallError &&
+          (thrown.error.code === "invalidParams" || thrown.error.code === "serverError") &&
+          /No workspace trust decision is available/i.test(thrown.error.message)
+        ) {
+          trustGuidance.set(NO_PROJECT_SETTINGS_TO_TRUST);
         } else fail(thrown);
         return false;
       }

@@ -20,7 +20,7 @@
 //!   capture exist: a model hold that is dropped unreleased leaves the chat's model requests refused until its
 //!   next reopen (`vw-keyproxy` `resume.rs`, `Hold`). In `dispatch_forward` they come before the confirmation
 //!   dialogs, the review baseline, the persisted input and the reopen.
-use std::sync::{OnceLock, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 
 use serde_json::Value;
 
@@ -55,9 +55,46 @@ pub(super) fn reads_project_commands(method: &str) -> bool {
 pub(super) struct Link(OnceLock<Weak<crate::core::Shared>>);
 
 impl Channels {
+    /// Recheck a steer's captured channel and turn after transport capacity waits. This
+    /// authorizes queue commitment only; the writer can await the OS afterwards.
+    pub(super) fn with_steer_check<'a>(
+        &self,
+        method: &'a str,
+        params: &Value,
+        incoming: Option<vw_rpc::CommitCheck<'a>>,
+    ) -> Result<Option<vw_rpc::CommitCheck<'a>>, RpcError> {
+        if method != "turn/steer" {
+            return Ok(incoming);
+        }
+        let shared = self
+            .admission_core()
+            .ok_or_else(|| local_error(method, crate::stops::stale_steer()))?;
+        let Some(captured) = crate::stops::SteerAdmission::capture(&shared, method, params)
+            .map_err(|error| local_error(method, error))?
+        else {
+            return Ok(incoming);
+        };
+        Ok(Some(Box::new(move |commit| {
+            captured
+                .check(&shared)
+                .map_err(|error| local_error(method, error))?;
+            // All snapshot locks have ended before another owner's check or the enqueue.
+            if let Some(check) = incoming {
+                check(commit)
+            } else {
+                commit();
+                Ok(())
+            }
+        })))
+    }
+
     /// Hands the registry the core it checks against (see `Link`). Weak, because the core owns the registry.
     pub(crate) fn bind_last_admit(&self, shared: Weak<crate::core::Shared>) {
         let _ = self.admit_core.0.set(shared);
+    }
+
+    pub(super) fn admission_core(&self) -> Option<Arc<crate::core::Shared>> {
+        self.admit_core.0.get().and_then(Weak::upgrade)
     }
 
     /// The last registry check before handing off `method`. `Ok` for a method Vibe does not read the project for.
@@ -69,7 +106,7 @@ impl Channels {
         if !reads_project_commands(method) {
             return Ok(());
         }
-        let Some(shared) = self.admit_core.0.get().and_then(Weak::upgrade) else {
+        let Some(shared) = self.admission_core() else {
             return Err(local_error(method, crate::project_mcp::unchecked(method)));
         };
         // Boxed: the check may read an unlisted chat through the gate, which comes back to this registry.

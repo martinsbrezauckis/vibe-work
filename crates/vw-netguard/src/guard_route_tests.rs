@@ -53,9 +53,12 @@ async fn proxy_change_watcher_revokes_an_open_connection_without_a_new_accept() 
     let previous = Arc::new(Mutex::new(None));
     let (enabled, mut existing) = tokio::sync::watch::channel(true);
     let read = Arc::clone(&current);
-    let watcher = super::watch_route(Arc::clone(&previous), enabled, move || {
-        Ok(read.load(Ordering::SeqCst))
-    });
+    let watcher = super::watch_route(
+        Arc::clone(&previous),
+        enabled,
+        move || Ok(read.load(Ordering::SeqCst)),
+        || true,
+    );
     tokio::time::timeout(Duration::from_secs(2), async {
         while previous.lock().unwrap().is_none() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -84,12 +87,15 @@ async fn system_fingerprint_churn_keeps_a_manual_proxy_connection_open() {
     let (enabled, mut manual_connection) = tokio::sync::watch::channel(true);
     let (route_changed, mut system_connection) = tokio::sync::watch::channel(true);
     let read = Arc::clone(&current);
-    let watcher = super::watch_route(Arc::clone(&previous), route_changed, move || {
-        match read.load(Ordering::SeqCst) {
+    let watcher = super::watch_route(
+        Arc::clone(&previous),
+        route_changed,
+        move || match read.load(Ordering::SeqCst) {
             255 => Err("unavailable"),
             value => Ok(value),
-        }
-    });
+        },
+        || true,
+    );
     tokio::time::timeout(Duration::from_secs(2), async {
         while previous.lock().unwrap().is_none() {
             tokio::time::sleep(Duration::from_millis(10)).await;

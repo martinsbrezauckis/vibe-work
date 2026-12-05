@@ -76,11 +76,30 @@ fn kill_guard(args: &[String], guard: Option<hook::Guard>) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn decode_endpoint_hex(hex: &str) -> Option<PathBuf> {
+    if hex.is_empty() || !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(hex.len() / 2);
+    let (chunks, _) = hex.as_bytes().as_chunks::<2>();
+    for pair in chunks {
+        let text = std::str::from_utf8(pair).ok()?;
+        bytes.push(u8::from_str_radix(text, 16).ok()?);
+    }
+    String::from_utf8(bytes).ok().map(PathBuf::from)
+}
+
 fn endpoint_file(args: &[String], inherited: Option<std::ffi::OsString>) -> PathBuf {
     args.iter()
         .position(|a| a == "--endpoint-file")
         .and_then(|i| args.get(i + 1))
         .map(PathBuf::from)
+        .or_else(|| {
+            args.iter()
+                .position(|a| a == "--endpoint-hex")
+                .and_then(|i| args.get(i + 1))
+                .and_then(|hex| decode_endpoint_hex(hex))
+        })
         .or_else(|| inherited.map(PathBuf::from))
         .unwrap_or_default()
 }
@@ -177,7 +196,7 @@ mod tests {
 
     #[test]
     fn hook_endpoint_environment_is_literal_and_explicit_file_takes_precedence() {
-        let path = r"C:\OneDrive - Mārtiņš\$`';&\hook.json";
+        let path = r"C:\OneDrive - Vārtiņš\$`';&\hook.json";
         assert_eq!(endpoint_file(&[], Some(path.into())), PathBuf::from(path));
         assert_eq!(
             endpoint_file(
@@ -187,6 +206,50 @@ mod tests {
             PathBuf::from("explicit.json")
         );
         assert_eq!(endpoint_file(&[], None), PathBuf::new());
+    }
+
+    #[test]
+    fn hook_endpoint_hex_flag_decodes_without_environment() {
+        use std::fmt::Write as _;
+
+        let path = r"C:\Users\Vārtiņš\AppData\Local\vw\hook.json";
+        let mut hex = String::with_capacity(path.len() * 2);
+        for b in path.as_bytes() {
+            let _ = write!(hex, "{b:02x}");
+        }
+        assert_eq!(
+            endpoint_file(
+                &[
+                    "vw-agent-tools".into(),
+                    "kill-guard".into(),
+                    "--endpoint-hex".into(),
+                    hex,
+                ],
+                None
+            ),
+            PathBuf::from(path)
+        );
+        assert_eq!(
+            endpoint_file(
+                &["kill-guard".into(), "--endpoint-hex".into(), "zz".into()],
+                None
+            ),
+            PathBuf::new()
+        );
+        assert_eq!(
+            endpoint_file(
+                &["kill-guard".into(), "--endpoint-hex".into(), "abc".into()],
+                None
+            ),
+            PathBuf::new()
+        );
+        assert_eq!(
+            endpoint_file(
+                &["kill-guard".into(), "--endpoint-hex".into(), "ff".into()],
+                None
+            ),
+            PathBuf::new()
+        );
     }
 
     // PREDICT: the base CLI treats the app-owned command MCP launcher as an unknown mode (exit 2).

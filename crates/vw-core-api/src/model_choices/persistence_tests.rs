@@ -1,6 +1,6 @@
 //! Persistence regressions for chat choices. Uses real private files, without a Vibe process.
 //! Called by cargo test; checks migration, atomic acceptance and the reader/writer size contract.
-use super::{Choices, actual, provenance};
+use super::{Choices, DetachedModelIdentity, actual, provenance};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -280,8 +280,11 @@ fn detached_picks_overlay_both_fields_without_mutating_pins_or_other_chats() {
         choices.detached_session(&original),
         (
             json!({"id":"first","model":"chosen","reasoningEffort":"low","title":"kept"}),
-            "chosen-name".into(),
-            "llamacpp".into()
+            DetachedModelIdentity {
+                name: "chosen-name".into(),
+                provider: "llamacpp".into(),
+                display_name: None,
+            },
         )
     );
     assert_eq!(original["model"], "old");
@@ -346,16 +349,22 @@ fn detached_backend_bound_remembered_choices_show_each_chats_model_and_effort() 
         choices.detached_session(&first),
         (
             json!({"id":"first","model":"saved","reasoningEffort":"low"}),
-            "saved-wire".into(),
-            "mistral".into()
+            DetachedModelIdentity {
+                name: "saved-wire".into(),
+                provider: "mistral".into(),
+                display_name: Some("Saved model".into()),
+            },
         )
     );
     assert_eq!(
         choices.detached_session(&second),
         (
             json!({"id":"second","model":"other","reasoningEffort":"off"}),
-            "other-wire".into(),
-            "mistral".into()
+            DetachedModelIdentity {
+                name: "other-wire".into(),
+                provider: "mistral".into(),
+                display_name: Some("Other model".into()),
+            },
         )
     );
     assert_eq!(first["model"], "runtime-fallback");

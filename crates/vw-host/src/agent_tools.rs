@@ -8,8 +8,8 @@
 //! - **Git Bash and PowerShell (Windows):** a copy of the binary runs Vibe's Git Bash (or, without Git Bash, its
 //!   PowerShell) in a kill-on-close job without the server's `GIT_REDIRECT_STDIN` ([`crate::git_bash`],
 //!   [`crate::powershell_shell`]).
-//! - **`hooks.toml`:** Vibe Work owns this `VIBE_HOME`; our hook lives in a marked block that is replaced
-//!   on every start (new binary or data path) and anything outside it is kept. Vibe 3.0.4 can run native plugin
+//! - **`hooks.toml`:** Vibe Work owns this `VIBE_HOME`; our hook is passed directly to the launcher. Its mirror
+//!   lives in a marked block that is replaced on every start and anything outside it is kept. Vibe 3.0.4 can run native plugin
 //!   hooks; VW refuses those subprocesses because they bypass our tool guards. Our guards stay in this file,
 //!   also in auto-approve, and the bundled plugin contains no hooks.
 //! - **Plugin:** `vibe-app-server --additional-builtin-plugin-root <dir>` with `<dir>/vw/` (skill
@@ -45,6 +45,7 @@ const END: &str = "# <<< vibe-work guards <<<";
 const LEGACY_BEGIN: &str =
     "# >>> vibe-work kill guard (managed by Vibe Work: this block is rewritten at every start) >>>";
 const LEGACY_END: &str = "# <<< vibe-work kill guard <<<";
+const MANAGED_HOOKS_ENV: &str = "VW_MANAGED_HOOKS";
 
 /// The binary next to `exe` (the running app), if present.
 #[must_use]
@@ -137,17 +138,26 @@ pub fn configure_hooks(
             .extra_env
             .extend(hook_environment(&config.endpoint_file(), exclusions));
     }
-    write_hooks(
-        &supervisor.vibe_home,
+    set_managed_hooks(
+        supervisor,
         Some(&hook_block(&config.binary, &config.endpoint_file())),
     )
 }
 
-/// Windows invokes the binary directly with a line parsed identically by Git Bash and PowerShell.
+/// Windows invokes the binary directly with a line parsed identically by Git Bash and PowerShell,
+/// encoding the UTF-8 endpoint path in hex so shared CLI chats need no extra hook environment.
 /// Unix keeps its existing shell quoting.
 fn hook_command(binary: &Path, endpoint: &Path, action: &str, windows: bool) -> String {
     if windows {
-        format!("{} {action}", windows_hook_binary(binary))
+        let command = windows_hook_binary(binary);
+        if let Some(path) = endpoint.to_str() {
+            format!(
+                "{command} {action} --endpoint-hex {}",
+                encode_hex(path.as_bytes())
+            )
+        } else {
+            format!("{command} {action}")
+        }
     } else {
         format!(
             "{} {action} --endpoint-file {}",
@@ -155,6 +165,14 @@ fn hook_command(binary: &Path, endpoint: &Path, action: &str, windows: bool) -> 
             shell_quote(endpoint)
         )
     }
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 
 /// A TOML basic string.
@@ -310,6 +328,18 @@ pub fn write_hooks(vibe_home: &Path, block: Option<&str>) -> Result<(), String> 
     std::fs::write(&path, updated).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+fn set_managed_hooks(supervisor: &mut SupervisorConfig, block: Option<&str>) -> Result<(), String> {
+    supervisor
+        .extra_env
+        .retain(|(name, _)| !name.eq_ignore_ascii_case(MANAGED_HOOKS_ENV));
+    if let Some(text) = block {
+        supervisor
+            .extra_env
+            .push((MANAGED_HOOKS_ENV.to_owned(), text.into()));
+    }
+    write_hooks(&supervisor.vibe_home, block)
+}
+
 /// Turns the session tools on for this run: core config, `hooks.toml`, plugin root. With `binary = None` the
 /// tools are off and our hook block is removed. Returns a line for the log.
 ///
@@ -349,7 +379,7 @@ pub fn prepare(
     #[cfg(not(windows))]
     let shell = String::new();
     let Some(binary) = binary else {
-        write_hooks(&supervisor.vibe_home, None)?;
+        set_managed_hooks(supervisor, None)?;
         let note = note_line(&supervisor.vibe_home, false);
         return Ok(format!("agent tools off: {BINARY} not found{note}{shell}"));
     };
@@ -391,8 +421,8 @@ pub fn prepare_unavailable(
         let _ = data_dir;
         String::new()
     };
-    write_hooks(
-        &supervisor.vibe_home,
+    set_managed_hooks(
+        supervisor,
         Some(&refusal_block(&unavailable_reason(problem))),
     )?;
     // The skills and the always-on note are text only (no tool, no hook): they stay, so the agent keeps its trusted

@@ -53,7 +53,36 @@ const nearbyLabel = el => clip(nearbyLabelText(el), 160);
 // The built-in twin of the Chrome Control helper's sign-in target rule (broker/src/bidi/protected-field.js, vault target):
 // which fields only the person completes. PIN words are whole words after folding (the helper lists the same ones);
 // the Chinese, Japanese and Korean word counts anywhere, as those scripts put no spaces between words.
-const PIN_WORDS = ["pin", "geheimzahl", "geheimnummer", "número secreto", "codice segreto", "пин", "pincode", "cardpin"].map(foldWords);
+const PIN_WORDS = ["pin", "geheimzahl", "geheimnummer", "número secreto", "codice segreto", "пин", "pincode", "cardpin", "pinnumber"].map(foldWords);
+// Helper protected-field.js CARD, CARD_SIGN_IN and SECURITY at 73ea3106e01286faf1605619715ff98d09a0627d.
+const LOGIN_CARD = [
+  "card number", "cardnumber", "credit card number", "creditcardnumber",
+  "card num", "cardnum", "creditcardnum",
+  "card no", "cardno", "creditcardno", "cc number", "ccnumber",
+  "cc num", "ccnum", "pan", "cardpan",
+  "primary account number", "primaryaccountnumber", "primary account num",
+  "primaryaccountnum", "primary account no", "primaryaccountno",
+  "cardholder name", "cardholdername", "card holder name",
+  "name on card", "name on the card", "nameoncard",
+  "cvc", "cvv", "csc",
+  "exp", "exp date", "expdate", "expmm", "expyy", "expmonth", "expyear",
+  "expiry", "expirydate", "expirymonth", "expiryyear",
+  "expiration", "expirationdate", "expirationmonth", "expirationyear",
+  "cardexp", "ccexp", "ccexpiry", "ccexpiration",
+  "valid thru", "validthru", "valid through", "validthrough",
+  "mm yy", "mmyy", "mm yyyy", "mmyyyy",
+  "card expiry", "card expiration",
+  "kartes numurs", "kartes numuru", "kartes nr", "derīguma termiņš",
+  "derīguma termiņu", "kortelės numeris", "kortelės numerį", "kaardi number",
+  "kaardinumber", "kartennummer", "kreditkartennummer", "prüfnummer",
+  "kartenprüfnummer", "numéro de carte", "numéro de la carte", "cryptogramme",
+  "número de tarjeta", "número de la tarjeta", "номер карты", "номер карточки",
+  "cardcvv", "cardcvc", "cardcsc", "cardexpiry",
+  "cardexpiration", "card verification number", "card verification code", "cvn",
+  "security code", "drošības kods", "drošības kodu", "saugos kodas",
+  "turvakood", "sicherheitscode", "code de sécurité", "código de seguridad",
+  "код безопасности", "securitycode"
+].map(foldWords);
 const PIN_GLUED = ["暗証番号"].map(word => foldWords(word).trim());
 // A source is folded the way the helper folds it: diacritics and invisible characters dropped; a word ends at "_", at a digit
 // after a letter, at a case change and where Latin letters meet another script ("PIN码" is "pin 码", "cardPin" is "card pin").
@@ -69,16 +98,17 @@ const PERSON_ONLY_LIMIT = 20000;
 // checked) or "" for any other field. Name, id, aria-label, placeholder, test id, <label>s and nearby text are each folded on
 // their own and read twice, as written and in lower case ("CvV", "PassWord"); either reading counts. Whole words only:
 // card_cvv, cvv2, pin_code and pinCode count, pinterest_password and shopping_password do not.
-const personOnlyKind = el => {
+const personOnlyKind = (el, signIn = false) => {
   if (!["input", "textarea", "select"].includes(el.localName) && !el.isContentEditable) return "";
   const auto = String(el.getAttribute("autocomplete") || "").toLowerCase();
   if (/\bcc-/.test(auto)) return "card";
   const sources = ["name", "id", "aria-label", "placeholder", "data-testid"].map(name => String(el.getAttribute(name) || ""));
-  sources.push(fieldLabelText(el, PERSON_ONLY_LIMIT + 1), nearbyLabelText(el));
+  if (signIn) sources.push(String(el.getAttribute("title") || ""));
+  sources.push(fieldLabelText(el, PERSON_ONLY_LIMIT + 1, signIn), nearbyLabelText(el));
   if (sources.some(source => source.length > PERSON_ONLY_LIMIT)) return "unchecked";
   const texts = [sources.map(protectedWords), sources.map(source => protectedWords(source.toLowerCase()))].map(parts => ` ${parts.join(" ")} `);
   const has = (text, phrases) => phrases.some(phrase => text.includes(phrase));
-  if (texts.some(text => CARD_META.test(text) || has(text, LOCAL_CARD) || has(text, LOCAL_SECURITY))) return "card";
+  if (texts.some(text => signIn ? has(text, LOGIN_CARD) : CARD_META.test(text) || has(text, LOCAL_CARD) || has(text, LOCAL_SECURITY))) return "card";
   if (texts.some(text => has(text, PIN_WORDS) || PIN_GLUED.some(word => text.includes(word)))) return "pin";
   // A listed phrase also counts written as one word ("einmalpasswort"); the glued Chinese, Japanese and Korean ones count anywhere.
   const code = text => OTP_META.test(text) || has(text, LOCAL_ONE_TIME) || LOCAL_ONE_TIME_GLUED.some(word => text.includes(word)) ||

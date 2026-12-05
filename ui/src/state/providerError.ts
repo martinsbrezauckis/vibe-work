@@ -173,7 +173,7 @@ export const RELAY_ERROR_LINES: ReadonlyMap<string, string> = new Map([
   ],
   [
     "vibe_work_proxy_lookup_failed",
-    "Vibe Work could not read this computer's proxy setup. Your saved messages are kept. Check the system proxy or PAC settings, or enter a proxy in Settings > Network. Then try again.",
+    "The proxy did not answer. Your saved messages are kept. Turn the proxy off in Settings or retry in the app window.",
   ],
   [
     "vibe_work_manual_proxy_invalid",

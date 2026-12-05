@@ -17,6 +17,11 @@ impl NetGuard {
         if current.same_configuration(&upstream) {
             return;
         }
+        #[cfg(feature = "proxy-transports")]
+        self.inner.proxy_disabled.store(
+            upstream.proxy_disabled(),
+            std::sync::atomic::Ordering::Release,
+        );
         *current = Arc::new(upstream);
         // Every accepted connection watches availability, including manual and Linux routes.
         self.inner.enabled.send_modify(|_| {});

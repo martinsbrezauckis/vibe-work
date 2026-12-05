@@ -47,9 +47,14 @@ impl Supervisor {
         self.inner.admission.read().await
     }
 
+    /// Blocks external command admission while the core finishes starting a server.
+    pub async fn hold_admission(&self) -> OwnedRwLockWriteGuard<()> {
+        self.inner.admission.clone().write_owned().await
+    }
+
     /// Closes admission synchronously after earlier commands drain. Returns `None` if no live ready server remains.
     pub async fn hold_restart(&self) -> Option<RestartHold> {
-        let guard = self.inner.admission.clone().write_owned().await;
+        let guard = self.hold_admission().await;
         let generation = match &*self.inner.state.borrow() {
             SupervisorState::Ready { generation, .. } => *generation,
             _ => return None,
@@ -135,5 +140,51 @@ impl Drop for RestartHold {
             let _guard = guard;
             let _ = state.wait_for(done).await;
         });
+    }
+}
+
+#[cfg(test)]
+mod connection_tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::SupervisorConfig;
+
+    #[tokio::test]
+    async fn lobby_wait_skips_a_published_connection_to_the_dead_process() {
+        let config = SupervisorConfig::new("unused".into(), "unused".into(), "unused".into());
+        let supervisor =
+            Supervisor::pending(config, Arc::new(crate::NoSecret), SupervisorState::Starting);
+        let config = vw_rpc::ConnectionConfig {
+            interrupt_before_close: true,
+            ..Default::default()
+        };
+        let (output, _old_peer) = tokio::io::duplex(64);
+        let old_process =
+            vw_rpc::MultiplexerBuilder::new(config.clone()).start(output, tokio::io::sink());
+        let old_lobby = old_process.open_channel().unwrap();
+        let owner = old_process.open_channel().unwrap();
+        supervisor
+            .inner
+            .conn
+            .send_replace(Some((old_lobby.clone(), 1)));
+        owner.abort_close();
+        assert!(old_lobby.process_died());
+        assert!(old_lobby.death().is_none());
+
+        let (output, _new_peer) = tokio::io::duplex(64);
+        let new_process = vw_rpc::MultiplexerBuilder::new(config).start(output, tokio::io::sink());
+        let new_lobby = new_process.open_channel().unwrap();
+        let inner = supervisor.inner.clone();
+        let replacement = tokio::spawn(async move {
+            inner.conn.send_replace(Some((new_lobby, 2)));
+        });
+        let (lobby, generation) = supervisor
+            .connection_tagged(Duration::from_secs(2))
+            .await
+            .unwrap();
+        replacement.await.unwrap();
+        assert_eq!(generation, 2);
+        assert!(!lobby.process_died());
     }
 }

@@ -132,7 +132,13 @@ async fn person_never_push_refuses_in_both_modes_before_any_remote_change() {
         )
         .await
         .unwrap_err();
-        assert_eq!(error, "Not run: your rule for mcp_vw.push says Never.");
+        assert_eq!(
+            error,
+            format!(
+                "Not run: your rule for \"{}\" says Never.",
+                vw_vocabulary::own_tools::PUSH
+            )
+        );
         assert!(f.core.asks().is_empty(), "{access}");
         assert!(!remote_has_main(&f), "{access}");
         f.finish().await;

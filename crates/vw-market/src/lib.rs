@@ -17,6 +17,8 @@ mod archive;
 mod assemble;
 pub mod catalog;
 mod catalog_rules;
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+pub mod cut_installer;
 mod digest;
 mod error;
 mod fetch;

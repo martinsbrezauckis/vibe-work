@@ -17,15 +17,16 @@ const SKIP: &[&str] = &[
 ];
 const MAX_SEARCH_FILE: u64 = 1 << 20;
 
-fn read_search_file(path: &Path) -> std::io::Result<Vec<u8>> {
+fn read_search_file(root: &Path, rel: &str, full: &Path) -> std::io::Result<Vec<u8>> {
     #[cfg(unix)]
     {
         use rustix::fs::{Mode, OFlags};
         use std::io::Read as _;
 
+        let _ = (root, rel);
         let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let mut file = std::fs::File::from(
-            rustix::fs::open(path, flags, Mode::empty()).map_err(std::io::Error::from)?,
+            rustix::fs::open(full, flags, Mode::empty()).map_err(std::io::Error::from)?,
         );
         if !file.metadata()?.is_file() {
             return Err(std::io::Error::other("special search file opened"));
@@ -41,7 +42,53 @@ fn read_search_file(path: &Path) -> std::io::Result<Vec<u8>> {
     }
     #[cfg(not(unix))]
     {
-        std::fs::read(path)
+        use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt as _};
+        use cap_std::fs::{Dir, OpenOptions};
+        use std::io::Read as _;
+
+        let _ = full;
+
+        let dir = Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
+        let parent_rel = Path::new(rel).parent().unwrap_or(Path::new(""));
+        let parent = crate::search_walk::directory(&dir, parent_rel)?;
+        let name = Path::new(rel)
+            .file_name()
+            .ok_or(std::io::ErrorKind::InvalidInput)?;
+        let meta = parent.symlink_metadata(name)?;
+        #[cfg(windows)]
+        {
+            use cap_std::fs::MetadataExt as _;
+            if meta.file_attributes() & 0x400 != 0 {
+                return Err(std::io::Error::other("path contains a reparse point"));
+            }
+        }
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(std::io::Error::other("special search file"));
+        }
+        let mut options = OpenOptions::new();
+        options.read(true).follow(FollowSymlinks::No);
+        let mut file = parent.open_with(name, &options)?.into_std();
+        let held = file.metadata()?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt as _;
+            if held.file_attributes() & 0x400 != 0 {
+                return Err(std::io::Error::other("reparse search file opened"));
+            }
+        }
+        if !held.is_file() || held.len() > MAX_SEARCH_FILE {
+            return Err(std::io::Error::other(
+                "special or oversized search file opened",
+            ));
+        }
+        let mut bytes = Vec::new();
+        (&mut file)
+            .take(MAX_SEARCH_FILE + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_SEARCH_FILE {
+            return Err(std::io::Error::other("search file exceeded read limit"));
+        }
+        Ok(bytes)
     }
 }
 pub(crate) fn failed() -> CoreError {
@@ -281,7 +328,7 @@ pub(crate) fn search(
                 hook(&full);
             }
         });
-        let Ok(content) = read_search_file(&full) else {
+        let Ok(content) = read_search_file(root, &path, &full) else {
             continue;
         };
         bytes += content.len();

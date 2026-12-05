@@ -36,6 +36,7 @@ mod a11y_notice;
 mod attention;
 mod browser_video;
 mod commands;
+mod cut_desktop;
 mod dialog_plugin;
 mod dialogs;
 mod feedback_entry;
@@ -62,6 +63,7 @@ mod window_focus;
 
 use tauri::webview::{PageLoadEvent, PermissionResponse};
 use tauri::{Manager, RunEvent};
+#[cfg(not(target_os = "linux"))]
 use vw_core_api::{Command, PreviewRequest};
 use vw_host::HostHandle;
 use vw_host::navigation::navigation_allowed;
@@ -101,10 +103,12 @@ fn navigation_guard() -> tauri::plugin::TauriPlugin<tauri::Wry> {
         .on_page_load(|webview, payload| {
             if webview.label() == MAIN_WINDOW {
                 if payload.event() == PageLoadEvent::Started {
-                    webview
-                        .app_handle()
-                        .state::<HostHandle>()
-                        .main_ui_load_started(&tauri::async_runtime::handle().inner().clone());
+                    let host = webview.app_handle().state::<HostHandle>();
+                    host.main_ui_load_started(&tauri::async_runtime::handle().inner().clone());
+                    #[cfg(all(windows, target_arch = "x86_64"))]
+                    if navigation_allowed(payload.url(), startup::DEV_BUILD) {
+                        cut_desktop::publish_document(webview, &host);
+                    }
                 }
                 tray::main_page_event(webview.app_handle(), payload.event());
             }
@@ -129,6 +133,7 @@ fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
     {
         tray::close(window, api);
     }
+    #[cfg(not(target_os = "linux"))]
     if window.label() == "main"
         && matches!(
             event,
@@ -156,6 +161,7 @@ fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
 }
 
 /// Sends native minimize/show changes to the core; the document's visibility report cannot see every OS transition.
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn report_native_window_visibility<R: tauri::Runtime>(window: &tauri::Window<R>) {
     let (Ok(minimized), Ok(visible)) = (window.is_minimized(), window.is_visible()) else {
         return;
@@ -260,9 +266,12 @@ fn log_a11y_bus(check: &vw_platform::a11y_bus::A11yBusCheck) {
 fn bridge_commands() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
     tauri::generate_handler![
         commands::core_execute,
+        cut_desktop::desktop_shellx_cut,
+        cut_desktop::desktop_shellx_cut_connector,
         commands::desktop_settings,
         commands::desktop_preferences,
         commands::desktop_startup_accessibility_notice,
+        commands::proxy_lookup_notice,
         attention::desktop_attention,
         commands::desktop_subscribe,
         commands::desktop_focus_subscribe,

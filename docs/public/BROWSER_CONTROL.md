@@ -85,7 +85,7 @@ With Full access, the agent can clear local or session storage for an exact site
 
 In the built-in browser, card, PIN and password values stay masked while the rest of the page stays usable. A page script that reaches a protected field can have its result withheld. An earlier protected page does not block tools on a later clean page on the same site.
 
-Saving a page's password or key to the vault is available in the built-in browser. Card numbers, security codes, expiry values and PINs cannot be saved this way. Chrome and Edge need both an extension and a helper with `vault.capture.v2`: the published Chrome and Edge extension 0.1.15 receives an update-first message before any private capture request is made. Full Chrome/Edge capture needs a later extension release. This app has no Firefox or Safari page-to-vault capture route.
+Saving a page's password or key to the vault is available in the built-in browser. Card numbers, security codes, expiry values and PINs cannot be saved this way. In Chrome and Edge, saving from a page requires the extension and the helper to both support `vault.capture.v2`. The Store extension 0.1.21 supports it. If the extension lacks support, Vibe Work asks you to update it before requesting capture. This app has no Firefox or Safari page-to-vault capture route.
 
 Form submissions are allowed in Accept edits and Full access. Delayed work may not be attributed to the click. Receipts describe observed effects, not completed business transactions; unknown outcomes are not replayed.
 

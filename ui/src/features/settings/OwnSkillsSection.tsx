@@ -10,6 +10,7 @@ import { useStore } from "../../state/createStore";
 import { ownSkillDirty, ownSkillsFor } from "../../state/ownSkills";
 import type { CoreController } from "../../state/coreStore";
 import { useApp } from "../shell/AppContext";
+import { NO_PROJECT_SETTINGS_TO_TRUST } from "../../state/sessionActions";
 import { useCoreState } from "../shell/hooks";
 import { DocEditorView } from "./DocEditor";
 import { plural } from "./allowed/wording";
@@ -19,6 +20,8 @@ interface Props {
   scope: Scope;
   projectRoot: string | null;
   trust?: string | null;
+  trustable?: boolean | undefined;
+  onChanged?: (() => void) | undefined;
   onTrust?: (() => void) | undefined;
 }
 
@@ -60,6 +63,8 @@ function OwnSkillsLive({
   scope,
   projectRoot,
   trust,
+  trustable,
+  onChanged,
   onTrust,
 }: Props & { core: CoreController }) {
   const controller = useMemo(() => ownSkillsFor(core, projectRoot), [core, projectRoot]);
@@ -107,10 +112,12 @@ function OwnSkillsLive({
   const save = async (): Promise<void> => {
     const name = editor?.name ?? null;
     await controller.actions.save();
-    if (controller.store.get().editor?.view.error === null)
+    if (controller.store.get().editor?.view.error === null) {
+      onChanged?.();
       window.setTimeout(() => {
         focusRow(name);
       }, 0);
+    }
   };
   const discard = (): void => {
     controller.actions.discard();
@@ -118,11 +125,13 @@ function OwnSkillsLive({
   };
   const remove = (name: string): void => {
     void controller.actions.delete(name).then(() => {
-      if (!controller.store.get().rows.some((row) => row.name === name))
+      if (!controller.store.get().rows.some((row) => row.name === name)) {
+        onChanged?.();
         window.setTimeout(() => {
           if (ownSkillDirty(controller.store.get().editor)) descriptionRef.current?.focus();
           else focusRow(null);
         }, 0);
+      }
     });
   };
 
@@ -152,9 +161,18 @@ function OwnSkillsLive({
       </div>
       {scope === "project" && (trust ?? state.trust) === "untrusted" && (
         <div className="key-line">
-          <p>Vibe will not use project skills until the folder is trusted.</p>
+          <p>
+            {trustable === false
+              ? NO_PROJECT_SETTINGS_TO_TRUST
+              : "Vibe will not use project skills until the folder is trusted."}
+          </p>
           {onTrust !== undefined && (
-            <Button data-testid="projects.skills-trust" shape="outlined" onClick={onTrust}>
+            <Button
+              data-testid="projects.skills-trust"
+              shape="outlined"
+              disabled={trustable === false}
+              onClick={onTrust}
+            >
               Trust this folder
             </Button>
           )}

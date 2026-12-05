@@ -55,7 +55,7 @@ fn skills_authentication_uses_the_apps_key_state_and_keeps_the_catalog() {
             std::path::Path::new("/nonexistent-home"),
             std::path::Path::new("/nonexistent-folder"),
         );
-        let result = super::board(view, false, usable_key, &places);
+        let result = super::board(view, false, usable_key, &places, &[]);
         assert_eq!(result.authenticated, usable_key);
         assert!(result.catalog_loaded);
         assert_eq!(result.skills[0].name, "release-notes");

@@ -98,6 +98,15 @@ impl Choice {
     }
 }
 
+/// Saved model identity for the detached composer, from one record snapshot.
+#[derive(Default)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
+pub(crate) struct DetachedModelIdentity {
+    pub(crate) name: String,
+    pub(crate) provider: String,
+    pub(crate) display_name: Option<String>,
+}
+
 /// Accepted chat picks and recovery defaults awaiting Vibe's durable turn pins.
 pub(crate) struct Choices {
     records: Records,
@@ -177,12 +186,12 @@ impl Choices {
     /// what Vibe's alias-only pin stands for in that chat ([`retired_row`]).
     #[cfg(test)]
     pub(crate) fn saved_name(&self, id: &str, alias: &str) -> String {
-        Self::saved_identity(&self.records.get(id), alias).0
+        Self::saved_identity(&self.records.get(id), alias).name
     }
 
     /// Projects the saved choice that reopen will replay for a detached display.
     /// Legacy remembered choices without a backend still use Vibe's stored pins.
-    pub(crate) fn detached_session(&self, session: &Value) -> (Value, String, String) {
+    pub(crate) fn detached_session(&self, session: &Value) -> (Value, DetachedModelIdentity) {
         let mut projected = session.clone();
         let record = session["id"]
             .as_str()
@@ -192,19 +201,29 @@ impl Choices {
             projected["model"] = json!(choice.alias);
             projected["reasoningEffort"] = json!(choice.effort);
         }
-        let (name, provider) = projected["model"]
+        let identity = projected["model"]
             .as_str()
             .map(|alias| Self::saved_identity(&record, alias))
             .unwrap_or_default();
-        (projected, name, provider)
+        (projected, identity)
     }
 
-    /// Read both identity fields from one record snapshot; a concurrent choice update cannot mix them.
-    fn saved_identity(record: &records::Record, alias: &str) -> (String, String) {
+    /// Only a backend-bound choice can lend its own display name to a detached model.
+    fn saved_identity(record: &records::Record, alias: &str) -> DetachedModelIdentity {
         record
             .expected()
             .filter(|saved| saved.alias == alias)
-            .map(|saved| (saved.name, saved.provider))
+            .map(|saved| {
+                let bound = !saved.provider_key.is_empty()
+                    && !saved.provider.is_empty()
+                    && !saved.name.is_empty();
+                DetachedModelIdentity {
+                    name: saved.name,
+                    provider: saved.provider,
+                    display_name: (bound && !saved.display_name.trim().is_empty())
+                        .then_some(saved.display_name),
+                }
+            })
             .unwrap_or_default()
     }
 

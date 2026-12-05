@@ -19,7 +19,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use serde_json::{Value, json};
 use vw_worktrees::{Decision, Records, WorktreeError};
@@ -56,6 +56,8 @@ pub(crate) struct WorktreesState {
     records: OnceLock<Records>,
     /// One start or removal at a time (two starts could pick the same free name).
     pub(crate) lock: tokio::sync::Mutex<()>,
+    /// One runtime may carry several copies. Its uncertain close excludes new work.
+    pub(crate) copy_close_admission: Arc<tokio::sync::RwLock<()>>,
     /// First-turn setup facts already sent during this run; serialized across concurrent starts.
     pub(crate) setup_sent: tokio::sync::Mutex<HashSet<String>>,
 }
@@ -69,6 +71,7 @@ impl WorktreesState {
             vibe_root: vibe_home.join("worktrees"),
             records: OnceLock::new(),
             lock: tokio::sync::Mutex::new(()),
+            copy_close_admission: Arc::default(),
             setup_sent: tokio::sync::Mutex::new(HashSet::new()),
         }
     }

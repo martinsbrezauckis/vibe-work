@@ -9,6 +9,8 @@ import os
 import sys
 from pathlib import Path
 
+require_guarded_vibe("plugin inventory")  # noqa: F821 - market_discovery.rs prepends the shared gate
+
 from vibe.app_server._plugins import packaged_builtin_plugin_roots
 from vibe.core.config.harness_files import HarnessFilesManager, init_harness_files_manager
 from vibe.core.config import VibeConfigSchema
@@ -120,8 +122,12 @@ def project(result, off=False):
         locked = False
         if not native_enabled and plugin.name in config.config.disabled_plugins:
             from vibe.core.plugins import PluginToggles
-            own = config.get_layer(UserConfigLayer.NAME).cached_data
-            switches = PluginToggles(config.config, getattr(own, "disabled_plugins", []) or [])
+            if "own_disabled" in PluginToggles.__dataclass_fields__:
+                own = config.get_layer(UserConfigLayer.NAME).cached_data
+                switches = PluginToggles(config.config, getattr(own, "disabled_plugins", []) or [])
+            else:
+                # The current resolver takes switch origins from the built config.
+                switches = PluginToggles(config.config)
             locked = switches.locked(plugin)
             if locked:
                 issues.append("Off: set outside Vibe Work's Tools page (another Vibe config layer or VIBE_DISABLED_PLUGINS). Change it there.")

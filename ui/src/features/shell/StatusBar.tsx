@@ -39,6 +39,12 @@ function Server() {
     case "connecting":
     case "starting":
       return <span>Connecting to Vibe…</span>;
+    case "waitingForVault":
+      return (
+        <span>
+          <span className="warn">■</span> {server.reason}
+        </span>
+      );
     case "restarting":
       return (
         <span>

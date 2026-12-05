@@ -4,8 +4,8 @@
  * the tail of its output; `file_edit` / `file_write` an inline diff; `file_read` the head of what was
  * read; `todo` the list; `subagent` the agent and task; anything else (including kinds newer than
  * this build) the input and output as text. File steps name their file as a File tab reference, and paths in
- * tool output are clickable once the core said they name a file the app may show. Typed MCP auth failures offer sign-in; other failures keep Vibe's text. Its warnings and
- * approval note are listed.
+ * tool output are clickable once the core permits it. Typed MCP auth failures offer sign-in. Never refusals for
+ * app tools use their plain name. Other failures keep Vibe's text, along with warnings and approval notes.
  * Depends on: model (entries, diff, todos), DiffView, ShowAll, connector actions. Called by: StepItem.
  * Invariants: everything untrusted is plain text in `<pre>`/text nodes (no Markdown here: tool output
  * is not the model's prose); long output is cut (`ShowAll`).
@@ -15,7 +15,7 @@ import type { ReactElement } from "react";
 import type { JsonValue } from "../../../protocol/core";
 import { LinkButton } from "../../../components/Controls";
 import { useConnectorActions } from "../../connectors/hooks";
-import { term } from "../../../vocabulary";
+import { OWN_TOOLS, term } from "../../../vocabulary";
 import { editDiff, writeDiff } from "../model/diff";
 import {
   type EffectView,
@@ -171,8 +171,8 @@ function filePathOf(entry: Obj, view: EffectView): string | null {
   );
 }
 
-/** The body of one effect step. */
-export function StepBody({ entry, view }: { entry: Obj; view: EffectView }): ReactElement {
+/** Expanded input, output and notices for a tool effect. */
+function EffectDetails({ entry, view }: { entry: Obj; view: EffectView }): ReactElement {
   const file = filePathOf(entry, view);
   const connectors = useConnectorActions();
   const needsSignIn = mcpSignInRequired(entry);
@@ -216,6 +216,54 @@ export function StepBody({ entry, view }: { entry: Obj; view: EffectView }): Rea
       {view.approvalNote !== null && view.approvalNote !== "" ? (
         <p className="step-note">{view.approvalNote}</p>
       ) : null}
+    </div>
+  );
+}
+
+const ownToolNames: Readonly<Record<string, string>> = OWN_TOOLS;
+
+/** A confirmed app-tool Never refusal, whether the live entry or the projected read supplied it. */
+function ownToolNeverReason(entry: Obj): string | null {
+  const tool = str(obj(entry["detail"])?.["toolName"]);
+  const prefix = "mcp_vw.";
+  if (tool === null || !tool.startsWith(prefix)) return null;
+  const name = tool.slice(prefix.length);
+  const plain = Object.hasOwn(ownToolNames, name) ? ownToolNames[name] : undefined;
+  const state = obj(entry["state"]);
+  const error = obj(state?.["error"]);
+  if (
+    plain === undefined ||
+    state?.["status"] !== "failed" ||
+    state["approvalSource"] !== "never" ||
+    state["approvalType"] !== "never" ||
+    state["decision"] !== "skip" ||
+    error?.["code"] !== "tool_denied"
+  )
+    return null;
+  const reason = `Not run: your rule for "${plain}" says Never.`;
+  const message = error["message"];
+  return message === reason || message === `Tool 'vw_${name}' is permanently disabled`
+    ? reason
+    : null;
+}
+
+/** The body of one effect step. */
+export function StepBody({
+  entry,
+  view,
+  refusal = null,
+}: {
+  entry: Obj;
+  view: EffectView;
+  refusal?: string | null;
+}): ReactElement {
+  const reason = refusal ?? ownToolNeverReason(entry);
+  if (reason === null) return <EffectDetails entry={entry} view={view} />;
+  return (
+    <div className="step-b">
+      <p className="key-problem" role="alert">
+        {reason}
+      </p>
     </div>
   );
 }

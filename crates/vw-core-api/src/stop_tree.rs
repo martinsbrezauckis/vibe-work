@@ -2,9 +2,16 @@
 //! fork's parentSessionId. Called by stops/dispatch; Vibe owns child runtimes on the parent's channel.
 use crate::{core::Shared, error::CoreError};
 use serde_json::json;
+
+mod command_exit;
+pub(crate) use command_exit::ShellStopReceipt;
+use command_exit::{
+    cancel_captured_cards, cancel_cards_with_receipt, cards_for_stop, is_shell_unconfirmed,
+};
 use std::collections::BTreeSet;
+mod lease_release;
+use lease_release::{close_stopped_root, release_unconfirmed};
 use std::time::Duration;
-use vw_rpc::Inbound;
 
 /// Cached ownership, including callbacks that arrived before their child summary.
 pub(crate) fn family(shared: &Shared, root: &str) -> Vec<String> {
@@ -47,12 +54,7 @@ pub(crate) fn owner(shared: &Shared, child: &str) -> Option<String> {
 
 /// A child view is read-only: Vibe owns its runtime, even after its turn settles or the app restarts.
 pub(crate) async fn owned(shared: &Shared, id: &str) -> Result<bool, CoreError> {
-    if shared.store.views().iter().any(|view| {
-        view.session_id != id
-            && family(shared, &view.session_id)
-                .iter()
-                .any(|child| child == id)
-    }) {
+    if cached_owned(shared, id) {
         return Ok(true);
     }
     let state = match shared.store.view(id) {
@@ -66,6 +68,152 @@ pub(crate) async fn owned(shared: &Shared, id: &str) -> Result<bool, CoreError> 
             .clone(),
     };
     crate::session_ownership::owned_by_parent(shared, &state["session"]).await
+}
+
+fn cached_owned(shared: &Shared, id: &str) -> bool {
+    shared.store.views().iter().any(|view| {
+        view.session_id != id
+            && family(shared, &view.session_id)
+                .iter()
+                .any(|child| child == id)
+    })
+}
+
+fn child_refusal(method: &str) -> CoreError {
+    CoreError::new(
+        crate::ErrorCode::Denied,
+        "Subagent chats are controlled by their parent chat.",
+    )
+    .with_method(method)
+}
+
+/// Authority retained across retry/resume waits. Checks release their locks before
+/// polling recovery or taking a model hold; this is revalidation, not an atomic admission.
+pub(crate) struct ResumeAdmission {
+    id: String,
+    channel: Option<crate::channels::ChannelKey>,
+    ticket: crate::stops::ResumeTicket,
+    detached_retry: bool,
+}
+
+impl ResumeAdmission {
+    pub(crate) fn capture(shared: &Shared, id: &str) -> Self {
+        let id = shared.channels.canonical(id);
+        Self {
+            channel: shared.channels.key_of(&id),
+            ticket: crate::stops::resume_ticket(shared, &id),
+            id,
+            detached_retry: false,
+        }
+    }
+
+    /// Only a registered `RetryReopen` of a detached stuck chat can wait out the old producer.
+    pub(crate) fn capture_retry(shared: &Shared, id: &str) -> Self {
+        let mut admission = Self::capture(shared, id);
+        admission.detached_retry =
+            admission.channel.is_none() && shared.stuck.is_stuck(&admission.id);
+        admission
+    }
+
+    pub(crate) async fn check(&self, shared: &Shared, method: &str) -> Result<(), CoreError> {
+        if owned(shared, &self.id).await? {
+            return Err(child_refusal(method));
+        }
+        self.revalidate(shared, method)
+    }
+
+    /// Validate the original ticket after deliberately refreshing this chat's channel.
+    pub(crate) fn check_epoch(&self, shared: &Shared, method: &str) -> Result<(), CoreError> {
+        self.check_identity(shared, method)?;
+        if !self
+            .ticket
+            .still_current(&crate::stops::resume_ticket(shared, &self.id))
+        {
+            return Err(resume_stopped(method));
+        }
+        Ok(())
+    }
+
+    /// End the retirement allowance before taking a model hold, with the original Stop intact.
+    pub(crate) fn pin_retry_producer(
+        &mut self,
+        shared: &Shared,
+        method: &str,
+    ) -> Result<(), CoreError> {
+        if self.detached_retry {
+            let current = crate::stops::resume_ticket(shared, &self.id);
+            self.check_detached_retry(shared, method, &current)?;
+            self.ticket = current;
+            self.detached_retry = false;
+        }
+        self.revalidate(shared, method)
+    }
+
+    fn check_identity(&self, shared: &Shared, method: &str) -> Result<(), CoreError> {
+        if cached_owned(shared, &self.id) {
+            return Err(child_refusal(method));
+        }
+        if shared.channels.canonical(&self.id) != self.id {
+            return Err(resume_stopped(method));
+        }
+        Ok(())
+    }
+
+    fn check_detached_retry(
+        &self,
+        shared: &Shared,
+        method: &str,
+        current: &crate::stops::ResumeTicket,
+    ) -> Result<(), CoreError> {
+        self.check_identity(shared, method)?;
+        if shared.channels.key_of(&self.id).is_some()
+            || !shared.stuck.is_stuck(&self.id)
+            || !self.ticket.same_person_stop(current)
+        {
+            return Err(resume_stopped(method));
+        }
+        Ok(())
+    }
+
+    fn revalidate(&self, shared: &Shared, method: &str) -> Result<(), CoreError> {
+        if self.detached_retry {
+            let current = crate::stops::resume_ticket(shared, &self.id);
+            return self.check_detached_retry(shared, method, &current);
+        }
+        self.check_epoch(shared, method)?;
+        if shared.channels.key_of(&self.id) != self.channel {
+            return Err(resume_stopped(method));
+        }
+        Ok(())
+    }
+
+    /// Preparation and restore have internal waits before publishing their state. Check
+    /// before every resumed poll, including the poll that can publish that state.
+    pub(crate) async fn during<F: std::future::Future>(
+        &self,
+        shared: &Shared,
+        method: &str,
+        work: F,
+    ) -> Result<F::Output, CoreError> {
+        tokio::pin!(work);
+        std::future::poll_fn(|cx| {
+            if let Err(error) = self.revalidate(shared, method) {
+                return std::task::Poll::Ready(Err(error));
+            }
+            work.as_mut().poll(cx).map(Ok)
+        })
+        .await
+    }
+}
+
+fn resume_stopped(method: &str) -> CoreError {
+    CoreError::from_gate(
+        method,
+        &vw_gate::GateError::Denied {
+            method: method.to_owned(),
+            reason: vw_gate::DenyReason::Stopped,
+        },
+    )
 }
 
 /// Apply Stop generations and refuse controls before a child can be resumed or marked stuck.
@@ -82,14 +230,11 @@ pub(crate) async fn admit(
             .flatten()
     });
     if let Some(id) = id
-        && !shared.channels.has_channel(id)
-        && owned(shared, id).await?
+        && (method == "session/resume" || !shared.channels.has_channel(id))
     {
-        return Err(CoreError::new(
-            crate::ErrorCode::Denied,
-            "Subagent chats are controlled by their parent chat.",
-        )
-        .with_method(method));
+        ResumeAdmission::capture(shared, id)
+            .check(shared, method)
+            .await?;
     }
     Ok(params)
 }
@@ -128,70 +273,65 @@ pub(crate) fn working(shared: &Shared, root: &str) -> bool {
 /// Cancels every wire callback immediately. `cancel_turn` is Vibe's supported targeted child interrupt:
 /// harness `_session.py:2037-2059,2859-2871` reaches the child's active turn through the parent callback channel.
 pub(crate) async fn cancel_cards(shared: &Shared, ids: &[String]) -> bool {
-    let mut interrupted = false;
-    for card in shared
-        .gate
-        .open_callbacks()
-        .into_iter()
-        .filter(|card| ids.contains(&card.session_id))
-    {
-        let output = if card.kind.as_str() == "approval" {
-            json!({"type":"approval","decision":{"type":"cancel_turn"}})
-        } else if card.kind.as_str() == "user_input" {
-            json!({"type":"user_input","result":{"answers":[],"cancelled":true}})
-        } else {
-            continue;
-        };
-        if shared
-            .gate
-            .answer_callback(&card.session_id, &card.id, output)
-            .await
-            .is_ok()
-        {
-            interrupted |= card.kind.as_str() == "approval";
-        }
-    }
-    interrupted
+    cancel_cards_with_receipt(shared, ids).await.approval
 }
 
 /// Stop the owned descendants while their root channel still exists. It must happen before closing the root.
-pub(crate) async fn descendants(shared: &Shared, session: &str) -> Result<(), CoreError> {
+pub(crate) async fn descendants(
+    shared: &Shared,
+    session: &str,
+) -> Result<ShellStopReceipt, CoreError> {
+    const METHOD: &str = "session/subagents/interrupt";
     let ids = family(shared, session);
     // A child may be waiting on its native card. Settle that callback on the parent's channel
     // before asking Vibe to interrupt the family, or the interrupt can wait on the held answer.
-    cancel_cards(shared, &ids).await;
-    if ids.len() > 1 && shared.channels.has_channel(session) {
-        const METHOD: &str = "session/subagents/interrupt";
-        let reply = shared
-            .gate
-            .call(
-                METHOD,
-                json!({"sessionId":session,"reason":"Stopped by the user"}),
-                None,
-            )
-            .await
-            .map_err(|e| CoreError::from_gate(METHOD, &e))?;
-        if reply.result["results"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|r| r["outcome"] == "failed")
-        {
-            return Err(CoreError::new(
-                crate::ErrorCode::Internal,
-                vw_vocabulary::texts::STOP_SUBAGENT_NOT_CONFIRMED,
-            )
-            .with_method(METHOD));
-        }
+    let cards = Box::pin(cancel_cards_with_receipt(shared, &ids)).await;
+    if ids.len() <= 1 || !shared.channels.has_channel(session) {
+        let stopped = if ids.len() == 1 {
+            cards.shell_stopped
+        } else {
+            ShellStopReceipt::None
+        };
+        return cards.shell_unconfirmed.map_or(Ok(stopped), Err);
     }
-    Ok(())
+    let family = shared
+        .gate
+        .call(
+            METHOD,
+            json!({"sessionId":session,"reason":"Stopped by the user"}),
+            None,
+        )
+        .await;
+    if let Some(error) = cards.shell_unconfirmed {
+        return Err(error);
+    }
+    let reply = family.map_err(|error| CoreError::from_gate(METHOD, &error))?;
+    if reply.result["results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|result| result["outcome"] == "failed")
+    {
+        return Err(CoreError::new(
+            crate::ErrorCode::Internal,
+            vw_vocabulary::texts::STOP_SUBAGENT_NOT_CONFIRMED,
+        )
+        .with_method(METHOD));
+    }
+    Ok(cards
+        .shell_stopped
+        .combine(ShellStopReceipt::from_result(&reply.result)))
 }
 
 /// Interrupt a child without trying to resume a separately owned session.
-pub(crate) async fn child(shared: &Shared, session: &str) -> Result<(), CoreError> {
+pub(crate) async fn child(shared: &Shared, session: &str) -> Result<ShellStopReceipt, CoreError> {
     let ids = family(shared, session);
-    if cancel_cards(shared, &ids).await {
-        return Ok(());
+    let cards = cancel_cards_with_receipt(shared, &ids).await;
+    if let Some(error) = cards.shell_unconfirmed {
+        return Err(error);
+    }
+    if cards.approval {
+        return Ok(cards.shell_stopped);
     }
     // Its cancellation may already have closed the callback on the pump. Read the durable/live state to confirm.
     let reply = shared
@@ -220,9 +360,9 @@ pub(crate) async fn child(shared: &Shared, session: &str) -> Result<(), CoreErro
                 None,
             )
             .await;
-        interrupt_finished(result)?;
+        return interrupt_finished(result);
     }
-    Ok(())
+    Ok(ShellStopReceipt::None)
 }
 
 /// The Stop command, serialized with app sends before closing the root channel.
@@ -230,9 +370,12 @@ pub(crate) async fn stop(
     core: &crate::Core,
     session: &str,
 ) -> Result<crate::CommandResult, CoreError> {
-    stop_with(core, session, std::future::ready(Ok(()))).await?;
+    let ((), command_stopped) =
+        Box::pin(stop_with_receipt(core, session, std::future::ready(Ok(())))).await?;
+    let mut result = json!({"stopped":true});
+    command_stopped.write_to(&mut result);
     Ok(crate::CommandResult::Reply {
-        result: json!({"stopped":true}),
+        result,
         client_user_message_id: None,
         user_entry_ids: Vec::new(),
     })
@@ -245,6 +388,16 @@ pub(crate) async fn stop_with<T>(
     session: &str,
     answer: impl std::future::Future<Output = Result<T, CoreError>>,
 ) -> Result<T, CoreError> {
+    Box::pin(stop_with_receipt(core, session, answer))
+        .await
+        .map(|(answered, _)| answered)
+}
+
+async fn stop_with_receipt<T>(
+    core: &crate::Core,
+    session: &str,
+    answer: impl std::future::Future<Output = Result<T, CoreError>>,
+) -> Result<(T, ShellStopReceipt), CoreError> {
     let shared = &core.shared;
     // A chat channel can be gone while its native lease is still held. Capture the process
     // now in that case too; a fallback must never select a replacement after awaiting Stop.
@@ -253,8 +406,8 @@ pub(crate) async fn stop_with<T>(
         .bound(&shared.channels.canonical(session))
         .or_else(|| shared.supervisor.current());
     if owner(shared, session).is_some() {
-        child(shared, session).await?;
-        answer.await
+        let shell_stopped = child(shared, session).await?;
+        answer.await.map(|answered| (answered, shell_stopped))
     } else {
         let canonical = shared.channels.canonical(session);
         let held = loop {
@@ -267,6 +420,8 @@ pub(crate) async fn stop_with<T>(
         let had_channel = shared.channels.has_channel(&canonical);
         let compacting = held.is_none();
         let snapshot = crate::sessions::snapshot(shared, &canonical)?;
+        let mut shell_stopped = ShellStopReceipt::None;
+        let mut shell_unconfirmed = None;
         // Quiesce the parent's turn before enumerating its children: it must not spawn a new one between the
         // subagent interrupt and channel close. Compaction keeps its close-without-waiting policy.
         if !compacting
@@ -294,144 +449,54 @@ pub(crate) async fn stop_with<T>(
                     None,
                 )
                 .await;
-            interrupt_finished(result)?;
+            match interrupt_finished(result) {
+                Ok(ended) => shell_stopped = ended,
+                Err(error) if is_shell_unconfirmed(&error) => shell_unconfirmed = Some(error),
+                Err(error) => return Err(error),
+            }
         }
         let answered = answer.await;
         // A failed callback delivery still stops the tree; its reservation records the unconfirmed answer.
-        descendants(shared, &canonical).await?;
-        // Begin watching while the root channel can still own the native lease. A later empty snapshot could
-        // also mean that Vibe's first lease scan failed, so it cannot prove release of a bound chat.
-        let had_channel = had_channel || shared.channels.has_channel(&canonical);
-        let receipt = if answered.is_ok() && (had_channel || shared.supervisor.current().is_some())
-        {
-            Some(subscribe_for_release(shared, &canonical).await)
-        } else {
-            None
-        };
-        // Native Stop can close the channel while compaction still owns the runtime. Its ACK alone does not
-        // prove lease release; if the independent watch loses that proof, retire the captured runtime.
-        let native_stop = if had_channel && answered.is_ok() {
-            Some(
-                shared
-                    .gate
-                    .call("session/stop", json!({"sessionId":canonical}), None)
-                    .await,
-            )
-        } else {
-            None
-        };
-        let closed = shared.channels.close(&canonical).await;
-        let release = async {
-            if let Some(result) = native_stop {
-                let reply = result.map_err(|_| release_unconfirmed())?;
-                if reply.result["closed"] != true {
-                    return Err(CoreError::bad_result("session/stop", "closed"));
+        match descendants(shared, &canonical).await {
+            Ok(ended) => shell_stopped = shell_stopped.combine(ended),
+            Err(error) if is_shell_unconfirmed(&error) => shell_unconfirmed = Some(error),
+            Err(error) => {
+                if answered.is_err() {
+                    warn_release_unconfirmed(shared, &canonical);
                 }
+                return answered.and(Err(shell_unconfirmed.unwrap_or(error)));
             }
-            if closed && receipt.is_none() {
-                return Err(release_unconfirmed());
-            }
-            if let Some(receipt) = receipt {
-                let receipt = receipt?;
-                if (had_channel || closed) && !receipt.held {
-                    return Err(release_unconfirmed());
-                }
-                wait_for_native_release(receipt, &canonical).await?;
-            }
-            Ok(())
         }
+        let release = Box::pin(close_stopped_root(
+            shared,
+            &canonical,
+            had_channel,
+            answered.is_ok(),
+            !compacting,
+        ))
         .await;
-        if answered.is_ok() && release.is_err() {
-            return Err(stop_restart(recovery.as_ref()));
+        if release.is_err() {
+            if answered.is_ok() && shell_unconfirmed.is_none() {
+                return Err(stop_restart(recovery.as_ref()));
+            }
+            warn_release_unconfirmed(shared, &canonical);
         }
-        answered
+        answered.and_then(|outcome| shell_unconfirmed.map_or(Ok((outcome, shell_stopped)), Err))
     }
 }
 
-struct ReleaseWatch {
-    _channel: vw_supervisor::OpenedChannel,
-    events: vw_rpc::Subscription,
-    held: bool,
-}
-
-/// Subscribe before closing the root channel. Vibe sends the initial snapshot in the response and publishes
-/// subsequent changes only after that response, while `events` already buffers notifications.
-async fn subscribe_for_release(shared: &Shared, session: &str) -> Result<ReleaseWatch, CoreError> {
-    const WAIT: Duration = Duration::from_secs(10);
-    let check = async {
-        let channel = shared
-            .supervisor
-            .open_channel(WAIT)
-            .await
-            .map_err(|_| release_unconfirmed())?;
-        let events = channel.conn.subscribe();
-        let snapshot = channel
-            .conn
-            .request("session/lease/subscribe", json!({}))
-            .await
-            .map_err(|_| release_unconfirmed())?;
-        let rows = snapshot["held"]
-            .as_array()
-            .ok_or_else(release_unconfirmed)?;
-        let mut held = false;
-        for row in rows {
-            let id = row["sessionId"].as_str().ok_or_else(release_unconfirmed)?;
-            if id == session {
-                held = !row
-                    .get("leaseHolder")
-                    .ok_or_else(release_unconfirmed)?
-                    .is_null();
-                break;
-            }
-        }
-        Ok(ReleaseWatch {
-            _channel: channel,
-            events,
-            held,
-        })
-    };
-    tokio::time::timeout(WAIT, check)
-        .await
-        .unwrap_or_else(|_| Err(release_unconfirmed()))
-}
-
-/// A channel-close ACK is insufficient. Wait for Vibe's own lease poll to report the release, then Stop can
-/// report success. A failed later scan emits no false release event, and a lost stream fails closed.
-async fn wait_for_native_release(mut watch: ReleaseWatch, session: &str) -> Result<(), CoreError> {
-    if !watch.held {
-        return Ok(());
-    }
-    let check = async {
-        loop {
-            match watch.events.recv().await {
-                Some(Inbound::Notification(event))
-                    if event.method == "session/lease/updated"
-                        && event.params["sessionId"].as_str() == Some(session) =>
-                {
-                    match event.params.get("leaseHolder") {
-                        Some(holder) if holder.is_null() => return Ok(()),
-                        Some(_) => {}
-                        None => return Err(release_unconfirmed()),
-                    }
-                }
-                Some(Inbound::Notification(event)) if event.method == "session/lease/ended" => {
-                    return Err(release_unconfirmed());
-                }
-                None => return Err(release_unconfirmed()),
-                Some(_) => {}
-            }
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(10), check)
-        .await
-        .unwrap_or_else(|_| Err(release_unconfirmed()))
-}
-
-fn release_unconfirmed() -> CoreError {
-    CoreError::new(
-        crate::ErrorCode::Timeout,
-        "Vibe Work could not confirm that this chat is released yet. Try again in a moment.",
-    )
+fn warn_release_unconfirmed(shared: &Shared, session: &str) {
+    shared.emit(crate::CoreEvent::Change {
+        change: crate::SessionChange::Notice {
+            session_id: Some(session.to_owned()),
+            method: "warning".to_owned(),
+            params: json!({"warning": {
+                "code": "session_release_unconfirmed",
+                "message": release_unconfirmed().message
+            }}),
+        },
+        generation: None,
+    });
 }
 
 /// Retire only the process captured before Stop awaited anything. A replacement is unrelated.
@@ -448,14 +513,19 @@ fn stop_restart(captured: Option<&vw_rpc::Connection>) -> CoreError {
 
 /// A turn may settle after the snapshot but before Vibe receives Stop. Preserve every other failure,
 /// especially a stale expected id when a different turn is active.
-fn interrupt_finished(result: Result<vw_gate::Reply, vw_gate::GateError>) -> Result<(), CoreError> {
+fn interrupt_finished(
+    result: Result<vw_gate::Reply, vw_gate::GateError>,
+) -> Result<ShellStopReceipt, CoreError> {
     match result {
-        Ok(_) => Ok(()),
+        Ok(reply) if reply.result["accepted"] == true => {
+            Ok(ShellStopReceipt::from_result(&reply.result))
+        }
+        Ok(_) => Ok(ShellStopReceipt::None),
         Err(vw_gate::GateError::Transport(vw_rpc::RpcError::Remote { error, .. }))
             if error.code == vw_protocol::ProtocolErrorCode::Conflict
                 && error.message == "No active turn" =>
         {
-            Ok(())
+            Ok(ShellStopReceipt::None)
         }
         Err(error) => Err(CoreError::from_gate("turn/interrupt", &error)),
     }
@@ -476,12 +546,15 @@ pub(crate) async fn interrupt(
     if let Some(parent) = owner(shared, id) {
         // Preserve the gate's full typed validation and Vibe's expected-turn check on raw calls too.
         let _routing = shared.channels.control_child(id, &parent);
+        let cards = cards_for_stop(shared, &family(shared, id));
         let reply = shared
             .gate
             .call(method, params.clone(), None)
             .await
             .map_err(|e| CoreError::from_gate(method, &e))?;
-        cancel_cards(shared, &family(shared, id)).await;
+        // The exact-turn reply is the command receipt. Settle only the cards already present
+        // when this interrupt was sent. The existing Stop fence handles later cards.
+        Box::pin(cancel_captured_cards(shared, cards)).await;
         return Ok(Some(reply));
     }
     Ok(None)

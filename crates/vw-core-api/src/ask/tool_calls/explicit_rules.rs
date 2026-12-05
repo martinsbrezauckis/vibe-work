@@ -166,6 +166,31 @@ pub(super) struct Cache {
     versions: versions::Versions,
 }
 
+/// A checked read of the app's own config before or after a Settings write.
+pub(crate) struct SettingsRules {
+    pub(crate) file: Revision,
+    pub(crate) binding: Revision,
+    table: toml::Table,
+}
+
+impl SettingsRules {
+    pub(crate) fn governs_the_same_tools(&self, next: &Self, keys: &[String]) -> bool {
+        self.file.source == next.file.source
+            && self.binding == next.binding
+            && self.table.iter().all(|(key, value)| {
+                matches!(key.as_str(), "active_model" | "tools")
+                    || next.table.get(key) == Some(value)
+            })
+            && next.table.keys().all(|key| {
+                matches!(key.as_str(), "active_model" | "tools") || self.table.contains_key(key)
+            })
+            && keys.iter().all(|key| {
+                let entry = |table: &toml::Table| table.get("tools")?.get(key).cloned();
+                entry(&self.table) == entry(&next.table)
+            })
+    }
+}
+
 struct Entry {
     rules: Result<Rules, String>,
     stamps: Vec<Option<Stamp>>,
@@ -280,6 +305,20 @@ impl Cache {
             self.clear();
         }
         let stamps = self.versions.observe(&paths);
+        let Some((managed, files)) = paths.split_last() else {
+            return (
+                Err("Not run: cannot check this chat's tool rules.".into()),
+                binding_revisions,
+            );
+        };
+        let (managed_revision, payloads) = self.versions.observe_managed(managed);
+        let mut revisions = self.versions.revisions(&paths);
+        revisions.extend(binding_revisions.iter().cloned());
+        revisions.push(managed_revision.clone());
+        let payloads = match payloads {
+            Ok(payloads) => payloads,
+            Err(error) => return (Err(error), revisions),
+        };
         if self
             .entries
             .get(context)
@@ -288,13 +327,11 @@ impl Cache {
             self.entries.insert(
                 context.clone(),
                 Entry {
-                    rules: load(context, &paths),
+                    rules: load(context, files, managed, &payloads),
                     stamps,
                 },
             );
         }
-        let mut revisions = self.versions.revisions(&paths);
-        revisions.extend(binding_revisions);
         let result = self
             .entries
             .get(context)
@@ -303,7 +340,11 @@ impl Cache {
                 |entry| entry.rules.clone(),
             )
             .map(|mut rules| {
-                rules.revisions.clone_from(&revisions);
+                // A runtime refresh still observes the raw managed-cache file above. Grant authority follows
+                // its policy payload, while user and project files keep their exact file revisions.
+                rules.revisions = self.versions.revisions(files);
+                rules.revisions.extend(binding_revisions);
+                rules.revisions.push(managed_revision);
                 rules
             });
         (result, revisions)
@@ -313,6 +354,28 @@ impl Cache {
         let revisions = self.versions.observe_all();
         self.clear();
         revisions
+    }
+
+    pub(super) fn settings_rules(&mut self, home: &Path) -> Option<SettingsRules> {
+        let name = home.join("config.toml");
+        if !std::fs::symlink_metadata(&name).ok()?.is_file() {
+            return None;
+        }
+        let target = vw_agent_tools::folders::resolve(&name).ok()?;
+        let bindings = [(name, Some(target.clone()))];
+        self.versions.observe_bindings(&bindings);
+        let path = std::slice::from_ref(&target);
+        let sampled = self.versions.observe(path).pop()??;
+        let text = crate::search_read_rules::read(&target).ok()??;
+        if sampled.content != Some(blake3::hash(text.as_bytes())) {
+            return None;
+        }
+        Rules::default().parse(&text, &target).ok()?;
+        Some(SettingsRules {
+            file: self.versions.revisions(path).pop()?,
+            binding: self.versions.binding_revisions(&bindings).pop()?,
+            table: text.parse().ok()?,
+        })
     }
 }
 
@@ -365,7 +428,12 @@ fn resolved_paths(bindings: &[(PathBuf, Option<PathBuf>)]) -> Vec<PathBuf> {
     paths
 }
 
-fn load(context: &Context, paths: &[PathBuf]) -> Result<Rules, String> {
+fn load(
+    context: &Context,
+    paths: &[PathBuf],
+    cache: &Path,
+    payloads: &[String],
+) -> Result<Rules, String> {
     if !valid_profile(&context.mode)
         || context
             .agent
@@ -375,26 +443,17 @@ fn load(context: &Context, paths: &[PathBuf]) -> Result<Rules, String> {
         return Err("Not run: cannot check this chat's tool rules.".into());
     }
     let deadline = Instant::now() + Duration::from_secs(2);
-    let mut paths = paths.to_vec();
-    let cache = paths
-        .pop()
-        .ok_or_else(|| "Not run: cannot check this chat's tool rules.".to_owned())?;
     let mut rules = Rules::default();
     for path in paths {
         if Instant::now() >= deadline {
             return Err("Not run: checking tool rules took too long.".into());
         }
-        if let Some(text) = crate::search_read_rules::read(&path).map_err(|_| problem(&path))? {
-            rules.parse(&text, &path)?;
+        if let Some(text) = crate::search_read_rules::read(path).map_err(|_| problem(path))? {
+            rules.parse(&text, path)?;
         }
     }
-    if let Some(text) = crate::search_read_rules::read(&cache).map_err(|_| problem(&cache))? {
-        let parsed: serde_json::Value = serde_json::from_str(&text).map_err(|_| problem(&cache))?;
-        for payload in parsed.as_object().into_iter().flat_map(|m| m.values()) {
-            if let Some(text) = payload["payload"].as_str() {
-                rules.parse(text, &cache)?;
-            }
-        }
+    for text in payloads {
+        rules.parse(text, cache)?;
     }
     if let Ok(text) = std::env::var("VIBE_TOOLS") {
         let tools: toml::Table = serde_json::from_str(&text)

@@ -57,11 +57,16 @@ kbd {
   flex: none;
   position: relative;
 }
-/* The unread count is a small opaque counter on the bell's top-right corner; the bell stays readable under it. */
+/* Give the count its own space as it grows so it cannot cover the bell. */
+.titlebar .ibtn[data-icon="bell"] {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: auto;
+  padding-inline: 8px;
+  gap: 4px;
+}
 .titlebar .ibtn[data-icon="bell"] .ui-badge {
-  position: absolute;
-  right: 1px;
-  top: 2px;
   justify-content: center;
   min-width: 14px;
   height: 14px;

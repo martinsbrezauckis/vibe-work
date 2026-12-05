@@ -228,6 +228,21 @@ pub(crate) async fn prepare(
             pause_before_effect: None,
         };
         let record = |text: &str| driver.fill_refused(session_id, by, &wanted.reference, text);
+        // Consent can outlive the observed field. Check it without a value before reading the password.
+        let current = driver
+            .fill_check(session_id, &wanted.reference, by)
+            .await
+            .map_err(|e| note(driver, session_id, by, &wanted.reference, &e))?;
+        if current != target {
+            let refusal = vw_browser::FillRefusal {
+                check: "observation",
+                text: format!(
+                    "ref {} is not on the page any more: call browser_read again",
+                    wanted.reference
+                ),
+            };
+            return Err(note(driver, session_id, by, &wanted.reference, &refusal));
+        }
         authorized
             .write(&shared, &target, &writer, &record)
             .await

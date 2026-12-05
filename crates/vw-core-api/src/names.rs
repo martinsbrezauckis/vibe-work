@@ -36,6 +36,16 @@ impl Title {
             confirmation: shorten(text),
         }
     }
+
+    fn from_session(session: &Value) -> Option<Self> {
+        session
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| session.get("preview").and_then(Value::as_str))
+            .map(Self::new)
+            .filter(|t| !t.display.is_empty())
+    }
 }
 
 #[derive(Default)]
@@ -68,13 +78,7 @@ impl Names {
                 if inner.deleted.contains(id) {
                     continue;
                 }
-                let title = item
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .filter(|t| !t.trim().is_empty())
-                    .or_else(|| item.get("preview").and_then(Value::as_str))
-                    .map(Title::new);
-                if let Some(title) = title.filter(|t| !t.display.is_empty())
+                if let Some(title) = Title::from_session(item)
                     && inner.titles.insert(id.to_owned(), title).is_none()
                 {
                     inner.order.push_back(id.to_owned());
@@ -142,17 +146,15 @@ impl Names {
         )
     }
 
+    /// Formats a fresh session title or preview for the dialog's control-character escaping.
+    pub(crate) fn confirmation_title_from(session: &Value) -> Option<String> {
+        Title::from_session(session).map(|title| title.confirmation)
+    }
+
     fn title(&self, store: &SessionStore, id: &str) -> Option<Title> {
-        let live = store.view(id).and_then(|view| {
-            let session = view.state.get("session")?;
-            session
-                .get("title")
-                .and_then(Value::as_str)
-                .filter(|t| !t.trim().is_empty())
-                .or_else(|| session.get("preview").and_then(Value::as_str))
-                .map(Title::new)
-        });
-        live.filter(|t| !t.display.is_empty())
+        store
+            .view(id)
+            .and_then(|view| Title::from_session(view.state.get("session")?))
             .or_else(|| self.lock().titles.get(id).cloned())
     }
 

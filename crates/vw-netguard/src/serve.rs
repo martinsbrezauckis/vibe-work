@@ -300,11 +300,12 @@ async fn serve_target(inner: &Arc<Inner>, mut stream: TcpStream, who: &Who, head
     #[cfg(feature = "proxy-transports")]
     let system_client = inner.system_client_mode
         && matches!(who, Who::Nobody)
-        && upstream.uses_system_for(match &head.target {
-            Target::Forward { url, .. } => url.scheme(),
-            Target::Tunnel { .. } => "https",
-            Target::Direct { .. } => "",
-        });
+        && (upstream.proxy_disabled()
+            || upstream.uses_system_for(match &head.target {
+                Target::Forward { url, .. } => url.scheme(),
+                Target::Tunnel { .. } => "https",
+                Target::Direct { .. } => "",
+            }));
     let scope = ListenerScope {
         inner: inner.clone(),
         who: (*who).clone(),

@@ -9,7 +9,7 @@
 //! Depends on: the core gate, `toml_edit`, and the private atomic file writer.
 //! Called by: `dispatch` for `setDefaultModel`.
 
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 use serde_json::{Value, json};
 use toml_edit::{DocumentMut, Item, Value as TomlValue};
@@ -164,7 +164,7 @@ fn write(path: &Path, alias: &str) -> Result<(), CoreError> {
 /// # Errors
 /// A rejected or unavailable lobby read, an unoffered alias, or a config file
 /// that cannot be safely read and atomically replaced.
-pub(crate) async fn set(shared: &Shared, alias: &str) -> Result<(), CoreError> {
+pub(crate) async fn set(shared: &Arc<Shared>, alias: &str) -> Result<(), CoreError> {
     if alias.is_empty() || alias.len() > 128 {
         return Err(refused("Choose a model offered by Vibe"));
     }
@@ -178,5 +178,9 @@ pub(crate) async fn set(shared: &Shared, alias: &str) -> Result<(), CoreError> {
     if !offered(&reply.result, alias) {
         return Err(refused("Choose a model offered by Vibe"));
     }
-    write(&path, alias)
+    let _settings = shared.vibe_rules_lock.lock().await;
+    let before = crate::ask::tool_calls::settings_before_write(shared);
+    write(&path, alias)?;
+    crate::ask::tool_calls::settings_after_write(shared, before).await;
+    Ok(())
 }

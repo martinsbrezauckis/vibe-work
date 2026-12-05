@@ -69,7 +69,7 @@ impl Reader {
             .map(|p| p.join("settings.json"));
         let enabled = settings
             .as_ref()
-            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|p| crate::read_app_settings(p).ok())
             .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
             .and_then(|s| s["githubReads"].as_bool())
             .unwrap_or(false);

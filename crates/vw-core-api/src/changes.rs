@@ -140,8 +140,13 @@ impl Tracker {
     }
 }
 
+#[path = "changes_confirm.rs"]
+mod confirmation;
+pub(crate) use confirmation::{PendingReverts, RevertScope, stale_revert};
+
 /// All trackers plus the refresh task.
 pub(crate) struct Hub {
+    pub(crate) reverts: PendingReverts,
     pub(crate) dir: Option<PathBuf>,
     /// The diff line comments, in `<dir>/line-comments`; `None` with `dir`.
     pub(crate) comments: Option<Arc<vw_changes::LineCommentStore>>,
@@ -188,6 +193,7 @@ impl Hub {
             dir,
             comments,
             slots: Mutex::new(Slots::default()),
+            reverts: PendingReverts::default(),
             hooks,
             signals,
             receiver: Mutex::new(Some(receiver)),
@@ -735,7 +741,7 @@ mod attribution_tests;
 mod round2_tests;
 
 #[cfg(test)]
-#[path = "changes_move_rig.rs"]
+#[path = "changes_move_rig_tests.rs"]
 mod move_rig;
 
 #[cfg(test)]

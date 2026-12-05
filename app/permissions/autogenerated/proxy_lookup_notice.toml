@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-proxy-lookup-notice"
+description = "Enables the proxy_lookup_notice command without any pre-configured scope."
+commands.allow = ["proxy_lookup_notice"]
+
+[[permission]]
+identifier = "deny-proxy-lookup-notice"
+description = "Denies the proxy_lookup_notice command without any pre-configured scope."
+commands.deny = ["proxy_lookup_notice"]

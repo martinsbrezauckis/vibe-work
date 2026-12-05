@@ -26,6 +26,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use vw_core_api::ProtectedFileDialog;
 use vw_gate::{Confirmation, ConfirmationRequest, Confirmer, Requester};
 
 /// Requests foreground attention before showing a browser's pairing approval.
@@ -246,13 +247,12 @@ pub fn shortened_dialog_text(request: &ConfirmationRequest, step: ShortStep) -> 
 /// The buttons of `step`, first to last; the last declines and is the default (Return) on every OS
 /// ([`dialog_buttons`]), so Return never approves and never pages on. The overview offers only [`SHOW_FULL`] and
 /// Cancel (or only [`CLOSE`] when too long to page), a page that is not the last offers [`NEXT_PART`] and Cancel, and
-/// only the last page offers the plain approval (`Allow once` / `Continue` / `Delete skill`;
-/// never "always" on a shortened request).
+/// only the last page offers the plain approval and never "always".
 #[must_use]
 pub fn shortened_buttons(request: &ConfirmationRequest, step: ShortStep) -> Vec<String> {
     let pages = full_pages(request).unwrap_or(0);
-    let (allow, refuse) = if request.method == "skills/local/delete" {
-        (DELETE_SKILL, "Cancel")
+    let (allow, refuse) = if let Some(label) = destructive_file_label(request) {
+        (label, "Cancel")
     } else if request.always.is_some() {
         (once_label(request), DONT_ALLOW)
     } else {
@@ -275,8 +275,8 @@ pub fn shortened_answer(
     pressed: Option<&str>,
 ) -> ShortOutcome {
     let pages = full_pages(request).unwrap_or(0);
-    let allow = if request.method == "skills/local/delete" {
-        DELETE_SKILL
+    let allow = if let Some(label) = destructive_file_label(request) {
+        label
     } else if request.always.is_some() {
         once_label(request)
     } else {
@@ -317,6 +317,18 @@ pub const DONT_ALLOW: &str = "Don't allow";
 pub const CONTINUE: &str = "Continue";
 /// The approving answer for deleting one local skill after its exact folder was disclosed.
 pub const DELETE_SKILL: &str = "Delete skill";
+
+fn destructive_file_label(request: &ConfirmationRequest) -> Option<&'static str> {
+    if request.method == "skills/local/delete" {
+        return Some(DELETE_SKILL);
+    }
+    Some(match ProtectedFileDialog::from_method(&request.method)? {
+        ProtectedFileDialog::Overwrite => "Overwrite",
+        ProtectedFileDialog::Remove => "Remove",
+        ProtectedFileDialog::OverwriteAndRemove => "Overwrite and remove",
+    })
+}
+
 /// The buttons of the built-in browser's Local Network Access question (Block declines and is the default).
 pub const LOCAL_NETWORK_ALLOW: &str = "Allow";
 /// See [`LOCAL_NETWORK_ALLOW`].
@@ -329,13 +341,14 @@ pub const LOCAL_NETWORK_BLOCK: &str = "Block";
 /// - An MCP server's key ("always" is the recommended choice): the
 ///   `always` label / `Allow until Vibe Work closes` / `Don't allow`.
 /// - Local-skill deletion: `Delete skill` / `Cancel`.
+/// - Protected-file changes: `Overwrite`, `Remove` or `Overwrite and remove`, followed by `Cancel`.
 /// - Otherwise `Continue` / `Cancel`.
 ///
 /// The pressed label decides the answer ([`dialog_answer`]), so the order never changes what a label means.
 #[must_use]
 pub fn dialog_buttons(request: &ConfirmationRequest) -> Vec<String> {
-    if request.method == "skills/local/delete" {
-        return vec![DELETE_SKILL.to_owned(), "Cancel".to_owned()];
+    if let Some(label) = destructive_file_label(request) {
+        return vec![label.to_owned(), "Cancel".to_owned()];
     }
     if request.method == vw_core_api::BROWSER_PAIRING_DIALOG_METHOD {
         return vec![
@@ -419,8 +432,8 @@ pub fn dialog_heading(text: &str) -> (String, String) {
 /// closed: anything that is not exactly an approving label of this request declines.
 #[must_use]
 pub fn dialog_answer(request: &ConfirmationRequest, pressed: Option<&str>) -> Confirmation {
-    if request.method == "skills/local/delete" {
-        return if pressed == Some(DELETE_SKILL) {
+    if let Some(label) = destructive_file_label(request) {
+        return if pressed == Some(label) {
             Confirmation::Approved
         } else {
             Confirmation::Declined
@@ -494,6 +507,44 @@ mod own_skills_tests {
         shortened_buttons, system_dialog_order,
     };
     use vw_gate::{Confirmation, ConfirmationRequest, Requester};
+
+    fn protected_file_action(method: &str, affirmative: &str) {
+        let request = ConfirmationRequest {
+            method: method.to_owned(),
+            summary: "Confirm the proposed change?".to_owned(),
+            params: serde_json::Value::Null,
+            requester: Requester::Window,
+            always: None,
+        };
+        let buttons = dialog_buttons(&request);
+        assert_eq!(buttons, [affirmative, "Cancel"]);
+        assert_eq!(system_dialog_order(&buttons), ["Cancel", affirmative]);
+        assert_eq!(
+            dialog_answer(&request, Some(affirmative)),
+            Confirmation::Approved
+        );
+        for pressed in [Some("Delete skill"), Some("Continue"), Some("Cancel"), None] {
+            assert_eq!(dialog_answer(&request, pressed), Confirmation::Declined);
+        }
+    }
+
+    #[test]
+    fn protected_file_overwrite_uses_overwrite() {
+        protected_file_action("vibe-work/protectedFileOverwrite", "Overwrite");
+    }
+
+    #[test]
+    fn protected_file_remove_uses_remove() {
+        protected_file_action("vibe-work/protectedFileRemove", "Remove");
+    }
+
+    #[test]
+    fn protected_file_overwrite_and_remove_uses_both_actions() {
+        protected_file_action(
+            "vibe-work/protectedFileOverwriteAndRemove",
+            "Overwrite and remove",
+        );
+    }
 
     #[test]
     fn local_skill_delete_uses_specific_native_approval_and_cancel_default() {

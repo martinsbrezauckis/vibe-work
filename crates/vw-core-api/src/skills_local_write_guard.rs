@@ -16,6 +16,49 @@ fn refused() -> CoreError {
     )
 }
 
+const MAX_ENTRIES: usize = 1_000;
+
+fn linked_asset() -> CoreError {
+    CoreError::new(
+        ErrorCode::Denied,
+        "This skill contains a linked file. Edit it in its own folder.",
+    )
+}
+
+fn check_tree(dir: &Dir, seen: &mut usize) -> Result<(), CoreError> {
+    let entries = dir.entries().map_err(|_| linked_asset())?;
+    for entry in entries {
+        *seen += 1;
+        if *seen > MAX_ENTRIES {
+            return Err(CoreError::new(
+                ErrorCode::Denied,
+                "This skill has too many files to check here. Edit it in its own folder.",
+            ));
+        }
+        let entry = entry.map_err(|_| linked_asset())?;
+        let name = entry.file_name();
+        let path = Path::new(&name);
+        let meta = dir.symlink_metadata(path).map_err(|_| linked_asset())?;
+        crate::session_delete_files::plain(&meta).map_err(|_| linked_asset())?;
+        if meta.is_dir() {
+            let sub = crate::session_delete_files::child(dir, path).map_err(|_| linked_asset())?;
+            check_tree(&sub, seen)?;
+        } else if meta.is_file() {
+            let mut options = OpenOptions::new();
+            options.read(true).follow(FollowSymlinks::No);
+            let file = dir.open_with(path, &options).map_err(|_| linked_asset())?;
+            let fmeta = file.metadata().map_err(|_| linked_asset())?;
+            crate::session_delete_files::plain(&fmeta).map_err(|_| linked_asset())?;
+            if !fmeta.is_file() || fmeta.nlink() != 1 {
+                return Err(linked_asset());
+            }
+        } else {
+            return Err(linked_asset());
+        }
+    }
+    Ok(())
+}
+
 fn linked_file() -> CoreError {
     CoreError::new(
         ErrorCode::Denied,
@@ -125,5 +168,6 @@ pub(super) fn check(root: &Path, existing: Option<&Path>) -> Result<(), CoreErro
     if !metadata.is_file() || metadata.nlink() != 1 {
         return Err(linked_file());
     }
-    Ok(())
+    let mut seen = 0_usize;
+    check_tree(&skill, &mut seen)
 }

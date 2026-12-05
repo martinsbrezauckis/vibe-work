@@ -21,7 +21,7 @@ use vw_platform::sync::LockRecover;
 use serde_json::{Value, json};
 use tracing::warn;
 
-use crate::changes::{Review, Tracker, build_view, emit_if_changed};
+use crate::changes::{RevertScope, Review, Tracker, build_view, emit_if_changed, stale_revert};
 use crate::changes_facts::{Facts, facts, path_key, shown};
 use crate::changes_slots::Claim;
 use crate::changes_view::{ChangesRequest, ChangesResult, FolderSession, UndoPreview, core_error};
@@ -71,26 +71,33 @@ impl Core {
                         return Err(no_review(tracker));
                     };
                     vw_changes::keep(baseline, &target)
-                        .map(|_| ())
+                        .map(|_| None)
                         .map_err(core_error)
                 })
                 .await
+            }
+            ChangesRequest::PrepareRevert {
+                session_id,
+                target,
+                review_id,
+            } => {
+                self.prepare_changes_revert(&session_id, target, review_id)
+                    .await
             }
             ChangesRequest::Revert {
                 session_id,
                 target,
                 delete_paths,
+                confirmation_id,
                 review_id,
             } => {
-                let deletes = delete_paths.unwrap_or_default();
-                self.changes_act(&session_id, review_id, true, move |tracker| {
-                    let Some(Review::Git { baseline, .. }) = &tracker.review else {
-                        return Err(no_review(tracker));
-                    };
-                    vw_changes::revert(baseline, &target, &deletes)
-                        .map(|_| ())
-                        .map_err(core_error)
-                })
+                self.apply_changes_revert(
+                    &session_id,
+                    target,
+                    delete_paths.unwrap_or_default(),
+                    confirmation_id,
+                    review_id,
+                )
                 .await
             }
             ChangesRequest::PreviewUndo {
@@ -132,6 +139,61 @@ impl Core {
                 self.changes_read(&session_id).await
             }
         }
+    }
+
+    async fn prepare_changes_revert(
+        &self,
+        session_id: &str,
+        target: vw_changes::Target,
+        review_id: String,
+    ) -> Result<ChangesResult, CoreError> {
+        let shared = self.shared.clone();
+        let scope = RevertScope::Chat {
+            session_id: session_id.to_owned(),
+            review_id: review_id.clone(),
+        };
+        self.changes_act(session_id, Some(review_id), true, move |tracker| {
+            let Some(Review::Git { baseline, .. }) = &tracker.review else {
+                return Err(no_review(tracker));
+            };
+            let confirmation = vw_changes::prepare_revert(baseline, &target).map_err(core_error)?;
+            let prompt = shared.changes.reverts.insert(scope, confirmation)?;
+            Ok(Some(ChangesResult::ConfirmDeletes { prompt }))
+        })
+        .await
+    }
+
+    async fn apply_changes_revert(
+        &self,
+        session_id: &str,
+        target: vw_changes::Target,
+        deletes: Vec<String>,
+        confirmation_id: Option<String>,
+        review_id: Option<String>,
+    ) -> Result<ChangesResult, CoreError> {
+        let prepared = confirmation_id
+            .map(|id| {
+                self.shared.changes.reverts.take(
+                    &id,
+                    &RevertScope::Chat {
+                        session_id: session_id.to_owned(),
+                        review_id: review_id.clone().unwrap_or_default(),
+                    },
+                )
+            })
+            .transpose()?;
+        self.changes_act(session_id, review_id, true, move |tracker| {
+            let Some(Review::Git { baseline, .. }) = &tracker.review else {
+                return Err(no_review(tracker));
+            };
+            let result = if let Some(prepared) = prepared {
+                vw_changes::revert_confirmed(baseline, &target, &deletes, prepared)
+            } else {
+                vw_changes::revert(baseline, &target, &deletes)
+            };
+            result.map(|_| None).map_err(core_error)
+        })
+        .await
     }
 
     async fn changes_plan_history(&self, session_id: &str) -> Result<ChangesResult, CoreError> {
@@ -364,7 +426,7 @@ impl Core {
         session_id: &str,
         review_id: Option<String>,
         require_id: bool,
-        act: impl FnOnce(&mut Tracker) -> Result<(), CoreError> + Send + 'static,
+        act: impl FnOnce(&mut Tracker) -> Result<Option<ChangesResult>, CoreError> + Send + 'static,
     ) -> Result<ChangesResult, CoreError> {
         let (session, folder) = self.session_facts(session_id)?;
         let met = if require_id {
@@ -379,15 +441,16 @@ impl Core {
             if let Some(hooks) = &hooks {
                 hooks.before_act(&id);
             }
-            if require_id && met.is_none() {
-                return Err(core_error(vw_changes::ChangesError::Stale {
-                    path: "*".into(),
-                }));
-            }
-            let tracker: Arc<Mutex<Tracker>> =
+            let tracker: Arc<Mutex<Tracker>> = if require_id {
+                if met.is_none() {
+                    return Err(stale_revert());
+                }
+                hub_owner.changes.tracker(&id).ok_or_else(stale_revert)?
+            } else {
                 hub_owner
                     .changes
-                    .ensure(&id, &folder, None, &|| hub_owner.place_of(&id));
+                    .ensure(&id, &folder, None, &|| hub_owner.place_of(&id))
+            };
             let mut guard = tracker.lock_or_recover();
             let current = hub_owner.place_of(&id);
             if !hub_owner.changes.holds(&id, &tracker, met.as_deref())
@@ -395,18 +458,20 @@ impl Core {
                     .as_ref()
                     .is_none_or(|place| path_key(&place.folder) != path_key(&guard.folder))
             {
-                return Err(core_error(vw_changes::ChangesError::Stale {
-                    path: "*".into(),
-                }));
+                return Err(stale_revert());
             }
-            act(&mut guard)?;
+            if let Some(result) = act(&mut guard)? {
+                return Ok((false, result));
+            }
             let before = guard.fingerprint.clone();
             let view = build_view(&hub_owner.changes, &id, &mut guard, &session);
-            Ok::<_, CoreError>((before != guard.fingerprint, view))
+            Ok((before != guard.fingerprint, ChangesResult::View { view }))
         })
         .await??;
-        emit_if_changed(&self.shared, view.0, &view.1);
-        Ok(ChangesResult::View { view: view.1 })
+        if let ChangesResult::View { view: refreshed } = &view.1 {
+            emit_if_changed(&self.shared, view.0, refreshed);
+        }
+        Ok(view.1)
     }
 
     async fn undo_preview(

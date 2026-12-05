@@ -117,7 +117,10 @@ fn check_changes(
     saved: &NetworkSettings,
 ) -> Result<Checked, Vec<NetworkProblem>> {
     let mut values = BTreeMap::new();
-    let mut settings = saved.clone();
+    let mut settings = changes.proxy_enabled.map_or_else(
+        || saved.clone(),
+        |enabled| saved.clone().with_proxy_enabled(enabled),
+    );
     let mut problems = Vec::new();
     for (field, key, label) in FIELDS {
         let Some(raw) = requested(changes, field) else {
@@ -264,6 +267,12 @@ fn view_of(
         .saved_certificate_count()
         .and_then(|count| u32::try_from(count).ok());
     NetworkView {
+        proxy_enabled: (!saved.proxy_enabled()).then_some(false),
+        proxy_forced: saved
+            .proxy_route(Some(environment))
+            .forced()
+            .then_some(true),
+        proxy_restart_needed: None,
         http_proxy: field("HTTP_PROXY"),
         https_proxy: field("HTTPS_PROXY"),
         all_proxy: field("ALL_PROXY"),
@@ -444,4 +453,48 @@ mod tests {
         }
         assert_eq!(FIELDS.len(), net::KEYS.len());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn network_save_accepts_the_app_owned_proxy_switch_without_a_proxy_address() {
+    let input = serde_json::json!({"proxyEnabled": false});
+    let decoded = serde_json::from_value::<NetworkChanges>(input.clone())
+        .expect("a Network Save accepts the app-owned switch");
+    assert_eq!(
+        serde_json::to_value(decoded).expect("serialize Network Save"),
+        input
+    );
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn proxy_switch_refuses_the_debug_api_and_the_window_it_drives() {
+    use crate::{Command, ErrorCode, Origin};
+    let fixture = crate::feature_test_core::Fixture::new().await;
+    fixture.core.set_window_drive(|| true);
+    for origin in [Origin::DebugApi, Origin::Ui] {
+        let command = Command::Network {
+            request: crate::network_view::NetworkRequest::Save {
+                changes: NetworkChanges {
+                    proxy_enabled: Some(false),
+                    ..Default::default()
+                },
+            },
+        };
+        let error = fixture
+            .core
+            .execute(origin, command)
+            .await
+            .expect_err("proxy is a person's setting");
+        assert_eq!(error.code, ErrorCode::Denied);
+        assert_eq!(
+            error.message,
+            "Change the proxy switch in Vibe Work's window."
+        );
+    }
+    let policy = vw_ask::policy("vibe-work/proxySwitch").expect("proxy switch confirmation policy");
+    assert!(policy.person_only);
+    assert_eq!(policy.surface, vw_ask::Surface::Native);
+    fixture.finish().await;
 }

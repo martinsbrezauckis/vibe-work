@@ -14,18 +14,25 @@ mod announced;
 mod browser_requests;
 pub(super) mod explicit_rules;
 mod mcp_names;
+mod never_projection;
+pub(crate) use never_projection::{project_never, project_never_patch};
 mod person_policy;
 mod turn_sources;
 #[cfg(test)]
 mod turn_sources_tests;
-pub(crate) use person_policy::observe_sources as observe_person_rule_sources;
-pub(crate) use person_policy::{person_rule_in_hook, project_never};
+pub(crate) use person_policy::{
+    ToolRule, person_rule_in_hook, record_native_card_rule, settings_after_write,
+    settings_before_write,
+};
 mod profile_choice;
 mod queued_rules;
 pub(crate) use queued_rules::{pending_browser_rule_check, receipt_browser_rule_check};
 #[cfg(test)]
 mod read_rules;
 pub(crate) mod receipts;
+mod receipts_wait;
+#[cfg(test)]
+mod receipts_wait_tests;
 pub(crate) mod vault_save;
 #[cfg(all(test, feature = "your-edge"))]
 pub(crate) use profile_choice::open_browser_card_for_test;
@@ -196,7 +203,7 @@ pub(crate) async fn permission(
         .map(|_| ())
 }
 
-/// Returns whether this exact invocation was approved under the person's explicit Ask rule.
+/// Returns the rule settled for this exact invocation, if the tool is available.
 pub(crate) async fn permission_with_rule(
     shared: &Arc<Shared>,
     owner: &str,
@@ -204,10 +211,10 @@ pub(crate) async fn permission_with_rule(
     call: &str,
     tool: &str,
     args: &Value,
-) -> Result<bool, String> {
+) -> Result<Option<person_policy::ToolRule>, String> {
     // An unavailable tool returns its reason through the call, without offering an approval card.
     if tool == "video_frames" && !vw_agent_tools::video::ENABLED {
-        return Ok(false);
+        return Ok(None);
     }
     if matches!(
         tool,
@@ -227,11 +234,10 @@ pub(crate) async fn permission_with_rule(
         vw_agent_tools::browser_input::validate(tool, args)?;
         crate::chrome_control::builtin_check_full(mode.as_deref(), args)?;
     }
-    let explicit_approved =
-        person_policy::permission(shared, owner, source, call, tool, args).await?;
+    let rule = person_policy::settle_permission(shared, owner, source, call, tool, args).await?;
     // The authenticated hook settles the ordinary policy separately for every browser batch step.
     if tool == names::BROWSER_ACT && args.get("steps").is_some() {
-        return Ok(explicit_approved);
+        return Ok(Some(rule));
     }
     let browser_tier = (tool == names::BROWSER_ACT)
         .then(|| crate::chrome_control::builtin_approval_tier(mode.as_deref(), args))
@@ -244,7 +250,7 @@ pub(crate) async fn permission_with_rule(
             .as_ref()
             .is_some_and(|tools| tools.on_demand.consented(owner))
     {
-        return Ok(explicit_approved);
+        return Ok(Some(rule));
     }
     // Several connected profiles and no default: the person picks this chat's profile before the open runs. The
     // pick waits here, in the authenticated hook, like every person card, so no tool timeout cuts it short.
@@ -254,7 +260,7 @@ pub(crate) async fn permission_with_rule(
     if (asks_inside(tool, args) && !browser_write && !headless)
         || mode.as_deref() == Some("auto-approve")
     {
-        return Ok(explicit_approved);
+        return Ok(Some(rule));
     }
     if (accepts_edits(tool, args)
         || (tool == names::BROWSER_ACT && crate::chrome_control::builtin_accepts_edits(args)))
@@ -262,13 +268,13 @@ pub(crate) async fn permission_with_rule(
         && !browser_write
         && !headless
     {
-        return Ok(explicit_approved);
+        return Ok(Some(rule));
     }
-    if explicit_approved {
+    if rule.is_ask() {
         if headless && let Some(tools) = &shared.agent_tools {
             tools.on_demand.allow(owner);
         }
-        return Ok(explicit_approved);
+        return Ok(Some(rule));
     }
     let mut detail = json!({"kind":"approval", "effect":{"kind":"tool", "toolName":format!("mcp_vw.{tool}"), "input":args}, "requiredPermissions":[]});
     if let Some(tier) = browser_tier {
@@ -294,7 +300,7 @@ pub(crate) async fn permission_with_rule(
     if headless && let Some(tools) = &shared.agent_tools {
         tools.on_demand.allow(owner);
     }
-    Ok(explicit_approved)
+    Ok(Some(rule))
 }
 
 pub(crate) async fn approve(

@@ -82,6 +82,7 @@ pub struct BaselineState {
 #[derive(Debug, Clone)]
 pub struct SessionDir {
     dir: PathBuf,
+    changes_dir: PathBuf,
 }
 
 /// True when `id` may become a folder name.
@@ -128,7 +129,10 @@ impl SessionDir {
         let dir = changes_dir.join("sessions").join(session_id);
         std::fs::create_dir_all(dir.join("blobs"))
             .map_err(|e| ChangesError::io("create", &dir, e))?;
-        Ok(Self { dir })
+        Ok(Self {
+            dir,
+            changes_dir: changes_dir.to_path_buf(),
+        })
     }
 
     /// A sub-folder used as its own session-like folder (the "against the last commit" view of a session
@@ -140,7 +144,16 @@ impl SessionDir {
         let dir = self.dir.join(name);
         std::fs::create_dir_all(dir.join("blobs"))
             .map_err(|e| ChangesError::io("create", &dir, e))?;
-        Ok(Self { dir })
+        Ok(Self {
+            dir,
+            changes_dir: self.changes_dir.clone(),
+        })
+    }
+
+    /// Folder where in-flight Revert hold records are persisted across crashes.
+    #[must_use]
+    pub(crate) fn holds_dir(&self) -> PathBuf {
+        self.changes_dir.join("revert-holds")
     }
 
     /// True when a baseline was ever stored here (`state.json` exists, readable or not).

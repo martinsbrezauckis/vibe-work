@@ -11,6 +11,7 @@
 //! Depends on: `session`, `patch`, `anomaly`, `change`. Called by: `store`.
 
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 use crate::anomaly::AnomalyKind;
 use crate::change::{Action, Applied, Change, Notification};
@@ -169,7 +170,7 @@ impl SessionEntry {
     }
 
     fn on_snapshot(&mut self, p: &Value, sid: String) -> Handled {
-        let state = object_field(p, "state")?;
+        let mut state = object_field(p, "state")?;
         let same_session = state.pointer("/session/id").and_then(Value::as_str)
             == Some(sid.as_str())
             && p.get("sessionId").and_then(Value::as_str) == Some(sid.as_str());
@@ -179,6 +180,7 @@ impl SessionEntry {
                 "state does not match its notification envelope".into(),
             ));
         }
+        strip_history_browser_receipts(&mut state);
         let state = merged_with_prefix(&self.state, state);
         self.reset_history(&state);
         self.state = state;
@@ -188,7 +190,8 @@ impl SessionEntry {
     }
 
     fn on_entry_added(&mut self, p: &Value, sid: &str) -> Handled {
-        let entry = object_field(p, "entry")?;
+        let mut entry = object_field(p, "entry")?;
+        strip_browser_receipt(&mut entry);
         let id = str_field(&entry, "id")?.to_owned();
         let history = self.history_mut()?;
         let existing = history
@@ -219,6 +222,13 @@ impl SessionEntry {
         let entry_id = str_field(p, "entryId")?.to_owned();
         let patch = array_field(p, "patch")?;
         guard_identity(&patch)?;
+        if patch.iter().any(|op| {
+            op["path"].as_str().is_some_and(|path| {
+                path == "/vwBrowserReceipt" || path.starts_with("/vwBrowserReceipt/")
+            })
+        }) {
+            return Err(Failure::Patch("patch targets an app display field".into()));
+        }
         let position = self
             .history_mut()?
             .iter()
@@ -228,6 +238,7 @@ impl SessionEntry {
         };
         let slot = &mut self.history_mut()?[index];
         let frozen = slot.get("generationStatus").and_then(Value::as_str) == Some("completed");
+        let was_browser = is_browser_effect(slot);
         apply_patch(slot, &patch).map_err(|e| Failure::Patch(e.to_string()))?;
         let updated = slot.clone();
         if frozen {
@@ -237,12 +248,20 @@ impl SessionEntry {
                 format!("completed entry {entry_id} was updated; patch applied"),
             );
         }
+        let callback = self.track_callback(&updated, sid);
+        let browser = was_browser || is_browser_effect(&updated);
+        let failed_tool = updated["type"] == "effect"
+            && updated["detail"]["kind"] == "tool"
+            && updated["state"]["status"] == "failed";
+        let post_image = (browser || failed_tool).then(|| Arc::new(updated));
         let mut changes = vec![Change::EntryPatched {
             session_id: sid.to_owned(),
             entry_id,
             patch,
+            browser_entry: post_image.clone().filter(|_| browser),
+            failed_tool_entry: post_image.filter(|_| failed_tool),
         }];
-        changes.extend(self.track_callback(&updated, sid));
+        changes.extend(callback);
         Ok(changes)
     }
 
@@ -433,6 +452,32 @@ impl SessionEntry {
 /// Rejects patches that would replace the patched object itself or change its `id`: the store
 /// keys sessions and entries by id, so such a patch would corrupt the state of record. Checked on
 /// the operations (not by cloning the target), so streaming appends stay O(patch).
+pub(crate) fn strip_browser_receipt(entry: &mut Value) {
+    if let Some(fields) = entry.as_object_mut() {
+        fields.remove("vwBrowserReceipt");
+    }
+}
+
+pub(crate) fn strip_history_browser_receipts(state: &mut Value) {
+    if let Some(history) = state.get_mut("history").and_then(Value::as_array_mut) {
+        history.iter_mut().for_each(strip_browser_receipt);
+    }
+}
+
+fn is_browser_effect(entry: &Value) -> bool {
+    entry["type"] == "effect"
+        && matches!(
+            entry.pointer("/detail/toolName").and_then(Value::as_str),
+            Some(
+                "mcp_vw.chrome_execute"
+                    | "mcp_vw.chrome_session"
+                    | "mcp_vw.chrome_status"
+                    | "mcp_vw.browser_act"
+                    | "mcp_vw.use_headless_browser"
+            )
+        )
+}
+
 fn guard_identity(patch: &[Value]) -> Result<(), Failure> {
     let hits_identity =
         |op: &Value| matches!(op.get("path").and_then(Value::as_str), Some("" | "/id"));

@@ -26,6 +26,7 @@ mod eol;
 mod error;
 mod files;
 pub mod git;
+mod hold_recovery;
 mod hooks;
 mod ignored_start;
 mod ignoresnap;
@@ -50,6 +51,8 @@ mod worktree;
 mod git_fifo_timeout_tests;
 #[cfg(all(test, unix))]
 mod git_unix_controls_tests;
+#[cfg(test)]
+mod hold_recovery_tests;
 #[cfg(all(test, unix))]
 mod variable_race_tests;
 
@@ -73,7 +76,8 @@ pub use plain::{
 };
 pub use repo::{MIN_GIT, Repo, discover, head_tree};
 pub use review::{
-    UserSaveUndo, keep, record_user_save, repository_relative, revert, undo_user_save,
+    RevertConfirmation, UserSaveUndo, keep, prepare_revert, record_user_save, repository_relative,
+    revert, revert_confirmed, undo_user_save,
 };
 pub use store::{
     BaselineState, CheckoutIdentity, STATE_VERSION, SessionDir, now_ms, prepare_root,

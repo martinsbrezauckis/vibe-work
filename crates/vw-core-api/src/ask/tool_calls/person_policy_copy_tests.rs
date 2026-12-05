@@ -3,7 +3,12 @@
 use super::*;
 use crate::event::{CoreEvent, SessionChange};
 
-const PUSH_NEVER: &str = "Not run: your rule for mcp_vw.push says Never.";
+fn push_never() -> String {
+    format!(
+        "Not run: your rule for \"{}\" says Never.",
+        vw_vocabulary::own_tools::PUSH
+    )
+}
 
 fn push_receipt() -> Value {
     let error = json!({"code":"tool_denied", "message":"Tool 'vw_push' is permanently disabled"});
@@ -15,10 +20,11 @@ fn push_receipt() -> Value {
 }
 
 fn assert_plain(entry: &Value) {
-    assert_eq!(entry["state"]["error"]["message"], PUSH_NEVER);
-    assert_eq!(entry["state"]["output"]["error"]["message"], PUSH_NEVER);
-    assert_eq!(entry["state"]["display"]["message"], PUSH_NEVER);
-    assert_eq!(entry["state"]["outputText"], PUSH_NEVER);
+    let expected = push_never();
+    assert_eq!(entry["state"]["error"]["message"], expected);
+    assert_eq!(entry["state"]["output"]["error"]["message"], expected);
+    assert_eq!(entry["state"]["display"]["message"], expected);
+    assert_eq!(entry["state"]["outputText"], expected);
     assert_eq!(entry["state"]["status"], "failed");
     assert_eq!(entry["state"]["error"]["code"], "tool_denied");
     assert_eq!(entry["state"]["approvalSource"], "never");
@@ -123,6 +129,8 @@ fn rulecopy_vibe_never_push_is_plain_in_added_and_updated_events() {
             session_id: "chat".into(),
             entry_id: "push".into(),
             patch: vec![json!({"op":"replace", "path":"/state", "value":entry["state"]})],
+            browser_entry: None,
+            failed_tool_entry: None,
         },
     ))
     .unwrap();
@@ -134,6 +142,93 @@ fn rulecopy_vibe_never_push_is_plain_in_added_and_updated_events() {
         panic!("patch event")
     };
     assert_plain(&json!({"state":patch[0]["value"]}));
+}
+
+#[tokio::test]
+async fn rulecopy_wrapped_never_is_bound_to_the_own_tool_in_that_chat() {
+    let f = crate::feature_test_core::Fixture::new().await;
+    let reason = push_never();
+    let mut own = push_receipt();
+    let error = json!({"code":"mcp_tool_error", "message":reason});
+    own["state"] = json!({
+        "status":"failed", "decision":"execute", "approvalSource":"bypass", "approvalType":"always",
+        "error":error, "outputText":reason, "display":{"message":reason,"success":false},
+        "output":{"type":"failure","error":error,"content":[{"type":"text","text":reason}],
+            "_meta":{"approval":{"decision":"execute","approvalSource":"bypass","approvalType":"always"}}},
+    });
+    let mut connector = own.clone();
+    connector["sessionId"] = json!("other");
+    connector["detail"]["toolName"] = json!("mcp_other.push");
+    for (chat, entry) in [("chat", &own), ("other", &connector)] {
+        let mut running = entry.clone();
+        running["state"] = json!({"status":"running"});
+        running["generationStatus"] = json!("running");
+        let _ = f
+            .core
+            .shared
+            .store
+            .load(
+                json!({"session":{"id":chat,"cwd":f.root},"history":[running],"turns":[]}),
+                vw_session::LoadKind::New,
+            )
+            .unwrap();
+    }
+    let mut sub = f.core.subscribe(None);
+    while sub.try_next().is_some() {}
+    for (chat, entry) in [("chat", &own), ("other", &connector)] {
+        let wire_patch: Vec<_> = if chat == "chat" {
+            entry["state"].as_object().unwrap().iter().map(|(field, value)| {
+                json!({"op":"add", "path":format!("/state/{field}"), "value":value})
+            }).collect()
+        } else {
+            vec![json!({"op":"replace", "path":"/state", "value":entry["state"]})]
+        };
+        let _ = f.core.shared.store.apply(vw_session::Notification::new(
+            "history/entryUpdated",
+            json!({
+                "sessionId":chat,"eventId":1,"entryId":"push", "patch":wire_patch,
+            }),
+        ));
+        let patch = std::iter::from_fn(|| sub.try_next())
+            .find_map(|event| match event {
+                CoreEvent::Change {
+                    change:
+                        SessionChange::EntryPatched {
+                            session_id, patch, ..
+                        },
+                    ..
+                } if session_id == chat => Some(patch),
+                _ => None,
+            })
+            .expect("live patch for this chat");
+        let outgoing = patch.last().unwrap();
+        assert_eq!(outgoing["path"], "/state");
+        let projected = &outgoing["value"];
+        let snapshot = crate::sessions::snapshot(&f.core.shared, chat).unwrap();
+        assert_eq!(&snapshot.state["history"][0]["state"], projected);
+        if chat == "chat" {
+            assert_plain(&snapshot.state["history"][0]);
+            assert_eq!(projected["output"]["_meta"]["approval"]["decision"], "skip");
+        } else {
+            assert_eq!(projected, &entry["state"]);
+        }
+        assert_eq!(
+            f.core.shared.store.view(chat).unwrap().state["history"][0]["state"],
+            entry["state"]
+        );
+    }
+    let mut other_error = own.clone();
+    other_error["state"]["error"]["message"] = json!("Not run: a different reason.");
+    let mut result = json!({"items":[other_error, null, {"type":"effect","state":own["state"]}]});
+    let before = result.clone();
+    crate::sessions::project_result(
+        &f.core.shared,
+        "session/history/list",
+        &json!({}),
+        &mut result,
+    );
+    assert_eq!(result, before);
+    f.finish().await;
 }
 
 #[tokio::test]
@@ -319,7 +414,8 @@ async fn every_own_tool_never_reply_uses_the_plain_sentence_in_both_modes() {
             ] {
                 *raw.pointer_mut(pointer).unwrap() = json!(upstream);
             }
-            let expected = format!("Not run: your rule for mcp_vw.{tool} says Never.");
+            let plain = vw_vocabulary::own_tool(tool).expect("plain own tool name");
+            let expected = format!("Not run: your rule for \"{plain}\" says Never.");
             let mut result = json!({"state":{"history":[raw]}});
             crate::sessions::project_result(
                 &f.core.shared,
@@ -344,4 +440,87 @@ async fn every_own_tool_never_reply_uses_the_plain_sentence_in_both_modes() {
     }
     f.finish().await;
     assert!(all_failures.is_empty(), "{}", all_failures.join("\n"));
+}
+
+#[tokio::test]
+async fn person_context_prefers_subchat_view_agent_over_parent_runtime() {
+    let f = crate::feature_test_core::Fixture::new().await;
+    let shared = &f.core.shared;
+    f.load("owner", &f.root.join("owner"), &[], false);
+    let _ = shared.store.apply(vw_session::Notification::new(
+        "runtime/updated",
+        json!({"sessionId":"owner", "runtime":{"activeAgent":{"name":"auto-approve"}}}),
+    ));
+    let _ = shared
+        .store
+        .load(
+            json!({
+                "session":{"id":"child","parentSessionId":"owner","cwd":f.root.join("child"),"agent":{"name":"accept-edits"}},
+                "history":[],"turns":[]
+            }),
+            vw_session::LoadKind::New,
+        )
+        .unwrap();
+    let _ = shared
+        .store
+        .load(
+            json!({
+                "session":{"id":"child-fallback","parentSessionId":"owner","cwd":f.root.join("child-fallback")},
+                "history":[],"turns":[]
+            }),
+            vw_session::LoadKind::New,
+        )
+        .unwrap();
+    assert_eq!(
+        person_context(shared, "owner", "child").agent.as_deref(),
+        Some("accept-edits")
+    );
+    assert_eq!(
+        person_context(shared, "owner", "child-fallback")
+            .agent
+            .as_deref(),
+        Some("auto-approve")
+    );
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn hook_routes_reject_malformed_non_null_parent_session_id() {
+    let f = crate::feature_test_core::Fixture::new().await;
+    let shared = &f.core.shared;
+    f.load("owner", &f.root.join("owner"), &[], true);
+    let _ = shared
+        .agent_tools
+        .as_ref()
+        .unwrap()
+        .table
+        .for_session("owner")
+        .unwrap();
+    for bad in [json!(""), json!(123), json!("a".repeat(257))] {
+        let rule_err = person_rule_in_hook(
+            shared,
+            &json!({
+                "session_id":"owner",
+                "parent_session_id":bad,
+                "tool_call_id":"call-policy",
+                "tool_name":"file_system.bash",
+                "tool_input":{"command":"echo hi"}
+            }),
+        )
+        .await;
+        assert!(rule_err.is_err(), "person_rule_in_hook accepted {bad}");
+        let receipt_err = super::super::receipts::issue(
+            shared,
+            &json!({
+                "session_id":"owner",
+                "parent_session_id":bad,
+                "tool_call_id":"call-receipt",
+                "tool_name":"mcp_vw.search",
+                "tool_input":{"query":"hi"}
+            }),
+        )
+        .await;
+        assert!(receipt_err.is_err(), "receipts::issue accepted {bad}");
+    }
+    f.finish().await;
 }

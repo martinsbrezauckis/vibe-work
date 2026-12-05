@@ -23,6 +23,8 @@ def install_remote_cache_guard():
     require_guarded_vibe("remote cache refresh guard")  # noqa: F821 - launch.rs prepends vibe_guard_versions.py
     from vibe.core.utils.remote_cache import RemoteCache
 
+    original_after_flight = RemoteCache._after_flight
+
     async def after_flight(self, key, state):
         # A check() during the wait can start another background one.
         while state.flight is not None:
@@ -32,8 +34,8 @@ def install_remote_cache_guard():
             if state.flight is flight:
                 # Finished, but its done callback (the only thing that clears state.flight) has not run yet.
                 await asyncio.sleep(0)
-        state.queued = None
-        return await self._start(key, state, force=True, backoff=state.queued_backoff)
+        # Upstream owns invalidation checks and the queued backoff decision.
+        return await original_after_flight(self, key, state)
 
     RemoteCache._after_flight = after_flight
 

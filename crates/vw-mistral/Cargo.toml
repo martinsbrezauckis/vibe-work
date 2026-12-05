@@ -63,7 +63,9 @@ reqwest = { workspace = true, features = ["native-tls"] }
 native-tls = { workspace = true }
 tokio-native-tls = { workspace = true }
 
+[dev-dependencies]
+tempfile = { workspace = true }
+
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 rcgen = { workspace = true, features = ["ring", "pem"] }
-tempfile = { workspace = true }
 tokio = { workspace = true, features = ["process"] }

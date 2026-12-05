@@ -43,6 +43,56 @@ fn drained(events: &mut tokio::sync::broadcast::Receiver<crate::event::CoreEvent
 }
 
 #[tokio::test]
+async fn plugin_info_and_explicit_refresh_attach_the_named_detached_chat() {
+    let rig = Rig::new("detached-plugin-requests").await;
+    rig.require_plugin_channel();
+    rig.completed_turn();
+    let core = &rig.core;
+    for id in ["info-first", "refresh-first"] {
+        core.view_session(Origin::Ui, Some(id.to_owned()))
+            .await
+            .unwrap();
+        assert!(!core.shared.channels.has_channel(id));
+    }
+
+    let params = json!({"sessionId":"info-first"});
+    let info = core
+        .forward(Origin::Ui, "plugin/info", params.clone(), None)
+        .await;
+    let refreshed = core.refresh_plugins("refresh-first").await;
+    assert!(
+        info.is_ok(),
+        "plugin info failed on the detached chat: {info:?}"
+    );
+    assert!(
+        matches!(refreshed, Ok(false)),
+        "refresh failed: {refreshed:?}"
+    );
+    for id in ["info-first", "refresh-first"] {
+        assert!(core.shared.channels.has_channel(id));
+    }
+    let calls = rig.log("calls");
+    for (id, method) in [
+        ("info-first", "plugin/info"),
+        ("refresh-first", "plugin/reload"),
+    ] {
+        let relevant: Vec<_> = calls.iter().filter(|row| row["sessionId"] == id).collect();
+        let resume = relevant
+            .iter()
+            .position(|row| row["method"] == "session/resume")
+            .unwrap();
+        let plugin = relevant
+            .iter()
+            .position(|row| row["method"] == method)
+            .unwrap();
+        assert!(resume < plugin);
+        assert_eq!(relevant[resume]["channel"], relevant[plugin]["channel"]);
+    }
+    assert_eq!(rig.sent("turn/start"), 0);
+    rig.finish().await;
+}
+
+#[tokio::test]
 async fn a_start_or_continue_refused_after_the_channel_opened_sends_nothing_and_closes_it() {
     for method in ["session/start", "session/continue"] {
         let rig = Rig::new(&format!("new-{}", method.replace('/', "-"))).await;

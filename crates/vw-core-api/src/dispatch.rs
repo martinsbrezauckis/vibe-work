@@ -482,6 +482,15 @@ impl Core {
                 self.list_sessions(origin, limit, cursor, include_archived)
                     .await
             }
+            Command::DismissSubagentStopNotice {
+                session_id,
+                notice_id,
+            } => {
+                self.shared
+                    .store
+                    .dismiss_subagent_stop(&session_id, &notice_id);
+                Ok(CommandResult::Done {})
+            }
             Command::ReadSession { session_id } => Ok(CommandResult::Session {
                 snapshot: sessions::snapshot(&self.shared, &session_id)?,
                 detail: Value::Null,
@@ -524,11 +533,23 @@ impl Core {
                     .collect(),
             }),
             Command::RequestConfirmation { method, params } => {
-                crate::session_ownership::check_delete(&self.shared, &method, &params).await?;
+                let session =
+                    crate::session_ownership::check_delete(&self.shared, &method, &params).await?;
+                let requester = crate::command::requester(origin);
+                if requester == vw_gate::Requester::Window
+                    && let Some(session) = session
+                {
+                    self.shared.confirmer.prepare_delete(
+                        &params,
+                        &self.shared.names,
+                        &self.shared.store,
+                        &session,
+                    );
+                }
                 let token = self
                     .shared
                     .gate
-                    .request_confirmation_as(&method, &params, crate::command::requester(origin))
+                    .request_confirmation_as(&method, &params, requester)
                     .await
                     .map_err(|e| CoreError::from_gate(&method, &e))?;
                 Ok(CommandResult::Confirmation {

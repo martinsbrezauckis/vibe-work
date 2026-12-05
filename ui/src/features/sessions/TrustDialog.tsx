@@ -12,6 +12,7 @@ import { useEffect, useState } from "react";
 
 import { Modal } from "../../components/Modal";
 import { createStore, useStore } from "../../state/createStore";
+import { NO_PROJECT_SETTINGS_TO_TRUST, type TrustStatus } from "../../state/sessionActions";
 import { useApp } from "../shell/AppContext";
 
 const NO_GUIDANCE = createStore<string | null>(null);
@@ -20,7 +21,7 @@ const NO_GUIDANCE = createStore<string | null>(null);
 export function TrustDialog({ cwd, onClose }: { cwd: string; onClose: () => void }) {
   const { sessions } = useApp();
   const guidance = useStore(sessions?.trustGuidance ?? NO_GUIDANCE, (value) => value);
-  const [info, setInfo] = useState<{ status: string; files: string[] } | null>(null);
+  const [info, setInfo] = useState<TrustStatus | null>(null);
   useEffect(() => {
     let live = true;
     sessions?.trustGuidance.set(null);
@@ -32,6 +33,7 @@ export function TrustDialog({ cwd, onClose }: { cwd: string; onClose: () => void
     };
   }, [sessions, cwd]);
   const trusted = info?.status === "trusted";
+  const noSettings = info !== null && !trusted && !info.canTrust;
   return (
     <Modal
       onClose={onClose}
@@ -59,6 +61,11 @@ export function TrustDialog({ cwd, onClose }: { cwd: string; onClose: () => void
             </ul>
           </>
         )}
+        {noSettings && (
+          <p className="key-field-hint" role="note">
+            {NO_PROJECT_SETTINGS_TO_TRUST}
+          </p>
+        )}
         {trusted && <p>This folder is already trusted.</p>}
         {guidance !== null && (
           <p className="key-problem" role="alert">
@@ -80,7 +87,7 @@ export function TrustDialog({ cwd, onClose }: { cwd: string; onClose: () => void
           data-testid="sessions.trust-dialog-trust"
           type="button"
           variant="primary"
-          disabled={trusted}
+          disabled={trusted || noSettings}
           onClick={() => {
             void sessions?.trust(cwd).then((ok) => {
               if (ok) onClose();

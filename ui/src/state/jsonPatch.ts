@@ -14,13 +14,28 @@ export class PatchError extends Error {}
 
 type Container = Record<string, JsonValue> | JsonValue[];
 
+const FORBIDDEN_SEGMENTS = new Set(["__proto__", "constructor", "prototype"]);
+
+function ownValue(
+  record: Record<string, JsonValue | undefined>,
+  key: string,
+): JsonValue | undefined {
+  return Object.hasOwn(record, key) ? record[key] : undefined;
+}
+
 function tokens(path: string): string[] {
   if (path === "") return [];
   if (!path.startsWith("/")) throw new PatchError(`bad pointer ${JSON.stringify(path)}`);
   return path
     .slice(1)
     .split("/")
-    .map((t) => t.replaceAll("~1", "/").replaceAll("~0", "~"));
+    .map((t) => {
+      const part = t.replaceAll("~1", "/").replaceAll("~0", "~");
+      if (FORBIDDEN_SEGMENTS.has(part)) {
+        throw new PatchError(`forbidden path segment ${part} in ${JSON.stringify(path)}`);
+      }
+      return part;
+    });
 }
 
 function isContainer(value: JsonValue | undefined): value is Container {
@@ -44,7 +59,7 @@ function parentOf(doc: JsonValue, path: string): [Container, string] {
   let node: JsonValue | undefined = doc;
   for (const part of parts) {
     if (!isContainer(node)) throw new PatchError(`path ${path} cannot be resolved`);
-    node = Array.isArray(node) ? node[index(part, node.length, false)] : node[part];
+    node = Array.isArray(node) ? node[index(part, node.length, false)] : ownValue(node, part);
   }
   if (!isContainer(node)) throw new PatchError(`path ${path} cannot be resolved`);
   return [node, last];
@@ -53,7 +68,9 @@ function parentOf(doc: JsonValue, path: string): [Container, string] {
 function read(doc: JsonValue, path: string): JsonValue {
   if (path === "") return doc;
   const [parent, key] = parentOf(doc, path);
-  const value = Array.isArray(parent) ? parent[index(key, parent.length, false)] : parent[key];
+  const value = Array.isArray(parent)
+    ? parent[index(key, parent.length, false)]
+    : ownValue(parent, key);
   if (value === undefined) throw new PatchError(`path ${path} cannot be resolved`);
   return value;
 }
@@ -63,11 +80,14 @@ function same(a: JsonValue, b: JsonValue): boolean {
 }
 
 function applyOne(doc: JsonValue, op: Record<string, JsonValue | undefined>): JsonValue {
-  const kind = op["op"];
-  const path = op["path"];
+  const kind = ownValue(op, "op");
+  const path = ownValue(op, "path");
   if (typeof kind !== "string" || typeof path !== "string")
     throw new PatchError("malformed operation");
-  const value = op["value"] ?? null;
+  tokens(path);
+  const from = ownValue(op, "from");
+  if (typeof from === "string") tokens(from);
+  const value = ownValue(op, "value") ?? null;
   if (kind === "test") {
     if (!same(read(doc, path), value)) throw new PatchError(`test failed at ${path}`);
     return doc;
@@ -84,16 +104,22 @@ function applyOne(doc: JsonValue, op: Record<string, JsonValue | undefined>): Js
 }
 
 function setAt(doc: JsonValue, path: string, value: JsonValue, mode: "add" | "replace"): JsonValue {
-  if (path === "") return value;
+  const nextValue = structuredClone(value);
+  if (path === "") return nextValue;
   const [parent, key] = parentOf(doc, path);
   if (Array.isArray(parent)) {
     const i = index(key, parent.length, mode === "add");
-    if (mode === "add") parent.splice(i, 0, value);
-    else parent[i] = value;
+    if (mode === "add") parent.splice(i, 0, nextValue);
+    else parent[i] = nextValue;
   } else {
-    if (mode === "replace" && !(key in parent))
+    if (mode === "replace" && !Object.hasOwn(parent, key))
       throw new PatchError(`path ${path} cannot be resolved`);
-    parent[key] = value;
+    Object.defineProperty(parent, key, {
+      value: nextValue,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
   }
   return doc;
 }
@@ -101,7 +127,7 @@ function setAt(doc: JsonValue, path: string, value: JsonValue, mode: "add" | "re
 function removeAt(doc: JsonValue, path: string): JsonValue {
   const [parent, key] = parentOf(doc, path);
   if (Array.isArray(parent)) parent.splice(index(key, parent.length, false), 1);
-  else if (key in parent) Reflect.deleteProperty(parent, key);
+  else if (Object.hasOwn(parent, key)) Reflect.deleteProperty(parent, key);
   else throw new PatchError(`path ${path} cannot be resolved`);
   return doc;
 }

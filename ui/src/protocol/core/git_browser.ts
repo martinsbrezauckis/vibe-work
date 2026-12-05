@@ -6,7 +6,7 @@
  */
 
 import type { GitStatusView, CommitIdentity } from "./git";
-import type { ChangesView, InitPlan } from "./changes";
+import type { RevertPrompt, ChangesView, InitPlan } from "./changes";
 export type ExplorerRequest = { "op": "folder",
 /**
  * Root-relative path.
@@ -51,7 +51,15 @@ path: string, } | { "op": "version",
 /**
  * Commit object id.
  */
-id: string, } | { "op": "revert",
+id: string, } | { "op": "prepareRevert",
+/**
+ * HEAD observed before review.
+ */
+head: string,
+/**
+ * Fingerprint the review showed.
+ */
+fingerprint: string, } | { "op": "revert",
 /**
  * HEAD observed before review.
  */
@@ -63,7 +71,11 @@ fingerprint: string,
 /**
  * New files the confirmation said would be deleted.
  */
-deletePaths: Array<string>, } | { "op": "review", } | { "op": "planHistory", } | { "op": "enableHistory",
+deletePaths: Array<string>,
+/**
+ * One-use confirmation for deleting large untracked files.
+ */
+confirmationId?: string, } | { "op": "review", } | { "op": "planHistory", } | { "op": "enableHistory",
 /**
  * The user accepted the initialization plan.
  */
@@ -73,7 +85,11 @@ confirmed: boolean,
  */
 identity: CommitIdentity, };
 
-export type ExplorerResult = { "kind": "folder",
+export type ExplorerResult = { "kind": "confirmDeletes",
+/**
+ * Names and id for the dialog.
+ */
+prompt: RevertPrompt, } | { "kind": "folder",
 /**
  * Immediate children.
  */

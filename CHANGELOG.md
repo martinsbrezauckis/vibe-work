@@ -2,6 +2,16 @@
 
 All notable changes to Vibe Work. Versions follow [Semantic Versioning](https://semver.org/); dates are UTC.
 
+## 0.1.22 (2026-12-04)
+
+Built for Vibe 3.2.1 on Python 3.14.8.
+
+- **Chats**: Stop ends the running command, and scheduled repeats work again after Stop or No. If a chat is stored in the other chat location, Vibe Work tells you where to look. In Accept edits the agent makes its own working copy without asking first, as Vibe does; an Ask or Never rule you set for it still applies.
+- **Settings**: switch the proxy on or off, see where a plugin came from, and see which hooks are configured.
+- **ShellX Cut**: add it directly from Connectors. If Cut is not installed, Vibe Work links to its download page; on Windows it can also download Cut, verify it and start the installer.
+- **Small improvements**: Save picture adds .png on Linux, the first window fits the Windows work area, and macOS explains what Stop ended. Never rules name the tool. A proxy you save now applies right away to dictation and key checks.
+- **Chrome and Edge** use the browser extension 0.1.21 from the Chrome Web Store.
+
 ## 0.1.21 (2026-12-03)
 
 Built for Vibe 3.1.5 on Python 3.14.8.

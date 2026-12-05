@@ -16,7 +16,7 @@ import { type ReactElement, Suspense, lazy, useEffect, useRef } from "react";
 import { announce } from "../../state/announcer";
 import { openHit } from "./openHit";
 import { useSettingsDescriptions } from "./useSettingsDescriptions";
-
+import "../../styles/settings-content.css";
 import { Highlight } from "../../components/Highlight";
 import { formatKeys } from "../../state/shortcuts";
 import { Icon } from "../../components/Icon";
@@ -227,7 +227,24 @@ function useTargetFlash(root: React.RefObject<HTMLDivElement | null>) {
     if (target === null) return;
     let tries = 0;
     let frame = 0;
+    let loading: MutationObserver | undefined;
+    const sharing = target === "cli-sharing";
+    const stop = () => {
+      cancelAnimationFrame(frame);
+      loading?.disconnect();
+      document.removeEventListener("focusin", movedFocus, true);
+      document.removeEventListener("pointerdown", cancel, true);
+    };
+    const cancel = () => {
+      stop();
+      if (shell.store.get().settings.target === target) shell.actions.clearSettingsTarget();
+    };
+    const movedFocus = (event: FocusEvent) => {
+      // The shell can park focus on the work area as it hides the previous page.
+      if (event.target !== root.current?.closest("main")) cancel();
+    };
     const attempt = () => {
+      if (shell.store.get().settings.target !== target) return;
       const page = root.current;
       const row = page?.querySelector<HTMLElement>(`[data-setting="${target}"]`) ?? null;
       if (row === null && tries < 60) {
@@ -245,6 +262,13 @@ function useTargetFlash(root: React.RefObject<HTMLDivElement | null>) {
         frame = requestAnimationFrame(attempt);
         return;
       }
+      if (sharing && row !== null && row.querySelector("button:disabled") !== null) {
+        // The native read can still be running after the row mounts. React enables the button when it completes.
+        loading ??= new MutationObserver(attempt);
+        loading.observe(row, { subtree: true, attributes: true, attributeFilter: ["disabled"] });
+        return;
+      }
+      stop();
       const lit = row ?? page?.querySelector<HTMLElement>(".set-head") ?? null;
       if (lit !== null) {
         if (typeof lit.scrollIntoView === "function") lit.scrollIntoView({ block: "center" });
@@ -259,12 +283,14 @@ function useTargetFlash(root: React.RefObject<HTMLDivElement | null>) {
       }
       shell.actions.clearSettingsTarget();
     };
+    if (sharing) {
+      document.addEventListener("focusin", movedFocus, true);
+      document.addEventListener("pointerdown", cancel, true);
+    }
     frame = requestAnimationFrame(attempt);
     // Only the search for the row stops here: the light, once on, runs its 1.5 s even though the target is
     // cleared at once (clearing it is what re-runs this effect).
-    return () => {
-      cancelAnimationFrame(frame);
-    };
+    return stop;
   }, [target, targetAction, category, root, shell]);
 }
 

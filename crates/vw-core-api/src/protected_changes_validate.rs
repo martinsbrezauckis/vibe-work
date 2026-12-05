@@ -39,12 +39,45 @@ struct FileInput {
     content: Option<String>,
 }
 
+#[cfg(unix)]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "Windows link inspection opens handle metadata and may fail"
+)]
+fn is_hard_linked(_path: &Path, meta: &std::fs::Metadata) -> Result<bool, String> {
+    use std::os::unix::fs::MetadataExt as _;
+    Ok(meta.is_file() && meta.nlink() != 1)
+}
+
+#[cfg(windows)]
+fn is_hard_linked(path: &Path, meta: &std::fs::Metadata) -> Result<bool, String> {
+    if !meta.is_file() {
+        return Ok(false);
+    }
+    let entry = vw_platform::final_path::open_metadata_no_follow(path)
+        .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
+    let (_identity, links) = vw_platform::final_path::identity(&entry)
+        .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
+    Ok(links != 1)
+}
+
+#[cfg(not(any(unix, windows)))]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "Windows link inspection opens handle metadata and may fail"
+)]
+fn is_hard_linked(_path: &Path, _meta: &std::fs::Metadata) -> Result<bool, String> {
+    Ok(false)
+}
+
 fn check_config_proposal(root: &Path, after: &[u8]) -> Result<(), String> {
     let path = root.join("config.toml");
     let before = match std::fs::symlink_metadata(&path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Ok(meta) if meta.is_file() && meta.len() <= MAX_BYTES => std::fs::read(&path)
-            .map_err(|_| vw_vocabulary::texts::COMMAND_SERVER_CONFIG_UNCHECKABLE.to_owned())?,
+        Ok(meta) if meta.is_file() && meta.len() <= MAX_BYTES && !is_hard_linked(&path, &meta)? => {
+            std::fs::read(&path)
+                .map_err(|_| vw_vocabulary::texts::COMMAND_SERVER_CONFIG_UNCHECKABLE.to_owned())?
+        }
         _ => return Err(vw_vocabulary::texts::COMMAND_SERVER_CONFIG_UNCHECKABLE.to_owned()),
     };
     match stdio_change(&before, after) {
@@ -134,10 +167,14 @@ pub(super) fn capture_with_root(
         // Only the size is checked here, before `vw_proposals` reads the whole existing file. Links in the path are
         // refused by `vw_proposals` itself, at capture and again before apply, with the same message.
         let mut target = root.to_owned();
+        let leaf = root.join(path);
         for part in &parts {
             target.push(part);
             match std::fs::symlink_metadata(&target) {
-                Ok(m) if target == root.join(path) && m.len() > MAX_BYTES => {
+                Ok(m) if target == leaf && is_hard_linked(&target, &m)? => {
+                    return Err(format!("{} is linked to another file", file.path));
+                }
+                Ok(m) if target == leaf && m.len() > MAX_BYTES => {
                     return Err(format!("{} is over 1 MB", file.path));
                 }
                 Ok(_) => {}
@@ -407,5 +444,26 @@ mod tests {
         })).err().unwrap();
         assert_eq!(error, "symlink in proposal path: skills/linked/SKILL.md");
         assert!(!outside.join("SKILL.md").exists());
+    }
+
+    #[test]
+    fn existing_hard_linked_protected_target_is_refused_at_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let root = base.join("vibe-home");
+        let outside = base.join("outside.txt");
+        std::fs::create_dir_all(root.join("skills/demo")).unwrap();
+        std::fs::write(&outside, "secret\n").unwrap();
+        std::fs::hard_link(&outside, root.join("skills/demo/note.txt")).unwrap();
+        let error = capture(
+            &root,
+            "session",
+            serde_json::json!({
+                "reason": "Edit hard-linked file",
+                "changes": [{"path": "skills/demo/note.txt", "kind": "edit", "content": "new\n"}]
+            }),
+        )
+        .expect_err("hard-linked protected target must be refused");
+        assert!(error.contains("linked"), "{error}");
     }
 }

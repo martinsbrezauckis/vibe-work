@@ -28,7 +28,7 @@ impl Browser {
         let mut outputs = Vec::new();
         let mut kept = 0;
         for format in &request.formats {
-            let (bytes, links) = crate::capture::one_file::produce(
+            let produced = crate::capture::one_file::produce(
                 self,
                 session_id,
                 *format,
@@ -36,8 +36,11 @@ impl Browser {
                 &run.source.url,
                 &run.source.captured_at,
             )
-            .await
-            .map_err(failed)?;
+            .await;
+            let (bytes, links) = match produced {
+                Ok(value) => value,
+                Err(error) => return Err(self.capture_read_error(session_id, error, true).await),
+            };
             let name = format.file();
             outputs.push((name, bytes));
             kept += links;
@@ -230,9 +233,9 @@ impl Browser {
         run: &mut Run,
         what: What,
         method: Option<shot::Method>,
-    ) -> Result<(), String> {
+    ) -> Result<(), crate::page::PageError> {
         if what == What::Before {
-            let full = shot::full_page(self, session_id, method).await?;
+            let full = shot::full_page_typed(self, session_id, method).await?;
             let w = run.folder.write("before.png", &full.png, PNG_CAP)?;
             run.before = Some(Before {
                 relative: run.folder.relative.clone(),
@@ -247,7 +250,7 @@ impl Browser {
             .captures()
             .before(session_id)
             .ok_or("there is no before shot in this chat")?;
-        let full = shot::full_page(self, session_id, Some(before.method)).await?;
+        let full = shot::full_page_typed(self, session_id, Some(before.method)).await?;
         let w = run.folder.write("after.png", &full.png, PNG_CAP)?;
         let earlier = run.folder.read("before.png", PNG_CAP)?;
         let comparison = shot::compare(&earlier, &full.png)?;

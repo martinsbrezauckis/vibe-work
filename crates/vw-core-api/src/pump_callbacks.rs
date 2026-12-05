@@ -7,6 +7,7 @@ use tracing::warn;
 use vw_protocol::ProtocolErrorCode;
 use vw_rpc::{HandlerError, ServerRequest};
 
+use crate::ask::tool_calls::record_native_card_rule;
 use crate::core::Shared;
 use crate::event::CoreEvent;
 
@@ -90,6 +91,9 @@ pub(crate) fn callback_handler(
                 let carried = handle
                     .as_ref()
                     .and_then(|_| carried_for(&shared, &session_id, &entry, kind.as_str()));
+                if carried.is_none() {
+                    record_native_card_rule(&shared, &owner, &session_id, &entry);
+                }
                 // A person-rule card already asked for this exact call. Do not open its
                 // automatically answered native duplicate, even for one event-loop turn.
                 if !matches!(carried, Some(Carried::OwnSkillRead | Carried::PersonRule)) {
@@ -104,10 +108,6 @@ pub(crate) fn callback_handler(
                         checked_generation,
                     ));
                 } else {
-                    // remembered so the user's answer counts for the guard inside our own tool.
-                    if let Some(ledger) = crate::one_ask::of(&shared) {
-                        ledger.card_opened(&entry);
-                    }
                     shared.emit(CoreEvent::CallbackOpened {
                         session_id,
                         callback_id: callback_id.clone(),

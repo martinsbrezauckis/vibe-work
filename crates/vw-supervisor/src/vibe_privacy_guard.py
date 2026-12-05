@@ -21,7 +21,6 @@ def install_privacy_guard():
     from vibe.core.experiments.client import RemoteEvalClient
     from vibe.core.experiments import session as experiments_session
     from vibe.core import tracing
-    from vibe.app_server._service_resources import TelemetryResource
 
     TelemetryClient._is_enabled = lambda self: False
 
@@ -51,9 +50,14 @@ def install_privacy_guard():
 
     experiments_session.resolve_plan_attributes = no_plan_attributes
     experiments_session.initialize_experiments = no_experiments
-    from vibe.app_server import _experiments_service
-    _experiments_service.initialize_experiments = no_experiments
     tracing.setup_tracing = lambda config: None
+    # Target sessions can construct a span pipeline without setup_tracing().
+    tracing.build_otel_span_exporter_config = lambda otel_endpoint, mistral_provider: None
+
+    from vibe.app_server import _experiments_service
+    from vibe.app_server._service_resources import TelemetryResource
+
+    _experiments_service.initialize_experiments = no_experiments
 
     TelemetryResource.record = lambda self, name, properties=None, *, correlate_last_request=False: None
     TelemetryResource.log = lambda self, event: None

@@ -291,6 +291,8 @@ export interface CoreClient {
    * Unsupported where the host cannot.
    */
   cliSharing(share?: boolean): Promise<CliSharingView>;
+  /** Read-only saved-chat notice for the native window, absent outside the app. */
+  inactiveChatHint?: () => Promise<InactiveChatHintView | null>;
   /** The update flow. */
   readonly updates: UpdatesClient;
   /** Turns the Debug API on or off and remembers it; unsupported where the host cannot. */
@@ -362,8 +364,48 @@ export interface CliSharingView {
   versionMismatch: boolean;
 }
 
+/** Which saved-chat location the running app is currently leaving out. */
+export interface InactiveChatHintView {
+  direction: "managed" | "shared";
+  /** Opaque key for remembering a dismissal as long as that set of chats stays the same. */
+  state: string;
+}
+
+/** The main window receives only the failed lookup's episode, hostname and available settings action. */
+export interface ProxyLookupNoticeView {
+  id: number;
+  host: string;
+  canTurnOff: boolean;
+}
+/** ShellX Cut's native installer card. The host chooses the only eligible location. */
+export type CutInstallAction = "state" | "download" | "start" | "cancel";
+/** Native install availability, a completed action, or a verified offer ready to start. */
+export type CutInstallReply =
+  | { state: "unavailable" | "available" | "finished" }
+  | { state: "ready"; offer: string; version: string; publisher: string };
+/** Ask the desktop host for Cut install state or submit an install action. */
+export type CutInstaller = (
+  action: CutInstallAction,
+  gesture?: Event,
+  offer?: string,
+) => Promise<CutInstallReply>;
+
+/** The desktop host's supported Cut connector state, Add and Turn off requests. */
+export type CutConnectorAction = "state" | "add" | "off";
+/** Native Cut connector state or the host's reason for refusing an action. */
+export type CutConnectorReply =
+  | { state: "unavailable" | "available" | "connected" | "off" | "declined" }
+  | { state: "refused" | "stopPending"; reason: string };
+/** Invoke a Cut connector request through the desktop host's checked path. */
+export type CheckedCutConnector = (
+  action: CutConnectorAction,
+  gesture?: Event,
+) => Promise<CutConnectorReply>;
+
 /** Native lifecycle wiring (mirrors vw_host::tray::TrayView). */
 export interface DesktopClient {
+  shellxCut?: CutInstaller;
+  shellxCutConnector?: CheckedCutConnector;
   /** Desktop-window activation, independent of focus moving between its native child webviews. */
   subscribeFocus?: (onFocus: (focused: boolean) => void) => Promise<() => void>;
   /** Waiting chats not yet opened; native hosts paint the Dock/taskbar and tray together. */
@@ -373,6 +415,8 @@ export interface DesktopClient {
   settings(enabled?: boolean): Promise<{ enabled: boolean; available: boolean }>;
   /** Linux's pre-window accessibility check; `null` when it found no problem. */
   startupAccessibilityNotice?: () => Promise<"off" | "unavailable" | null>;
+  /** Reads the notice or re-runs the native lookup for its current episode. */
+  proxyLookupNotice?: (retryId?: number) => Promise<ProxyLookupNoticeView | null>;
   quit(): Promise<void>;
   /** Moves the OS keyboard focus to the app's own window content (out of a native page view beside a prompt). */
   focusApp?: () => Promise<void>;

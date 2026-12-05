@@ -15,13 +15,114 @@ const MAX_HASH_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct IgnoredStart {
+    #[serde(with = "path_list")]
     paths: Vec<Vec<u8>>,
     blobs: Vec<String>,
     /// Ignored folders, and files too big or too many to hash, recorded by stat alone.
-    #[serde(default)]
+    #[serde(default, with = "seen_list")]
     seen: Vec<crate::origin::Seen>,
     #[serde(skip)]
     folded: Vec<Vec<u8>>,
+}
+
+// Hex keeps arbitrary Git path bytes exact and bounds JSON expansion. Readers still accept the original
+// arrays of numbers, so existing session records remain usable.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredPath {
+    Bytes(Vec<u8>),
+    Hex(String),
+}
+
+impl StoredPath {
+    fn decode<E: serde::de::Error>(self) -> Result<Vec<u8>, E> {
+        match self {
+            Self::Bytes(bytes) => Ok(bytes),
+            Self::Hex(text) => hex::decode(text).map_err(E::custom),
+        }
+    }
+}
+
+mod path_list {
+    use super::StoredPath;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        paths: &[Vec<u8>],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        paths
+            .iter()
+            .map(hex::encode)
+            .collect::<Vec<_>>()
+            .serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<Vec<u8>>, D::Error> {
+        Vec::<StoredPath>::deserialize(deserializer)?
+            .into_iter()
+            .map(StoredPath::decode)
+            .collect()
+    }
+}
+
+mod seen_list {
+    use super::StoredPath;
+    use crate::origin::Seen;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize)]
+    struct Saved<'a> {
+        path: String,
+        id: &'a (u64, u64),
+        size: u64,
+        modified_ms: u64,
+        dir: bool,
+    }
+
+    #[derive(Deserialize)]
+    struct Loaded {
+        path: StoredPath,
+        id: (u64, u64),
+        size: u64,
+        modified_ms: u64,
+        dir: bool,
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        seen: &[Seen],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        seen.iter()
+            .map(|entry| Saved {
+                path: hex::encode(&entry.path),
+                id: &entry.id,
+                size: entry.size,
+                modified_ms: entry.modified_ms,
+                dir: entry.dir,
+            })
+            .collect::<Vec<_>>()
+            .serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<Seen>, D::Error> {
+        Vec::<Loaded>::deserialize(deserializer)?
+            .into_iter()
+            .map(|entry| {
+                Ok(Seen {
+                    path: entry.path.decode()?,
+                    id: entry.id,
+                    size: entry.size,
+                    modified_ms: entry.modified_ms,
+                    dir: entry.dir,
+                })
+            })
+            .collect()
+    }
 }
 
 // Seam for tests: runs after git listed the ignored paths and before each is looked at (a busy folder).
@@ -321,5 +422,127 @@ mod vanished_tests {
             present,
             "one vanished path must not make the record unavailable"
         );
+    }
+
+    #[test]
+    fn checkout_verification_cost_on_small_and_large_repositories() {
+        use std::time::Instant;
+        for count in [10, 10_000] {
+            let root = std::env::temp_dir()
+                .join(format!("vw-checkout-cost-{}-{count}", std::process::id()));
+            let repo = root.join("repo");
+            std::fs::create_dir_all(&repo).unwrap();
+            for i in 0..count {
+                std::fs::write(repo.join(format!("file-{i:05}")), b"content\n").unwrap();
+            }
+            for args in [
+                &["init", "-q"][..],
+                &["config", "user.name", "Example"],
+                &["config", "user.email", "example@example.test"],
+                &["add", "-A"],
+                &["-c", "commit.gpgsign=false", "commit", "-qm", "Start"],
+            ] {
+                assert!(
+                    vw_platform::process_command::hidden("git")
+                        .arg("-C")
+                        .arg(&repo)
+                        .args(args)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            }
+            let data = root.join("data");
+            crate::prepare_root(&data).unwrap();
+            let dir = SessionDir::open(&data, "timing").unwrap();
+            let capture = Instant::now();
+            let baseline = Baseline::take(crate::discover(&repo).unwrap().unwrap(), dir).unwrap();
+            let capture = capture.elapsed();
+            let mut timings = Vec::new();
+            for _ in 0..30 {
+                let start = Instant::now();
+                baseline.verify_checkout().unwrap();
+                timings.push(start.elapsed());
+            }
+            timings.sort();
+            let mut refresh = Vec::new();
+            for _ in 0..5 {
+                let start = Instant::now();
+                crate::refresh(&baseline).unwrap();
+                refresh.push(start.elapsed());
+            }
+            refresh.sort();
+            eprintln!(
+                "checkout cost files={count} samples=30 verify_median={:?} verify_max={:?} capture={capture:?} refresh_samples=5 refresh_median={:?} refresh_max={:?}",
+                timings[15], timings[29], refresh[2], refresh[4]
+            );
+            drop(baseline);
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    #[test]
+    fn synthetic_missing_creation_time_cannot_identify_the_checkout() {
+        let error = crate::baseline::creation_time_ns(
+            std::path::Path::new("checkout"),
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "creation time unavailable",
+            )),
+        )
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("creation time unavailable"), "{message}");
+    }
+
+    #[test]
+    fn synthetic_record_near_path_count_limit_round_trips() {
+        let root = std::env::temp_dir().join(format!("vw-count-record-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let dir = SessionDir::open(&root, "count").unwrap();
+        let paths: Vec<Vec<u8>> = (0..199_999)
+            .map(|i| {
+                let mut path = vec![255; 33];
+                path.extend_from_slice(format!("-{i:06}").as_bytes());
+                path
+            })
+            .collect();
+        let seen = paths
+            .iter()
+            .map(|path| crate::origin::Seen {
+                path: path.clone(),
+                id: (u64::MAX, u64::MAX),
+                size: u64::MAX,
+                modified_ms: u64::MAX,
+                dir: false,
+            })
+            .collect();
+        let record = super::IgnoredStart {
+            paths,
+            blobs: Vec::new(),
+            seen,
+            folded: Vec::new(),
+        };
+        let payload = serde_json::to_vec(&record).unwrap();
+        let mut bytes = format!("{}\n", crate::fnv_hex(&[&payload])).into_bytes();
+        bytes.extend_from_slice(&payload);
+        eprintln!(
+            "count-limit synthetic paths={} listing_bytes={} record_bytes={}",
+            record.paths.len(),
+            record
+                .paths
+                .iter()
+                .map(|path| path.len() + 1)
+                .sum::<usize>(),
+            bytes.len()
+        );
+        assert!(bytes.len() <= 64 * 1024 * 1024);
+        std::fs::write(dir.path().join("ignored-at-start.z"), bytes).unwrap();
+        let super::Record::Present(loaded) = super::load(&dir) else {
+            panic!("count-limit record unavailable")
+        };
+        assert_eq!(loaded.paths, record.paths);
+        assert_eq!(loaded.seen, record.seen);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

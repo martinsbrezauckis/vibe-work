@@ -122,6 +122,10 @@ export function revertReason(file: FileChange): string {
   return file.trackedNow === true ? TRACKED_REASON : KEPT_REASON;
 }
 
+/** A stale Revert requires a fresh review before the person confirms again. */
+export const STALE_REVERT_NOTICE =
+  "The file changed. Vibe Work kept your current edits. Review the changes before trying again.";
+
 /** The path a revert of `file` deletes (a file created in the session, the new path of a move). A
  * case-only rename on a case-insensitive file system (`caseOnly`) is one file under two names: it is
  * renamed back and nothing is deleted. */

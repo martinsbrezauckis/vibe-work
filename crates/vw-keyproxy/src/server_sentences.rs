@@ -24,8 +24,8 @@ pub(super) const UPSTREAM_PROTOCOL: &str =
     "Mistral sent a reply Vibe Work could not read. Your saved messages are kept. Try again.";
 pub(super) const ROUTE_CHANGED: &str = "The route to Mistral changed while it was answering, so this reply stopped. Your saved messages are kept. Try the turn again. If it keeps happening, check Settings > Network.";
 pub(super) const MANUAL_PROXY_INVALID: &str = "The proxy address in Settings > Network is not valid. Your saved messages are kept. Correct the address, then try again.";
-pub(super) const PROXY_LOOKUP_FAILED: &str = "Vibe Work could not read this computer's proxy setup. Your saved messages are kept. Check the system proxy or PAC settings, or enter a proxy in Settings > Network. Then try again.";
-pub(super) const PROXY_UNREACHABLE: &str = "Vibe Work could not reach the proxy. Your saved messages are kept. Check the proxy address and its port in Settings > Network, and that this computer is on the company network or VPN. Then try again.";
+pub(super) const PROXY_LOOKUP_FAILED: &str = vw_netguard::upstream::PROXY_LOOKUP_FAILED;
+pub(super) use vw_mistral::network::PROXY_UNREACHABLE_REASON as PROXY_UNREACHABLE;
 pub(super) const PROXY_ROUTE_FAILED: &str = "The connection through the proxy failed. Your saved messages are kept. The proxy may be down, its address may be wrong, or it may have refused the request. Check Settings > Network, then try again.";
 
 /// Every kind with its sentence, for the test that compares them with the window's lines.
@@ -55,6 +55,9 @@ pub(super) const ALL: [(&str, &str); 20] = [
     ("vibe_work_route_changed", ROUTE_CHANGED),
     ("vibe_work_manual_proxy_invalid", MANUAL_PROXY_INVALID),
     ("vibe_work_proxy_lookup_failed", PROXY_LOOKUP_FAILED),
-    ("vibe_work_proxy_unreachable", PROXY_UNREACHABLE),
+    (
+        vw_mistral::network::PROXY_UNREACHABLE_CODE,
+        PROXY_UNREACHABLE,
+    ),
     ("vibe_work_proxy_route_failed", PROXY_ROUTE_FAILED),
 ];

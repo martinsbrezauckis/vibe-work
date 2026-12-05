@@ -29,8 +29,11 @@ For a dependency-preserving or removal-only bump, --reuse-pin <previous pin dir>
 the previous requirements hash is checked, every retained dependency (including its marker) must match both
 published releases exactly, and the already-reviewed uv assets and security override blocks are reused.
 If the previous pin has no overrides, current security overrides are fetched and applied after that check.
-Added or changed dependencies require a fresh lock export. The supplied source commit is provenance,
-not reverified in this mode.
+For changed exact pins, --published-pin <previous pin dir> uses the published Requires-Dist set and
+non-yanked wheel hashes for new/changed dependencies. The previous pin supplies uv and unchanged
+dependency blocks. Before adoption, resolve the complete set with the security overrides and check
+binary installation on the shipping targets. Review the supplied source commit against PyPI provenance
+before using either PyPI-only mode.
 Needs: git, uv, network (only PyPI with --reuse-pin). Writes `vibe-install.json` and `vibe.requirements.txt` into --out.
 Called by: maintainers when bumping Vibe (with tools/public/codegen/vibe.pin, regenerated types, bench, gate).
 """
@@ -204,7 +207,41 @@ def check_reuse(previous: str, pinned_uv: str, uv: str, overrides: dict) -> bool
     raise SystemExit("reuse requires a clean previous pin or the exact reviewed security overrides")
 
 
-def reuse_pin(directory: Path, pypi: dict, uv: str, python: str) -> tuple[str, dict, bool]:
+def wheel_requirement(name: str, version: str, marker: str) -> str:
+    """Generate a changed package block from its version-specific PyPI wheel inventory."""
+    files = json.loads(fetch(f"https://pypi.org/pypi/{name}/{version}/json"))["urls"]
+    hashes = sorted({item["digests"]["sha256"] for item in files
+                     if item["packagetype"] == "bdist_wheel" and not item.get("yanked")})
+    if not hashes or not all(re.fullmatch(r"[a-f0-9]{64}", digest) for digest in hashes):
+        raise SystemExit(f"{name} {version}: requires valid non-yanked PyPI wheel hashes")
+    requirement = f"{name}=={version}" + (f" ; {marker}" if marker else "")
+    return " \\\n".join([requirement, *(f"    --hash=sha256:{digest}" for digest in hashes)]) + "\n"
+
+
+def published_export(previous: str, old_requires: list[str], new_requires: list[str], overrides: dict) -> str:
+    """Reuse unchanged reviewed blocks and obtain new exact pins from PyPI, preserving markers."""
+    old = set(old_requires)
+    unchanged = [item for item in new_requires if item in old]
+    retained = reused_export(previous, old_requires, unchanged, overrides)
+    blocks = [block for block in re.split(r"(?=^[a-z0-9_.-]+==)", retained, flags=re.M) if block]
+    names = {norm(block.split("==", 1)[0]) for block in blocks}
+    for item in new_requires:
+        if item in old:
+            continue
+        requirement, _, marker = item.partition(";")
+        match = re.fullmatch(r"([a-zA-Z0-9_.-]+)==([a-zA-Z0-9_.+-]+)", requirement.strip())
+        if not match:
+            raise SystemExit(f"review unexpected published requirement: {item}")
+        name, version = match.groups()
+        name = norm(name)
+        if name in names:
+            raise SystemExit(f"review duplicate published requirement: {name}")
+        blocks.append(wheel_requirement(name, version, marker.strip()))
+        names.add(name)
+    return "".join(sorted(blocks, key=lambda block: block.split("==", 1)[0]))
+
+
+def reuse_pin(directory: Path, pypi: dict, uv: str, python: str, *, published: bool = False) -> tuple[str, dict, bool]:
     """Validate the old requirements file and compare both releases' PyPI metadata."""
     pin = json.loads((directory / "vibe-install.json").read_text())
     previous = (directory / pin["vibe"]["requirements"]).read_bytes()
@@ -213,8 +250,9 @@ def reuse_pin(directory: Path, pypi: dict, uv: str, python: str) -> tuple[str, d
     add_overrides = check_reuse(previous.decode(), pin["uv"]["version"], uv, SECURITY_OVERRIDES)
     old = json.loads(fetch(f"https://pypi.org/pypi/mistral-vibe/{pin['vibe']['version']}/json"))
     check_python(python, pypi["info"]["requires_python"], old["info"]["requires_python"])
-    return (reused_export(previous.decode(), old["info"]["requires_dist"],
-                          pypi["info"]["requires_dist"], {} if add_overrides else SECURITY_OVERRIDES),
+    export = published_export if published else reused_export
+    return (export(previous.decode(), old["info"]["requires_dist"],
+                   pypi["info"]["requires_dist"], {} if add_overrides else SECURITY_OVERRIDES),
             pin["uv"], add_overrides)
 
 
@@ -226,13 +264,17 @@ def main() -> int:
     parser.add_argument("--python", required=True)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--work", type=Path)
-    parser.add_argument("--reuse-pin", type=Path)
+    reuse = parser.add_mutually_exclusive_group()
+    reuse.add_argument("--reuse-pin", type=Path)
+    reuse.add_argument("--published-pin", type=Path)
     args = parser.parse_args()
     pypi = json.loads(fetch(f"https://pypi.org/pypi/mistral-vibe/{args.vibe}/json"))
     reused_uv = None
     add_overrides = True
-    if args.reuse_pin:
-        export, reused_uv, add_overrides = reuse_pin(args.reuse_pin, pypi, args.uv, args.python)
+    previous = args.reuse_pin or args.published_pin
+    if previous:
+        export, reused_uv, add_overrides = reuse_pin(previous, pypi, args.uv, args.python,
+                                                     published=args.published_pin is not None)
     else:
         work = args.work or Path(tempfile.mkdtemp(prefix="vibe-pin-"))
         tag_dir = work / f"mistral-vibe-{args.vibe}"
@@ -264,8 +306,12 @@ def main() -> int:
         wheels[target] = {"filename": found[0]["filename"], "bytes": found[0]["size"],
                           "sha256": found[0]["digests"]["sha256"], "url": found[0]["url"]}
     hashes = " \\\n".join(f"    --hash=sha256:{w['sha256']}" for w in sorted(wheels.values(), key=lambda w: w["filename"]))
-    origin = ("previous reviewed lock export, checked against both published releases"
-              if args.reuse_pin else "`uv export --frozen --no-dev --no-emit-project` of the tag's uv.lock")
+    if args.published_pin:
+        origin = "published exact requirements, with previously reviewed hashes for unchanged dependencies"
+    elif args.reuse_pin:
+        origin = "previous reviewed lock export, checked against both published releases"
+    else:
+        origin = "`uv export --frozen --no-dev --no-emit-project` of the tag's uv.lock"
     requirements = (f"# Generated by tools/public/vibe-install/generate_pin.py: mistral-vibe {args.vibe} (tag v{args.vibe},"
                     f" commit {args.commit}).\n# Dependencies: {origin}; mistral-vibe: Mistral's published wheels on PyPI.\n# Security overrides (generate_pin.py"
                     f" SECURITY_OVERRIDES): {overridden or 'none'}.\n# Installed with --require-hashes --only-binary :all:"

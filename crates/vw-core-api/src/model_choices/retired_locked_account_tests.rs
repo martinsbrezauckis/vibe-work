@@ -129,6 +129,8 @@ async fn run_now_waits_for_account(locked: bool) {
     let (run, _) = saved_catalog_run(name, locked).await;
     only_large_4(&run, "local");
     run.resumed().await;
+    let saved = run.saved();
+    let mut events = run.core.subscribe(Some(CHAT.into()));
     let error = super::super::before(
         &run.core.shared,
         "loops/run",
@@ -139,6 +141,13 @@ async fn run_now_waits_for_account(locked: bool) {
     assert_eq!(error.code, crate::ErrorCode::InvalidParams);
     assert!(error.message.contains("Unlock the vault"), "{error}");
     assert!(error.message.ends_with("then try again."), "{error}");
+    assert_eq!(
+        run.saved(),
+        saved,
+        "a refused scheduled run must keep the entire choice"
+    );
+    assert_eq!(run.state()["writes"], json!([]));
+    assert_eq!(alerts(&mut events).await, Vec::<String>::new());
     run.finish().await;
 }
 
@@ -428,4 +437,64 @@ async fn locked_catalog_choice_without_pending_record_survives_reopen() {
         assert_eq!(alerts(&mut events).await, Vec::<String>::new());
         run.finish().await;
     }
+}
+
+#[tokio::test]
+async fn run_now_unfetched_catalog_keeps_the_unsent_choice() {
+    let (run, _) = saved_catalog_run("run-now-offline", true).await;
+    let keys = run.core.shared.config.keys.as_ref().unwrap();
+    keys.unlock(
+        vw_vault::SecretString::new("refresh notice test vault"),
+        None,
+    )
+    .await
+    .unwrap();
+    only_large_4(&run, "local");
+    run.resumed().await;
+    let saved = run.saved();
+    let mut events = run.core.subscribe(Some(CHAT.into()));
+    let error = super::super::before(
+        &run.core.shared,
+        "loops/run",
+        &json!({"sessionId":CHAT,"loopId":"loop-1"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, crate::ErrorCode::InvalidParams);
+    assert_eq!(
+        error.message,
+        vw_vocabulary::texts::OFFLINE_MODEL_LIST_REFUSAL
+    );
+    assert_eq!(run.saved(), saved);
+    assert_eq!(run.state()["writes"], json!([]));
+    assert_eq!(alerts(&mut events).await, Vec::<String>::new());
+    run.finish().await;
+}
+
+#[tokio::test]
+async fn run_now_failed_cold_application_keeps_the_unsent_choice() {
+    let (run, saved) = saved_catalog_run("run-now-apply-failed", false).await;
+    let mut state = run.state();
+    state["active"] = json!("mistral-large-4-0");
+    state["default"] = json!("mistral-large-4-0");
+    state["warnings"] = json!([]);
+    std::fs::write(run.home.join("state.json"), state.to_string()).unwrap();
+    run.resumed().await;
+    std::fs::write(run.home.join("write-fails"), "refuse").unwrap();
+    // This is an application failure for the same proven backend, not a catalog retirement.
+    run.core.shared.model_choices.mark_cold_replay(CHAT, saved);
+    let before = run.saved();
+    let mut events = run.core.subscribe(Some(CHAT.into()));
+    let error = super::super::before(
+        &run.core.shared,
+        "loops/run",
+        &json!({"sessionId":CHAT,"loopId":"loop-1"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, crate::ErrorCode::InvalidParams);
+    assert_eq!(run.saved(), before);
+    assert_eq!(run.state()["writes"], json!([]));
+    assert_eq!(alerts(&mut events).await, Vec::<String>::new());
+    run.finish().await;
 }

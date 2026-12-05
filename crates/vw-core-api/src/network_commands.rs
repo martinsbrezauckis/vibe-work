@@ -3,11 +3,19 @@
 //! Persisted settings and Vibe read-back retain their existing order and refusal behavior.
 use super::{after_write, check_changes, overridden, rejection_notice, view_of, writes};
 use crate::command::Origin;
+use crate::command_origin::debug_api_acts;
 use crate::core::Core;
 use crate::error::{CoreError, ErrorCode};
-use crate::network_view::{NetworkChanges, NetworkProblem, NetworkRequest, NetworkResult};
+use crate::network_view::{
+    NetworkChanges, NetworkProblem, NetworkRequest, NetworkResult, NetworkView,
+};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use vw_gate::{Confirmation, ConfirmationRequest, Confirmer, Requester};
+
+// A declined or stale Save cannot overwrite a concurrent person's settings choice.
+static SAVES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+const PROXY_SWITCH_METHOD: &str = "vibe-work/proxySwitch";
 use vw_mistral::network::{self as net, NetworkSettings, PreparedSettings, has_sign_in, scrub};
 
 impl Core {
@@ -25,7 +33,15 @@ impl Core {
     ) -> Result<NetworkResult, CoreError> {
         match request {
             NetworkRequest::Read {} => Ok(self.network_read().await),
-            NetworkRequest::Test { changes } => Ok(self.network_try(&changes).await),
+            NetworkRequest::Test { changes } => {
+                if changes.proxy_enabled.is_some() {
+                    return Err(CoreError::new(
+                        ErrorCode::Denied,
+                        "Save the proxy setting before testing.",
+                    ));
+                }
+                Ok(self.network_try(&changes).await)
+            }
             NetworkRequest::Save { changes } => self.network_save(origin, &changes).await,
         }
     }
@@ -59,9 +75,10 @@ impl Core {
             &self.saved_settings().await,
             &NetworkSettings::from_environment(),
         );
-        let signs_in = net::KEYS[..3]
-            .iter()
-            .any(|key| used.get(key).is_some_and(|value| has_sign_in(&value)));
+        let signs_in = used.has_active_proxy()
+            && net::KEYS[..3]
+                .iter()
+                .any(|key| used.get(key).is_some_and(|value| has_sign_in(&value)));
         (!signs_in).then_some(used)
     }
 
@@ -99,14 +116,36 @@ impl Core {
 
     pub(crate) async fn network_read(&self) -> NetworkResult {
         NetworkResult::Settings {
-            view: Box::new(view_of(
+            view: Box::new(self.current_network_view(
                 &self.saved_settings().await,
                 &NetworkSettings::from_environment(),
-                &net::current(),
             )),
             saved: false,
             leftover_session_id: None,
         }
+    }
+
+    fn current_network_view(
+        &self,
+        saved: &NetworkSettings,
+        environment: &NetworkSettings,
+    ) -> NetworkView {
+        let mut view = view_of(saved, environment, &net::current());
+        if matches!(
+            *self.shared.supervisor.state().borrow(),
+            vw_supervisor::SupervisorState::WaitingForVault
+        ) {
+            view.restart_needed = false;
+            return view;
+        }
+        let child_restart = self.shared.config.keys.as_ref().is_some_and(|keys| {
+            keys.child_proxy_restart_needed(
+                saved.proxy_route(Some(environment)) != net::ProxyRoute::Direct,
+            )
+        });
+        view.proxy_restart_needed = child_restart.then_some(true);
+        view.restart_needed |= child_restart;
+        view
     }
 
     async fn network_try(&self, changes: &NetworkChanges) -> NetworkResult {
@@ -119,9 +158,10 @@ impl Core {
         let tried = &checked.settings;
         let environment = NetworkSettings::from_environment();
         let used = NetworkSettings::effective(tried, &environment);
-        if net::KEYS[..3]
-            .iter()
-            .any(|key| used.get(key).is_some_and(|value| has_sign_in(&value)))
+        if used.proxy_enabled()
+            && net::KEYS[..3]
+                .iter()
+                .any(|key| used.get(key).is_some_and(|value| has_sign_in(&value)))
             && !self
                 .shared
                 .config
@@ -153,24 +193,14 @@ impl Core {
                 }],
             };
         };
-        let url = &self.shared.config.network_test_url;
-        let rust_settings = guard.settings_for_rust_probe(&used);
-        let probe = net::probe(&rust_settings, url).await;
-        let probe = net::classify_guarded_probe(
-            probe,
-            guard.proxy_lookup_failed(),
-            guard.proxy_connect_failed(),
-        );
-        // Capture this request's route before the Python handshake uses the same temporary forwarder.
-        let observed_proxy = guard.route_used(&used, &rust_settings, url);
-        let probe = crate::network_test::verified_probe(probe, observed_proxy);
-        let mut outcome = crate::network_test::describe(
-            probe,
+        let outcome = crate::network_python::test(
+            &self.shared,
+            &guard,
             &used,
+            &child,
             overridden(tried, &environment),
-            observed_proxy,
-        );
-        crate::network_python::verify(&self.shared, &child, &mut outcome).await;
+        )
+        .await;
         drop(guard);
         NetworkResult::Tested { outcome }
     }
@@ -180,44 +210,72 @@ impl Core {
         origin: Origin,
         changes: &NetworkChanges,
     ) -> Result<NetworkResult, CoreError> {
+        if changes.proxy_enabled.is_some() && debug_api_acts(&self.shared, origin) {
+            return Err(CoreError::new(
+                ErrorCode::Denied,
+                "Change the proxy switch in Vibe Work's window.",
+            ));
+        }
         if self.shared.config.network_file.is_none() {
             return Err(no_file());
         }
         if self.shared.config.keys.is_none() {
             return Err(no_keys());
         }
+        let _save = SAVES.lock().await;
         let saved = self.saved_settings().await;
         let environment = NetworkSettings::from_environment();
+        let changed_proxy = changes
+            .proxy_enabled
+            .filter(|enabled| *enabled != saved.proxy_enabled());
+        if changed_proxy.is_some() && saved.proxy_route(Some(&environment)).forced() {
+            return Err(CoreError::new(
+                ErrorCode::Denied,
+                "This computer's environment sets a proxy.",
+            ));
+        }
         let checked = match check_changes(changes, &saved) {
             Ok(checked) => checked,
             Err(problems) => return Ok(NetworkResult::Refused { problems }),
         };
-        let write = writes(&saved, &checked);
-        if write.is_empty() {
+        // A switch-only Save keeps the verified addresses byte for byte and has no Vibe write.
+        let write = if changes.proxy_enabled.is_some() && checked.values.is_empty() {
+            BTreeMap::new()
+        } else {
+            writes(&saved, &checked)
+        };
+        if write.is_empty() && changed_proxy.is_none() {
             return Ok(NetworkResult::Settings {
-                view: Box::new(view_of(&saved, &environment, &net::current())),
+                view: Box::new(self.current_network_view(&saved, &environment)),
                 saved: false,
                 leftover_session_id: None,
             });
         }
         let prepared = net::prepare_settings(&after_write(&checked.settings, &write))
             .map_err(|error| CoreError::new(ErrorCode::InvalidParams, error.to_string()))?;
-        // Vibe first (it asks the native dialog and may refuse), through a short-lived chat of ours; the core's own
-        // file only after Vibe took the change.
-        let id = self
-            .start_helper_chat(origin, "The network settings were not saved")
-            .await?;
-        let written = self.write_to_vibe(origin, &id, &write, &prepared).await;
-        let gone = self.end_helper_chat(&id).await;
-        let leftover = (!gone).then_some(id);
-        if let Err(mut error) = written {
-            if leftover.is_some() {
-                error.message.push_str(
-                    " The helper chat used for it could not be removed and stays in the list until Vibe Work closes.",
-                );
-            }
-            return Err(error);
+        if let Some(enabled) = changed_proxy {
+            self.confirm_proxy_switch(enabled).await?;
         }
+        // Only Vibe's own keys are sent to it. Its confirmed write and read-back precede the app's record.
+        let leftover = if write.is_empty() {
+            None
+        } else {
+            let id = self
+                .start_helper_chat(origin, "The network settings were not saved")
+                .await?;
+            let written = self.write_to_vibe(origin, &id, &write, &prepared).await;
+            let gone = self.end_helper_chat(&id).await;
+            let leftover = (!gone).then_some(id);
+            if let Err(mut error) = written {
+                if leftover.is_some() {
+                    error.message.push_str(
+                        " The helper chat used for it could not be removed and stays in the list until Vibe Work closes.",
+                    );
+                }
+                return Err(error);
+            }
+            leftover
+        };
         let after = prepared.settings();
         self.persist(&prepared).await?;
         if let (Some(keys), Some(file)) =
@@ -232,10 +290,33 @@ impl Core {
             .map_err(|error| CoreError::new(ErrorCode::KeyService, error.to_string()))?;
         }
         Ok(NetworkResult::Settings {
-            view: Box::new(view_of(after, &environment, &net::current())),
+            view: Box::new(self.current_network_view(after, &environment)),
             saved: true,
             leftover_session_id: leftover,
         })
+    }
+
+    async fn confirm_proxy_switch(&self, enabled: bool) -> Result<(), CoreError> {
+        let summary = if enabled {
+            "Turn the proxy on?\nVibe Work will use your saved proxy addresses or this computer's proxy settings."
+        } else {
+            "Turn the proxy off?\nVibe Work will connect directly. Your proxy addresses will stay saved."
+        };
+        let request = ConfirmationRequest {
+            method: PROXY_SWITCH_METHOD.into(),
+            summary: summary.into(),
+            params: json!({"proxyEnabled": enabled}),
+            requester: Requester::Window,
+            always: None,
+        };
+        if self.shared.confirmer.confirm(&request).await == Confirmation::Approved {
+            Ok(())
+        } else {
+            Err(CoreError::new(
+                ErrorCode::ConfirmationDeclined,
+                "The proxy setting was kept.",
+            ))
+        }
     }
 
     /// `config/proxy/read` through `session`: Vibe's raw values, only to check that a write was kept (they are never

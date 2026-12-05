@@ -337,6 +337,10 @@ pub(super) async fn fallback(shared: &Shared, id: &str, choice: &Choice, last: V
     } else {
         "is unavailable right now"
     };
+    let alias_missing = !choice.alias.is_empty()
+        && last["config"]["models"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().all(|row| row["alias"] != choice.alias));
     let mut choice = choice.clone();
     let default = default_choice(shared, &mut choice).await;
     let mut runtime = last;
@@ -375,6 +379,10 @@ pub(super) async fn fallback(shared: &Shared, id: &str, choice: &Choice, last: V
             .update(id, |record| record.replaced(current))
     {
         tracing::warn!(%error, "replacement model could not be saved");
+    }
+    // The bell can pair the backend warnings with this fallback even when the alert uses a display name.
+    if alias_missing && let Some(view) = runtime.as_object_mut() {
+        view.insert("modelChoiceFallbackAlias".into(), json!(choice.alias));
     }
     shared.emit(crate::CoreEvent::Alert {
         session_id: Some(id.into()),

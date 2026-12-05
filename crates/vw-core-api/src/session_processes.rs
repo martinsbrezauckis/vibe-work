@@ -15,9 +15,12 @@
 //! The predecessor remains its original owner; an ancestor Stop is person-only, separately confirmed and proven
 //! against that original owner by the monitor. A continuing chat's agent gains no predecessor authority.
 
+use std::future::Future;
+use std::time::Duration;
+
 use base64::Engine as _;
 use serde_json::{Value, json};
-use vw_gate::Confirmer;
+use vw_gate::{Confirmer, GateError, Reply};
 use vw_procmon::{ProcessRef, StartToken};
 
 use crate::core::Core;
@@ -55,12 +58,48 @@ pub(crate) fn stop_record_unconfirmed() -> CoreError {
 
 /// A successful native response must name the intended process and report a terminal state.
 pub(crate) fn stop_record_confirmed(result: &Value, params: &Value) -> bool {
-    result.get("processId").and_then(Value::as_str)
-        == params.get("processId").and_then(Value::as_str)
+    let Some(process_id) = params["processId"].as_str().filter(|id| !id.is_empty()) else {
+        return false;
+    };
+    result["processId"].as_str() == Some(process_id)
         && matches!(
-            result.get("status").and_then(Value::as_str),
+            result["status"].as_str(),
             Some("stopped" | "completed" | "failed" | "orphaned")
         )
+}
+
+fn stop_record_pending(error: &GateError, params: &Value) -> bool {
+    let GateError::Transport(vw_rpc::RpcError::Remote { method, error }) = error else {
+        return false;
+    };
+    let Some(process_id) = params["processId"].as_str().filter(|id| !id.is_empty()) else {
+        return false;
+    };
+    method == BACKGROUND_STOP
+        && error.code == vw_protocol::ProtocolErrorCode::InternalError
+        && error.data.as_option().is_some_and(|data| {
+            data["harnessCode"].as_str() == Some("process_unavailable")
+                && data.pointer("/details/process_id").and_then(Value::as_str) == Some(process_id)
+        })
+}
+
+fn terminal_stop_record(state: &Value, params: &Value) -> Option<Value> {
+    let session_id = params["sessionId"].as_str().filter(|id| !id.is_empty())?;
+    if state.pointer("/session/id").and_then(Value::as_str) != Some(session_id) {
+        return None;
+    }
+    let record = state["backgroundProcesses"]
+        .as_array()?
+        .iter()
+        .find(|record| stop_record_confirmed(record, params))?;
+    let mut result = json!({"processId":record["processId"], "status":record["status"]});
+    if let Some(code) = record.get("exitCode") {
+        if !code.is_null() && code.as_i64().is_none() {
+            return None;
+        }
+        result["exitCode"] = code.clone();
+    }
+    Some(result)
 }
 
 fn earlier_id(owner: &str, id: &str) -> String {
@@ -168,17 +207,48 @@ impl Core {
         Ok(())
     }
 
-    /// Bound the Vibe record step after the local stop and require its terminal response.
+    /// Confirm only after the caller has stopped the original native process.
+    pub(crate) async fn confirm_background_stop(
+        &self,
+        params: &Value,
+        send: impl Future<Output = Result<Reply, GateError>>,
+    ) -> Result<Reply, CoreError> {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            match send.await {
+                Ok(reply) if stop_record_confirmed(&reply.result, params) => return Ok(reply),
+                Err(error) if stop_record_pending(&error, params) => {
+                    tracing::debug!(%error, "Checking the Vibe process record after local Stop");
+                }
+                _ => return Err(stop_record_unconfirmed()),
+            }
+            // The live manager can drop the process before the terminal status is committed.
+            // Give Vibe time to settle, then read the exact owner once without resuming or sending Stop again.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut reply = self
+                .shared
+                .gate
+                .call(
+                    "session/read",
+                    json!({"sessionId": params["sessionId"], "history": null, "turns": null}),
+                    None,
+                )
+                .await
+                .map_err(|_| stop_record_unconfirmed())?;
+            reply.result = terminal_stop_record(&reply.result["state"], params)
+                .ok_or_else(stop_record_unconfirmed)?;
+            Ok(reply)
+        })
+        .await
+        .unwrap_or_else(|_| Err(stop_record_unconfirmed()))
+    }
+
     async fn finish_background_stop(&self, params: &Value) -> Result<(), CoreError> {
-        let reply = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
+        self.confirm_background_stop(
+            params,
             self.shared.gate.call(BACKGROUND_STOP, params.clone(), None),
         )
-        .await;
-        if !matches!(reply, Ok(Ok(reply)) if stop_record_confirmed(&reply.result, params)) {
-            return Err(stop_record_unconfirmed());
-        }
-        Ok(())
+        .await
+        .map(|_| ())
     }
 
     #[cfg(all(test, unix))]
@@ -403,20 +473,7 @@ impl Core {
             if !self.vibe_processes(session_id).iter().any(|p| p.id == id) {
                 return Err(not_here());
             }
-            let params = json!({"sessionId": session_id, "processId": process_id, "fromEnd": true,
-                "cursor": 0, "waitMs": 0, "maxBytes": VIBE_TAIL});
-            let reply = self
-                .shared
-                .gate
-                .call("session/backgroundProcess/output", params, None)
-                .await
-                .map_err(|e| CoreError::from_gate("session/backgroundProcess/output", &e))?;
-            let encoded = reply.result.get("outputBase64").and_then(Value::as_str);
-            // Vibe runs a background process in a terminal; on Windows ConPTY opens with control sequences
-            // (`ESC[1t ESC[c ESC[?1004h ESC[?9001h`). The panel shows plain text, so they are removed here.
-            let text = encoded
-                .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
-                .map(|bytes| vw_terminal::strip_ansi(&String::from_utf8_lossy(&bytes)));
+            let text = self.vibe_panel_tail(session_id, process_id).await?;
             return Ok(ProcessesResult::Output {
                 id: id.to_owned(),
                 available: text.is_some(),
@@ -457,6 +514,61 @@ impl Core {
             available: text.is_some(),
             text: text.unwrap_or_default(),
         })
+    }
+
+    /// Read live output when possible, using the monitor's last tail during a transport outage.
+    async fn vibe_panel_tail(
+        &self,
+        session_id: &str,
+        process_id: &str,
+    ) -> Result<Option<String>, CoreError> {
+        const METHOD: &str = "session/backgroundProcess/output";
+        let params = json!({"sessionId": session_id, "processId": process_id, "fromEnd": true,
+            "cursor": 0, "waitMs": 0, "maxBytes": VIBE_TAIL});
+        let retained = || {
+            // A live predecessor receipt can outlast the chat. Cached bytes need an exact row
+            // in the currently loaded owner as well as a matching monitor key.
+            let view = self.shared.store.view(session_id)?;
+            view.state["backgroundProcesses"]
+                .as_array()?
+                .iter()
+                .find(|row| row["processId"].as_str() == Some(process_id))?;
+            self.shared
+                .procmon
+                .background_output_tail(session_id, process_id)
+                .map(|text| vw_terminal::strip_ansi(&text))
+        };
+        if !self.shared.channels.has_channel(session_id)
+            && let Some(text) = retained()
+        {
+            self.shared
+                .gate
+                .check(METHOD, &params, None)
+                .map_err(|error| CoreError::from_gate(METHOD, &error))?;
+            return Ok(Some(text));
+        }
+        match self.shared.gate.call(METHOD, params, None).await {
+            Ok(reply) => {
+                let text = reply.result["outputBase64"]
+                    .as_str()
+                    .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
+                    // Native PTYs, including Windows ConPTY, send terminal controls in this stream.
+                    .map(|bytes| vw_terminal::strip_ansi(&String::from_utf8_lossy(&bytes)));
+                Ok(text)
+            }
+            Err(error) => {
+                if matches!(
+                    error,
+                    GateError::Transport(
+                        vw_rpc::RpcError::ServerDead(_) | vw_rpc::RpcError::Timeout { .. }
+                    )
+                ) && let Some(text) = retained()
+                {
+                    return Ok(Some(text));
+                }
+                Err(CoreError::from_gate(METHOD, &error))
+            }
+        }
     }
 
     /// Stop a predecessor only as a person, after a second native confirmation naming the process.
@@ -556,5 +668,116 @@ impl Core {
             ));
         }
         Ok(ProcessesResult::StoppedSession { id: id.to_owned() })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[test]
+    fn terminal_stop_result_requires_an_exact_nonempty_process_id() {
+        assert!(!stop_record_confirmed(
+            &json!({"status":"completed"}),
+            &json!({})
+        ));
+        assert!(!stop_record_confirmed(
+            &json!({"processId":"","status":"completed"}),
+            &json!({"processId":""})
+        ));
+    }
+
+    #[test]
+    fn the_record_read_requires_the_original_chat_and_its_terminal_process() {
+        let params = json!({"sessionId":"owner","processId":"mine"});
+        let mut state = json!({"session":{"id":"other"},"backgroundProcesses":[
+            {"processId":"mine","status":"completed","exitCode":0}
+        ]});
+        assert!(terminal_stop_record(&state, &params).is_none());
+        state["session"]["id"] = json!("owner");
+        state["backgroundProcesses"][0]["processId"] = json!("other");
+        assert!(terminal_stop_record(&state, &params).is_none());
+        state["backgroundProcesses"][0]["processId"] = json!("mine");
+        state["backgroundProcesses"][0]["status"] = json!("running");
+        assert!(terminal_stop_record(&state, &params).is_none());
+        state["backgroundProcesses"][0]["status"] = json!("completed");
+        state["backgroundProcesses"][0]["exitCode"] = json!("not a code");
+        assert!(terminal_stop_record(&state, &params).is_none());
+    }
+
+    #[tokio::test]
+    async fn stop_record_can_settle_after_the_runtime_loses_its_live_process() {
+        let fixture = crate::feature_test_core::Fixture::new().await;
+        let (client, server) = tokio::io::duplex(16_384);
+        let (read, write) = tokio::io::split(client);
+        let conn =
+            vw_rpc::ConnectionBuilder::new(vw_rpc::ConnectionConfig::default()).start(read, write);
+        fixture
+            .core
+            .shared
+            .channels
+            .bind_test_peer("owner", conn, (0, 1));
+        let peer = tokio::spawn(async move {
+            let (read, mut write) = tokio::io::split(server);
+            let mut lines = BufReader::new(read).lines();
+            let mut reads = 0;
+            while let Ok(Ok(Some(line))) =
+                tokio::time::timeout(std::time::Duration::from_secs(3), lines.next_line()).await
+            {
+                let request: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(request["params"]["sessionId"], "owner");
+                let id = &request["id"];
+                let response = match request["method"].as_str() {
+                    Some(BACKGROUND_STOP) if reads == 0 => {
+                        assert_eq!(request["params"]["processId"], "mine");
+                        json!({"jsonrpc":"2.0","id":id,"error":{
+                            "code":"internal_error",
+                            "message":"Background process is not attached to this runtime",
+                            "data":{"harnessCode":"process_unavailable","details":{"process_id":"mine"}}
+                        }})
+                    }
+                    Some("session/read") => {
+                        reads += 1;
+                        json!({"jsonrpc":"2.0","id":id,"result":{"state":{
+                            "session":{"id":"owner"},
+                            "backgroundProcesses":[
+                                {"processId":"other","status":"completed"},
+                                {"processId":"mine","status":"completed","exitCode":139}
+                            ]
+                        }}})
+                    }
+                    method => panic!("unexpected Stop record request: {method:?}"),
+                };
+                write
+                    .write_all(format!("{response}\n").as_bytes())
+                    .await
+                    .unwrap();
+                if reads == 1 {
+                    break;
+                }
+            }
+            reads
+        });
+        let params = json!({"sessionId":"owner","processId":"mine"});
+        let result = fixture
+            .core
+            .confirm_background_stop(
+                &params,
+                fixture
+                    .core
+                    .shared
+                    .gate
+                    .call(BACKGROUND_STOP, params.clone(), None),
+            )
+            .await;
+        fixture.finish().await;
+        assert_eq!(
+            result.unwrap().result,
+            json!({"processId":"mine","status":"completed","exitCode":139})
+        );
+        assert_eq!(peer.await.unwrap(), 1);
     }
 }

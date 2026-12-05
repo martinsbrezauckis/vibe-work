@@ -201,6 +201,7 @@ pub(super) fn changes_decls(cfg: &Config) -> Vec<String> {
     vec![
         trim_decl_lines(&ChangesRequest::decl(cfg)),
         trim_decl_lines(&ChangesResult::decl(cfg)),
+        crate::RevertPrompt::decl(cfg),
         ChangesView::decl(cfg),
         ChangesMode::decl(cfg),
         TurnChanges::decl(cfg),

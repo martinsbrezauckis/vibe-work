@@ -20,6 +20,31 @@ fn person_tool_rule_card_cannot_offer_a_session_grant() {
         "requiredPermissions":[]}});
     assert_eq!(grants::scope_of(&entry), grants::Scopeable::No);
 }
+
+#[test]
+fn matching_grant_uses_exact_tool_even_when_plugin_names_match() {
+    let callback = |tool: &str, plugin: &str| {
+        json!({"detail": {"kind": "approval", "effect": {
+            "kind": "tool", "toolName": tool, "pluginName": plugin,
+        }}})
+    };
+    let grants = grants::Grants::default();
+    let allowed = callback("mcp_first.lookup", "Shared notes");
+    grants.note_callback("request", "chat", "chat", grants::scope_of(&allowed));
+    let pending = grants.claim("request").unwrap();
+    let grant = grants.keep(pending, AnsweredBy::Person, 1).unwrap();
+    assert_eq!(grants.matching("chat", &allowed), Some(grant.clone()));
+    assert_eq!(
+        grants.matching("chat", &callback("mcp_first.lookup", "Renamed notes")),
+        Some(grant)
+    );
+    assert!(grants.matching("other-chat", &allowed).is_none());
+    assert!(
+        grants
+            .matching("chat", &callback("mcp_second.lookup", "Shared notes"))
+            .is_none()
+    );
+}
 #[tokio::test(start_paused = true)]
 async fn unanswered_cards_wait_past_ten_minutes() {
     let s = service();

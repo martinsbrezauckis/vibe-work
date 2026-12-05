@@ -19,7 +19,9 @@ select,
   --focus-ring-underlay: 0 0 0 1px var(--control-line);
   box-shadow: var(--focus-ring-underlay);
 }
-.switch:focus-visible {
+/* A Settings link moves focus to the sharing switch after pointer activation too. */
+.switch:focus-visible,
+[data-setting="cli-sharing"] .switch:focus {
   box-shadow: var(--focus-ring-underlay), var(--focus-ring);
 }
 :root[data-motion="reduce"] *,
@@ -35,7 +37,8 @@ select,
 
 /* Windows contrast themes supply their own colours. Outlines survive the removal of box shadows. */
 @media (forced-colors: active) {
-  :focus-visible {
+  :focus-visible,
+  [data-setting="cli-sharing"] .switch:focus {
     outline: 3px solid Highlight !important;
     outline-offset: 3px;
   }

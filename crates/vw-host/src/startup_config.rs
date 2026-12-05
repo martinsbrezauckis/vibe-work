@@ -62,6 +62,31 @@ fn read_guarded(path: &Path) -> io::Result<Found> {
     std::fs::read_to_string(path).map(Found::Text)
 }
 
+/// Whether keeping chats separate would use the usual managed store. Reads only our own Vibe config.
+pub(crate) fn uses_default_chat_store(home: &Path) -> bool {
+    let text = match read_guarded(&home.join("config.toml")) {
+        Ok(Found::Missing) => return true,
+        Ok(Found::Text(text)) => text,
+        _ => return false,
+    };
+    let Ok(config) = toml::from_str::<toml::Table>(&text) else {
+        return false;
+    };
+    let Some(logging) = config.get("session_logging") else {
+        return true;
+    };
+    logging.as_table().is_some_and(|logging| {
+        logging
+            .get("enabled")
+            .is_none_or(|value| value.as_bool() == Some(true))
+            && logging.get("save_dir").is_none_or(|value| {
+                value.as_str().is_some_and(|path| {
+                    path.is_empty() || Path::new(path) == home.join("logs/session")
+                })
+            })
+    })
+}
+
 /// One step's outcome, and whether its edit changed the text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Staged<T> {

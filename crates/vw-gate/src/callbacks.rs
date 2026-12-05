@@ -125,6 +125,9 @@ impl CallbackBook {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| invalid("callback.id must be a non-empty string"))?;
+        if callback.get("callbackId").and_then(Value::as_str) != Some(id) {
+            return Err(invalid("callback.callbackId must equal callback.id"));
+        }
         let session_id = callback
             .get("sessionId")
             .and_then(Value::as_str)

@@ -10,6 +10,9 @@ pub(crate) async fn forward(
     shared: Weak<Shared>,
     mut events: tokio::sync::broadcast::Receiver<vw_keys::KeyEvent>,
 ) {
+    if let Some(shared) = shared.upgrade() {
+        crate::core::start_vibe_after_network_check(&shared).await;
+    }
     loop {
         let event = match events.recv().await {
             Ok(event) => event,
@@ -24,6 +27,10 @@ pub(crate) async fn forward(
         if event == vw_keys::KeyEvent::KeyChanged {
             crate::recovery::reopen_after_key_change(&shared).await;
         }
+        let network_checked = matches!(
+            event,
+            vw_keys::KeyEvent::NetworkSettingsChecked(_) | vw_keys::KeyEvent::StatusChanged
+        );
         shared.emit(match event {
             vw_keys::KeyEvent::KeyNeeded(need) => CoreEvent::KeyNeeded {
                 reason: match need {
@@ -63,5 +70,8 @@ pub(crate) async fn forward(
                 CoreEvent::KeyStatusChanged {}
             }
         });
+        if network_checked {
+            crate::core::start_vibe_after_network_check(&shared).await;
+        }
     }
 }

@@ -29,14 +29,6 @@
 .skills-actions {
   flex: 0 1 auto;
 }
-.skills-description {
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-  margin: 6px 0 0;
-  color: var(--text-2);
-}
 .skills-detail {
   margin: 14px 0 0;
   overflow-wrap: anywhere;

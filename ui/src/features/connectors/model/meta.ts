@@ -140,13 +140,21 @@ export function gatedVendor(host: string): GatedVendor | null {
 }
 
 /**
+ * The display name and action for a provider connector tool, or `null` for another tool.
+ */
+export function connectorToolParts(toolName: string): { name: string; action: string } | null {
+  const match = /^connector_([a-z0-9_]+?)\.([A-Za-z0-9_-]+)$/.exec(toolName);
+  if (match === null) return null;
+  const alias = match[1] ?? "";
+  const action = (match[2] ?? "").replace(/[_-]+/g, " ").trim();
+  return { name: metaOf(alias, alias).name, action };
+}
+
+/**
  * A readable label for a connector tool step (`connector_linear.list_issues` -> "Linear: list issues"),
  * or `null` for any other tool. Unified Vibe 2.26.0 labels these steps with the raw tool name, so the transcript uses this instead.
  */
 export function connectorToolLabel(toolName: string): string | null {
-  const match = /^connector_([a-z0-9_]+?)\.([A-Za-z0-9_-]+)$/.exec(toolName);
-  if (match === null) return null;
-  const alias = match[1] ?? "";
-  const tool = (match[2] ?? "").replace(/[_-]+/g, " ").trim();
-  return `${metaOf(alias, alias).name}: ${tool}`;
+  const parts = connectorToolParts(toolName);
+  return parts === null ? null : `${parts.name}: ${parts.action}`;
 }

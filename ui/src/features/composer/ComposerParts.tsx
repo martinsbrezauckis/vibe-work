@@ -55,7 +55,7 @@ export function RunBar({
         {unread
           ? ""
           : staleTurn
-            ? " Enter or Tab starts a new turn."
+            ? ` ${STALE_TURN_KEYS}.`
             : inputWaiting
               ? " Enter or Tab sends your message now."
               : waiting
@@ -473,4 +473,12 @@ export function RetryRow({
       </Button>
     </div>
   );
+}
+
+const STALE_TURN_KEYS = "Enter or Tab starts a new turn";
+
+/** Footer keys follow the shown turn's reachability. */
+export function composerKeyHint(running: boolean, staleTurn: boolean): string {
+  if (staleTurn) return STALE_TURN_KEYS;
+  return running ? "Enter to steer · Tab to queue" : "Enter to send";
 }

@@ -77,6 +77,9 @@ pub(crate) struct Cached {
     pub(crate) stat: Stat,
     pub(crate) mode: String,
     pub(crate) id: String,
+    /// SHA-256 of the actual working-tree bytes (or symlink target).
+    #[serde(default)]
+    pub(crate) sha256: Option<String>,
     /// When the id was computed (ns since the epoch).
     pub(crate) hashed_ns: u128,
 }
@@ -115,15 +118,23 @@ impl StatCache {
         }
     }
 
-    /// The id for `key` when every fact matches and the entry is not racy.
-    pub(crate) fn hit(&self, key: &str, stat: &Stat, mode: &str) -> Option<&str> {
+    /// The Git id and working-tree SHA-256 for `key` when every fact matches and the entry is not racy.
+    pub(crate) fn hit(&self, key: &str, stat: &Stat, mode: &str) -> Option<(&str, &str)> {
         let c = self.files.get(key)?;
+        let sha256 = c.sha256.as_deref()?;
         let racy = c.hashed_ns.saturating_sub(stat.newest()) < RACY.as_nanos();
-        (c.stat == *stat && c.mode == mode && !racy).then_some(c.id.as_str())
+        (c.stat == *stat && c.mode == mode && !racy).then_some((c.id.as_str(), sha256))
     }
 
-    /// Records a freshly computed id.
-    pub(crate) fn put(&mut self, key: String, stat: Stat, mode: String, id: String) {
+    /// Records a freshly computed Git id and working-tree SHA-256.
+    pub(crate) fn put(
+        &mut self,
+        key: String,
+        stat: Stat,
+        mode: String,
+        id: String,
+        sha256: String,
+    ) {
         let hashed_ns = ns(SystemTime::now());
         self.files.insert(
             key,
@@ -131,6 +142,7 @@ impl StatCache {
                 stat,
                 mode,
                 id,
+                sha256: Some(sha256),
                 hashed_ns,
             },
         );

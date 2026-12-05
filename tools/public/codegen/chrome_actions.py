@@ -36,6 +36,14 @@ def outputs(catalog):
                     prop["description"] = "Changes or full reset; requires observation support."
                 elif name == "query":
                     prop["description"] = "Required for a new search; omit with cursor."
+        if action == "network.intercept":
+            row["description"] = (
+                "Replace this chat-owned tab’s request rules (first matching URL glob wins; * matches any text). "
+                "Full access. Block, redirect to url, or fulfill with status, optional headers and a UTF-8 body "
+                "(65536 bytes per rule, 262144 total). Network guards run first and exclude protected browser and "
+                "store URLs. Rules persist across this tab’s navigations. Use rules:[] to clear them. "
+                "Stop, Pause, or closing the tab also clears them."
+            )
         if action == "page.find":
             row["inputSchema"]["properties"]["limit"]["default"] = 5
         if action == "page.read":

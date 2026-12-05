@@ -11,7 +11,9 @@
  * - The state belongs to one folder: when the explorer shows another folder it starts empty (the component was
  *   keyed by folder before).
  */
-import type { ChangesView, CommitIdentity, InitPlan } from "../../protocol/core";
+import { toCallError } from "../../protocol/client/types";
+import type { ChangesView, CommitIdentity, InitPlan, RevertPrompt } from "../../protocol/core";
+import { deletedByRevert, STALE_REVERT_NOTICE } from "../changes/model";
 import { createStore } from "../../state/createStore";
 import { validIdentity } from "../../state/gitIdentity";
 import type { App } from "../shell/AppContext";
@@ -24,6 +26,7 @@ interface WorkspaceState {
   review: { view: ChangesView; head: string } | null;
   /** The Revert all confirmation is open. */
   confirm: boolean;
+  revertPrompt: RevertPrompt | null;
   busy: boolean;
   error: string | null;
   /** The Turn on version history flow is open (its plan loads first). */
@@ -36,6 +39,7 @@ const EMPTY: WorkspaceState = {
   folder: null,
   review: null,
   confirm: false,
+  revertPrompt: null,
   busy: false,
   error: null,
   init: false,
@@ -50,22 +54,27 @@ function createWorkspaceModel(app: App, explorer: Explorer) {
   const store = createStore<WorkspaceState>({ ...EMPTY, folder: explorer.store.get().folder });
   // A newer Turn on version history replaces the answers of an older one (folder switch, Cancel, reopen).
   let initCall = 0;
+  let revertRequest = 0;
   explorer.store.subscribe(() => {
     const folder = explorer.store.get().folder;
     if (folder !== store.get().folder) {
       initCall++;
+      revertRequest++;
       store.set({ ...EMPTY, folder });
     }
   });
   const key = () => `files-workspace:${store.get().folder ?? ""}`;
   const run = async (work: () => Promise<void>) => {
+    const folder = store.get().folder;
     store.set((s) => ({ ...s, busy: true, error: null }));
     try {
       await work();
-    } catch {
-      store.set((s) => ({ ...s, error: FAILED }));
+    } catch (thrown) {
+      const error = toCallError(thrown).error;
+      if (store.get().folder === folder)
+        store.set((s) => ({ ...s, error: error.code === "stale" ? STALE_REVERT_NOTICE : FAILED }));
     } finally {
-      store.set((s) => ({ ...s, busy: false }));
+      if (store.get().folder === folder) store.set((s) => ({ ...s, busy: false }));
     }
   };
   const read = async () => {
@@ -94,25 +103,61 @@ function createWorkspaceModel(app: App, explorer: Explorer) {
     /** Revert all changes…: reads a fresh review and opens the confirmation that lists it. */
     askRevert: () =>
       run(async () => {
+        const request = ++revertRequest;
+        const folder = store.get().folder;
         await read();
-        if (store.get().review !== null) store.set((s) => ({ ...s, confirm: true }));
+        const { review } = store.get();
+        if (!folder || review === null || store.get().folder !== folder) return;
+        let prompt: RevertPrompt | null = null;
+        if (
+          review.view.files.some(
+            (f) => f.content === "largeUntracked" && deletedByRevert(f) !== null,
+          )
+        ) {
+          const answer = await explorer.run(folder, {
+            op: "prepareRevert",
+            head: review.head,
+            fingerprint: review.view.fingerprint,
+          });
+          if (answer.kind !== "confirmDeletes") return;
+          prompt = answer.prompt;
+        }
+        if (
+          request === revertRequest &&
+          store.get().folder === folder &&
+          store.get().review === review
+        )
+          store.set((s) => ({ ...s, confirm: true, revertPrompt: prompt }));
       }),
     /** The confirmation's Cancel: nothing is reverted. */
     cancelRevert() {
-      store.set((s) => ({ ...s, confirm: false }));
+      revertRequest++;
+      store.set((s) => ({ ...s, confirm: false, revertPrompt: null }));
     },
     /** The confirmation's Revert and delete, for exactly the review it lists. */
     confirmRevert: () =>
       run(async () => {
-        const { folder, review, confirm } = store.get();
+        const { folder, review, confirm, revertPrompt } = store.get();
         if (!folder || review === null || !confirm) return;
-        await explorer.run(folder, {
-          op: "revert",
-          head: review.head,
-          fingerprint: review.view.fingerprint,
-          deletePaths: review.view.files.filter((f) => f.status === "added").map((f) => f.path),
-        });
-        store.set((s) => ({ ...s, confirm: false, review: null }));
+        try {
+          await explorer.run(folder, {
+            op: "revert",
+            head: review.head,
+            fingerprint: review.view.fingerprint,
+            deletePaths:
+              revertPrompt?.deletePaths ??
+              review.view.files.filter((f) => f.status === "added").map((f) => f.path),
+            ...(revertPrompt === null ? {} : { confirmationId: revertPrompt.confirmationId }),
+          });
+        } catch (thrown) {
+          if (toCallError(thrown).error.code === "stale" && store.get().folder === folder) {
+            store.set((s) => ({ ...s, confirm: false, revertPrompt: null, review: null }));
+            await read();
+          }
+          throw thrown;
+        }
+        if (store.get().folder === folder)
+          store.set((s) => ({ ...s, confirm: false, revertPrompt: null, review: null }));
         explorer.refresh();
       }),
     /** Turn on version history…: opens the flow and reads its plan and the Git identity. */

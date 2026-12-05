@@ -16,9 +16,13 @@ fn readonly(command: &Command, wire: &Value) -> bool {
         Command::Files { request } => {
             !matches!(request, crate::files_view::FilesRequest::Write { .. })
         }
+        Command::Processes { request } => {
+            matches!(request, crate::ProcessesRequest::Output { .. })
+        }
         // The prompt history names its chat only to keep temporary chats out of the shared file; it changes no chat.
         // A pause holds this app's own waiting browser calls; it sends nothing to Vibe and changes no chat either.
         Command::ReadSession { .. }
+        | Command::DismissSubagentStopNotice { .. }
         | Command::ConsumeRelayErrorReceipt { .. }
         | Command::RefreshSession { .. }
         | Command::ViewSession { .. }
@@ -82,6 +86,15 @@ impl Core {
         // checks handle recovery, and simultaneous chats wait for that one fresh generation.
         let _ = self.shared.supervisor.retry_failed();
         let mut states = self.shared.supervisor.state();
+        if matches!(
+            *states.borrow(),
+            vw_supervisor::SupervisorState::WaitingForVault
+        ) {
+            return Err(CoreError::new(
+                ErrorCode::ServerUnavailable,
+                crate::view::VIBE_WAITING_FOR_VAULT,
+            ));
+        }
         let cached_recovery = matches!(command, Command::StartTurn { .. })
             || matches!(
                 command,
@@ -253,6 +266,76 @@ mod tests {
     use super::*;
     use crate::command::Origin;
     use serde_json::json;
+
+    #[test]
+    fn only_a_process_output_request_skips_the_chat_mutation_lease() {
+        use crate::ProcessesRequest;
+
+        let chat = "chat".to_owned();
+        let process = "vibe:process".to_owned();
+        for request in [
+            ProcessesRequest::Output {
+                session_id: chat.clone(),
+                id: process.clone(),
+            },
+            ProcessesRequest::Session {
+                session_id: chat.clone(),
+            },
+            ProcessesRequest::StopSession {
+                session_id: chat.clone(),
+                id: process.clone(),
+            },
+            ProcessesRequest::AfterDelete { session_id: chat },
+            ProcessesRequest::Stop { id: process },
+            ProcessesRequest::LeftRunning {},
+        ] {
+            // Exhaustive so a new process operation has to be considered explicitly.
+            let expected = match request {
+                ProcessesRequest::Output { .. } => true,
+                ProcessesRequest::Session { .. }
+                | ProcessesRequest::StopSession { .. }
+                | ProcessesRequest::AfterDelete { .. }
+                | ProcessesRequest::Stop { .. }
+                | ProcessesRequest::LeftRunning {} => false,
+            };
+            let command = Command::Processes { request };
+            let wire = serde_json::to_value(&command).unwrap();
+            assert_eq!(readonly(&command, &wire), expected, "{wire}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stale_tail_cannot_make_output_from_a_deleted_chat_readable() {
+        let fixture = crate::feature_test_core::Fixture::new().await;
+        let core = &fixture.core;
+        let _ = core
+            .shared
+            .store
+            .load(
+                json!({"session":{"id":"owner","cwd":fixture.root,"status":{"type":"idle"}},
+                "entries":[],"turns":[],
+                "backgroundProcesses":[{"processId":"proc","status":"completed"}]}),
+                vw_session::LoadKind::New,
+            )
+            .unwrap();
+        let request = || Command::Processes {
+            request: crate::ProcessesRequest::Output {
+                session_id: "owner".into(),
+                id: "vibe:proc".into(),
+            },
+        };
+        core.procmon().note_output("owner", "proc", "cached text");
+        let before = core.execute(Origin::Ui, request()).await.unwrap();
+        assert!(matches!(before, crate::CommandResult::Processes {
+            result: crate::ProcessesResult::Output { available: true, text, .. }
+        } if text == "cached text"));
+        crate::session_end::deleted(&core.shared, "owner").await;
+        // A monitor read that was already in flight can finish after the chat ends.
+        core.procmon().note_output("owner", "proc", "late text");
+        let after = core.execute(Origin::Ui, request()).await.unwrap_err();
+        fixture.finish().await;
+        assert_eq!(after.code, ErrorCode::NotFound);
+    }
 
     #[tokio::test]
     async fn a_known_stuck_send_keeps_its_recovery_refusal_while_vibe_is_down() {

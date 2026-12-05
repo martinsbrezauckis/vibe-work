@@ -18,19 +18,43 @@ export function toastLifetime({ kind, text, bellKind }: ToastSpec): number | nul
   return kind === "warn" ? Math.max(8000, read + 3000) : Math.max(5000, read);
 }
 
-/** Conservative prefix before layout is available; complete text always remains in history. */
+const ELLIPSIS = "…";
+
+function graphemeEnds(text: string): number[] {
+  if (typeof Intl.Segmenter === "function") {
+    const segments = new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(text);
+    return Array.from(segments, ({ index, segment }) => index + segment.length);
+  }
+  let end = 0;
+  return Array.from(text, (character) => (end += character.length));
+}
+
+/** Prefer a complete word or path. The first unbroken item can still use the available space. */
+function shorten(text: string, end: number): string {
+  let prefix = text.slice(0, end);
+  if (/\S$/u.test(prefix) && /\S/u.test(text.charAt(end))) {
+    const boundary = prefix.search(/\s+\S+$/u);
+    if (boundary > 0) prefix = prefix.slice(0, boundary);
+  }
+  return prefix.trimEnd() + ELLIPSIS;
+}
+
+/** Conservative preview before layout is available; complete text always remains in history. */
 export function initialToastPreview(text: string): string {
   const lines = text.split("\n").slice(0, 3).join("\n");
-  return Array.from(lines).slice(0, 160).join("");
+  const ends = graphemeEnds(lines);
+  if (lines === text && ends.length <= 160) return text;
+  return shorten(text, ends[158] ?? lines.length);
 }
 
 /**
- * Fits an exact prefix into three rendered lines using a hidden measuring span, without CSS
- * clipping or ellipsis. Width/font changes are handled by the calling view's ResizeObserver.
+ * Fits a preview and its truncation marker into three rendered lines using a hidden measuring span.
+ * Width/font changes are handled by the calling view's ResizeObserver.
  */
 export function measureToastPreview(text: string, element: HTMLElement): string {
   const width = element.getBoundingClientRect().width;
-  if (width <= 0) return initialToastPreview(text);
+  const parent = element.parentElement;
+  if (width <= 0 || parent === null) return initialToastPreview(text);
   const style = window.getComputedStyle(element);
   const lineHeight = Number.parseFloat(style.lineHeight);
   if (!Number.isFinite(lineHeight) || lineHeight <= 0) return initialToastPreview(text);
@@ -39,19 +63,26 @@ export function measureToastPreview(text: string, element: HTMLElement): string 
   probe.style.width = `${String(width)}px`;
   probe.style.font = style.font;
   probe.style.lineHeight = style.lineHeight;
-  element.parentElement?.append(probe);
-  const chars = Array.from(text);
-  const fits = (length: number) => {
-    probe.textContent = chars.slice(0, length).join("");
+  parent.append(probe);
+  const fits = (value: string) => {
+    probe.textContent = value;
     return probe.getBoundingClientRect().height <= lineHeight * 3 + 0.5;
   };
-  let low = 0;
-  let high = chars.length;
-  while (low < high) {
-    const middle = Math.ceil((low + high) / 2);
-    if (fits(middle)) low = middle;
-    else high = middle - 1;
+  try {
+    if (fits(text)) return text;
+    if (!fits(ELLIPSIS)) return "";
+    const ends = graphemeEnds(text);
+    let low = 0;
+    let high = ends.length;
+    while (low < high) {
+      const middle = Math.ceil((low + high) / 2);
+      if (fits(text.slice(0, ends[middle - 1]).trimEnd() + ELLIPSIS)) low = middle;
+      else high = middle - 1;
+    }
+    const end = ends[low - 1] ?? 0;
+    const preview = shorten(text, end);
+    return fits(preview) ? preview : text.slice(0, end).trimEnd() + ELLIPSIS;
+  } finally {
+    probe.remove();
   }
-  probe.remove();
-  return chars.slice(0, low).join("");
 }

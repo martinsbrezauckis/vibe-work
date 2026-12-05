@@ -10,14 +10,15 @@ use crate::protected_changes_store::{Reviews, Saved};
 use crate::protected_changes_validate::Location;
 use crate::{
     CoreError, CoreEvent, ErrorCode, ProtectedChangeProblem, ProtectedChangeStatus as State,
-    ProtectedChangeView, ProtectedFileView,
+    ProtectedChangeView, ProtectedFileDialog, ProtectedFileView,
 };
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, watch};
+use vw_gate::Confirmer as _;
 use vw_platform::sync::LockRecover;
 use vw_proposals::{Decision, Proposal, Record, Status};
 struct Pending {
@@ -32,9 +33,19 @@ pub(crate) const DECISION_WAIT: Duration = Duration::from_secs(25);
 struct Inner {
     reviews: Reviews,
     pending: HashMap<String, Pending>,
+    confirming: HashSet<String>,
     /// Open reviews by id, with their session: what `propose` and `protected_change_status` wait on.
     outcomes: HashMap<String, (String, Outcome)>,
     epochs: HashMap<String, u64>,
+}
+struct ConfirmGuard<'a> {
+    hub: &'a Hub,
+    id: String,
+}
+impl Drop for ConfirmGuard<'_> {
+    fn drop(&mut self) {
+        self.hub.lock().confirming.remove(&self.id);
+    }
 }
 pub(crate) struct Hub {
     inner: Mutex<Inner>,
@@ -64,6 +75,7 @@ impl Hub {
             inner: Mutex::new(Inner {
                 reviews: Reviews::open(directory),
                 pending: HashMap::new(),
+                confirming: HashSet::new(),
                 outcomes: HashMap::new(),
                 epochs: HashMap::new(),
             }),
@@ -369,6 +381,71 @@ fn review(p: &Proposal, target_root: Option<&std::path::Path>) -> ProtectedChang
     }
 }
 
+fn count_noun(count: usize) -> String {
+    if count == 1 {
+        "1 file".to_owned()
+    } else {
+        format!("{count} files")
+    }
+}
+
+fn destructive_confirmation(
+    files: &[vw_proposals::FileReview],
+    config_write: bool,
+) -> Option<(&'static str, String)> {
+    let mut removed = Vec::new();
+    let mut edited = Vec::new();
+    for file in files {
+        match file.kind {
+            vw_proposals::Kind::Remove => {
+                removed.push(vw_gate::dialog_quote(&file.path.to_string_lossy()));
+            }
+            vw_proposals::Kind::Edit => {
+                edited.push(vw_gate::dialog_quote(&file.path.to_string_lossy()));
+            }
+            vw_proposals::Kind::Add => {}
+        }
+    }
+    let total = removed.len() + edited.len();
+    let summary = match (removed.as_slice(), edited.as_slice()) {
+        ([], []) => return None,
+        ([single], []) => format!(
+            "Remove protected file?\n\nThis permanently removes {single}. Agents proposed this change and cannot undo it."
+        ),
+        (many, []) => {
+            let list = many.join(", ");
+            format!(
+                "Remove {total} protected files?\n\nThis permanently removes {total} files: {list}. Agents proposed this change and cannot undo it."
+            )
+        }
+        ([], [single]) => format!(
+            "Overwrite protected file?\n\nThis overwrites {single}. Agents proposed this change and cannot undo it."
+        ),
+        ([], many) => {
+            let list = many.join(", ");
+            format!(
+                "Overwrite {total} protected files?\n\nThis overwrites {total} files: {list}. Agents proposed this change and cannot undo it."
+            )
+        }
+        (rem, ed) => {
+            let rem_noun = count_noun(rem.len());
+            let ed_noun = count_noun(ed.len());
+            let rem_list = rem.join(", ");
+            let ed_list = ed.join(", ");
+            format!(
+                "Overwrite or remove {total} protected files?\n\nThis permanently removes {rem_noun} ({rem_list}) and overwrites {ed_noun} ({ed_list}). Agents proposed this change and cannot undo it."
+            )
+        }
+    };
+    let method = match (config_write, removed.is_empty(), edited.is_empty()) {
+        (true, _, _) => "config/write",
+        (false, true, _) => ProtectedFileDialog::Overwrite.method(),
+        (false, false, true) => ProtectedFileDialog::Remove.method(),
+        (false, false, false) => ProtectedFileDialog::OverwriteAndRemove.method(),
+    };
+    Some((method, summary))
+}
+
 /// Handles only the typed window/Debug API command; the MCP credential table contains no decision tool.
 pub(crate) async fn decide(
     shared: &Arc<Shared>,
@@ -390,8 +467,11 @@ pub(crate) async fn decide(
             "the decline note must be plain text of at most 8000 bytes",
         ));
     }
-    let config_write = {
-        let hub = shared.protected_changes.lock();
+    let (config_write, confirm, _confirm_guard) = {
+        let mut hub = shared.protected_changes.lock();
+        if hub.confirming.contains(&id) {
+            return Err(invalid("this proposal is already waiting for confirmation"));
+        }
         let pending = hub
             .pending
             .get(&id)
@@ -399,13 +479,58 @@ pub(crate) async fn decide(
         if session_id != pending.proposal.session_id() {
             return Err(invalid("this proposal belongs to another chat"));
         }
-        approve
-            && pending
-                .proposal
-                .review()
+        let review = pending.proposal.review();
+        let config_write = approve
+            && review
                 .iter()
-                .any(|file| file.path == std::path::Path::new("config.toml"))
+                .any(|file| file.path == std::path::Path::new("config.toml"));
+        let confirm = if approve {
+            destructive_confirmation(&review, config_write)
+        } else {
+            None
+        };
+        let guard = if confirm.is_some() {
+            hub.confirming.insert(id.clone());
+            Some(ConfirmGuard {
+                hub: &shared.protected_changes,
+                id: id.clone(),
+            })
+        } else {
+            None
+        };
+        (config_write, confirm, guard)
     };
+    if let Some((method, summary)) = confirm {
+        // The native host pages requests above its 1,200-character single-dialog limit.
+        // A destructive list must fit whole before the person can approve it.
+        const SINGLE_DIALOG_MAX_CHARS: usize = 1_200;
+        if summary.chars().count() > SINGLE_DIALOG_MAX_CHARS {
+            return Err(invalid(
+                "These file names are too long to show together. Ask for fewer changes at a time.",
+            ));
+        }
+        let requester = match by {
+            vw_ask::AnsweredBy::DebugApi => vw_gate::Requester::DebugApi,
+            vw_ask::AnsweredBy::Core => vw_gate::Requester::Core,
+            _ => vw_gate::Requester::Window,
+        };
+        let request = vw_gate::ConfirmationRequest {
+            method: method.to_owned(),
+            requester,
+            summary,
+            params: serde_json::json!({
+                "sessionId": session_id,
+                "proposalId": id,
+            }),
+            always: None,
+        };
+        if !shared.confirmer.confirm(&request).await.approved() {
+            return Err(CoreError::new(
+                ErrorCode::ConfirmationDeclined,
+                "Protected changes were kept unchanged.",
+            ));
+        }
+    }
     // A stale base is checked inside apply; keep OFF from changing the base between that check and the write.
     let _mutation = if config_write {
         Some(shared.developer_permissions.mutation_lock().await)
@@ -600,5 +725,76 @@ pub(crate) fn stop(shared: &Shared, session_id: &str) {
                 reason: "the turn was stopped".into(),
             }),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::destructive_confirmation;
+    use vw_proposals::{ContentKind, FileReview, Kind};
+
+    fn review_entry(path: &str, kind: Kind) -> FileReview {
+        FileReview {
+            kind,
+            path: path.into(),
+            content_kind: ContentKind::Text,
+            before_bytes: 10,
+            after_bytes: if kind == Kind::Remove { 0 } else { 10 },
+            diff: None,
+            added_lines: 0,
+            removed_lines: 0,
+        }
+    }
+
+    #[test]
+    fn protected_file_confirmation_methods_follow_the_destructive_actions() {
+        let add = review_entry("skills/new/SKILL.md", Kind::Add);
+        let edit = review_entry("skills/old/SKILL.md", Kind::Edit);
+        let remove = review_entry("skills/retired/SKILL.md", Kind::Remove);
+        let method = |files: &[FileReview]| destructive_confirmation(files, false).map(|p| p.0);
+        assert!(method(&[]).is_none());
+        assert!(method(std::slice::from_ref(&add)).is_none());
+        assert_eq!(
+            [
+                method(&[edit.clone(), add.clone()]),
+                method(&[remove.clone(), add.clone()]),
+                method(&[edit, remove, add]),
+            ],
+            [
+                Some("vibe-work/protectedFileOverwrite"),
+                Some("vibe-work/protectedFileRemove"),
+                Some("vibe-work/protectedFileOverwriteAndRemove"),
+            ],
+        );
+    }
+
+    #[test]
+    fn destructive_confirmation_names_all_twenty_targets_without_truncation() {
+        let mut files: Vec<FileReview> = (1..=4)
+            .map(|i| review_entry(&format!("skills/ok-{i}/SKILL.md"), Kind::Edit))
+            .collect();
+        for i in 5..=19 {
+            files.push(review_entry(
+                &format!("skills/secret-{i}/SKILL.md"),
+                Kind::Remove,
+            ));
+        }
+        files.push(review_entry("config.toml", Kind::Edit));
+
+        let (method, summary) =
+            destructive_confirmation(&files, true).expect("destructive proposal asks confirmation");
+        assert_eq!(method, "config/write");
+        assert!(
+            !summary.contains(" more"),
+            "unexpected truncation: {summary}"
+        );
+        assert!(summary.contains("20"), "count missing: {summary}");
+        for file in &files {
+            let name = file.path.to_string_lossy();
+            assert!(
+                summary.contains(name.as_ref()),
+                "missing target {name} in summary: {summary}"
+            );
+        }
     }
 }

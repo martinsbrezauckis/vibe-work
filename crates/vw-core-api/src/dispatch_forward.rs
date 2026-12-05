@@ -35,8 +35,18 @@ pub(crate) fn explicit_start_policy(home: &std::path::Path, params: &mut Value) 
 #[path = "dispatch_forward_policy_tests.rs"]
 mod policy_tests;
 #[cfg(test)]
+#[path = "dispatch_root_stop_tests.rs"]
+mod root_stop_tests;
+#[cfg(test)]
 #[path = "dispatch_forward_switch_tests.rs"]
 mod switch_tests;
+
+// The native root receipt remains intact. This app-owned field describes the family sweep only.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+enum SubagentStopOutcome {
+    Unconfirmed,
+}
 
 impl Core {
     /// A call whose result is a session state: forwarded, loaded, answered with the snapshot.
@@ -143,8 +153,8 @@ impl Core {
         .await
     }
 
-    /// A failed cancel must not release a held queue into a stale runtime. Abandon releases the edit
-    /// while pausing the queue, including when a timed-out start arrives later; keep the original refusal.
+    /// A stale chat can release the edit through Abandon, which pauses the queue. On other
+    /// failures Abandon still recovers the edit, while the caller receives the original refusal.
     pub(super) async fn forward_with_access_switch(
         &self,
         origin: Origin,
@@ -164,13 +174,17 @@ impl Core {
             stop,
         ))
         .await;
-        if result.is_err()
-            && let Some(params) = cleanup
-            && let Err(error) = self
+        if let (Err(refused), Some(params)) = (&result, cleanup) {
+            match self
                 .forward(origin, "session/turn/queue/edit/abandon", params, None)
                 .await
-        {
-            tracing::warn!(%error, "queue edit could not be safely released");
+            {
+                Ok(reply) if refused.server_code.as_deref() == Some("instructionsNotApplied") => {
+                    return Ok(reply);
+                }
+                Ok(_) => {}
+                Err(error) => tracing::warn!(%error, "queue edit could not be safely released"),
+            }
         }
         result
     }
@@ -188,6 +202,14 @@ impl Core {
         stop: Option<u64>,
     ) -> Result<Reply, CoreError> {
         crate::desktop_chats::check_open(&self.shared, method, &params)?;
+        let steer = crate::stops::SteerAdmission::capture(&self.shared, method, &params)?;
+        let resume_intent = params["sessionId"]
+            .as_str()
+            .filter(|_| method == "session/resume")
+            .map(|id| crate::stop_tree::ResumeAdmission::capture(&self.shared, id));
+        if let Some(admission) = &resume_intent {
+            admission.check(&self.shared, method).await?;
+        }
         let server_toggle = crate::command_servers::is_server_toggle(method, &params);
         let server_refresh = matches!(method, "mcp_catalog/refresh" | "mcp/refresh");
         let approved_command = if server_toggle {
@@ -287,9 +309,28 @@ impl Core {
         // as "being restored" until then. With a confirmation token the params stay exactly as the
         // user approved them; an unpinned confirmed resume is refused.
         let mut params = params;
-        let restore = self
-            .resume_restore(method, &mut params, token.is_some())
-            .await?;
+        // A guarded instruction refresh can intentionally replace the channel. Keep the
+        // earlier Stop ticket and capture the resulting channel before the actual restore.
+        let resume_admission = params["sessionId"]
+            .as_str()
+            .filter(|_| resume_intent.is_some())
+            .map(|id| crate::stop_tree::ResumeAdmission::capture(&self.shared, id));
+        if let Some(intent) = &resume_intent {
+            intent.check_epoch(&self.shared, method)?;
+        }
+        let restore = match &resume_admission {
+            Some(admission) => {
+                admission.check(&self.shared, method).await?;
+                admission
+                    .during(
+                        &self.shared,
+                        method,
+                        self.resume_restore(method, &mut params, token.is_some()),
+                    )
+                    .await??
+            }
+            None => None,
+        };
         // An early refusal (`channels_admit.rs` checks again before connection hand-off): it comes before the
         // confirmation a person or the Debug API is asked for, the reopen below, the review baseline and
         // the saved input, so a refused request leaves none of them behind.
@@ -303,8 +344,8 @@ impl Core {
         }
         // The waits above can outlast the turn a steer names, and the reopen below interrupts the old turn of a chat
         // whose channel is gone: a steer that no longer belongs to the chat's running turn is refused before that.
-        if let Some(error) = crate::stops::steer_params_error(&self.shared, method, &params) {
-            return Err(error);
+        if let Some(steer) = &steer {
+            steer.check(&self.shared)?;
         }
         // A stale picker is resolved against the current session in `pick`, after an implicit reopen.
         // The preliminary check still validates the session-only write before attaching a channel.
@@ -313,7 +354,7 @@ impl Core {
             .await?;
         self.shared.channels.canonical_params(method, &mut params);
         let _refresh = self
-            .refresh_turn_sources(origin, method, &params, stop, refresh)
+            .refresh_turn_sources(origin, method, &params, stop, token.as_ref(), refresh)
             .await?;
         // Attach first: reopening takes this same restore lock. Then read only the verified runtime.
         let _runtime_restore = self.runtime_restore_lock(method, &params).await;
@@ -324,10 +365,8 @@ impl Core {
             self.changes_before_work(&params).await;
         }
         // Refusals precede filesystem inspection. Capture authority before Vibe opens the session.
-        if matches!(
-            method,
-            "session/start" | "session/resume" | "session/continue" | "session/fork"
-        ) {
+        let opens_session = method == "session/start" || crate::plugin_refresh::reopens(method);
+        if opens_session {
             self.shared
                 .gate
                 .check(method, &params, token.as_ref())
@@ -347,6 +386,22 @@ impl Core {
         let was_full = self.full_before(method, &params);
         let deleted_children =
             crate::session_end::deletion_children(&self.shared, method, &params).await;
+        // Implicit attach and refresh above use their own read window. This window
+        // covers the native request and its projection through the uncertain Delete close.
+        let work_admission = if opens_session
+            || crate::plugin_refresh::builds_runtime(method)
+            || method == "loops/create"
+        {
+            Some(self.shared.worktrees.copy_close_admission.read().await)
+        } else {
+            None
+        };
+        if let Some(admission) = &resume_admission {
+            admission.check(&self.shared, method).await?;
+        }
+        if let Some(intent) = &resume_intent {
+            intent.check_epoch(&self.shared, method)?;
+        }
         // Preparation above can await while the switch writes a new config and marks this channel stale.
         // Refuse at the final dispatch boundary; the next attempt applies the change before work.
         crate::switch_apply::at_send(&self.shared, method, &params)?;
@@ -360,8 +415,8 @@ impl Core {
             ))
             .await;
         }
-        if let Some(error) = crate::stops::steer_params_error(&self.shared, method, &params) {
-            return Err(error);
+        if let Some(steer) = &steer {
+            steer.check(&self.shared)?;
         }
         let background_stop = method == "session/backgroundProcess/stop";
         if background_stop {
@@ -380,27 +435,61 @@ impl Core {
             "session/continue" => self.shared.store.resume_fences(),
             _ => Vec::new(),
         };
-        let send = Box::pin(self.send_call(crate::dispatch_call::Sending {
-            method,
-            params: &params,
-            token: token.as_ref(),
-            stop,
-            opening: restore.is_some(),
-            compaction,
-            selected,
-        }));
+        let queue_channel = params["sessionId"]
+            .as_str()
+            .filter(|_| method.starts_with("session/turn/"))
+            .and_then(|id| self.shared.channels.key_of(id).map(|key| (id, key)));
+        if let Some((id, key)) = queue_channel {
+            self.shared
+                .queue_returns
+                .admit_prompt_write(id, key, method, &params)?;
+        }
+        let paused_removal =
+            crate::queue_return::paused_removal(&self.shared, method, &params).await;
         let mut reply = if background_stop {
-            match tokio::time::timeout(std::time::Duration::from_secs(2), send).await {
-                Ok(Ok(reply))
-                    if crate::session_processes::stop_record_confirmed(&reply.result, &params) =>
-                {
-                    reply
-                }
-                _ => return Err(crate::session_processes::stop_record_unconfirmed()),
-            }
+            // Preserve the typed transport error through the same admission path. The
+            // record check may read without resuming, but it does not send Stop again.
+            self.confirm_background_stop(
+                &params,
+                crate::worktrees_deleted::call(&self.shared, method, &params, token.as_ref(), stop),
+            )
+            .await?
         } else {
-            send.await?
+            let result = Box::pin(self.send_call(crate::dispatch_call::Sending {
+                method,
+                params: &params,
+                token: token.as_ref(),
+                stop,
+                opening: restore.is_some(),
+                compaction,
+                selected,
+            }))
+            .await;
+            // Native accepted this interrupt, but could not confirm the root command's exit.
+            // Stop the owned family while preserving the original error and its Stop fence.
+            if method == "turn/interrupt"
+                && let Some(id) = params["sessionId"].as_str()
+                && result.as_ref().is_err_and(|error| {
+                    error.server_code.as_deref() == Some("shell_stop_unconfirmed")
+                })
+                && let Err(error) = Box::pin(crate::stop_tree::descendants(&self.shared, id)).await
+            {
+                tracing::warn!(%error, "descendant Stop could not be confirmed");
+            }
+            result?
         };
+        if let Some((id, key)) = queue_channel
+            && self.shared.channels.key_of(id) == Some(key)
+        {
+            self.shared.queue_returns.record_prompt_reply(
+                id,
+                key,
+                method,
+                &params,
+                &reply,
+                paused_removal == Some(key),
+            );
+        }
         if matches!(method, "config/write" | "config/reload" | "session/resume") {
             crate::ask::tool_calls::invalidate_person_rules(&self.shared);
         }
@@ -437,7 +526,57 @@ impl Core {
         if method == "turn/interrupt"
             && let Some(id) = params["sessionId"].as_str()
         {
-            crate::stop_tree::descendants(&self.shared, id).await?;
+            let accepted = reply.result["accepted"] == true;
+            let root_receipt = crate::stop_tree::ShellStopReceipt::from_result(&reply.result);
+            let root_command_stopped = accepted && root_receipt.stopped();
+            let root_without_command = accepted && reply.result["vwCommandStopped"] == false;
+            if let Some(result) = reply.result.as_object_mut() {
+                result.remove("vwSubagentStop");
+            }
+            // The sweep can remove the callbacks that show child ownership.
+            let root_stopped_with_children =
+                root_command_stopped && crate::stop_tree::family(&self.shared, id).len() > 1;
+            match crate::stop_tree::descendants(&self.shared, id).await {
+                Ok(family) if root_command_stopped || root_without_command => {
+                    root_receipt.combine(family).write_to(&mut reply.result);
+                }
+                // With no root receipt, the family receipt leaves the root's command status unknown.
+                Ok(family) if family.stopped() && accepted => {
+                    let mut error = CoreError::new(
+                        ErrorCode::ServerError,
+                        vw_vocabulary::texts::STOP_COMMAND_UNCONFIRMED,
+                    )
+                    .with_method(method);
+                    error.server_code = Some("shell_stop_unconfirmed".to_owned());
+                    return Err(error);
+                }
+                Ok(_) => {}
+                Err(error) if root_stopped_with_children => {
+                    tracing::warn!(%error, "descendant Stop could not be confirmed");
+                    self.shared.store.note_subagent_stop(
+                        id,
+                        params["expectedTurnId"].as_str(),
+                        vw_vocabulary::texts::STOP_SUBAGENT_NOT_CONFIRMED,
+                    );
+                    reply.result["vwSubagentStop"] = json!(SubagentStopOutcome::Unconfirmed);
+                    self.shared.emit(crate::CoreEvent::Change {
+                        change: crate::SessionChange::Notice {
+                            session_id: Some(id.to_owned()),
+                            method: "warning".to_owned(),
+                            params: json!({
+                                "turnId": params["expectedTurnId"],
+                                "vwInSessionSnapshot": true,
+                                "warning": {
+                                    "code": error.server_code.as_deref().unwrap_or("subagent_stop_unconfirmed"),
+                                    "message": vw_vocabulary::texts::STOP_SUBAGENT_NOT_CONFIRMED,
+                                },
+                            }),
+                        },
+                        generation: reply.generation,
+                    });
+                }
+                Err(error) => return Err(error),
+            }
             crate::stops::taken(&self.shared, id);
         }
         crate::session_loops::after(&self.shared, method, &params).await;
@@ -456,6 +595,7 @@ impl Core {
                 .and_then(|id| resume_fences.iter().find(|fence| fence.session_id() == id)),
         )
         .await?;
+        drop(work_admission);
         for child in deleted_children {
             crate::session_end::deleted(&self.shared, &child).await;
         }

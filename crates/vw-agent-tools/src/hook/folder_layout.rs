@@ -115,9 +115,39 @@ pub(super) fn path_refusal(
             .get("command")
             .and_then(Value::as_str)
             .and_then(|command| {
-                folders::check_command(leaf, layout, command, home.as_deref(), permits)
+                let shell = session_shell(
+                    cfg!(windows),
+                    leaf,
+                    |key| std::env::var(key).ok(),
+                    Path::is_file,
+                );
+                folders::check_command(shell, layout, command, home.as_deref(), permits)
             })
     })
+}
+
+/// Vibe 3.1.5 and 3.2.1 invoke Windows PowerShell under `file_system.bash` (leaf `bash`).
+/// Select `powershell` when the host pinned PowerShell or when no real Git Bash exists on `PATH`.
+fn session_shell(
+    windows: bool,
+    leaf: &str,
+    var: impl Fn(&str) -> Option<String>,
+    is_file: impl Fn(&Path) -> bool,
+) -> &str {
+    if !windows || leaf != "bash" {
+        return leaf;
+    }
+    if var(crate::git_bash::ENV_REAL).is_some_and(|value| !value.is_empty()) {
+        return "bash";
+    }
+    if var(crate::powershell::ENV_REAL).is_some_and(|value| !value.is_empty()) {
+        return "powershell";
+    }
+    if crate::shell_find::git_bash(var, is_file).is_some() {
+        "bash"
+    } else {
+        "powershell"
+    }
 }
 
 #[cfg(any(unix, windows))]
@@ -152,4 +182,78 @@ pub(super) fn new_native_file(
 #[cfg(not(any(unix, windows)))]
 pub(super) fn new_native_file(_: &Value, _: &folders::Layout, _: bool, _: &str, _: &Path) -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::session_shell;
+    use std::path::Path;
+
+    #[test]
+    fn windows_bash_leaf_follows_session_shell_and_unix_keeps_bash() {
+        let no_files = |_: &Path| false;
+        let git_bash = Path::new("C:/Program Files/Git/bin/bash.exe");
+        let has_git_bash = |path: &Path| path == git_bash;
+        let path_with_git_bash = |key: &str| {
+            (key == "PATH").then(|| "C:/Program Files/Git/bin;C:/Windows/System32".to_owned())
+        };
+        let empty_env = |_: &str| None;
+
+        // Unix never treats file_system.bash as PowerShell even with VW_POWERSHELL set.
+        assert_eq!(
+            session_shell(
+                false,
+                "bash",
+                |key| (key == crate::powershell::ENV_REAL).then(|| "/usr/bin/pwsh".to_owned()),
+                no_files,
+            ),
+            "bash"
+        );
+
+        // Windows with VW_POWERSHELL set (no VW_GIT_BASH) chooses PowerShell even if Git Bash exists.
+        assert_eq!(
+            session_shell(
+                true,
+                "bash",
+                |key| match key {
+                    crate::powershell::ENV_REAL => Some("pwsh.exe".to_owned()),
+                    "PATH" => Some("C:/Program Files/Git/bin".to_owned()),
+                    _ => None,
+                },
+                has_git_bash,
+            ),
+            "powershell"
+        );
+
+        // Windows with VW_GIT_BASH set stays bash.
+        assert_eq!(
+            session_shell(
+                true,
+                "bash",
+                |key| (key == crate::git_bash::ENV_REAL).then(|| git_bash.display().to_string()),
+                has_git_bash,
+            ),
+            "bash"
+        );
+
+        // Shared CLI without VW_* env vars: follows Git Bash discovery on PATH.
+        assert_eq!(
+            session_shell(true, "bash", path_with_git_bash, has_git_bash),
+            "bash"
+        );
+        assert_eq!(
+            session_shell(true, "bash", empty_env, no_files),
+            "powershell"
+        );
+
+        // Explicit shell tool names stay unchanged.
+        assert_eq!(
+            session_shell(true, "powershell", empty_env, no_files),
+            "powershell"
+        );
+        assert_eq!(
+            session_shell(true, "windows_shell", empty_env, no_files),
+            "windows_shell"
+        );
+    }
 }

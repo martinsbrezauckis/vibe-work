@@ -44,7 +44,7 @@
     {
       "id": "network.intercept",
       "capability": "network.intercept",
-      "description": "Replace this chat-owned tab’s request rules (first matching URL glob wins; * matches any text). Full access. Block, redirect to url, or fulfill with status, optional headers and a UTF-8 body (65536 bytes per rule, 262144 total). Network and form guards run first. Send rules:[] to clear; Stop/close clears rules.",
+      "description": "Replace this chat-owned tab’s request rules (first matching URL glob wins; * matches any text). Full access. Block, redirect to url, or fulfill with status, optional headers and a UTF-8 body (65536 bytes per rule, 262144 total). Network guards run first and exclude protected browser and store URLs. Rules persist across this tab’s navigations. Use rules:[] to clear them. Stop, Pause, or closing the tab also clears them.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,

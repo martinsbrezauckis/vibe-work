@@ -604,12 +604,19 @@ impl SessionChange {
             Change::EntryPatched {
                 session_id,
                 entry_id,
-                patch,
-            } => Self::EntryPatched {
-                session_id,
-                entry_id,
-                patch,
-            },
+                mut patch,
+                failed_tool_entry,
+                ..
+            } => {
+                if let Some(entry) = failed_tool_entry {
+                    crate::ask::tool_calls::project_never_patch(&entry, &mut patch);
+                }
+                Self::EntryPatched {
+                    session_id,
+                    entry_id,
+                    patch,
+                }
+            }
             Change::TurnUpserted { session_id, turn } => Self::TurnUpserted { session_id, turn },
             Change::QueueReplaced { session_id, queue } => {
                 Self::QueueReplaced { session_id, queue }

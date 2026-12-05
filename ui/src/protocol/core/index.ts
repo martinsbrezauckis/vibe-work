@@ -125,7 +125,15 @@ includeArchived?: boolean, } | { "type": "readSession",
 /**
  * Session id.
  */
-sessionId: string, } | { "type": "cancelOrphanedQueueEdit",
+sessionId: string, } | { "type": "dismissSubagentStopNotice",
+/**
+ * Chat showing the notice.
+ */
+sessionId: string,
+/**
+ * Identity from the displayed notice.
+ */
+noticeId: string, } | { "type": "cancelOrphanedQueueEdit",
 /**
  * Session id.
  */

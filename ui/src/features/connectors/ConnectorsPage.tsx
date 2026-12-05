@@ -16,6 +16,13 @@ import { AddServerDialog } from "./AddServerDialog";
 import { RemoveServerDialog } from "./RemoveServerDialog";
 import { ConnectorDetail } from "./ConnectorDetail";
 import { ConnectorTile } from "./ConnectorTile";
+import {
+  CUT_SELECTION,
+  CutConnector,
+  CutConnectorDetails,
+  cutMatches,
+  useCutConnector,
+} from "./CutConnector";
 import { ToolsTabs, ToolsTitle } from "./ToolsTabs";
 import { ServerList } from "./ServerList";
 import { SignInBanner } from "./SignInBanner";
@@ -44,13 +51,18 @@ function CatalogNote(): ReactElement | null {
   );
 }
 
-function Toolbar(): ReactElement {
+function Toolbar({ cut }: { cut: ReturnType<typeof useCutConnector> }): ReactElement {
   const keyBlocked = useKeyReadiness() !== null;
   const actions = useConnectorActions();
   const filter = useConnectors((s) => s.filter);
   const search = useConnectors((s) => s.search);
   const view = useConnectors((s) => s.view);
   const n = counts(view);
+  if (cut.entry !== undefined) {
+    for (const { id } of FILTERS) {
+      if (cutMatches(cut.entry, cut.server, id, "", cut.verified)) n[id] += 1;
+    }
+  }
   return (
     <div className="cbar">
       <label className="csearch">
@@ -91,7 +103,14 @@ export function ConnectorsPage(): ReactElement {
   const selected = useConnectors((s) => s.selected);
   const addOpen = useConnectors((s) => s.addOpen);
   const note = useConnectors((s) => s.note);
+  const cut = useCutConnector();
   const shown = groups(view, filter, search);
+  const cutShown =
+    cut.entry !== undefined && cutMatches(cut.entry, cut.server, filter, search, cut.verified);
+  const cutDetail =
+    selected === CUT_SELECTION && cut.entry !== undefined ? (
+      <CutConnectorDetails entry={cut.entry} />
+    ) : undefined;
   return (
     <div className={`cpage ${selected === null ? "" : "has-detail"}`} data-testid="connectors-page">
       <div className="cmain">
@@ -100,10 +119,11 @@ export function ConnectorsPage(): ReactElement {
         <div className="chead">
           <ToolsTabs />
           <p className="cmuted">
-            Mistral hosts these and keeps their sign-ins. Chats use them in their own access mode.
+            Mistral keeps sign-ins for its hosted connectors. Chats use connectors in their own
+            access mode.
           </p>
         </div>
-        <Toolbar />
+        <Toolbar cut={cut} />
         <KeyNotice message="Mistral's hosted connectors use your Mistral key to load and manage your connected accounts." />
         <CatalogNote />
         {view?.privateConnectorsHidden === true && (
@@ -116,6 +136,22 @@ export function ConnectorsPage(): ReactElement {
           <p className="cnote" role="status">
             {note}
           </p>
+        )}
+        {cut.entry === undefined ? (
+          cut.error === null ? null : (
+            <p className="cnote" role="status">
+              ShellX Cut could not be listed. This read changed no connection settings. Reopen Tools
+              to try again.
+            </p>
+          )
+        ) : (
+          <CutConnector
+            entry={cut.entry}
+            server={cut.server}
+            shown={cutShown}
+            verified={cut.verified}
+            run={cut.run}
+          />
         )}
         {shown.map((g) => (
           <section
@@ -132,14 +168,17 @@ export function ConnectorsPage(): ReactElement {
             </div>
           </section>
         ))}
-        {view !== null && shown.length === 0 && view.connectors.length > 0 ? (
+        {view !== null &&
+        !cutShown &&
+        shown.length === 0 &&
+        (view.connectors.length > 0 || cut.entry !== undefined) ? (
           <p className="cmuted">
             Nothing here matches. If the tool runs an MCP server, add it by its address.
           </p>
         ) : null}
         <ServerList />
       </div>
-      <ConnectorDetail />
+      <ConnectorDetail program={cutDetail} />
       <AddServerDialog open={addOpen} />
       <RemoveServerDialog />
     </div>

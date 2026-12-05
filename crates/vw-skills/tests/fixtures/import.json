@@ -27,7 +27,8 @@
           ],
           "imageDelivery": null,
           "source": null,
-          "requires": null
+          "requires": null,
+          "missingApiKey": null
         },
         "activeModelPinned": false,
         "imagesSupported": false,
@@ -45,6 +46,7 @@
         "autocopyToClipboard": false,
         "enableMouseCapture": true,
         "enableStickyPrompt": true,
+        "enableUserHints": true,
         "collapseTurnDetails": false,
         "enableFileAutocomplete": true,
         "fileWatcherForAutocomplete": false,

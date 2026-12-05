@@ -64,6 +64,7 @@ pub(crate) fn admit_generation(shared: &Shared, generation: u64) {
     // A prior ticket check may already have synchronized and ended the record; the boundary
     // still wakes waiters that registered before that check.
     shared.stops.ended.notify_waiters();
+    shared.stops.scheduled_hook_changed.notify_waiters();
 }
 
 /// Record an accepted reply only if its producer still owns this session. The Stop lock is
@@ -143,7 +144,7 @@ pub(crate) fn sent_from(
                 continue;
             }
             chat.stopped_by_person = false;
-            chat.hook_stop_generation = None;
+            chat.hook_fence = None;
             chat.aimed = false;
             chat.settled = false;
             chat.stopping = 0;

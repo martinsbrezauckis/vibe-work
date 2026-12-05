@@ -19,6 +19,7 @@ def install_skill_cleanup_guard():
     original = cleanup.SkillStoreCleanup.run
     if getattr(original, "_vw_manifest_guard", False):
         return
+    cleanup_ran_lately = getattr(cleanup, "cleanup_ran_lately", None)
 
     def pinned_versions(roots):
         # Read the record without its is_file filter: an inaccessible parent must
@@ -43,6 +44,8 @@ def install_skill_cleanup_guard():
     @wraps(original)
     async def guarded(self, config, roots, *, credentials):
         try:
+            if cleanup_ran_lately is not None and await asyncio.to_thread(cleanup_ran_lately):
+                return []
             await asyncio.to_thread(pinned_versions, roots)
             unused = await self._worker.run("skill_store.candidates", {"roots": [str(root) for root in roots]})
             if not unused:

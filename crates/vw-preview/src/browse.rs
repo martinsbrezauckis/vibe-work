@@ -464,27 +464,8 @@ impl PreviewService {
         accessor: &str,
         url: &str,
     ) -> Result<(), String> {
-        self.frame_reading_allowed(session_id, accessor, url)?;
-        let state = self.inner.lock();
-        let engine = state
-            .entries
-            .get(session_id)
-            .filter(|entry| {
-                entry
-                    .ready_mount()
-                    .is_some_and(|mount| mount.page == accessor)
-            })
-            .and_then(|entry| entry.url.as_ref());
-        let reported =
-            url::Url::parse(url).map_err(|_| "the page reported an unreadable address")?;
-        if !matches!(reported.scheme(), "http" | "https")
-            || engine.is_none_or(|engine| engine.origin() != reported.origin())
-        {
-            return Err(
-                "the page address differs from the browser engine: call browser_read again".into(),
-            );
-        }
-        Ok(())
+        self.reading_allowed_typed(session_id, accessor, url)
+            .map_err(|error| error.to_string())
     }
 
     /// Checks an engine-identified frame against this mount's network policy. Its caller must verify the frame's
@@ -498,47 +479,8 @@ impl PreviewService {
         accessor: &str,
         url: &str,
     ) -> Result<(), String> {
-        let state = self.inner.lock();
-        let entry = state
-            .entries
-            .get(session_id)
-            .ok_or_else(|| "this chat has no preview open".to_owned())?;
-        let mount = entry
-            .ready_mount()
-            .filter(|m| m.page == accessor)
-            .ok_or_else(|| {
-                "the page was replaced while it was read: call browser_read again".to_owned()
-            })?;
-        if url.is_empty() {
-            return Err(
-                "the page gave no address with its answer: call browser_read again".to_owned(),
-            );
-        }
-        // Documents the page made itself: read under the page's own rule (the frame reader checks the parent first).
-        if matches!(url, "about:blank" | "about:srcdoc") || url.starts_with("data:") {
-            return Ok(());
-        }
-        let mut parsed = url::Url::parse(url)
-            .map_err(|_| "the page reported an unreadable address".to_owned())?;
-        // A `blob:` document belongs to the origin that made it: that origin's rule applies.
-        if parsed.scheme() == "blob" {
-            parsed = url::Url::parse(&format!("{}/", parsed.origin().ascii_serialization()))
-                .map_err(|_| "the page reported an unreadable address".to_owned())?;
-        }
-        if self.inner.policy.is_canary(&parsed) {
-            return Err("the page is still loading: call browser_read again".to_owned());
-        }
-        self.inner
-            .policy
-            .navigation(&parsed, &entry.allowed, mount.class, entry.mount_lan_host())
-            .map_err(|why| {
-                // The engine's own error page (the app's parsed address, never page text) says the page did not load.
-                if parsed.scheme() == "chrome-error" {
-                    crate::frames::ERROR_PAGE_READ.to_owned()
-                } else {
-                    format!("the page that answered is not one this browser reads here ({why})")
-                }
-            })
+        self.frame_reading_allowed_typed(session_id, accessor, url)
+            .map_err(|error| error.to_string())
     }
 
     /// Resolves and pins media addresses only when the main document committed with wholly private/CGNAT

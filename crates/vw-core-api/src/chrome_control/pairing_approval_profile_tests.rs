@@ -245,6 +245,21 @@ type PromptReceiver = mpsc::UnboundedReceiver<(
     tokio::sync::oneshot::Sender<Confirmation>,
 )>;
 
+async fn pairing_presented(
+    core: &crate::Core,
+    receive: &mut PromptReceiver,
+    request_id: &str,
+    step: &str,
+) -> tokio::sync::oneshot::Sender<Confirmation> {
+    notify(core, request_id, "chrome");
+    // The profile lookup can use its full fallback deadline before the presenter receives the request.
+    let (request, answer) = bounded(step, receive.recv())
+        .await
+        .expect("the native pairing presenter closed");
+    assert_eq!(request.method, super::BROWSER_PAIRING_DIALOG_METHOD);
+    answer
+}
+
 async fn owner_deleted_core(
     profile: &str,
 ) -> (Arc<vw_keys::KeyService>, crate::Core, PromptReceiver) {
@@ -308,8 +323,7 @@ async fn connect_after_not_now_restores_a_deleted_owner_credential() {
         "owner.pairing.approve" => json!({"approved":false}),
         _ => json!({"applied":true}),
     });
-    notify(&core, ID, "chrome");
-    let (_, answer) = prompt(&mut receive).await;
+    let answer = pairing_presented(&core, &mut receive, ID, "initial pairing").await;
     let mut events = core.subscribe(None);
     answer.send(Confirmation::Declined).unwrap();
     let declined = || {
@@ -358,8 +372,7 @@ async fn connect_after_not_now_restores_a_deleted_owner_credential() {
         "a person-initiated Connect must restore the missing browser credential even after Not now"
     );
     let next = "33333333-3333-4333-8333-333333333333";
-    notify(&core, next, "chrome");
-    let (_, answer) = prompt(&mut receive).await;
+    let answer = pairing_presented(&core, &mut receive, next, "pairing after Connect").await;
     answer.send(Confirmation::Declined).unwrap();
     bounded("core shutdown", core.shutdown()).await;
     bounded("keys shutdown", keys.shutdown()).await;

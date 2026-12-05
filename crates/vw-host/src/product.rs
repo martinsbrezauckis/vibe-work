@@ -18,7 +18,7 @@
 //!   key service's provider replaces any other). If the key store cannot be located the launch fails
 //!   with the reason instead of starting without protection.
 //! - **No `PYTHON_KEYRING_BACKEND`:** Vibe keeps connector OAuth tokens in the OS keyring.
-//! - **Sessions shared with the Vibe CLI** by default (`settings.json` `shareCliSessions`):
+//! - **Session sharing** follows the saved chat-home selection. Shared launches set
 //!   `VIBE_SESSION_LOGGING__SAVE_DIR=<CLI home>/logs/session`.
 //! - **Flags:** `--multiplex` (supervisor default) and
 //!   `--additional-builtin-plugin-root <resources>/plugin` (only from the app's own files).
@@ -45,7 +45,7 @@ use vw_vault::location::VaultLocation;
 use vw_vault::remember::DeviceSecretStore;
 
 use crate::launch::ProductLaunch;
-use crate::settings::HostSettings;
+use crate::settings::{HostSettings, session_scope};
 
 /// Folder of the built-in plugin root inside the bundle's resource folder (holds `vw/plugin.json`).
 pub const PLUGIN_DIR: &str = "plugin";
@@ -202,6 +202,11 @@ pub fn plan(inputs: ProductInputs, settings: &HostSettings, core: &mut CoreConfi
         Ok(config) => config,
         Err(error) => return failed(&error.to_string()),
     };
+    if let Some(share) = settings.share_cli_sessions
+        && let Err(error) = session_scope::retain(&inputs.data_dir, share)
+    {
+        tracing::warn!(%error, "could not retain chat-home selection");
+    }
     let sidecar = inputs
         .exe
         .as_deref()

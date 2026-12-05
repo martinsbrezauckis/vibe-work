@@ -109,7 +109,7 @@ async fn a_busy_chat_with_older_instructions_is_sent_no_new_work_on_any_route() 
 }
 
 #[tokio::test]
-async fn a_queued_edit_commit_with_replacement_entries_is_refused_when_stale() {
+async fn a_stale_busy_chat_refuses_save_and_drain_but_releases_the_edit() {
     let rig = Rig::new("queued-edit-stale").await;
     let id = "busy-open";
     rig.attach(id).await;
@@ -139,7 +139,6 @@ async fn a_queued_edit_commit_with_replacement_entries_is_refused_when_stale() {
         .await;
     refused(result, S1);
     never_sent(&rig.methods(id), "session/turn/queue/edit/save");
-    // Cancelling an edit releases the queue to drain (`changes::starts_work`), so a stale chat refuses it too.
     let cancel = rig
         .core
         .forward(
@@ -151,9 +150,14 @@ async fn a_queued_edit_commit_with_replacement_entries_is_refused_when_stale() {
             None,
         )
         .await;
-    refused(cancel, S1);
-    never_sent(&rig.methods(id), "session/turn/queue/edit/cancel");
+    let methods = rig.methods(id);
+    never_sent(&methods, "session/turn/queue/edit/cancel");
+    assert_eq!(rig.count("session/turn/queue/edit/abandon", id), 1);
+    assert_eq!(rig.core.shared.queue_edits.edit_id(id, "q1"), None);
+    refused(rig.send_with("session/turn/queue/resume", id).await, S1);
+    never_sent(&rig.methods(id), "session/turn/queue/resume");
     rig.finish().await;
+    cancel.expect("successful stale-edit cleanup should finish Cancel");
 }
 
 #[tokio::test]

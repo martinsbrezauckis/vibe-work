@@ -2,6 +2,8 @@
 use serde::{Deserialize, Serialize};
 use vw_git::browser_status::BrowserStatus;
 
+use crate::changes_view::RevertPrompt;
+
 /// A read or confirmed folder action, scoped to a known folder.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -59,6 +61,13 @@ pub enum ExplorerRequest {
         /// Commit object id.
         id: String,
     },
+    /// Prepare the deletion confirmation for a folder review.
+    PrepareRevert {
+        /// HEAD observed before review.
+        head: String,
+        /// Fingerprint the review showed.
+        fingerprint: String,
+    },
     /// Restore the named working files after confirmation in the window.
     Revert {
         /// HEAD observed before review.
@@ -67,6 +76,10 @@ pub enum ExplorerRequest {
         fingerprint: String,
         /// New files the confirmation said would be deleted.
         delete_paths: Vec<String>,
+        /// One-use confirmation for deleting large untracked files.
+        #[serde(default)]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        confirmation_id: Option<String>,
     },
     /// Read changes since HEAD without a session baseline.
     Review {},
@@ -131,6 +144,11 @@ pub struct ExplorerHit {
     rename_all_fields = "camelCase"
 )]
 pub enum ExplorerResult {
+    /// The deletion confirmation for a folder review.
+    ConfirmDeletes {
+        /// Names and id for the dialog.
+        prompt: RevertPrompt,
+    },
     /// Immediate directory entries and current git status.
     Folder {
         /// Immediate children.

@@ -204,6 +204,39 @@ pub(crate) fn merge_plugin_sources(servers: &mut [ServerView], read: &Value) {
     }
 }
 
+/// Marks the app tools only after the core confirms their live session registration.
+pub(crate) fn mark_app_tools(shared: &crate::core::Shared, id: &str, servers: &mut [ServerView]) {
+    if shared
+        .agent_tools
+        .as_ref()
+        .is_some_and(|tools| tools.table.has_session(id))
+    {
+        mark_injected_server(servers);
+    }
+}
+
+/// Marks the checked Cut connection only with a live adapter attachment for this chat.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) async fn mark_verified_cut(
+    shared: &crate::core::Shared,
+    id: &str,
+    servers: &mut [ServerView],
+) {
+    if let Some(cut) = &shared.cut_connector
+        && cut.attached(id).await
+    {
+        for server in servers {
+            if crate::cut_connector::cut_name(&server.name)
+                && !server.configured
+                && server.command_config.is_none()
+                && server.plugin.is_none()
+            {
+                server.source = Some("verified-cut".to_owned());
+            }
+        }
+    }
+}
+
 /// Marks only the app's injected stdio server, after the core confirms its session registration.
 pub(crate) fn mark_injected_server(servers: &mut [ServerView]) {
     for server in servers {

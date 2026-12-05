@@ -10,7 +10,7 @@ const NASTY_PATHS: &[&str] = &[
     "`tick",
     ";echo injected",
     "a&b",
-    "Mārtiņš",
+    "Vārtiņš",
     "OneDrive - Company",
     "$(echo injected)",
     "[brackets]",
@@ -33,7 +33,7 @@ fn endpoint_environment_is_excluded_from_msys_path_conversion() {
         (Some("OTHER="), "OTHER=;VW_HOOK_ENDPOINT_FILE="),
         (Some("*"), "*"),
     ] {
-        let endpoint = Path::new(r"C:\a b\$`';& Mārtiņš\hook.json");
+        let endpoint = Path::new(r"C:\a b\$`';& Vārtiņš\hook.json");
         let env = super::hook_environment(endpoint, existing.map(Into::into));
         assert_eq!(env[0].1, endpoint.as_os_str());
         assert_eq!(
@@ -47,16 +47,40 @@ fn endpoint_environment_is_excluded_from_msys_path_conversion() {
 
 #[test]
 fn windows_hooks_invoke_the_absolute_binary_without_a_launcher() {
+    let endpoint = Path::new(r"C:\data\$cash`tick'quote;&\hook.json");
     let line = hook_command(
-        Path::new(r"C:\OneDrive - Mārtiņš\a b\$cash`tick'quote;&\vw-agent-tools.exe"),
-        Path::new(r"C:\data\$cash`tick'quote;&\hook.json"),
+        Path::new(r"C:\OneDrive - Vārtiņš\a b\$cash`tick'quote;&\vw-agent-tools.exe"),
+        endpoint,
         "kill-guard",
         true,
     );
     assert!(!line.contains("powershell"), "hook still starts PowerShell");
     assert_eq!(
         line,
-        r#"C:/'OneDrive - Mārtiņš/a b/$cash`tick'"'"'quote;&/vw-agent-tools.exe' kill-guard"#
+        format!(
+            r#"C:/'OneDrive - Vārtiņš/a b/$cash`tick'"'"'quote;&/vw-agent-tools.exe' kill-guard --endpoint-hex {}"#,
+            super::encode_hex(endpoint.to_str().unwrap().as_bytes())
+        )
+    );
+}
+
+#[test]
+fn windows_hook_command_carries_endpoint_flag_without_environment() {
+    let endpoint = Path::new(r"C:\Users\Vārtiņš\$cash`tick'quote;&\hook.json");
+    let line = hook_command(
+        Path::new(r"C:\vw\vw-agent-tools.exe"),
+        endpoint,
+        "kill-guard",
+        true,
+    );
+    assert!(
+        line.contains("--endpoint-hex "),
+        "Windows hooks must carry the endpoint path on the command line for shared CLI chats: {line}"
+    );
+    let expected_hex = super::encode_hex(endpoint.to_str().unwrap().as_bytes());
+    assert!(
+        line.contains(&expected_hex),
+        "expected hex endpoint {expected_hex} in: {line}"
     );
 }
 
@@ -85,6 +109,7 @@ fn windows_line_preserves_nasty_paths_in_bash_and_powershell() {
         .unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
         let endpoint = dir.join("hook.json");
+        let hex = super::encode_hex(endpoint.to_str().unwrap().as_bytes());
         let line = hook_command(&binary, &endpoint, "kill-guard", true);
         // The command reaches Vibe through a TOML basic string before either shell parses it.
         let saved: toml::Value =
@@ -100,7 +125,7 @@ fn windows_line_preserves_nasty_paths_in_bash_and_powershell() {
             assert!(output.status.success(), "{shell:?}: {line}: {output:?}");
             assert_eq!(
                 String::from_utf8(output.stdout).unwrap(),
-                format!("kill-guard\n{}\n", endpoint.display()),
+                format!("kill-guard --endpoint-hex {hex}\n{}\n", endpoint.display()),
                 "{shell:?}: {name}"
             );
             if flags.contains(&"-Command") {
@@ -119,7 +144,7 @@ fn windows_line_preserves_nasty_paths_in_bash_and_powershell() {
                 assert!(output.status.success(), "{name}: {output:?}");
                 assert_eq!(
                     String::from_utf8(output.stdout).unwrap(),
-                    format!("kill-guard\n{}\n", endpoint.display())
+                    format!("kill-guard --endpoint-hex {hex}\n{}\n", endpoint.display())
                 );
             }
         }
@@ -151,6 +176,44 @@ fn with_block_keeps_a_person_notification_hook() {
     }
     let removed = super::with_block(&first, None);
     assert_eq!(removed.trim_end(), own.trim_end());
+}
+
+#[test]
+fn managed_registration_tracks_the_app_block_and_tool_state() {
+    use vw_supervisor::SupervisorConfig;
+
+    fn assert_registration(supervisor: &SupervisorConfig, expected: &str) {
+        assert_eq!(supervisor.extra_env.len(), 1);
+        let (name, value) = &supervisor.extra_env[0];
+        assert_eq!(name, super::MANAGED_HOOKS_ENV);
+        assert_eq!(value, std::ffi::OsStr::new(expected));
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("vibe");
+    let mut supervisor = SupervisorConfig::new(
+        temp.path().join("vibe-app-server"),
+        home,
+        temp.path().into(),
+    );
+    let block = super::hook_block(
+        &temp.path().join("vw-agent-tools"),
+        &temp.path().join("endpoint"),
+    );
+    super::set_managed_hooks(&mut supervisor, Some(&block)).unwrap();
+    assert_registration(&supervisor, &block);
+    assert_eq!(
+        std::fs::read_to_string(supervisor.vibe_home.join("hooks.toml")).unwrap(),
+        block
+    );
+    let refusal = super::refusal_block("unavailable fixture");
+    super::set_managed_hooks(&mut supervisor, Some(&refusal)).unwrap();
+    assert_registration(&supervisor, &refusal);
+    super::set_managed_hooks(&mut supervisor, None).unwrap();
+    assert_eq!(
+        supervisor.extra_env,
+        [] as [(String, std::ffi::OsString); 0]
+    );
 }
 
 // PREDICT (refusal block): when vw-agent-tools.exe cannot start, the strict guard and the shell wrapper (both that

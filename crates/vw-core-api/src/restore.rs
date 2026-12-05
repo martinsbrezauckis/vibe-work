@@ -422,6 +422,82 @@ fn reports_agent(result: &Value, wanted: &str) -> bool {
 #[path = "restore_cancel_tests.rs"]
 mod cancel_tests;
 #[cfg(all(test, unix))]
+mod work_admission_tests {
+    use serde_json::json;
+
+    use super::cancel_tests::Rig;
+    use crate::{Command, ErrorCode, Origin};
+
+    #[tokio::test]
+    async fn resume_accepts_initial_producer_publication_but_refuses_a_stop_or_replacement() {
+        let core = crate::offline_core::start("resume-epochs").await;
+        let method = "session/resume";
+        let initial = crate::stop_tree::ResumeAdmission::capture(&core.shared, "chat");
+        drop(core.shared.store.advance_generation(1));
+        initial.check_epoch(&core.shared, method).unwrap();
+
+        let before_replacement = crate::stop_tree::ResumeAdmission::capture(&core.shared, "chat");
+        drop(core.shared.store.advance_generation(2));
+        let error = before_replacement
+            .check_epoch(&core.shared, method)
+            .unwrap_err();
+        assert_eq!(error.server_code.as_deref(), Some("stopped"));
+
+        crate::stops::stopped(&core.shared, "chat");
+        let error = initial.check_epoch(&core.shared, method).unwrap_err();
+        assert_eq!(error.server_code.as_deref(), Some("stopped"));
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn retry_reopen_refuses_owned_child_before_attaching_it() {
+        let rig = Rig::new("retry-owned-child").await;
+        rig.release();
+        rig.core.attach_session(Origin::Ui, "second").await.unwrap();
+        let second = rig.core.shared.channels.key_of("second");
+        let _ = rig
+            .core
+            .shared
+            .store
+            .load(
+                json!({
+                    "session": {"id":"parent", "status":{"type":"idle"}},
+                    "childSessions":[{"id":"child","status":{"type":"blocked"}}],
+                    "turns": [], "history": [], "eventId": 0
+                }),
+                vw_session::LoadKind::New,
+            )
+            .unwrap();
+
+        let result = rig
+            .core
+            .execute(
+                Origin::Ui,
+                Command::RetryReopen {
+                    session_id: "child".to_owned(),
+                },
+            )
+            .await;
+        let resumes = rig.resume_calls("child");
+        let child = rig.core.shared.channels.key_of("child");
+        let other_key = rig.core.shared.channels.key_of("second");
+        rig.finish().await;
+
+        assert_eq!(
+            resumes, 0,
+            "RetryReopen requested a native resume of an owned child"
+        );
+        assert_eq!(child, None);
+        assert!(second.is_some());
+        assert_eq!(other_key, second);
+        assert_eq!(
+            result.expect_err("an owned child cannot be reopened").code,
+            ErrorCode::Denied
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
 #[path = "restore_retry_cancel_tests.rs"]
 mod retry_cancel_tests;
 

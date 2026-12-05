@@ -6,7 +6,7 @@
  * busy state (never a dead click); chunk-load errors clear busy state and offer Retry without
  * blocking the composer.
  */
-import { TEXT } from "../vocabulary";
+import { OWN_TOOLS, TEXT } from "../vocabulary";
 import type { Ask, CoreEvent, JsonValue } from "../protocol/core";
 import type { Player } from "../features/voice/audioPlayer";
 import type { PrepareCapture } from "../features/voice/pcmCapture";
@@ -238,12 +238,12 @@ export function createVoice(deps: {
         narrationStore.set((s) => ({ ...s, phase: "summarizing", note: null }));
       }
       pendingReadAlouds.push(event);
-      void loadRuntime("Read aloud", async () => {
+      void loadRuntime(OWN_TOOLS.read_aloud, async () => {
         if (narrationStore.get().phase === "idle") {
           narrationStore.set((s) => ({ ...s, phase: "summarizing", note: null }));
         }
         pendingReadAlouds.push(event);
-        await loadRuntime("Read aloud");
+        await loadRuntime(OWN_TOOLS.read_aloud);
       });
       return;
     }

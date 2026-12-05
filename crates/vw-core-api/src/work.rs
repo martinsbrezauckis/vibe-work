@@ -202,6 +202,10 @@ pub(crate) fn failure(error: &WorkFailure) -> CoreError {
         WorkFailure::Work(vw_mistral::work::WorkError::InvalidParams(_)) => {
             (ErrorCode::InvalidParams, "input")
         }
+        WorkFailure::Work(vw_mistral::work::WorkError::ProxyUnreachable) => (
+            ErrorCode::ServerError,
+            vw_mistral::network::PROXY_UNREACHABLE_CODE,
+        ),
         WorkFailure::Work(_) => (ErrorCode::ServerError, "work"),
     };
     let mut e = CoreError::new(code, error.to_string());

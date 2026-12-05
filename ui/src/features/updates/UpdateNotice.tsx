@@ -19,6 +19,7 @@ import { reserve } from "../../components/nativeLayer";
 import { useStore } from "../../state/createStore";
 import { type NoticeAction, noticeFor, offersUpdate } from "../../state/updates";
 import { useApp } from "../shell/AppContext";
+import { ProxyLookupNotice } from "../shell/ProxyLookupNotice";
 import { TEXT } from "../../vocabulary";
 import { ReleaseHost } from "./ReleaseHost";
 import { VibeUpdateCard } from "./VibeUpdate";
@@ -47,6 +48,7 @@ export function UpdateNotice() {
   return (
     // toasts keep clear of the update cards too (a top-right toast would cover them).
     <div className="update-notices" ref={stack} data-toast-avoid="updates">
+      <ProxyLookupNotice />
       {!onUpdatesPage && updates !== null && <Card updates={updates} />}
       {!onUpdatesPage &&
         (updates === null ? (

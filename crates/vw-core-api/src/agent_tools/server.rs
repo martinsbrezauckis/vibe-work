@@ -15,6 +15,7 @@ use std::future::Future;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use crate::browser_receipt_projection::Ticket;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, tcp::OwnedWriteHalf};
@@ -96,6 +97,7 @@ async fn serve_one(stream: TcpStream, shared: Weak<Shared>) {
         super::mcp_vault_server::serve(reader, write, shared, request).await;
         return;
     }
+    let mut browser_ticket = None;
     let (answer, filter_page_answer, connected_tool, builtin_inspection) = match read {
         Ok(Ok(n)) if n > 0 && n <= wire::MAX_PROPOSAL_LINE && line.ends_with('\n') => {
             match serde_json::from_str::<Request>(&line) {
@@ -117,22 +119,11 @@ async fn serve_one(stream: TcpStream, shared: Weak<Shared>) {
                     let filter_page_answer = (browser_answer
                         && request.tool != names::BROWSER_CAPTURE_SECRET)
                         || connected_tool.is_some();
-                    let answer = if browser_answer {
-                        // The socket owns this browser call. Dropping its future on EOF or timeout
-                        // also drops a pending native permission wait and its action guard.
-                        let Some(answer) = browser_answer_while_connected(
-                            &mut reader,
-                            Box::pin(answer(&shared, request)),
-                            BROWSER_CALL_TIMEOUT,
-                        )
-                        .await
-                        else {
-                            return;
-                        };
-                        answer
-                    } else if (cfg!(feature = "video") && request.tool == "video_frames")
+                    // A client that has disconnected can no longer use a pending native confirmation.
+                    let wait_for_client = (cfg!(feature = "video")
+                        && request.tool == "video_frames")
                         || request.tool == names::SECRET_CAPTURE_COMMAND
-                        || names::CHROME_TOOLS.contains(&request.tool.as_str())
+                        || connected_tool.is_some()
                         || matches!(
                             request.tool.as_str(),
                             names::GIT_CHECK
@@ -145,20 +136,22 @@ async fn serve_one(stream: TcpStream, shared: Weak<Shared>) {
                                 | names::PROCESS_RESTART
                                 | names::PROPOSE_PROTECTED_CHANGE
                                 | names::PROTECTED_CHANGE_STATUS
+                        );
+                    let call = answer(&shared, request, &mut browser_ticket);
+                    let answer = if browser_answer {
+                        // Dropping the socket-owned call on EOF or timeout also drops its action guard.
+                        browser_answer_while_connected(
+                            &mut reader,
+                            Box::pin(call),
+                            BROWSER_CALL_TIMEOUT,
                         )
-                    {
-                        // A hook that has exited can no longer use this approval. Release its
-                        // confirmation future and listener slot as soon as the client goes away.
-                        let Some(answer) =
-                            answer_while_connected(&mut reader, Box::pin(answer(&shared, request)))
-                                .await
-                        else {
-                            return;
-                        };
-                        answer
+                        .await
+                    } else if wait_for_client {
+                        answer_while_connected(&mut reader, Box::pin(call)).await
                     } else {
-                        answer(&shared, request).await
+                        Some(call.await)
                     };
+                    let Some(answer) = answer else { return };
                     (
                         answer,
                         filter_page_answer,
@@ -177,6 +170,7 @@ async fn serve_one(stream: TcpStream, shared: Weak<Shared>) {
         filter_page_answer,
         connected_tool,
         builtin_inspection,
+        browser_ticket.and_then(|ticket| shared.upgrade().map(|shared| (shared, ticket))),
     )
     .await;
 }
@@ -195,6 +189,7 @@ async fn write_answer(
     filter_page_answer: bool,
     connected_tool: Option<&str>,
     builtin_inspection: bool,
+    display: Option<(Arc<Shared>, Ticket)>,
 ) {
     if let Ok(text) = serde_json::to_vec(&answer) {
         // No stored secret leaves through an agent tool answer, in any form `vw-secrets` searches
@@ -218,6 +213,12 @@ async fn write_answer(
             filter_browser_answer(&mut filtered, connected_tool, builtin_inspection);
             text = serde_json::to_vec(&filtered)
                 .unwrap_or_else(|_| b"{\"error\":\"browser answer withheld\"}".to_vec());
+        }
+        if let Some((shared, ticket)) = display
+            && let Some(tools) = &shared.agent_tools
+            && let Ok(answer) = serde_json::from_slice::<Answer>(&text)
+        {
+            tools.browser_receipts.record(ticket, &answer);
         }
         text.push(b'\n');
         let _ = write.write_all(&text).await;
@@ -282,17 +283,28 @@ where
 
 async fn hook_receipt(shared: &Arc<Shared>, args: &Value) -> Result<Value, String> {
     let source = args["session_id"].as_str().unwrap_or_default();
-    let owner = args["parent_session_id"]
-        .as_str()
-        .filter(|id| !id.is_empty())
-        .unwrap_or(source);
-    let ticket = crate::stops::hook_ticket(shared, source, owner)?;
-    let result = crate::ask::tool_calls::receipts::issue(shared, args).await;
-    crate::stops::hook_ticket_still(shared, source, owner, ticket)?;
+    let owner = super::hook_rules::parent_session_id(
+        args,
+        "parent_session_id",
+        source,
+        "Missing or invalid parent_session_id.",
+    )?;
+    let admission = crate::stops::HookAdmission::admit(shared, source, owner, args).await?;
+    let result = admission
+        .during(
+            shared,
+            crate::ask::tool_calls::receipts::issue_checked(shared, args, Some(&admission)),
+        )
+        .await?;
+    admission.check(shared)?;
     result
 }
 
-async fn answer(shared: &Weak<Shared>, request: Request) -> Answer {
+async fn answer(
+    shared: &Weak<Shared>,
+    request: Request,
+    browser_ticket: &mut Option<Ticket>,
+) -> Answer {
     let Some(shared) = shared.upgrade() else {
         return Answer::Error("Vibe Work is shutting down".to_owned());
     };
@@ -317,10 +329,7 @@ async fn answer(shared: &Weak<Shared>, request: Request) -> Answer {
             Ok(crate::chrome_control::list_tools(&shared))
         }
         Some(Holder::Session(session_id)) if names::SESSION_TOOLS.contains(&tool) => {
-            let outcome =
-                super::tools::call(&shared, &tools, &session_id, tool, request.args).await;
-            log(tool, Some(&session_id), &outcome);
-            outcome
+            answer_session_tool(&shared, &tools, &session_id, request, browser_ticket).await
         }
         Some(Holder::Hook) if tool == names::GUARD_REFUSED => {
             crate::guard_refusals::hook(&shared, request.args)
@@ -397,6 +406,20 @@ async fn answer(shared: &Weak<Shared>, request: Request) -> Answer {
         Ok(value) => Answer::Ok(value),
         Err(reason) => Answer::Error(reason),
     }
+}
+
+async fn answer_session_tool(
+    shared: &Arc<Shared>,
+    tools: &Arc<super::AgentTools>,
+    session: &str,
+    request: Request,
+    ticket: &mut Option<Ticket>,
+) -> Result<Value, String> {
+    let tool = &request.tool;
+    let outcome =
+        super::tools::call_with_display(shared, tools, session, tool, request.args, ticket).await;
+    log(tool, Some(session), &outcome);
+    outcome
 }
 
 #[cfg(any(unix, windows))]
@@ -503,6 +526,54 @@ mod tests {
         let observed = &answer["vwMcpResult"]["structuredContent"]["results"][0]["result"]["untrustedPageContent"]
             ["data"]["tabs"][0]["documentId"];
         assert_eq!(observed, document, "{answer}");
+    }
+
+    #[tokio::test]
+    async fn only_the_final_filtered_browser_reply_confirms_the_history_row() {
+        use crate::browser_receipt_projection::{Effect, snapshot};
+        use crate::feature_test_core::Fixture;
+        use serde_json::json;
+
+        let fixture = Fixture::new().await;
+        let shared = &fixture.core.shared;
+        let args = json!({"action":"inspect_tabs", "_vwReceipt":"sample"});
+        let unfiltered = json!({"action":"inspect_tabs","results":[
+            {"tab":"tab-1","status":"unavailable","reason":"UNAVAILABLE"}],
+            "untrustedPageContent":{"tabs":[{"title":"API key","text":"secret-example-token-123456"}]}});
+        let entry = json!({"type":"effect","sessionId":"s","id":"effect-1","toolCallId":"call-1",
+            "detail":{"toolName":"mcp_vw.browser_act","input":args},
+            "state":{"status":"completed","output":{"structured_content":unfiltered}}});
+        let effect = Effect::announced(&entry, names::BROWSER_ACT).unwrap();
+        let ticket = Ticket::new("s", names::BROWSER_ACT, effect, &args).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, accepted) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept()
+        );
+        let mut client = client.unwrap();
+        let (_, socket) = accepted.unwrap().0.into_split();
+        write_answer(
+            socket,
+            Answer::Ok(unfiltered.clone()),
+            true,
+            None,
+            true,
+            Some((shared.clone(), ticket)),
+        )
+        .await;
+        let mut received = Vec::new();
+        client.read_to_end(&mut received).await.unwrap();
+        let Answer::Ok(filtered) = serde_json::from_slice(&received).unwrap() else {
+            panic!("expected a filtered browser answer");
+        };
+        assert_ne!(filtered, unfiltered);
+        let mut state = json!({"history":[entry]});
+        snapshot(shared, Some("s"), &mut state);
+        assert!(state["history"][0].get("vwBrowserReceipt").is_none());
+        state["history"][0]["state"]["output"]["structured_content"] = filtered;
+        snapshot(shared, Some("s"), &mut state);
+        assert_eq!(state["history"][0]["vwBrowserReceipt"], "structured");
+        fixture.finish().await;
     }
 
     struct Cancelled(Arc<AtomicBool>);

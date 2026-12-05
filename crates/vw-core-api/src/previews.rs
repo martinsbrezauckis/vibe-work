@@ -354,11 +354,12 @@ pub(crate) fn core_error(error: &PreviewError) -> CoreError {
             ErrorCode::Denied
         }
         PreviewError::Layout(_)
+        | PreviewError::ErrorPageRead
         | PreviewError::PoolSetting(_)
         | PreviewError::InvalidTab(_)
         | PreviewError::NotInView => ErrorCode::InvalidParams,
         PreviewError::Engine(EngineError::Timeout(_)) => ErrorCode::Timeout,
-        PreviewError::Engine(EngineError::Platform(_))
+        PreviewError::Engine(EngineError::Platform(_) | EngineError::MainDocumentUnavailable)
         | PreviewError::Image(_)
         | PreviewError::PoolStorage(_) => ErrorCode::Internal,
     };

@@ -22,23 +22,31 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_MORE_DATA, ERROR_NO_MORE_FILES, HANDLE, WAIT_OBJECT_0,
+};
 use windows::Win32::System::Console::{
     GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows::Win32::System::Environment::GetCommandLineW;
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-    SetInformationJobObject,
+    JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, QueryInformationJobObject,
+    SetInformationJobObject, TerminateJobObject,
 };
 use windows::Win32::System::Threading::{
-    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, GetExitCodeProcess, INFINITE,
-    PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess,
+    CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+    GetExitCodeProcess, INFINITE, OpenThread, PROCESS_INFORMATION, ResumeThread,
+    STARTF_USESTDHANDLES, STARTUPINFOW, THREAD_SUSPEND_RESUME, TerminateProcess,
     WaitForSingleObject,
 };
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{HRESULT, PCWSTR, PWSTR};
 
 /// The part of a Windows command line after the program name, by the rules the C runtime uses for `argv[0]`: a
 /// quoted name runs to the next quote (no escapes in the name), an unquoted one to the first space or tab. Pure.
@@ -115,6 +123,164 @@ impl Drop for Owned {
     }
 }
 
+/// Creates a dedicated unnamed Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and no breakaway flags.
+fn create_kill_on_close_job() -> io::Result<Owned> {
+    // SAFETY: no attributes, no name: a new unnamed job only this process holds a handle to.
+    let job = Owned(unsafe { CreateJobObjectW(None, PCWSTR::null()) }.map_err(io::Error::other)?);
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    // SAFETY: `limits` is a valid JOBOBJECT_EXTENDED_LIMIT_INFORMATION and the size passed is its own.
+    unsafe {
+        SetInformationJobObject(
+            job.0,
+            JobObjectExtendedLimitInformation,
+            (&raw const limits).cast(),
+            u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())
+                .map_err(io::Error::other)?,
+        )
+    }
+    .map_err(io::Error::other)?;
+    Ok(job)
+}
+
+/// A Windows Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and no breakaway flags.
+/// Dropping it closes the handle and ends every process still assigned to it.
+pub struct ProcessJob(Owned);
+
+// SAFETY: a Windows Job Object kernel handle is process-wide and safe to query, terminate, or close from any thread.
+unsafe impl Send for ProcessJob {}
+// SAFETY: a Windows Job Object kernel handle is safe to query or terminate across threads.
+unsafe impl Sync for ProcessJob {}
+
+impl ProcessJob {
+    /// Terminates every process in this job and waits up to `timeout` until no assigned process remains.
+    /// Returns `Ok(true)` when the job is confirmed empty, `Ok(false)` if any process remains after `timeout`.
+    ///
+    /// # Errors
+    /// OS failure terminating or querying the job object.
+    pub fn terminate_and_wait(&self, timeout: Duration) -> io::Result<bool> {
+        // SAFETY: `self.0.0` is an owned Job Object handle valid for the lifetime of `&self`.
+        unsafe { TerminateJobObject(self.0.0, 1) }.map_err(io::Error::other)?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.is_empty()? {
+                return Ok(true);
+            }
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    /// Returns `true` when zero processes remain assigned to this job.
+    ///
+    /// # Errors
+    /// OS failure querying the job object (other than `ERROR_MORE_DATA`, which means >1 process remains).
+    pub fn is_empty(&self) -> io::Result<bool> {
+        let mut list = JOBOBJECT_BASIC_PROCESS_ID_LIST::default();
+        let size = u32::try_from(size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>())
+            .map_err(io::Error::other)?;
+        // SAFETY: `self.0.0` is an owned Job Object handle and `list` is a valid writable struct.
+        let result = unsafe {
+            QueryInformationJobObject(
+                Some(self.0.0),
+                JobObjectBasicProcessIdList,
+                (&raw mut list).cast(),
+                size,
+                None,
+            )
+        };
+        match result {
+            Ok(()) => Ok(list.NumberOfAssignedProcesses == 0 && list.NumberOfProcessIdsInList == 0),
+            Err(error) if error.code() == HRESULT::from_win32(ERROR_MORE_DATA.0) => Ok(false),
+            Err(error) => Err(io::Error::other(error)),
+        }
+    }
+}
+
+fn resume_suspended_threads(pid: u32) -> io::Result<()> {
+    // SAFETY: CreateToolhelp32Snapshot takes plain flags and returns an owned snapshot handle or an error.
+    let snapshot =
+        Owned(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) }.map_err(io::Error::other)?);
+    let mut entry = THREADENTRY32 {
+        dwSize: u32::try_from(size_of::<THREADENTRY32>()).map_err(io::Error::other)?,
+        ..Default::default()
+    };
+    // SAFETY: `snapshot.0` is a valid thread snapshot handle and `entry` has `dwSize` initialized.
+    unsafe { Thread32First(snapshot.0, &raw mut entry) }.map_err(io::Error::other)?;
+    let mut resumed = false;
+    loop {
+        if entry.th32OwnerProcessID == pid {
+            // SAFETY: `entry.th32ThreadID` is a thread id enumerated for `pid`; handle is closed on drop.
+            let thread = Owned(
+                unsafe { OpenThread(THREAD_SUSPEND_RESUME, false, entry.th32ThreadID) }
+                    .map_err(io::Error::other)?,
+            );
+            // SAFETY: `thread.0` was opened with THREAD_SUSPEND_RESUME.
+            let prev = unsafe { ResumeThread(thread.0) };
+            if prev == u32::MAX {
+                return Err(io::Error::last_os_error());
+            }
+            if prev > 0 {
+                resumed = true;
+            }
+        }
+        // SAFETY: `snapshot.0` and `entry` are valid for iteration.
+        match unsafe { Thread32Next(snapshot.0, &raw mut entry) } {
+            Ok(()) => {}
+            Err(error) if error.code() == HRESULT::from_win32(ERROR_NO_MORE_FILES.0) => break,
+            Err(error) => return Err(io::Error::other(error)),
+        }
+    }
+    if resumed {
+        Ok(())
+    } else {
+        Err(io::Error::other("suspended child thread not found"))
+    }
+}
+
+/// Spawns `command` suspended inside a dedicated non-breakaway kill-on-close Job Object, assigns it before
+/// any child code runs, and resumes it. On assignment or resume failure the suspended child is terminated.
+///
+/// # Errors
+/// The job or the process could not be created, assigned, or resumed.
+pub fn spawn_tokio_in_job(
+    command: &mut tokio::process::Command,
+) -> io::Result<(tokio::process::Child, ProcessJob)> {
+    let job = create_kill_on_close_job()?;
+    crate::process_command::set_creation_flags(
+        command.as_std_mut(),
+        CREATE_SUSPENDED.0 | CREATE_NEW_PROCESS_GROUP.0,
+    );
+    let mut child = command.spawn()?;
+    let Some(raw_handle) = child.raw_handle() else {
+        let _ = child.start_kill();
+        return Err(io::Error::other("child process handle unavailable"));
+    };
+    let Some(pid) = child.id() else {
+        let _ = child.start_kill();
+        return Err(io::Error::other("child process id unavailable"));
+    };
+    let process_handle = HANDLE(raw_handle);
+    // SAFETY: `job.0` is our newly created Job Object and `process_handle` is our live suspended child.
+    if let Err(error) = unsafe { AssignProcessToJobObject(job.0, process_handle) } {
+        // SAFETY: `process_handle` is our suspended child; it has never run.
+        let _ = unsafe { TerminateProcess(process_handle, 1) };
+        let _ = child.start_kill();
+        return Err(io::Error::other(error));
+    }
+    if let Err(error) = resume_suspended_threads(pid) {
+        // SAFETY: `job.0` contains only our suspended child.
+        let _ = unsafe { TerminateJobObject(job.0, 1) };
+        // SAFETY: `process_handle` is our child process handle.
+        let _ = unsafe { TerminateProcess(process_handle, 1) };
+        let _ = child.start_kill();
+        return Err(error);
+    }
+    Ok((child, ProcessJob(job)))
+}
+
 /// Runs `program` with the rest of this process's command line in a new kill-on-close job, with this process's
 /// standard handles and environment without the names in `leave_out`, waits for it and returns its exit code. Everything the program started that is still running
 /// ends when it does (the job closes before this returns), and also when this process is ended while it waits.
@@ -134,21 +300,7 @@ pub fn run_in_kill_job(program: &Path, leave_out: &[&str]) -> io::Result<u32> {
         .chain(std::iter::once(0))
         .collect();
 
-    // SAFETY: no attributes, no name: a new unnamed job only this process holds a handle to.
-    let job = Owned(unsafe { CreateJobObjectW(None, PCWSTR::null()) }.map_err(io::Error::other)?);
-    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    // SAFETY: `limits` is a valid JOBOBJECT_EXTENDED_LIMIT_INFORMATION and the size passed is its own.
-    unsafe {
-        SetInformationJobObject(
-            job.0,
-            JobObjectExtendedLimitInformation,
-            (&raw const limits).cast(),
-            u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())
-                .map_err(io::Error::other)?,
-        )
-    }
-    .map_err(io::Error::other)?;
+    let job = create_kill_on_close_job()?;
 
     let mut startup = STARTUPINFOW {
         cb: u32::try_from(size_of::<STARTUPINFOW>()).map_err(io::Error::other)?,

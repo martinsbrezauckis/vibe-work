@@ -1,6 +1,6 @@
 //! Saved composer selections over the lobby's plugin-free configuration for detached chat reads.
 //! Called by `detached_reads`; a display snapshot is never published as an attached runtime.
-use crate::{core::Shared, error::CoreError};
+use crate::{core::Shared, error::CoreError, model_choices::DetachedModelIdentity};
 use serde_json::{Value, json};
 
 pub(crate) async fn config(shared: &Shared, state: &Value) -> Result<Value, CoreError> {
@@ -19,20 +19,22 @@ pub(crate) async fn config(shared: &Shared, state: &Value) -> Result<Value, Core
         .result["config"]
         .clone();
     // A pick after the last turn is newer than Vibe's durable model/thinking pins.
-    let (session, name, provider) = shared.model_choices.detached_session(&state["session"]);
-    saved_model(&mut config, &session, &name, &provider);
+    let (session, identity) = shared.model_choices.detached_session(&state["session"]);
+    saved_model(&mut config, &session, &identity);
     Ok(config)
 }
 
 /// Shows the chat's saved model (`session.model`, `session.reasoningEffort`) as the config view's pinned active
 /// model: its row from the list; for Vibe Work's retired `large-4` alias, the one catalog Large 4 the chat reopens
-/// on (`model_choices::retired_row`) unless the chat's saved choice (`name`) names another model; else a row named
-/// by the alias alone.
-fn saved_model(config: &mut Value, session: &Value, name: &str, provider: &str) {
+/// on (`model_choices::retired_row`) unless the saved choice names another model; else a display row from the
+/// saved choice's identity and label.
+fn saved_model(config: &mut Value, session: &Value, identity: &DetachedModelIdentity) {
     let Some(alias) = session["model"].as_str() else {
         return;
     };
     let effort = session["reasoningEffort"].as_str();
+    let name = identity.name.as_str();
+    let provider = identity.provider.as_str();
     let saved_identity = !name.is_empty() || !provider.is_empty();
     // A 3.1.4 config view cannot prove a saved provider; do not present a current
     // same-name row as the detached chat's saved backend.
@@ -60,9 +62,10 @@ fn saved_model(config: &mut Value, session: &Value, name: &str, provider: &str) 
     }
     // The saved wire name tells a project or local alias from a catalog model, which Vibe names by its own id.
     let wire = if name.is_empty() { alias } else { name };
+    let display = identity.display_name.as_deref().unwrap_or(alias);
     config["activeModel"] = listed.unwrap_or_else(|| {
         json!({
-            "alias":alias,"name":wire,"displayName":alias,
+            "alias":alias,"name":wire,"displayName":display,
             "thinking":effort.unwrap_or_default(),"supportsImages":false
         })
     });
@@ -148,7 +151,7 @@ fn policy_summary(name: &str) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{detached_snapshot, saved_model};
+    use super::{DetachedModelIdentity, detached_snapshot, saved_model};
     use serde_json::{Value, json};
 
     fn lobby(rows: &[Value]) -> Value {
@@ -165,6 +168,42 @@ mod tests {
             "displayName":"Mistral Medium 3.5","thinking":"high","thinkingLevels":["off","high"]})
     }
 
+    fn saved_identity(name: &str, provider: &str) -> DetachedModelIdentity {
+        DetachedModelIdentity {
+            name: name.into(),
+            provider: provider.into(),
+            display_name: None,
+        }
+    }
+
+    #[test]
+    fn detached_saved_model_keeps_the_bound_readable_label() {
+        let root = tempfile::tempdir().unwrap();
+        let mut lobby_large = large();
+        lobby_large["displayName"] = json!("Lobby model with the same alias");
+        for (backend, label) in [
+            ("saved-backend", "Mistral Large 4"),
+            ("", "mistral-large-4-0"),
+        ] {
+            let record = json!({"version":1,"chats":{"chat":{"pending":{
+                "alias":"mistral-large-4-0","name":"mistral-large-4-0","display_name":"Mistral Large 4",
+                "effort":"low","provider":"mistral","provider_key":backend
+            }}}});
+            std::fs::write(root.path().join("model-choices.json"), record.to_string()).unwrap();
+            let choices = crate::model_choices::Choices::load(Some(root.path()));
+            let (session, identity) = choices.detached_session(
+                &json!({"id":"chat","model":"mistral-medium-latest","reasoningEffort":"high"}),
+            );
+            let mut config = lobby(&[medium(), lobby_large.clone()]);
+            saved_model(&mut config, &session, &identity);
+            assert_eq!(config["activeModel"]["alias"], "mistral-large-4-0");
+            assert_eq!(config["activeModel"]["name"], "mistral-large-4-0");
+            assert_eq!(config["activeModel"]["thinking"], "low");
+            assert_eq!(config["activeModel"]["displayName"], label);
+            assert_eq!(config["models"][1], lobby_large);
+        }
+    }
+
     #[test]
     fn a_detached_choice_does_not_claim_a_same_alias_from_another_provider() {
         let mut catalog = large();
@@ -175,8 +214,7 @@ mod tests {
             saved_model(
                 &mut config,
                 &json!({"model":"large-4","reasoningEffort":"high"}),
-                "mistral-large-4",
-                saved_provider,
+                &saved_identity("mistral-large-4", saved_provider),
             );
             assert_eq!(
                 config["activeModel"]["displayName"], "large-4",
@@ -250,8 +288,7 @@ mod tests {
         saved_model(
             &mut config,
             &json!({"model":"large-4","reasoningEffort":"medium"}),
-            "mistral-large-4",
-            "mistral",
+            &saved_identity("mistral-large-4", "mistral"),
         );
         let active = &config["activeModel"];
         assert_eq!(active["alias"], "mistral-large-4-0", "{config}");
@@ -263,8 +300,7 @@ mod tests {
         saved_model(
             &mut config,
             &json!({"model":"large-4","reasoningEffort":"off"}),
-            "mistral-large-4",
-            "mistral",
+            &saved_identity("mistral-large-4", "mistral"),
         );
         assert_eq!(config["activeModel"]["thinking"], "high", "{config}");
         // The chat's saved choice is a project's own model under the alias (a private provider's): not Large 4.
@@ -272,8 +308,7 @@ mod tests {
         saved_model(
             &mut config,
             &json!({"model":"large-4","reasoningEffort":"high"}),
-            "private-local-model",
-            "llamacpp",
+            &saved_identity("private-local-model", "llamacpp"),
         );
         assert_eq!(config["activeModel"]["alias"], "large-4", "{config}");
         assert_eq!(config["activeModel"]["displayName"], "large-4", "{config}");
@@ -282,8 +317,7 @@ mod tests {
         saved_model(
             &mut config,
             &json!({"model":"large-4","reasoningEffort":"high"}),
-            "mistral-large-4",
-            "mistral",
+            &saved_identity("mistral-large-4", "mistral"),
         );
         assert_eq!(
             config["activeModel"]["alias"], "mistral-large-4-0",
@@ -299,8 +333,7 @@ mod tests {
         saved_model(
             &mut config,
             &json!({"model":"mistral-medium-latest","reasoningEffort":"off"}),
-            "",
-            "",
+            &DetachedModelIdentity::default(),
         );
         assert_eq!(config["activeModel"]["displayName"], "Mistral Medium 3.5");
         assert_eq!(config["activeModel"]["thinking"], "off");
@@ -310,8 +343,7 @@ mod tests {
         saved_model(
             &mut config,
             &json!({"model":"large-4","reasoningEffort":"high"}),
-            "",
-            "",
+            &DetachedModelIdentity::default(),
         );
         assert_eq!(config["activeModel"]["displayName"], "My Large 4");
 
@@ -320,8 +352,7 @@ mod tests {
             saved_model(
                 &mut config,
                 &json!({"model":alias,"reasoningEffort":"high"}),
-                "",
-                "",
+                &DetachedModelIdentity::default(),
             );
             config["activeModel"].clone()
         };

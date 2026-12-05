@@ -33,7 +33,7 @@ pub(crate) use browser_tools::attach_tab;
 pub(crate) mod copycheck;
 mod gitcheck;
 mod handbook_tool;
-mod hook_rules;
+pub(crate) mod hook_rules;
 mod killcheck;
 mod launches;
 mod mcp_vault_server;
@@ -46,6 +46,8 @@ mod secret_dialog;
 pub(crate) mod secret_env;
 mod secret_exec;
 mod secret_run;
+#[cfg(test)]
+mod secret_run_tests;
 pub(crate) use secret_run::{permission_project_of, visible_logins};
 mod document_consent;
 #[cfg(test)]
@@ -207,6 +209,7 @@ pub(crate) struct AgentTools {
     /// One approval per agent action (`one_ask`): a yes given in one ask answers the other ask of a call.
     pub(crate) one_ask: crate::one_ask::Ledger,
     pub(crate) shell_commands: shell_commands::Commands,
+    pub(crate) browser_receipts: crate::browser_receipt_projection::Receipts,
     pub(crate) tool_asks: crate::ask::tool_calls::Calls,
     pub(crate) pushes: Arc<push_jobs::Jobs>,
     #[cfg(feature = "video")]
@@ -260,6 +263,7 @@ impl AgentTools {
             secret_runs: secret_run::SecretRuns::default(),
             one_ask: crate::one_ask::Ledger::default(),
             shell_commands: shell_commands::Commands::default(),
+            browser_receipts: crate::browser_receipt_projection::Receipts::default(),
             tool_asks: crate::ask::tool_calls::Calls::default(),
             pushes,
             #[cfg(feature = "video")]

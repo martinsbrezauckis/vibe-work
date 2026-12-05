@@ -7,6 +7,7 @@
  * Depends on: Controls, InstallOffer, the skills hooks, vocabulary. Called by: SkillsPage.
  */
 import { builtinSkillText } from "../../state/builtinToolsText";
+import { pluginAttribution } from "../../state/pluginText";
 import { useRef } from "react";
 import { Badge, Button, LinkButton, RowDisclosure, Switch } from "../../components/Controls";
 import { Markdown } from "../../components/markdown/Markdown";
@@ -50,6 +51,8 @@ function Changed({ ms }: { ms: number }) {
 export function SkillRow({ row }: { row: Row }) {
   const { skills, core, shell, projects, toasts } = useApp();
   const display = builtinSkillText(row);
+  const name = display?.name ?? row.name;
+  const plugin = pluginAttribution(row.pluginName);
   const s = useSkills((state) => state);
   const expanded = s.expanded.includes(row.name);
   const pending = s.pending.length > 0;
@@ -128,12 +131,16 @@ export function SkillRow({ row }: { row: Row }) {
               <RowDisclosure
                 data-testid="skills.disclose"
                 data-skill-name={row.name}
+                aria-label={plugin === "" ? undefined : name + plugin}
                 aria-expanded={expanded}
                 aria-controls={id}
                 onClick={() => void skills?.actions.disclose(row.name)}
               >
                 <Icon name={expanded ? "chevron-down" : "chevron-right"} size={14} />
-                <span>{display?.name ?? row.name}</span>
+                <span>
+                  {name}
+                  {plugin === "" ? null : <span className="cmuted">{plugin}</span>}
+                </span>
               </RowDisclosure>
             </span>
             {row.source === null ? null : <Badge>{SOURCES[row.source]}</Badge>}

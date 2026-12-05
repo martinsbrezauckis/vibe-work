@@ -90,7 +90,9 @@ pub async fn chat(
         .await
         .map_err(|e| {
             ChatError::Network(
-                if e.is_timeout() {
+                if crate::network::proxy_dial_failed(&e) {
+                    crate::network::PROXY_UNREACHABLE_REASON
+                } else if e.is_timeout() {
                     "the request timed out"
                 } else {
                     "the request failed"

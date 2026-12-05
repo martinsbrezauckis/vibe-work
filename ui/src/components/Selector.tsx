@@ -48,6 +48,7 @@ export function Selector<T extends string>({
   itemId,
   hint,
   align = "start",
+  horizontalBoundary,
 }: {
   label: string;
   value: T;
@@ -73,6 +74,8 @@ export function Selector<T extends string>({
   hint?: string;
   /** Which trigger edge a menu wider than the trigger lines up with. */
   align?: "start" | "end";
+  /** Optional ancestor selector for a column that the portalled menu must stay inside. */
+  horizontalBoundary?: string;
 }) {
   const id = useId();
   const trigger = useRef<HTMLButtonElement>(null);
@@ -127,50 +130,81 @@ export function Selector<T extends string>({
   }, [disabled, id, open]);
   useLayoutEffect(() => {
     if (!open) return;
+    const boundary =
+      horizontalBoundary === undefined
+        ? null
+        : (trigger.current?.closest(horizontalBoundary) ?? null);
     const measure = () => {
       const bounds = trigger.current?.getBoundingClientRect();
       if (!bounds) return;
       const inset = 8;
-      const footerTop = document.querySelector(".statusbar")?.getBoundingClientRect().top ?? 0;
-      const bottom = footerTop > 0 ? Math.min(window.innerHeight, footerTop) : window.innerHeight;
-      const height = Math.min(menu.current?.scrollHeight || 280, 280, bottom - 2 * inset);
-      // The menu's own fractional width, rounded up: a rounded-down offsetWidth alone leaves the widest row (label,
-      // gap, check mark) a fraction of a pixel short, and its label would break inside the row.
-      const width = Math.min(
-        Math.max(
-          bounds.width,
-          menu.current?.offsetWidth ?? 0,
-          Math.ceil(menu.current?.getBoundingClientRect().width ?? 0),
-        ),
-        window.innerWidth - 2 * inset,
+      const zoom = boundary === null ? 1 : Number(document.documentElement.style.zoom) || 1;
+      const viewportRight = window.innerWidth / zoom - inset;
+      const column = boundary?.getBoundingClientRect();
+      const columnLeft = Math.max(inset, (column?.left ?? 0) / zoom + inset);
+      const columnRight = Math.min(viewportRight, (column?.right ?? 0) / zoom - inset);
+      const bounded = columnRight > columnLeft;
+      const left = bounded ? columnLeft : inset;
+      const right = bounded ? columnRight : viewportRight;
+      const footerTop =
+        (document.querySelector(".statusbar")?.getBoundingClientRect().top ?? 0) / zoom;
+      const viewportHeight = window.innerHeight / zoom;
+      const bottom = footerTop > 0 ? Math.min(viewportHeight, footerTop) : viewportHeight;
+      const dropdown = menu.current;
+      // A column can grow while the menu is open. Measure its natural width without the old cap.
+      const priorWidth = dropdown?.style.width ?? "";
+      const priorMinWidth = dropdown?.style.minWidth ?? "";
+      if (bounded && dropdown !== null) {
+        dropdown.style.width = "max-content";
+        dropdown.style.minWidth = "0";
+      }
+      const preferredWidth = Math.max(
+        bounds.width / zoom,
+        dropdown?.offsetWidth ?? 0,
+        Math.ceil((dropdown?.getBoundingClientRect().width ?? 0) / zoom),
       );
-      const below = bottom - bounds.bottom - inset;
-      const above = bounds.top - inset;
+      const width = Math.min(preferredWidth, right - left);
+      if (bounded && dropdown !== null) dropdown.style.width = `${String(width)}px`;
+      const height = Math.min(dropdown?.scrollHeight || 280, 280, bottom - 2 * inset);
+      if (bounded && dropdown !== null) {
+        dropdown.style.width = priorWidth;
+        dropdown.style.minWidth = priorMinWidth;
+      }
+      const triggerTop = bounds.top / zoom;
+      const triggerBottom = bounds.bottom / zoom;
+      const below = bottom - triggerBottom - inset;
+      const above = triggerTop - inset;
       const up = below < height && above > below;
       const maxHeight = Math.max(40, Math.min(280, bottom - 2 * inset, up ? above - 4 : below - 4));
-      const preferredTop = up ? bounds.top - Math.min(height, maxHeight) - 4 : bounds.bottom + 4;
+      const preferredTop = up ? triggerTop - Math.min(height, maxHeight) - 4 : triggerBottom + 4;
       setPosition({
         top: Math.max(inset, Math.min(preferredTop, bottom - Math.min(height, maxHeight) - inset)),
         left: Math.max(
-          inset,
+          left,
           Math.min(
-            align === "end" ? bounds.right - width : bounds.left,
-            window.innerWidth - width - inset,
+            align === "end" ? bounds.right / zoom - width : bounds.left / zoom,
+            right - width,
           ),
         ),
-        minWidth: Math.min(bounds.width, window.innerWidth - 2 * inset),
+        minWidth: Math.min(bounds.width / zoom, right - left),
         width,
         maxHeight,
       });
     };
     measure();
+    const observer =
+      boundary === null || typeof ResizeObserver === "undefined"
+        ? null
+        : new ResizeObserver(measure);
+    if (boundary !== null) observer?.observe(boundary);
     window.addEventListener("resize", measure);
     window.addEventListener("scroll", measure, true);
     return () => {
+      observer?.disconnect();
       window.removeEventListener("resize", measure);
       window.removeEventListener("scroll", measure, true);
     };
-  }, [open, options.length, align]);
+  }, [open, options.length, align, horizontalBoundary]);
   useEffect(() => {
     if (!open) return;
     const outside = (event: PointerEvent) => {
@@ -329,7 +363,11 @@ export function Selector<T extends string>({
                   <span className="ui-selector-dot" data-tone={option.tone} aria-hidden="true" />
                 )}
                 <span>
-                  <span id={`${id}-option-${String(i)}`} className="ui-selector-text">
+                  <span
+                    id={`${id}-option-${String(i)}`}
+                    className="ui-selector-text"
+                    style={horizontalBoundary === undefined ? undefined : { whiteSpace: "normal" }}
+                  >
                     {option.label}
                   </span>
                   {option.description && (

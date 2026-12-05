@@ -119,9 +119,18 @@ pub async fn debug_api_set(host: State<'_, HostHandle>, enabled: bool) -> Result
         })
 }
 
-/// The CLI sharing switch (Settings): saves `share` first when it is `Some`, then returns the
-/// switch, whether the CLI home exists and the CLI's version next to the bundled one. Takes effect the next
-/// time Vibe Work starts.
+/// A normal Settings answer or the chat list's read-only hint, on the same native bridge.
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub enum CliSharingReply {
+    /// Saved choice and version comparison for Settings.
+    Settings(vw_host::cli_sharing::CliSharingView),
+    /// The known inactive store and an opaque dismissal key, when a switch can be offered.
+    Hint(Option<vw_host::cli_sharing::InactiveChatHint>),
+}
+
+/// The CLI sharing switch saves `share` first when given and applies it at restart. In `hint_only` mode
+/// this reads the saved-chat notice for the native chat list without saving or starting a version probe.
 ///
 /// # Errors
 /// `internal` when the setting cannot be saved.
@@ -130,8 +139,15 @@ pub async fn cli_sharing(
     app: AppHandle,
     host: State<'_, HostHandle>,
     share: Option<bool>,
-) -> Result<vw_host::cli_sharing::CliSharingView, CoreError> {
+    hint_only: Option<bool>,
+) -> Result<CliSharingReply, CoreError> {
     let host = host.get().await;
+    let cli_home = crate::startup::cli_home(&app);
+    if hint_only == Some(true) {
+        return Ok(CliSharingReply::Hint(
+            host.inactive_chat_hint(cli_home).await,
+        ));
+    }
     if let Some(share) = share {
         host.set_cli_sharing(share).map_err(|error| {
             CoreError::new(
@@ -141,11 +157,11 @@ pub async fn cli_sharing(
         })?;
     }
     let probe = vw_host::cli_sharing::CliProbe {
-        cli_home: crate::startup::cli_home(&app),
+        cli_home,
         path_var: std::env::var_os("PATH"),
         home: app.path().home_dir().ok(),
     };
-    Ok(host.cli_sharing(&probe).await)
+    Ok(CliSharingReply::Settings(host.cli_sharing(&probe).await))
 }
 
 /// The Debug API vault item id, regenerating when `rotate` is true.
@@ -283,6 +299,15 @@ pub async fn pick_library_files(
         .await
 }
 
+/// The picker and a derived name's overwrite confirmation share the same cancellation result.
+fn saved_from_picker<T>(result: Result<T, CoreError>) -> Result<Option<T>, CoreError> {
+    #[cfg(target_os = "linux")]
+    if matches!(&result, Err(error) if error.code == ErrorCode::ConfirmationDeclined) {
+        return Ok(None);
+    }
+    result.map(Some)
+}
+
 /// "Share as one file": opens the native save dialog (Rust owns it: the webview names only the session and
 /// the page) and writes the page exported as one self-contained HTML file there. `None` when the user cancelled.
 ///
@@ -299,11 +324,12 @@ pub async fn export_page(
     let Some(destination) = dialogs::save_page(&app, &name).await else {
         return Ok(None);
     };
-    host.get()
-        .await
-        .export_page(&session_id, &path, &destination)
-        .await
-        .map(Some)
+    saved_from_picker(
+        host.get()
+            .await
+            .export_page(&session_id, &path, destination)
+            .await,
+    )
 }
 
 /// "Export as Markdown": opens the native save dialog (Rust owns it: the webview names only the session)
@@ -322,9 +348,7 @@ pub async fn export_session(
     let Some(destination) = dialogs::save_markdown(&app, &name).await else {
         return Ok(None);
     };
-    host.export_session(&session_id, &destination)
-        .await
-        .map(Some)
+    saved_from_picker(host.export_session(&session_id, destination).await)
 }
 
 /// Saves a diagram picture: checks the PNG (a bad one never opens the dialog), opens the native save dialog (Rust
@@ -339,7 +363,7 @@ pub async fn save_picture(app: AppHandle, png: String) -> Result<Option<String>,
     let Some(destination) = dialogs::save_diagram_picture(&app, "Diagram.png").await else {
         return Ok(None);
     };
-    picture.save_to(&destination).await.map(Some)
+    saved_from_picker(picture.save_to(destination).await)
 }
 
 /// Shows a session's folder in the file manager. The host refuses any path no session works in.
@@ -642,6 +666,34 @@ pub fn desktop_startup_accessibility_notice(
     notice: State<'_, crate::a11y_notice::A11yNoticeState>,
 ) -> Option<crate::a11y_notice::A11yNotice> {
     notice.0
+}
+
+/// Reads the native proxy lookup notice, or retries the current episode. The window cannot supply a URL.
+#[tauri::command]
+pub async fn proxy_lookup_notice(retry_id: Option<u64>) -> Option<ProxyLookupNotice> {
+    use vw_netguard::upstream::lookup_notice;
+    if let Some(id) = retry_id {
+        lookup_notice::retry(id).await;
+    }
+    let notice = lookup_notice::current()?;
+    Some(ProxyLookupNotice {
+        id: notice.id,
+        host: notice.host,
+        can_turn_off: !vw_mistral::network::current()
+            .proxy_route(Some(
+                &vw_mistral::network::NetworkSettings::from_environment(),
+            ))
+            .forced(),
+    })
+}
+
+/// The episode and destination host shown in the app window.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyLookupNotice {
+    id: u64,
+    host: String,
+    can_turn_off: bool,
 }
 
 /// Connects window-close voice cleanup and the user's notification preference.

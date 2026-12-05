@@ -6,6 +6,7 @@
 
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::anomaly::AnomalyCounts;
 
@@ -93,6 +94,10 @@ pub enum Change {
         entry_id: String,
         /// The wire patch operations, in order.
         patch: Vec<Value>,
+        /// The exact updated effect used by the app's browser receipt projection, if relevant.
+        browser_entry: Option<Arc<Value>>,
+        /// The exact updated failed tool effect, if present, for app outcome projection.
+        failed_tool_entry: Option<Arc<Value>>,
     },
     /// A turn was added or replaced by id.
     TurnUpserted {

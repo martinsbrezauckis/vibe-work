@@ -85,7 +85,14 @@ pub(crate) fn sendable(
     still(shared, expected, method, params).map_err(|_| GateError::Denied {
         method: method.to_owned(),
         reason: DenyReason::Stopped,
-    })
+    })?;
+    if let Some(error) = super::steer_params_error(shared, method, params) {
+        return Err(GateError::Transport(vw_rpc::RpcError::Local {
+            method: method.to_owned(),
+            source: Box::new(error),
+        }));
+    }
+    Ok(())
 }
 
 /// Whether `error` is a checked send's refusal after a Stop (nothing was sent).

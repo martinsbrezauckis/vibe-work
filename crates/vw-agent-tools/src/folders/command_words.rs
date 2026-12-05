@@ -32,6 +32,7 @@ pub(super) fn check(
                     | "robocopy"
                     | "write-output"
                     | "get-childitem"
+                    | "dir"
             )
         });
     let word = &words[index];
@@ -339,6 +340,14 @@ mod tests {
         assert_eq!(
             literal_python_write_path("open('C:\\home\\x', 'w').write('x')"),
             None
+        );
+    }
+
+    #[test]
+    fn dir_switches_are_native_only_in_powershell_mode() {
+        assert_eq!(
+            native_command(&["cmd".into(), "/c".into(), "dir".into(), "/s".into()], 3),
+            Some("dir")
         );
     }
 }

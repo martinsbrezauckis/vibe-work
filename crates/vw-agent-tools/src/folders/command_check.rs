@@ -37,6 +37,7 @@ pub fn check_command(
     if let Some(given) = given.filter(|g| g.is_absolute()) {
         roots.push(given.to_string_lossy().into_owned());
     }
+    let home_roots = mentions::with_windows_spellings(roots.clone());
     if let Some(selected) = &layout.selected_runtime {
         roots.push(selected.to_string_lossy().into_owned());
     }
@@ -53,11 +54,20 @@ pub fn check_command(
         roots.push(agents.to_string_lossy().into_owned());
     }
     for root in &mentions::with_windows_spellings(roots) {
-        for mention in raw_mentions(&expanded, root) {
+        let display = home_roots
+            .contains(root)
+            .then(|| mentions::display_mentions(&expanded, root, native_windows));
+        for (index, mention) in raw_mentions(&expanded, root).into_iter().enumerate() {
             let folder = mentions::native(folder_part(&mention), native_windows);
             if let Some(refusal) =
                 layout.check(Path::new(&*folder), &layout.cwd, Access::Unknown, permits)
             {
+                if let Some(display) = display.as_ref().and_then(|items| items.get(index)) {
+                    let shown = mentions::native(folder_part(display), native_windows);
+                    let original = super::shown::shown(Path::new(&*folder)).to_string();
+                    let replacement = super::shown::shown(Path::new(&*shown)).to_string();
+                    return Some(refusal.replacen(&original, &replacement, 1));
+                }
                 return Some(refusal);
             }
         }

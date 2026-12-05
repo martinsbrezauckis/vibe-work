@@ -74,6 +74,25 @@ pub(crate) fn identity(pid: u32) -> Option<ProcessRef> {
         })
 }
 
+/// True when any non-zombie process in `/proc` currently belongs to `pgid`; `None` if `/proc` cannot be read.
+pub(crate) fn group_has_live_member(pgid: u32) -> Option<bool> {
+    let entries = fs::read_dir("/proc").ok()?;
+    for entry in entries.flatten() {
+        let Some(stat) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+            .and_then(|_| read_stat(&entry.path()))
+        else {
+            continue;
+        };
+        if stat.pgid == pgid && !matches!(stat.state, 'Z' | 'X') {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 /// See `os::port_held_by`: the port's listening socket inodes from `/proc/net/tcp{,6}`, each found among the
 /// descriptors of `processes` (only theirs are read).
 pub(crate) fn port_held_by(port: u16, processes: &[ProcessRef]) -> bool {

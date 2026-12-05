@@ -16,6 +16,7 @@ use serde_json::Value;
 use crate::anomaly::Anomalies;
 use crate::change::{Applied, Change, Notification, SessionView};
 use crate::fanout::{Delivery, SubShared, Subscription};
+use crate::lifecycle::ArchiveObservation;
 use crate::session::{EVENT_LOG_CAP, SessionEntry};
 
 /// Most sessions whose early events are buffered while the session itself is not loaded yet.
@@ -49,6 +50,9 @@ impl GenerationGuard<'_> {
 #[derive(Default)]
 pub(crate) struct Inner {
     pub(crate) sessions: BTreeMap<String, SessionEntry>,
+    /// Archive metadata accepted after a confirmed local RPC, kept separately from stale read snapshots.
+    pub(crate) archives: BTreeMap<String, ArchiveObservation>,
+    pub(crate) archive_revision: u128,
     /// Highest producer generation admitted to this store.
     pub(crate) generation: Option<u64>,
     /// Generation attached to changes published during one tagged store operation.
@@ -216,6 +220,7 @@ impl SessionStore {
 
 impl Inner {
     pub(crate) fn clear_generation_pending(&mut self) {
+        self.archives.clear();
         self.pending.clear();
         self.pending_runtime.clear();
         self.pending_turn_generations.clear();
@@ -308,7 +313,8 @@ impl Inner {
             self.buffer_pending(&sid, n);
             return Applied::default();
         };
-        let applied = entry.apply_event(n);
+        let mut applied = entry.apply_event(n);
+        self.project_archive_changes(&sid, &mut applied.changes);
         self.publish(&applied.changes);
         applied
     }

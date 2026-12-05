@@ -255,7 +255,9 @@ class Introspector:
             return ListOf(Nullable(item) if nullable else item), False
         if origin is dict:
             key, value = typing.get_args(t)
-            if key is not str:
+            # A string enum is serialized as a JSON object key. Preserve unfamiliar keys
+            # as strings, just as wire enums preserve unknown values.
+            if key is not str and not (inspect.isclass(key) and issubclass(key, enum.StrEnum)):
                 raise GenerationError(f"non-string dict key at {ctx}")
             item, nullable = self.convert(value, ctx + "Value")
             return MapOf(Nullable(item) if nullable else item), False

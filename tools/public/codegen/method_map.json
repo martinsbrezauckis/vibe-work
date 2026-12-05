@@ -5,16 +5,8 @@
       "params": "AccountReadParams",
       "result": "AccountReadResponse"
     },
-    "agents/install": {
-      "params": "AgentInstallParams",
-      "result": "AgentsListResponse"
-    },
     "agents/list": {
       "params": "AgentsListParams",
-      "result": "AgentsListResponse"
-    },
-    "agents/uninstall": {
-      "params": "AgentInstallParams",
       "result": "AgentsListResponse"
     },
     "artifacts/list": {
@@ -145,6 +137,18 @@
       "params": "GoalSetParams",
       "result": "GoalSetResponse"
     },
+    "hooks/delete": {
+      "params": "HooksDeleteParams",
+      "result": "HooksListResponse"
+    },
+    "hooks/list": {
+      "params": "HooksListParams",
+      "result": "HooksListResponse"
+    },
+    "hooks/save": {
+      "params": "HooksSaveParams",
+      "result": "HooksListResponse"
+    },
     "identity/read": {
       "params": "IdentityReadParams",
       "result": "IdentityReadResponse"
@@ -180,6 +184,10 @@
     "loops/list": {
       "params": "LoopsListParams",
       "result": "LoopsListResponse"
+    },
+    "loops/preview": {
+      "params": "LoopsPreviewParams",
+      "result": "LoopsPreviewResponse"
     },
     "loops/run": {
       "params": "LoopsRunParams",
@@ -261,6 +269,10 @@
       "params": "PluginCatalogReadParams",
       "result": "PluginCatalogReadResponse"
     },
+    "plugins/local/details": {
+      "params": "PluginsLocalDetailsParams",
+      "result": "PluginsLocalDetailsResponse"
+    },
     "plugins/local/list": {
       "params": "PluginsLocalListParams",
       "result": "PluginsLocalListResponse"
@@ -277,17 +289,9 @@
       "params": "ProjectLinksInspectRootParams",
       "result": "ProjectLinksInspectRootResponse"
     },
-    "projectLinks/list": {
-      "params": "ProjectLinksListParams",
-      "result": "ProjectLinksListResponse"
-    },
     "projectLinks/resolveRoot": {
       "params": "ProjectLinksResolveRootParams",
       "result": "ProjectLinksResolveRootResponse"
-    },
-    "projectLinks/save": {
-      "params": "ProjectLinksSaveParams",
-      "result": "ProjectLinkMutationResponse"
     },
     "projectLinks/unlink": {
       "params": "ProjectLinksUnlinkParams",
@@ -453,6 +457,14 @@
       "params": "SessionMoveParams",
       "result": "SessionMoveResponse"
     },
+    "session/pendingCallback/answer": {
+      "params": "PendingCallbackAnswerParams",
+      "result": "PendingCallbackAnswerResponse"
+    },
+    "session/pendingCallbacks/read": {
+      "params": "PendingCallbacksReadParams",
+      "result": "PendingCallbacksReadResponse"
+    },
     "session/pin": {
       "params": "SessionPinParams",
       "result": "SessionPinResponse"
@@ -472,6 +484,14 @@
     "session/relocate": {
       "params": "SessionRelocateParams",
       "result": "SessionRelocateResponse"
+    },
+    "session/rememberedApprovals/list": {
+      "params": "RememberedApprovalsListParams",
+      "result": "RememberedApprovalsListResponse"
+    },
+    "session/rememberedApprovals/revoke": {
+      "params": "RememberedApprovalsRevokeParams",
+      "result": "RememberedApprovalsRevokeResponse"
     },
     "session/rename": {
       "params": "SessionTitleUpdateParams",
@@ -501,9 +521,17 @@
       "params": "SessionStartParams",
       "result": "SessionStartResponse"
     },
+    "session/states/subscribe": {
+      "params": "SessionStatesSubscribeParams",
+      "result": "EmptyResponse"
+    },
     "session/stop": {
       "params": "SessionStopParams",
       "result": "SessionStopResponse"
+    },
+    "session/stored/subscribe": {
+      "params": "StoredSessionSubscribeParams",
+      "result": "EmptyResponse"
     },
     "session/subagents/interrupt": {
       "params": "SessionSubagentsInterruptParams",
@@ -516,6 +544,10 @@
     "session/subagents/wait": {
       "params": "SessionSubagentsWaitParams",
       "result": "SessionSubagentsWaitResponse"
+    },
+    "session/suggestPrompt": {
+      "params": "SessionSuggestPromptParams",
+      "result": "SessionSuggestPromptResponse"
     },
     "session/title/update": {
       "params": "SessionTitleUpdateParams",
@@ -564,6 +596,22 @@
     "session/turns/list": {
       "params": "SessionTurnsListParams",
       "result": "SessionTurnsListResponse"
+    },
+    "session/turnsInFlight/interrupt": {
+      "params": "TurnsInFlightInterruptParams",
+      "result": "TurnsInFlightInterruptResponse"
+    },
+    "session/turnsInFlight/read": {
+      "params": "TurnsInFlightReadParams",
+      "result": "TurnsInFlightReadResponse"
+    },
+    "session/view": {
+      "params": "SessionViewParams",
+      "result": "EmptyResponse"
+    },
+    "setup/load-credential": {
+      "params": "SetupLoadCredentialParams",
+      "result": "SetupStoreCredentialResponse"
     },
     "setup/oidc-cancel": {
       "params": "OidcAttemptParams",
@@ -696,6 +744,14 @@
     "storage/usage/refresh": {
       "params": "StorageUsageRefreshParams",
       "result": "StorageUsageRefreshResponse"
+    },
+    "subscriptions/list": {
+      "params": "SubscriptionsListParams",
+      "result": "SubscriptionsListResponse"
+    },
+    "subscriptions/set": {
+      "params": "SubscriptionsSetParams",
+      "result": "SubscriptionsSetResponse"
     },
     "telemetry/record": {
       "params": "TelemetryRecordParams",
@@ -834,7 +890,12 @@
     "artifacts/created": "ArtifactCreatedParams",
     "artifacts/updated": "ArtifactUpdatedParams",
     "config/changed": "ConfigChangedParams",
-    "storage/usage/updated": "StorageUsageUpdatedParams"
+    "storage/usage/updated": "StorageUsageUpdatedParams",
+    "session/released": "SessionReleasedParams",
+    "session/states/changed": "SessionStatesChangedParams",
+    "session/stored/updated": "StoredSessionUpdatedParams",
+    "subscriptions/attention": "SubscriptionsAttentionParams",
+    "subscriptions/updated": "SubscriptionsUpdatedParams"
   },
   "serverRequests": {
     "callback/call": {
@@ -868,14 +929,6 @@
     "clientTool/terminal/release": {
       "params": "ClientToolTerminalParams",
       "result": "EmptyResponse"
-    },
-    "session/peer/restore": {
-      "params": "SessionPeerRestoreParams",
-      "result": "SessionPeerRestoreResponse"
-    },
-    "session/peer/markSeen": {
-      "params": "SessionPeerMarkSeenParams",
-      "result": "SessionPeerMarkSeenResponse"
     },
     "tools/call": {
       "params": "ClientToolCallParams",

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-desktop-shellx-cut"
+description = "Enables the desktop_shellx_cut command without any pre-configured scope."
+commands.allow = ["desktop_shellx_cut"]
+
+[[permission]]
+identifier = "deny-desktop-shellx-cut"
+description = "Denies the desktop_shellx_cut command without any pre-configured scope."
+commands.deny = ["desktop_shellx_cut"]

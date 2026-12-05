@@ -24,6 +24,15 @@ pub enum ProjectsRequest {
     /// The projects in the user's order and the session -> project map. The first one of a run also starts the
     /// reconcile with Vibe's full session list in the background.
     List {},
+    /// The hook inventory for the saved main folder, with the window's current trust status.
+    ListHooks {
+        /// Project id.
+        project_id: String,
+        /// Folder shown in the window, checked against the saved main folder.
+        expected_folder: String,
+        /// Affects display precedence only. It never grants trust or enables execution.
+        trusted: bool,
+    },
     /// Reconciles with Vibe's full session list now (files unseen sessions, drops sessions Vibe no longer has after
     /// two sweeps at least ten minutes apart), then answers like `list`.
     Refresh {},
@@ -102,6 +111,40 @@ pub struct ProjectView {
     pub sessions: u32,
 }
 
+/// Only projected display fields of a hook. The full config and hook name stay in the core.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectHookRow {
+    /// Event kind from the pinned Vibe protocol.
+    #[cfg_attr(
+        feature = "ts",
+        ts(type = "import(\"../generated/hooks\").HookEventType")
+    )]
+    pub event: vw_protocol::HookEventType,
+    /// A bounded command preview, or no preview for an unsafe display value.
+    pub command: Option<String>,
+    /// A bounded source file label.
+    pub source: String,
+    /// A previous entry with the same name takes precedence.
+    pub shadowed: bool,
+    /// Reports a name collision or an unresolved personal registration.
+    pub safeguard: Option<HookSafeguard>,
+}
+
+/// What the configured hook shares with a Vibe Work check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub enum HookSafeguard {
+    /// The name matches a check.
+    NameMatch,
+    /// A separately installed Vibe Work check holds this name.
+    Reserved,
+    /// No authoritative source was available for this personal hook name.
+    Unverified,
+}
+
 /// The answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -119,6 +162,15 @@ pub enum ProjectsResult {
         members: BTreeMap<String, Option<String>>,
         /// True once this run reconciled with Vibe's full session list.
         swept: bool,
+    },
+    /// `listHooks`, available in the window.
+    Hooks {
+        /// Project file rows in declaration order.
+        project: Vec<ProjectHookRow>,
+        /// Personal file rows in declaration order.
+        user: Vec<ProjectHookRow>,
+        /// At least one of the app's managed entries applies.
+        managed: bool,
     },
     /// `create`.
     Created {

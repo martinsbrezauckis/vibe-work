@@ -169,7 +169,7 @@ impl Browser {
                     ))
                 })
         };
-        let mut result = if by == Actor::Agent {
+        let result = if by == Actor::Agent {
             tokio::select! {
                 result = work => result,
                 _ = cancel.changed() => Err(ActError { capture_block: None, protected_values_withheld: None, outcome: Outcome::Stopped, text: STOPPED.to_owned() }),
@@ -177,19 +177,6 @@ impl Browser {
         } else {
             work.await
         };
-        if let Err(error) = &mut result
-            && failed_load::page_unreadable(&error.text)
-        {
-            // The page the engine could not show: the app's own record of why its guard answered it comes first,
-            // then the engine's error text. Every other answer (stopped, withheld, protected, refused) stays as it is.
-            if let Some(failure) = bound.service().load_failure(session_id) {
-                *error = failed_load::guard_error(failure);
-            } else if let Some(message) =
-                failed_load::message(&bound, session_id, &error.text).await
-            {
-                error.text = message;
-            }
-        }
         // A selected proxy failure may be recorded per asset by media or omitted by single_html.
         // It must still refuse the capture before the action log claims success.
         let result = match (result, target.fetch.capture_refusal()) {
@@ -245,6 +232,38 @@ impl Browser {
         Ok(())
     }
 
+    async fn capture_read_error(
+        &self,
+        session_id: &str,
+        error: crate::page::PageError,
+        is_failure: bool,
+    ) -> ActError {
+        let kind = match error.kind {
+            crate::page::PageErrorKind::MissingMain => Some(failed_load::Unreadable::MissingMain),
+            crate::page::PageErrorKind::ErrorPage => Some(failed_load::Unreadable::ErrorPage),
+            crate::page::PageErrorKind::Other => None,
+        };
+        let make_error = |text| {
+            if is_failure {
+                failed(text)
+            } else {
+                refused(text)
+            }
+        };
+        if let Some(kind) = kind {
+            if let Err(stale) = self.check_read_mount() {
+                return refused(stale);
+            }
+            if let Some(failure) = self.service().load_failure(session_id) {
+                return failed_load::guard_error(failure);
+            }
+            if let Some(message) = failed_load::message(self, session_id, kind).await {
+                return make_error(message);
+            }
+        }
+        make_error(error.text)
+    }
+
     async fn capture_inner(
         &self,
         session_id: &str,
@@ -253,9 +272,10 @@ impl Browser {
     ) -> Result<Value, ActError> {
         #[cfg(feature = "e2e-script")]
         self.before_image().await;
-        let head = shot::step(self, session_id, "metrics", 0.0)
-            .await
-            .map_err(refused)?;
+        let head = match shot::step_typed(self, session_id, "metrics", 0.0).await {
+            Ok(head) => head,
+            Err(error) => return Err(self.capture_read_error(session_id, error, false).await),
+        };
         self.admit(session_id, request).await?;
         // The guard may answer with an error page that loads like any document. Its own record is matched to the
         // admitted address, not to a specific request, and never to page words. Withheld or protected captures above
@@ -324,9 +344,8 @@ impl Browser {
                 .capture_one_file(session_id, request, target, run)
                 .await;
         }
-        let all = matches!(what, What::Bundle);
         self.capture_parts(session_id, &mut run, target, what).await;
-        if all || what == What::Page {
+        if matches!(what, What::Bundle | What::Page) {
             for format in &request.formats {
                 if let Err(e) = self
                     .capture_page(session_id, &mut run, *format, request.method)
@@ -336,10 +355,12 @@ impl Browser {
                 }
             }
         }
-        if what == What::Before || what == What::After {
-            self.capture_compare(session_id, &mut run, what, request.method)
+        if matches!(what, What::Before | What::After)
+            && let Err(error) = self
+                .capture_compare(session_id, &mut run, what, request.method)
                 .await
-                .map_err(failed)?;
+        {
+            return Err(self.capture_read_error(session_id, error, true).await);
         }
         save_record(
             &mut run,

@@ -129,6 +129,14 @@ pub(crate) fn write_tree(repo: &Repo, index: &Path) -> Result<String, ChangesErr
     Ok(id)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_SHA1_COLLISION: std::cell::RefCell<Option<(Vec<u8>, String)>> =
+        const { std::cell::RefCell::new(None) };
+    pub(crate) static TEST_STREAM_COLLISION_ID: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Stores the files at `paths` (absolute, regular files) as blobs, byte for byte (`--no-filters`), and
 /// returns their ids in order. Paths containing a newline are hashed one by one from bytes.
 pub(crate) fn hash_files(
@@ -140,8 +148,6 @@ pub(crate) fn hash_files(
     let mut batch = Vec::new();
     let mut batch_at = Vec::new();
     for (i, path) in paths.iter().enumerate() {
-        #[cfg(test)]
-        crate::read_fixed::after_check(path);
         // Absolute paths as raw bytes: they never start with `"` (which `--stdin-paths` would unquote), and
         // a name with a line break (which would split the list) is read and stored from bytes instead.
         let raw = crate::paths::os_bytes(path.as_os_str());
@@ -171,6 +177,16 @@ pub(crate) fn hash_files(
             id.trim().clone_into(&mut ids[slot]);
         }
     }
+    #[cfg(test)]
+    TEST_SHA1_COLLISION.with(|slot| {
+        if let Some((target_bytes, colliding_id)) = slot.borrow().as_ref() {
+            for (i, path) in paths.iter().enumerate() {
+                if std::fs::read(path).ok().as_deref() == Some(target_bytes.as_slice()) {
+                    colliding_id.clone_into(&mut ids[i]);
+                }
+            }
+        }
+    });
     Ok(ids)
 }
 
@@ -186,6 +202,16 @@ pub(crate) fn hash_bytes(repo: &Repo, index: &Path, bytes: &[u8]) -> Result<Stri
 /// The id git gives a blob with `content` in a repository using `format` (`sha1` or `sha256`).
 pub(crate) fn blob_id(format: &str, content: &[u8]) -> String {
     use sha1::Digest as _;
+    #[cfg(test)]
+    if format != "sha256"
+        && let Some(colliding) = TEST_SHA1_COLLISION.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .and_then(|(bytes, id)| (content == bytes.as_slice()).then(|| id.clone()))
+        })
+    {
+        return colliding;
+    }
     let header = format!("blob {}\0", content.len());
     let hex = |bytes: &[u8]| hex::encode(bytes);
     if format == "sha256" {
@@ -201,6 +227,9 @@ pub(crate) fn blob_id(format: &str, content: &[u8]) -> String {
     }
 }
 
+/// Largest blob payload restored by Revert when streaming a tracked object out of Git.
+pub(crate) const MAX_RESTORE_BLOB_BYTES: usize = 512 << 20;
+
 /// The contents of the blobs `ids` (`cat-file --batch` runs no filter), each **verified against its id**
 /// (integrity check: the agent can rewrite `.git/objects`; git does not check a loose object's
 /// hash when it reads it). A mismatch, a corrupt object or any failure other than "missing" is
@@ -211,6 +240,16 @@ pub(crate) fn read_blobs(
     index: &Path,
     ids: &[&str],
 ) -> Result<HashMap<String, Vec<u8>>, ChangesError> {
+    read_blobs_bounded(repo, index, ids, crate::git::OUTPUT_CAP)
+}
+
+/// Same as [`read_blobs`], with an explicit stdout byte cap.
+pub(crate) fn read_blobs_bounded(
+    repo: &Repo,
+    index: &Path,
+    ids: &[&str],
+    cap: usize,
+) -> Result<HashMap<String, Vec<u8>>, ChangesError> {
     let mut found = HashMap::new();
     if ids.is_empty() {
         return Ok(found);
@@ -220,12 +259,11 @@ pub(crate) fn read_blobs(
         request.extend_from_slice(id.as_bytes());
         request.push(b'\n');
     }
-    // Callers batch by size (`diff`); a revert reads one blob of any size the repository holds.
     let lost = |why: String| ChangesError::BaselineLost(why);
     let out = Call::new(&repo.root, Index::Ours(index))
         .args(["cat-file", "--batch"])
         .stdin(&request)
-        .max_output(usize::MAX)
+        .max_output(cap)
         .run()
         .map_err(|e| {
             lost(format!(

@@ -38,6 +38,8 @@ export function WorkspaceActions({
   const review = init ? null : ws.review;
   const confirm = !init && ws.confirm;
   const error = ws.error;
+  const kept = ws.revertPrompt?.kept ?? [];
+  const deletes = ws.revertPrompt === null ? null : new Set(ws.revertPrompt.deletePaths);
   const key = model.key();
   useEffect(() => {
     if (init) model.openInit();
@@ -72,6 +74,7 @@ export function WorkspaceActions({
             data-testid="explorer.ask-revert"
             variant="danger"
             disabled={busy}
+            aria-busy={busy}
             onClick={() => void model.askRevert()}
           >
             Revert all changes…
@@ -117,23 +120,26 @@ export function WorkspaceActions({
                 disabled={busy}
                 onClick={() => void model.confirmRevert()}
               >
-                {busy ? "Reverting…" : "Revert and delete"}
+                {busy ? "Reverting…" : deletes?.size === 0 ? "Revert all" : "Revert and delete"}
               </Button>
             </>
           }
         >
           <p>
-            Tracked files return to the last commit. The new files listed below are deleted. Commits
-            are kept.
+            Tracked files return to the last commit.{" "}
+            {kept.length === 0 && "The new files listed below are deleted. "}Commits are kept.
           </p>
           <ul className="mono">
             {review.view.files.map((f) => (
               <li key={f.path}>
                 {f.path}
-                {f.status === "added" ? " · delete" : ""}
+                {(deletes === null ? f.status === "added" : deletes.has(f.path)) ? " · delete" : ""}
               </li>
             ))}
           </ul>
+          {kept.map(([path, notice]) => (
+            <p key={path}>{notice}</p>
+          ))}
           {error && (
             <p className="key-problem" role="alert">
               {error}

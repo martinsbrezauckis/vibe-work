@@ -31,7 +31,13 @@ mod first_use;
 mod gate;
 #[path = "mcp_keys_runtime.rs"]
 mod runtime;
-pub(crate) use runtime::{at_start, prepare_config, uninstall};
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use runtime::CommandKeyRuns;
+pub(crate) use runtime::{
+    CommandKeyRun, CommandStopOutcome, RevokedCommandKey, at_start, combine_stop_receipts,
+    prepare_config, report_command_stop, revoke, stop_command_keys_after, stop_needs_warning,
+    stop_receipt_description, uninstall,
+};
 #[path = "mcp_keys_command.rs"]
 mod command;
 pub(crate) use command::open_command_binding;
@@ -92,6 +98,7 @@ pub(crate) struct McpKeysState {
     uses: Mutex<HashMap<String, (u32, i64)>>,
     /// The consent asked at a key server's first use in this run (`first_use`).
     first_use: first_use::FirstUse,
+    pub(crate) command_runs: Arc<tokio::sync::Mutex<runtime::CommandKeyRuns>>,
 }
 
 impl McpKeysState {
@@ -535,43 +542,27 @@ pub(crate) async fn allow_binding(
     Ok(())
 }
 
-/// Revokes binding `id` (both kinds of grant): `always` off and `revokedMs` now, written atomically on the vault's
-/// current record, so plain grants of every process sharing the vault end too. A request the forwarder already
-/// admitted finishes (its key was handed over before the revoke); the next one is refused. False when there is no
-/// such binding.
-///
-/// # Errors
-/// `keyService` (locked vault).
-pub(crate) async fn revoke(shared: &Shared, id: &str) -> Result<bool, CoreError> {
-    let keys = keys(shared)?;
-    let now = now_ms();
-    shared.connectors.mcp_keys.plain().remove(id);
-    let after = keys
-        .update_mcp_binding(id.to_owned(), move |b| {
-            b.always = false;
-            // Always forward (even when the clock stepped back), so every plain grant given before sees a change.
-            b.revoked_ms = (b.revoked_ms + 1).max(now);
-            true
-        })
-        .await
-        .map_err(|e| crate::keys::key_error(&e))?;
-    Ok(after.is_some())
-}
-
-/// Revokes every binding of secret `secret_id` (the secret was removed). Returns how many. A locked vault revokes
-/// nothing (logged): the forwarder then cannot read the removed secret anyway.
-pub(crate) async fn revoke_secret(shared: &Shared, secret_id: &str) -> usize {
+/// Revokes every binding of secret `secret_id` (the secret was removed). Returns `(count, outcome)`.
+/// A locked vault revokes nothing (logged): the forwarder then cannot read the removed secret anyway.
+pub(crate) async fn revoke_secret(
+    shared: &Shared,
+    secret_id: &str,
+) -> (usize, Option<CommandStopOutcome>) {
     let Ok(list) = bindings(shared).await else {
         tracing::warn!("mcp key servers: bindings not read while removing a secret");
-        return 0;
+        return (0, None);
     };
     let mut n = 0;
+    let mut outcome = None;
     for b in list.into_iter().filter(|b| b.secret_id == secret_id) {
-        if matches!(revoke(shared, &b.id).await, Ok(true)) {
-            n += 1;
+        if let Ok((done, stop_outcome)) = revoke(shared, &b.id).await {
+            if done {
+                n += 1;
+            }
+            outcome = combine_stop_receipts(outcome, stop_outcome);
         }
     }
-    n
+    (n, outcome)
 }
 
 /// Removes the vault record of key server `name`, if it is one (after Vibe removed its config entry).

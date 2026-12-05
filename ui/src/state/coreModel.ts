@@ -38,6 +38,7 @@ import { keepRuntimeWarnings, withRuntimeWarning, withoutConfigWarnings } from "
 type ServerView =
   | { phase: "connecting" }
   | { phase: "unavailable"; reason: string }
+  | { phase: "waitingForVault"; reason: string }
   | { phase: "starting" }
   | { phase: "notInstalled"; reason: string }
   // `generation` counts the server's starts; only a state built by hand (a test) lacks it.
@@ -136,6 +137,8 @@ export const initialCore: CoreState = {
 /** Maps the core's server status to the view model. */
 function serverView(status: ServerStatus): ServerView {
   switch (status.state) {
+    case "waitingForVault":
+      return { phase: "waitingForVault", reason: status.reason };
     case "starting":
       return { phase: "starting" };
     case "notInstalled":

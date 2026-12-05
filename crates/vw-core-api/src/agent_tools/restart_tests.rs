@@ -74,12 +74,8 @@ async fn restart_card_shows_and_retains_the_launch_command_folder_and_port() {
         shared,
         args["_vwReceipt"].as_str().unwrap()
     ));
-    assert!(
-        receipts::take(shared, "s", "process_restart", &mut args)
-            .unwrap()
-            .execution
-            .is_none()
-    );
+    let prepared = receipts::take(shared, "s", "process_restart", &mut args).unwrap();
+    assert!(prepared.execution.is_some());
     let retained: Launch = serde_json::from_value(args["_vwRestart"].clone()).unwrap();
     assert_eq!(
         retained, launch,

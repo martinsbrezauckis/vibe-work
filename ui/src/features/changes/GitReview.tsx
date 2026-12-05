@@ -100,10 +100,9 @@ export function GitReview(props: {
                 shape="outlined"
                 variant="danger"
                 disabled={busy}
+                aria-busy={busy}
                 data-action="revert-all"
-                onClick={() => {
-                  changes.askRevertAll(view.sessionId);
-                }}
+                onClick={() => void changes.askRevertAll(view.sessionId)}
               >
                 Revert all
               </Button>

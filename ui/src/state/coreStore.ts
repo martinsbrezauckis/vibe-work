@@ -194,6 +194,8 @@ export function createCore(
     };
   };
   const list = async (pages: number, cursor?: string): Promise<void> => {
+    // The running event refreshes the list after the vault allows the first server to start.
+    if (store.get().server.phase === "waitingForVault") return;
     store.set((state) => indexLoading(state, true));
     try {
       const pass = await fetchPages(pages, cursor);

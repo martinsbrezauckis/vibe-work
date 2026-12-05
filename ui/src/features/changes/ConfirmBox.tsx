@@ -109,7 +109,11 @@ function content(confirm: Confirm): { title: string; action: string; body: React
         body: (
           <>
             <p>
-              {confirm.kept.length + confirm.ignored.length + confirm.tracked.length > 0
+              {confirm.kept.length +
+                confirm.ignored.length +
+                confirm.tracked.length +
+                (confirm.keptLarge?.length ?? 0) >
+              0
                 ? "The other files go back to how they were when the chat started."
                 : "Every file goes back to how it was when the chat started."}
             </p>
@@ -131,6 +135,9 @@ function content(confirm: Confirm): { title: string; action: string; body: React
                 <Paths paths={confirm.kept} />
               </>
             )}
+            {confirm.keptLarge?.map(([path, notice]) => (
+              <p key={path}>{notice}</p>
+            ))}
             {confirm.ignored.length > 0 && (
               <>
                 <p>These files stay because git ignores them:</p>

@@ -36,6 +36,7 @@ use vw_platform::{Notifier, reveal_folder};
 use vw_supervisor::{SecretProvider, SupervisorConfig};
 
 use crate::bridge::UiBridge;
+use crate::cli_sharing::{ActiveChatHome, InactiveChatHint};
 use crate::confirm::SharedConfirmer;
 use crate::events::{HostEvent, HostEvents};
 use crate::forward::Forwarder;
@@ -105,6 +106,7 @@ pub struct HostConfig {
 pub struct Host {
     pub(crate) core: Option<Core>,
     startup: Startup,
+    chat_home: Option<ActiveChatHome>,
     pub(crate) ui: UiBridge,
     pub(crate) routes: UiRoutes,
     pub(crate) debug: AsyncMutex<Option<DebugApi>>,
@@ -159,6 +161,17 @@ impl Host {
         let mut launch = config.launch;
         let mut secrets = config.secrets;
         let mut core_config = config.core;
+        // A product runtime already selected at launch means this run did not start at the install step.
+        let chat_home = core_config
+            .vibe_install
+            .as_ref()
+            .and_then(vw_vibe_install::VibeInstaller::server)
+            .map(|_| {
+                core_config
+                    .cli_session_dir
+                    .clone()
+                    .map_or(ActiveChatHome::Separate, ActiveChatHome::Shared)
+            });
         if !config.settings_path.as_os_str().is_empty() {
             core_config.secret_scan_data = config.settings_path.parent().map(Path::to_path_buf);
         }
@@ -208,6 +221,7 @@ impl Host {
         let host = Self {
             core,
             startup,
+            chat_home,
             ui,
             routes,
             debug: AsyncMutex::new(None),
@@ -532,15 +546,32 @@ impl Host {
         crate::cli_sharing::CliSharingView::new(share, found, cli_version, bundled)
     }
 
+    /// Reads the inactive saved-chat hint for the native window without running the CLI version probe.
+    pub async fn inactive_chat_hint(&self, cli_home: Option<PathBuf>) -> Option<InactiveChatHint> {
+        self.core.as_ref()?;
+        let active = self.chat_home.clone()?;
+        let settings_path = self.settings_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let data = settings_path.parent()?;
+            let share = HostSettings::load(&settings_path).share_cli_sessions();
+            crate::cli_sharing::detect_inactive_chat(data, &active, cli_home.as_deref(), share)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     /// Saves the sharing switch. It applies the next time Vibe Work starts: the server's environment is
     /// fixed when it starts. Nothing else changes now.
     ///
     /// # Errors
     /// The I/O error when the setting cannot be saved.
     pub fn set_cli_sharing(&self, share: bool) -> std::io::Result<()> {
-        let mut settings = HostSettings::load(&self.settings_path);
-        settings.share_cli_sessions = Some(share);
-        settings.save(&self.settings_path)
+        let data = self
+            .settings_path
+            .parent()
+            .ok_or(std::io::ErrorKind::InvalidInput)?;
+        crate::settings::session_scope::save(data, share)
     }
 
     /// Stops the Debug API, the forwarder and the core (server shut down cleanly).

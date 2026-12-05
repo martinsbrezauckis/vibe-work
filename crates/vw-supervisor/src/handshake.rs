@@ -41,10 +41,9 @@ pub fn default_initialize_params() -> InitializeParams {
             // The app owns chat titles; no agent tool may rename a peer chat.
             session_peer_rename: Some(false),
             session_peer_mark_seen: None,
-            // The agent may move its chat into a working copy of its own (Vibe's `enter_worktree`). The launcher
-            // (`install_agent_worktree_policy`) puts that tool under the chat's access mode and keeps Vibe's
-            // "ask before editing this checkout" rule out of the prompt; the person still picks folder or copy
-            // at chat start.
+            session_peer_pin: Some(false),
+            // Vibe's `enter_worktree` may move the chat into its own working copy. The launcher leaves the tool's
+            // native permission default in place and keeps the separate worktree instruction out of the prompt.
             agent_worktrees: Some(true),
             // Vibe Work has no agent-managed project capability. A chat's
             // project remains owned by the desktop app.
@@ -58,6 +57,9 @@ pub fn default_initialize_params() -> InitializeParams {
             platform_credentials: Maybe::Absent,
             // The app's close contract ends work; never opt in to background-turn resumption.
             resume_left_turns: Some(false),
+            mcp_server_apps: Some(false),
+            session_states: Some(false),
+            idle_session_release: Some(false),
         }),
         account: Maybe::Absent,
         // There is no persisted app-instance identity or adopted left-turn recovery flow.
@@ -98,6 +100,14 @@ mod tests {
         let raw = serde_json::to_value(super::default_initialize_params()).unwrap();
         assert_eq!(raw["capabilities"]["resumeLeftTurns"], false);
         assert_eq!(raw["capabilities"]["sessionPeerRename"], false);
+        for key in [
+            "sessionPeerPin",
+            "mcpServerApps",
+            "sessionStates",
+            "idleSessionRelease",
+        ] {
+            assert_eq!(raw["capabilities"][key], false, "{key}");
+        }
         assert!(raw.get("clientInstance").is_none());
     }
 

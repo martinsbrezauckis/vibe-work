@@ -12,9 +12,81 @@
  * `isOther` when any part is free text (Vibe's own encoding, `vibe/acp/agent.py:254-262`).
  */
 import { toolFallback, toolText } from "./toolLabels";
-import type { JsonValue } from "../../../protocol/core";
+import type { Ask, JsonValue } from "../../../protocol/core";
 import { term } from "../../../vocabulary";
-import { type Obj, arr, detailOf, obj, stateOf, str, personRefusal } from "./entries";
+import {
+  type Obj,
+  arr,
+  detailOf,
+  entryId,
+  entryType,
+  obj,
+  personRefusal,
+  stateOf,
+  statusOf,
+  str,
+} from "./entries";
+
+/** A replacement snapshot can carry a live approval only in activeCallbacks. */
+export function liveApprovalsOf(
+  activeCallbacks: JsonValue | undefined,
+  asks: Readonly<Record<string, Ask>>,
+  sessionId: string,
+): ReadonlyMap<string, Obj> {
+  const live = new Map<string, Obj>();
+  for (const raw of arr(activeCallbacks)) {
+    const entry = obj(raw);
+    const id = str(entry?.["callbackId"]);
+    if (entry === null || id === null || id === "" || entryId(entry) !== id) continue;
+    const ask = asks[`callback:${id}`];
+    if (
+      entryType(entry) === "callback" &&
+      entry["sessionId"] === sessionId &&
+      detailOf(entry)["kind"] === "approval" &&
+      statusOf(entry) === "open" &&
+      ask?.session === sessionId &&
+      ask.kind === "approval" &&
+      ask.surface === "card"
+    ) {
+      live.set(id, entry);
+    }
+  }
+  return live;
+}
+
+/** Use the live payload for open approvals, keeping the matching row's position when present. */
+export function withLiveApprovals(
+  history: readonly JsonValue[],
+  activeCallbacks: JsonValue | undefined,
+  asks: Readonly<Record<string, Ask>>,
+  sessionId: string,
+): readonly JsonValue[] {
+  const live = liveApprovalsOf(activeCallbacks, asks, sessionId);
+  if (live.size === 0) return history;
+  const pending = new Map(live);
+  const projected = history.flatMap((raw) => {
+    const entry = obj(raw);
+    if (entry === null) return [raw];
+    const id = str(entry["callbackId"]) ?? "";
+    const active = entryType(entry) === "callback" ? live.get(id) : undefined;
+    if (active === undefined) return live.has(entryId(entry)) ? [] : [raw];
+    if (
+      entryId(entry) === id &&
+      statusOf(entry) === "open" &&
+      entry["sessionId"] === sessionId &&
+      entry["turnId"] === active["turnId"] &&
+      entry["relatedEntryId"] === active["relatedEntryId"] &&
+      entry["createdAt"] === active["createdAt"] &&
+      pending.delete(id)
+    ) {
+      // The active entry describes the open callback that the gate will answer.
+      // Keep its payload here, at the matching history row's position.
+      return [active];
+    }
+    return [];
+  });
+  return [...projected, ...pending.values()];
+}
 
 /** Vibe's approval decisions plus the app-owned vault duplicate choice. */
 const DECISIONS = [

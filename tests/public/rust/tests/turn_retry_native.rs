@@ -72,8 +72,8 @@ async fn pinned_315_retry_recovers_503_on_saved_model_and_deduplicates_key() {
     .await;
     assert_eq!(
         rig.core.status().vibe_version.as_deref(),
-        Some("3.1.5"),
-        "this test requires the pinned Vibe 3.1.5 handler"
+        Some(vw_public_tests::runtime::PIN.trim()),
+        "this test requires the pinned Vibe handler"
     );
     let work = rig.dir.join("work");
     std::fs::create_dir_all(&work).unwrap();

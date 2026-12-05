@@ -63,10 +63,12 @@ fn failure(error: &SpeechFailure) -> CoreError {
             let mut e = CoreError::new(ErrorCode::ServerError, error.to_string());
             // The window tells a refused text (it can speak a shorter one) from a failing service.
             e.server_code = Some(
-                if matches!(speech, vw_mistral::SpeechError::Guardrail) {
-                    "speechGuardrail"
-                } else {
-                    "speech"
+                match speech {
+                    vw_mistral::SpeechError::Guardrail => "speechGuardrail",
+                    vw_mistral::SpeechError::ProxyUnreachable => {
+                        vw_mistral::network::PROXY_UNREACHABLE_CODE
+                    }
+                    _ => "speech",
                 }
                 .to_owned(),
             );

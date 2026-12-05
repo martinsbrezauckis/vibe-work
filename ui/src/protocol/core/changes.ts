@@ -32,7 +32,19 @@ target: Target,
  * the review was restarted) is out of date, even with the same files. Without it, the request is held
  * to the review current when it arrived.
  */
-reviewId?: string, } | { "op": "revert",
+reviewId?: string, } | { "op": "prepareRevert",
+/**
+ * Session id.
+ */
+sessionId: string,
+/**
+ * Reviewed file or full diff.
+ */
+target: Target,
+/**
+ * The review the confirmation is for.
+ */
+reviewId: string, } | { "op": "revert",
 /**
  * Session id.
  */
@@ -45,6 +57,10 @@ target: Target,
  * Files the revert may delete (created during the session); must name every one it would delete.
  */
 deletePaths?: Array<string>,
+/**
+ * One-use confirmation for deleting large untracked files.
+ */
+confirmationId?: string,
 /**
  * The `reviewId` of the view the user saw (see `keep`).
  */
@@ -86,7 +102,11 @@ sessionId: string, } | { "op": "restart",
  */
 sessionId: string, };
 
-export type ChangesResult = { "kind": "view",
+export type ChangesResult = { "kind": "confirmDeletes",
+/**
+ * Names and id for the dialog.
+ */
+prompt: RevertPrompt, } | { "kind": "view",
 /**
  * The session's changes after the request.
  */
@@ -111,6 +131,20 @@ plan: InitPlan,
  * App identity (or a global Git prefill); empty fields require the init prompt.
  */
 identity?: CommitIdentity, };
+
+export type RevertPrompt = {
+/**
+ * Opaque id for the prepared Revert.
+ */
+confirmationId: string,
+/**
+ * Paths shown for deletion.
+ */
+deletePaths: Array<string>,
+/**
+ * Each path Revert keeps, with its notice.
+ */
+kept: Array<[string, string]>, };
 
 export type ChangesView = {
 /**

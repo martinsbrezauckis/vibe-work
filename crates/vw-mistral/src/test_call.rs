@@ -42,6 +42,9 @@ pub enum TestCallError {
     /// No answer (DNS, TLS, proxy, timeout).
     #[error("Could not reach Mistral: {0}. Check the network or proxy settings.")]
     Network(String),
+    /// The selected proxy did not answer the connection attempt.
+    #[error("{}", crate::network::PROXY_UNREACHABLE_REASON)]
+    ProxyUnreachable,
     /// The key contains characters an HTTP header cannot carry.
     #[error("The key contains characters a key cannot have.")]
     MalformedKey,
@@ -69,7 +72,13 @@ pub async fn list_models(
         .timeout(Duration::from_secs(20))
         .send()
         .await
-        .map_err(|e| TestCallError::Network(network_reason(&e)))?;
+        .map_err(|e| {
+            if crate::network::proxy_dial_failed(&e) {
+                TestCallError::ProxyUnreachable
+            } else {
+                TestCallError::Network(network_reason(&e))
+            }
+        })?;
     let status = response.status().as_u16();
     match status {
         200..=299 => {

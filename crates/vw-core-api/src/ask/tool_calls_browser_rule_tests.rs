@@ -44,7 +44,10 @@ async fn restrictive_browser_rule_ends_package_before_rule_is_unset() {
             &input
         )
         .await,
-        Err("Not run: your rule for mcp_vw.browser_act says Never.".into())
+        Err(format!(
+            "Not run: your rule for \"{}\" says Never.",
+            vw_vocabulary::own_tools::BROWSER_ACT
+        ))
     );
     std::fs::write(&config, "").unwrap();
     assert!(

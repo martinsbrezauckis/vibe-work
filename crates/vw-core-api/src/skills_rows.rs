@@ -5,6 +5,9 @@
 //! Invariant: identities, scopes and versions come only from Vibe; the time is the only fact read from disk.
 use crate::skill_times::SkillPlaces;
 use crate::skills_view::{SkillIssue, SkillRow, SkillsView};
+use vw_protocol::{PluginCatalogEntry, PluginComponentKind};
+
+const PLUGIN_LOCK_PREFIX: &str = "Set by plugin ";
 
 /// The active copy of a row, else its only installed copy.
 pub(crate) fn representative(row: &vw_skills::SkillView) -> Option<&vw_skills::SkillSummary> {
@@ -28,7 +31,7 @@ pub(crate) fn lock_reason(row: &vw_skills::SkillView) -> Option<String> {
         .map(|s| {
             if s.source == vw_skills::SkillSource::Plugin {
                 format!(
-                    "Set by plugin {}",
+                    "{PLUGIN_LOCK_PREFIX}{}",
                     s.name.split(':').next().unwrap_or(&s.name)
                 )
             } else {
@@ -79,6 +82,7 @@ pub(crate) fn row_view(row: &vw_skills::SkillView) -> SkillRow {
         enabled: row.enabled,
         locked: lock_reason.is_some() || (installed && current.is_none()),
         lock_reason,
+        plugin_name: None,
         scope,
         skill_id,
         installed_version: row.installed_version,
@@ -94,20 +98,53 @@ pub(crate) fn row_view(row: &vw_skills::SkillView) -> SkillRow {
     }
 }
 
+/// A same-chat catalog component names the exact resolved skill and its owning plugin.
+fn plugin_owner<'a>(
+    row: &vw_skills::SkillView,
+    plugins: &'a [PluginCatalogEntry],
+) -> Option<&'a str> {
+    let skill = representative(row)?;
+    if skill.source != vw_skills::SkillSource::Plugin
+        || skill.scope == vw_skills::SkillScope::Builtin
+    {
+        return None;
+    }
+    let mut owners = plugins.iter().filter(|plugin| {
+        plugin.pinned_root.as_option().is_some()
+            && plugin.components.iter().flatten().any(|component| {
+                component.kind == PluginComponentKind::Skill && component.name == skill.name
+            })
+    });
+    let owner = owners.next()?;
+    (owners.next().is_none() && !owner.name.trim().is_empty()).then_some(owner.name.as_str())
+}
+
 /// The Skills tab's list: every row with its skill file's last-modified time (`places`).
 pub(crate) fn board(
     view: vw_skills::SkillsView,
     busy: bool,
     authenticated: bool,
     places: &SkillPlaces,
+    plugins: &[PluginCatalogEntry],
 ) -> SkillsView {
     SkillsView {
         skills: view
             .skills
             .iter()
-            .map(|row| SkillRow {
-                modified_at: representative(row).and_then(|copy| places.modified_ms(copy)),
-                ..row_view(row)
+            .map(|row| {
+                let mut shown = row_view(row);
+                shown.modified_at = representative(row).and_then(|copy| places.modified_ms(copy));
+                if let Some(plugin) = plugin_owner(row, plugins) {
+                    shown.plugin_name = Some(plugin.to_owned());
+                    if shown
+                        .lock_reason
+                        .as_deref()
+                        .is_some_and(|reason| reason.starts_with(PLUGIN_LOCK_PREFIX))
+                    {
+                        shown.lock_reason = Some("Set by the plugin".to_owned());
+                    }
+                }
+                shown
             })
             .collect(),
         issues: view
@@ -128,6 +165,56 @@ pub(crate) fn board(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn skill_owner_requires_an_exact_unique_pinned_component() {
+        let skill = serde_json::from_value(json!({
+            "name": "namespace:lookup", "description": "Look up notes", "prompt": "Look up notes",
+            "source": "plugin", "scope": "global", "locked": true,
+        }))
+        .unwrap();
+        let view = vw_skills::SkillsView::merge(
+            &vw_skills::SkillsInstalledResponse {
+                skills: vec![],
+                issues: vec![],
+            },
+            &serde_json::from_value(json!({"skills": []})).unwrap(),
+            &vw_skills::SkillsUpdatesResponse { updates: vec![] },
+            &vw_skills::SkillsListResponse {
+                skills: vec![skill],
+            },
+            &[],
+        );
+        let owner = |name: &str, skill: &str, pinned_root: Option<&str>| {
+            serde_json::from_value::<PluginCatalogEntry>(json!({
+                "name": name, "sourceFormat": "native", "manifestDigest": "fixture", "pinnedRoot": pinned_root,
+                "components": [{"kind": "skill", "name": skill}],
+            }))
+            .unwrap()
+        };
+        let row = &view.skills[0];
+        let known = owner("notes-plugin", "namespace:lookup", Some("/pinned"));
+        let unrelated = owner("namespace", "namespace:another", Some("/pinned"));
+        assert_eq!(
+            plugin_owner(row, &[known.clone(), unrelated.clone()]),
+            Some("notes-plugin")
+        );
+        assert_eq!(plugin_owner(row, &[unrelated]), None);
+        assert_eq!(
+            plugin_owner(row, &[owner("notes-plugin", "namespace:lookup", None)]),
+            None
+        );
+        assert_eq!(
+            plugin_owner(
+                row,
+                &[
+                    known,
+                    owner("other-plugin", "namespace:lookup", Some("/pinned"))
+                ]
+            ),
+            None
+        );
+    }
 
     #[test]
     fn session_skills_keep_their_scope_and_have_no_global_actions_or_file_time() {

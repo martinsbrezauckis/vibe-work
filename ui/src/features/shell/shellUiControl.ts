@@ -120,6 +120,8 @@ export function registerShellRoutes(app: App): () => void {
       const { sessionId } = requiredBodyObject(body);
       if (sessionId !== null && typeof sessionId !== "string")
         throw new UiControlError("invalidParams", "sessionId must be a string or null");
+      if (sessionId !== null && sessionId.trim() === "")
+        throw new UiControlError("invalidParams", "Provide a chat ID.");
       shell.actions.selectSession(sessionId);
       return { selected: shell.store.get().selected };
     }),

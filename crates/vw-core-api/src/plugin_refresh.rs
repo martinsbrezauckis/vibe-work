@@ -362,6 +362,13 @@ impl Core {
     pub(crate) async fn refresh_plugins_held(&self, id: &str) -> Result<(), CoreError> {
         // An early refusal (`channels_admit.rs` checks again before hand-off): before the reopen mark below.
         crate::project_mcp::admit(&self.shared, "plugin/reload", &json!({"sessionId": id})).await?;
+        if !self.shared.channels.has_channel(id) {
+            if self.shared.stuck.is_stuck(id) {
+                return Err(crate::stuck::refusal(id, "plugin/reload"));
+            }
+            self.bounded_open(id, self.attach_session(Origin::Ui, id))
+                .await?;
+        }
         // A chat that ran is reattached after the reload, which binds Vibe Work's host hooks to it again. A chat
         // that never ran has no runtime yet: Vibe keeps the re-pin as its pending binding and builds the runtime at
         // its first turn from the session's own hook bindings (`_session.py::_rewrite_plugins`, `_host.py` `promote`).

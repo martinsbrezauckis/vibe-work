@@ -6,8 +6,10 @@ use crate::error::{CoreError, ErrorCode};
 use crate::keys::mistral_key_available;
 use crate::skills_rows::{board, lock_reason, representative, row_view};
 use crate::skills_view::{SkillsAction, SkillsResult};
+use serde_json::json;
 use std::path::Path;
 use std::sync::Mutex;
+use vw_protocol::{PluginCatalogEntry, PluginCatalogReadResponse};
 use vw_skills::{SkillsClient, SkillsTransport};
 
 use super::{BUSY, Transport, change_failure, refuse};
@@ -216,11 +218,40 @@ impl Core {
         let busy = self.skills_busy(folder);
         let places =
             crate::skill_times::SkillPlaces::new(&self.shared.instructions.own_home, folder);
+        let plugins = self.skill_plugin_catalog(origin, id, &view).await;
         // The rows' file times read the disk: off the async workers.
-        let view = tokio::task::spawn_blocking(move || board(view, busy, authenticated, &places))
-            .await
-            .map_err(|e| CoreError::new(ErrorCode::Internal, format!("skills list failed: {e}")))?;
+        let view = tokio::task::spawn_blocking(move || {
+            board(view, busy, authenticated, &places, &plugins)
+        })
+        .await
+        .map_err(|e| CoreError::new(ErrorCode::Internal, format!("skills list failed: {e}")))?;
         Ok(SkillsResult::View { view })
+    }
+
+    async fn skill_plugin_catalog(
+        &self,
+        origin: Origin,
+        id: &str,
+        view: &vw_skills::SkillsView,
+    ) -> Vec<PluginCatalogEntry> {
+        if !view
+            .skills
+            .iter()
+            .any(|row| row.source == Some(vw_skills::SkillsSource::Plugin))
+        {
+            return Vec::new();
+        }
+        self.forward(
+            origin,
+            "plugin_catalog/read",
+            json!({"sessionId": id}),
+            None,
+        )
+        .await
+        .ok()
+        .and_then(|reply| serde_json::from_value::<PluginCatalogReadResponse>(reply.result).ok())
+        .and_then(|catalog| catalog.plugins.plugins)
+        .unwrap_or_default()
     }
 }
 

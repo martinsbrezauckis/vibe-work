@@ -40,6 +40,7 @@ export function AccessMenu({
   return (
     <Selector
       testId="composer.composer-menus-selector"
+      horizontalBoundary=".content"
       compact
       includeValueInName
       dataChip="access"
@@ -96,6 +97,7 @@ export function ModelMenu({
     <>
       <Selector
         testId="composer.composer-menus-on-model"
+        horizontalBoundary=".content"
         compact
         label={wording(TEXT.modelChoose, { name: label })}
         title={
@@ -121,6 +123,7 @@ export function ModelMenu({
       />
       <Selector
         testId="composer.composer-menus-on-effort"
+        horizontalBoundary=".content"
         compact
         label={wording(TEXT.thinkingChoose, {
           name: effort === null ? TEXT.modelDefaultThinking : thinkingTerm(effort).name,

@@ -238,3 +238,88 @@ fn anchored_content_swapped_after_check_returns() {
         "anchored content FIFO results: swapped={swapped} finished={finished} normal={normal} missing={missing}"
     );
 }
+
+#[test]
+fn control_file_over_16mib_is_refused_by_read_regular() {
+    let root = root("regular-limit");
+    let path = root.join("large-control");
+    let over_limit = vec![b'#'; (16 << 20) + 1];
+    assert!(std::fs::write(&path, over_limit).is_ok());
+    let result = crate::read_fixed::regular(&path);
+    assert!(std::fs::remove_dir_all(&root).is_ok());
+    assert!(
+        result.is_err(),
+        "control files over 16 MiB must be refused without unbounded read"
+    );
+}
+
+#[test]
+fn direct_variable_read_fires_after_check_and_refuses_swapped_fifo() {
+    let root = root("variable-direct");
+    let path = root.join("var.txt");
+    assert!(std::fs::write(&path, b"plain\n").is_ok());
+    let checked = path.clone();
+    let finished = returns_within_two_seconds(move || {
+        set_swap_hook();
+        crate::read_fixed::variable(&checked, None).is_err()
+    });
+    let swapped = is_fifo(&path);
+    AFTER_CHECK.with(|hook| *hook.borrow_mut() = None);
+    assert!(std::fs::remove_file(&path).is_ok());
+    assert!(std::fs::write(&path, b"plain\n").is_ok());
+    let limited = crate::read_fixed::variable(&path, Some(4)).is_err();
+    let normal =
+        crate::read_fixed::variable(&path, Some(16)).is_ok_and(|bytes| bytes == b"plain\n");
+    assert!(std::fs::remove_dir_all(&root).is_ok());
+    assert!(
+        swapped && finished && limited && normal,
+        "direct variable read FIFO results: swapped={swapped} finished={finished} limited={limited} normal={normal}"
+    );
+}
+
+#[test]
+fn read_regular_swapped_after_check_refuses_fifo_and_allows_valid_file() {
+    let root = root("regular-fifo");
+    let path = root.join(".gitignore");
+    assert!(std::fs::write(&path, b"*.tmp\n").is_ok());
+    let checked = path.clone();
+    let finished = returns_within_two_seconds(move || {
+        set_swap_hook();
+        crate::read_fixed::regular(&checked).is_err()
+    });
+    let swapped = is_fifo(&path);
+    AFTER_CHECK.with(|hook| *hook.borrow_mut() = None);
+    assert!(std::fs::remove_file(&path).is_ok());
+    assert!(std::fs::write(&path, b"*.tmp\n").is_ok());
+    let normal = crate::read_fixed::regular(&path).is_ok_and(|bytes| bytes == b"*.tmp\n");
+    assert!(std::fs::remove_dir_all(&root).is_ok());
+    assert!(
+        swapped && finished && normal,
+        "regular control read FIFO results: swapped={swapped} finished={finished} normal={normal}"
+    );
+}
+
+#[test]
+fn read_blobs_bounded_refuses_output_over_cap() {
+    let root = root("blobs-cap");
+    let worktree = root.join("repo");
+    assert!(std::fs::create_dir_all(&worktree).is_ok());
+    git(&worktree, &["init", "-q"]);
+    let data = root.join("data");
+    assert!(crate::prepare_root(&data).is_ok());
+    let payload = vec![b'x'; 1024];
+    let repository = repo(&worktree);
+    let index = worktree.join(".git/index");
+    let id = match crate::objects::hash_bytes(&repository, &index, &payload) {
+        Ok(id) => id,
+        Err(err) => panic!("hash_bytes should store the test blob: {err}"),
+    };
+    let rejected = crate::objects::read_blobs_bounded(&repository, &index, &[id.as_str()], 64);
+    let accepted = crate::objects::read_blobs_bounded(&repository, &index, &[id.as_str()], 4096);
+    assert!(std::fs::remove_dir_all(&root).is_ok());
+    assert!(matches!(
+        rejected,
+        Err(crate::ChangesError::BaselineLost(_))
+    ));
+    assert!(accepted.is_ok_and(|blobs| blobs.get(&id).is_some_and(|b| b == &payload)));
+}

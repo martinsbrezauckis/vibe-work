@@ -33,6 +33,8 @@ use crate::stderr_ring;
 
 /// Commit only at the reserved writer slot, synchronously inside the caller's ordering guard.
 fn commit_frame(
+    shared: &Shared,
+    id: i64,
     method: &str,
     slot: mpsc::Permit<'_, WriterCmd>,
     bytes: Vec<u8>,
@@ -42,7 +44,9 @@ fn commit_frame(
     let mut bytes = Some(bytes);
     let mut commit = || {
         if let (Some(slot), Some(bytes)) = (slot.take(), bytes.take()) {
-            slot.send(WriterCmd::Frame(bytes));
+            shared.commit(id, || {
+                slot.send(WriterCmd::Frame(bytes));
+            });
         }
     };
     let refused = if let Some(check) = check {
@@ -51,12 +55,12 @@ fn commit_frame(
         commit();
         None
     };
-    // The frame is on the wire exactly when the slot was consumed, whatever the check returned.
-    let sent = slot.is_none();
+    // Consuming the slot queues the frame even if the check subsequently returns an error.
+    let committed = slot.is_none();
     if let Some(refused) = refused {
-        return Err((refused, sent));
+        return Err((refused, committed));
     }
-    if !sent {
+    if !committed {
         let error = RpcError::Local {
             method: method.to_owned(),
             source: Box::new(std::io::Error::other("request was not committed")),
@@ -282,6 +286,12 @@ impl Connection {
         self.shared.channel_id
     }
 
+    /// Whether a request for this method has been queued to the writer and still awaits a reply.
+    #[must_use]
+    pub fn has_committed_request(&self, method: &str) -> bool {
+        self.shared.has_committed_request(method)
+    }
+
     /// Sends a request and waits for its answer with the connection's default timeout.
     ///
     /// # Errors
@@ -355,7 +365,9 @@ impl Connection {
                 .method_timeouts
                 .iter()
                 .find(|(m, _)| m == method)
-                .map_or(shared.config.default_timeout, |(_, t)| *t)
+                .map(|(_, timeout)| *timeout)
+                .or_else(|| crate::config::manual_shell_reply_timeout(method, &params))
+                .unwrap_or(shared.config.default_timeout)
         });
         let policy = options.on_timeout.unwrap_or_else(|| {
             if shared.config.wedge_methods.iter().any(|m| m == method) {
@@ -410,12 +422,13 @@ impl Connection {
                 .reserve()
                 .await
                 .map_err(|_| self.dead_error())?;
-            if let Err((refused, sent)) = commit_frame(method, slot, bytes, check) {
-                if sent {
-                    // The frame was written: Vibe may still run it, so keep the usual caution.
+            if let Err((refused, committed)) = commit_frame(shared, id, method, slot, bytes, check)
+            {
+                if committed {
+                    // The frame is queued and may still reach Vibe after the refusal.
                     shared.forget(id);
                 } else {
-                    // Nothing was written: drop the entry without marking the channel uncertain.
+                    // This entry was never queued, so removing it introduces no uncertainty.
                     shared.forget_unsent(id);
                 }
                 return Err(refused);

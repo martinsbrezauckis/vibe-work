@@ -448,7 +448,7 @@ export const SETTINGS_INDEX: readonly SettingEntry[] = [
     id: "stream-idle-timeout",
     category: "models",
     label: "A silent answer counts as stalled after",
-    description: "Off: no silence limit.",
+    description: TEXT.streamIdleTimeoutDefaultDescription,
     keywords: "timeout stall stream idle network retry",
   },
   {
@@ -579,6 +579,13 @@ export const SETTINGS_INDEX: readonly SettingEntry[] = [
     label: "Take part in Mistral's experiments",
     description: "Needs usage data on.",
     keywords: "experiments features rollout privacy",
+  },
+  {
+    id: "network-use-proxy",
+    category: "network",
+    label: "Use a proxy",
+    description: "Use the saved proxy addresses or this computer's proxy settings.",
+    keywords: "proxy off on direct automatic system network retry",
   },
   {
     id: "network-proxy",

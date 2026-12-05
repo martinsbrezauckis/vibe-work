@@ -30,6 +30,9 @@ pub enum EngineError {
     /// The webview is not mounted (closed, suspended, never opened).
     #[error("the preview is not running")]
     NotMounted,
+    /// No native main document answered the isolated main-frame evaluation.
+    #[error("{}", crate::frames::MAIN_DOCUMENT_UNAVAILABLE)]
+    MainDocumentUnavailable,
     /// The platform cannot do this (the text says what and where).
     #[error("{0}")]
     Unsupported(String),

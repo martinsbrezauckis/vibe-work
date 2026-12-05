@@ -1,7 +1,7 @@
 //! Helper notification and status observations owned by the browser connection.
 //! Called by the owner pipe loop and status readers; uses the existing pairing/work state and UI events.
 //! Observations never grant authority or replay requests.
-use super::super::PairingState;
+use super::super::{PairingState, agent_browser::Browser};
 use super::pairing;
 use crate::core::Shared;
 use serde_json::{Value, json};
@@ -274,16 +274,19 @@ pub(in crate::chrome_control) fn update_work(
             &mut stop_unconfirmed,
         );
     for (chat, profile) in window_closed {
-        let browser = super::super::agent_browser::Browser::from_profile(&profile);
-        let message = vw_vocabulary::texts::BROWSER_PROFILE_WINDOW_CLOSED
-            .replace("{browser}", browser.name());
+        let browser = Browser::from_profile(&profile);
+        let message = if browser == Browser::Firefox {
+            "Vibe Work no longer controls this Firefox window.".to_owned()
+        } else {
+            vw_vocabulary::texts::BROWSER_PROFILE_WINDOW_CLOSED.replace("{browser}", browser.name())
+        };
         let _ = shared.store.apply(vw_session::Notification::new(
             "warning",
             json!({"sessionId":chat,"warning":{"code":"browser_window_closed","message":message}}),
         ));
     }
     for (chat, profile) in stop_unconfirmed {
-        let browser = super::super::agent_browser::Browser::from_profile(&profile);
+        let browser = Browser::from_profile(&profile);
         let message = format!(
             "{}: close its agent window by hand. Stop unconfirmed; try another browser.",
             browser.name()
@@ -297,5 +300,60 @@ pub(in crate::chrome_control) fn update_work(
     super::super::frames::observe(&shared, rows);
     if changed || released {
         publish(&shared);
+    }
+}
+
+#[cfg(all(test, feature = "your-firefox", feature = "your-edge"))]
+mod tests {
+    use super::*;
+    use crate::chrome_control::{agent_firefox_close_tests, profile_bindings, test_support};
+
+    #[tokio::test]
+    async fn firefox_control_loss_notice_does_not_claim_the_native_window_closed() {
+        let (core, _) = agent_firefox_close_tests::fixture("firefox-control-loss-notice").await;
+        let chrome = &core.shared.chrome_control;
+        let profile = "firefox:agent";
+        profile_bindings::remember(chrome, "s", profile, Some("controlled-tab"))
+            .expect("Firefox binding");
+        chrome
+            .work
+            .lock_or_recover()
+            .open("controlled-tab", "s", "active", profile, None);
+        test_support::chat(&core.shared, "other");
+        profile_bindings::remember(chrome, "other", "chrome:personal", None)
+            .expect("other chat binding");
+        let mut events = core.subscribe(None);
+        let disconnected = json!({"structuredContent":{
+            "version":1,"clientId":"vibework-owner","profiles":[],"sessions":[{
+                "sessionId":"controlled-tab","clientSessionId":"s","profileId":profile,
+                "state":"disconnected","capture":"unknown","suspensionReason":"WINDOW_CLOSED",
+                "target":null,"windowId":7,"scope":"window"
+            }]
+        }});
+        for _ in 0..2 {
+            update_work_for_test(&core.shared, &disconnected);
+        }
+        let mut notices = Vec::new();
+        while let Ok(Some(event)) =
+            tokio::time::timeout(std::time::Duration::from_millis(300), events.next()).await
+        {
+            let value = serde_json::to_value(event).expect("serialize event");
+            let params = &value["change"]["params"];
+            if params["warning"]["code"] == "browser_window_closed" {
+                notices.push(params.clone());
+            }
+        }
+        assert_eq!(notices.len(), 1, "one notice for the retired control lease");
+        assert_eq!(notices[0]["sessionId"], "s");
+        assert_eq!(profile_bindings::selected(chrome, "s"), None);
+        assert_eq!(
+            profile_bindings::selected(chrome, "other").as_deref(),
+            Some("chrome:personal")
+        );
+        assert_eq!(
+            notices[0]["warning"]["message"],
+            "Vibe Work no longer controls this Firefox window."
+        );
+        core.shutdown().await;
     }
 }

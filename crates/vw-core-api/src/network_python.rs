@@ -1,43 +1,94 @@
-//! Network Test's second handshake, using the installed Vibe's Python and TLS/proxy code, with the trust store
-//! Vibe's config selects (`enable_system_trust_store`), so the Test and Vibe's own connections agree.
-//! Called after the Rust client succeeds. No model key enters the isolated helper or its output.
+//! Network Test's HTTPS check uses the installed model transport's trust decision.
+//! No model key enters the isolated helper or its output.
 use std::process::Stdio;
 use std::time::Duration;
 
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
-use vw_mistral::network::{KEYS, NetworkSettings};
+use vw_keys::NetworkProbe;
+use vw_mistral::network::{self, KEYS, NetworkSettings, Probe, ProbeKind};
 
+use crate::network_test::{describe, verified_probe};
 use crate::network_view::{NetworkTestKind, NetworkTestView};
 
-pub(crate) async fn verify(
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum HttpsReply {
+    Reached { status: u16 },
+    Certificate { reason: Option<String> },
+    Failed,
+}
+
+impl HttpsReply {
+    fn probe(&self) -> Option<Probe> {
+        match self {
+            Self::Reached { status } => Some(Probe {
+                kind: if *status == 407 {
+                    ProbeKind::ProxySignInNeeded
+                } else {
+                    ProbeKind::Reached
+                },
+                status: Some(*status),
+            }),
+            Self::Certificate { .. } => Some(Probe {
+                kind: ProbeKind::CertificateNotTrusted,
+                status: None,
+            }),
+            Self::Failed => None,
+        }
+    }
+}
+
+pub(crate) async fn test(
     shared: &crate::core::Shared,
-    settings: &NetworkSettings,
-    view: &mut NetworkTestView,
-) {
+    guard: &NetworkProbe,
+    used: &NetworkSettings,
+    child: &NetworkSettings,
+    overridden: Vec<String>,
+) -> NetworkTestView {
     let url = &shared.config.network_test_url;
-    if !view.reached || !url.starts_with("https://") {
-        return;
+    let https = url::Url::parse(url).is_ok_and(|parsed| parsed.scheme() == "https");
+    let tls = if https {
+        check(shared, child, url).await
+    } else {
+        None
+    };
+    let from_vibe = tls.as_ref().and_then(HttpsReply::probe);
+    let (probe, route) = if let Some(probe) = from_vibe {
+        (probe, guard.route_used(used, child, url))
+    } else {
+        // Keep the Rust client for HTTP and for diagnosing an HTTPS transport
+        // failure when Vibe could not return a certificate or HTTP result.
+        let settings = guard.settings_for_rust_probe(used);
+        let probe = network::probe(&settings, url).await;
+        (probe, guard.route_used(used, &settings, url))
+    };
+    let probe = network::classify_guarded_probe(
+        probe,
+        guard.proxy_lookup_failed(),
+        guard.proxy_connect_failed(),
+    );
+    let mut view = describe(verified_probe(probe, route), used, overridden, route);
+    if let Some(HttpsReply::Certificate { reason }) = tls {
+        view.summary = certificate_summary(reason.as_deref());
+        view.next_step =
+            Some("Ask your IT department for a certificate chain that meets these checks.".into());
+    } else if https
+        && from_vibe.is_none()
+        && matches!(
+            view.kind,
+            NetworkTestKind::Reached | NetworkTestKind::CertificateNotTrusted
+        )
+    {
+        // A Rust diagnostic cannot accept or reject a certificate on Vibe's behalf.
+        view.reached = false;
+        view.kind = NetworkTestKind::Failed;
+        view.summary = unverified_summary().into();
+        view.next_step =
+            Some("Check that Vibe is installed, then try the connection test again.".into());
     }
-    let checked = check(shared, settings, url).await;
-    match checked.as_ref().and_then(|v| v["kind"].as_str()) {
-        Some("reached") => {}
-        Some("certificate") => {
-            view.reached = false;
-            view.kind = NetworkTestKind::CertificateNotTrusted;
-            view.summary = certificate_summary(checked.as_ref().and_then(|v| v["reason"].as_str()));
-            view.next_step = Some(
-                "Ask your IT department for a certificate chain that meets these checks.".into(),
-            );
-        }
-        _ => {
-            view.reached = false;
-            view.kind = NetworkTestKind::Failed;
-            view.summary = unverified_summary().into();
-            view.next_step =
-                Some("Check that Vibe is installed, then try the connection test again.".into());
-        }
-    }
+    view
 }
 
 fn certificate_summary(reason: Option<&str>) -> String {
@@ -55,12 +106,16 @@ async fn check(
     shared: &crate::core::Shared,
     settings: &NetworkSettings,
     url: &str,
-) -> Option<Value> {
+) -> Option<HttpsReply> {
     let python = shared.plugin_approvals.vibe_python()?;
-    let values: serde_json::Map<String, Value> = KEYS
+    let mut values: serde_json::Map<String, Value> = KEYS
         .iter()
         .filter_map(|key| settings.get(key).map(|value| ((*key).into(), value.into())))
         .collect();
+    if settings.has_proxy() {
+        let bypass = network::with_loopback(settings.no_proxy.as_deref().unwrap_or_default());
+        values.insert("NO_PROXY".into(), bypass.into());
+    }
     let system_trust_store = system_trust_store(&shared.instructions.own_home.join("config.toml"));
     let input = serde_json::to_vec(
         &json!({"url":url, "settings":values, "systemTrustStore": system_trust_store}),
@@ -74,7 +129,18 @@ async fn check(
         }
     }
     let mut child = command
-        .args(["-I", "-B", "-c", include_str!("network_python.py")])
+        .args([
+            "-I",
+            "-B",
+            "-c",
+            concat!(
+                include_str!("../../vw-supervisor/src/vibe_guard_versions.py"),
+                "\n",
+                include_str!("../../vw-supervisor/src/vibe_tls_guard.py"),
+                "\n",
+                include_str!("network_python.py"),
+            ),
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -95,9 +161,8 @@ async fn check(
         .flatten()
 }
 
-/// Vibe's own `enable_system_trust_store` from its config (Vibe's default, false, when the key is absent or the file
-/// cannot be read), so the helper builds the same TLS context the server pinned at start: the operating system's
-/// store (`truststore`) or the bundled certifi file. Vibe Work writes `true` at launch (`vw_host::trust_store`).
+/// Read Vibe's `enable_system_trust_store`. Fall back to false when the setting
+/// is absent, invalid or unreadable. The app launch adds `true` to a missing setting (`vw_host::trust_store`).
 fn system_trust_store(config: &std::path::Path) -> bool {
     std::fs::read_to_string(config)
         .ok()
@@ -108,6 +173,24 @@ fn system_trust_store(config: &std::path::Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn network_probe_reads_only_an_explicit_system_trust_setting() {
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join("config.toml");
+        assert!(!super::system_trust_store(&config));
+        for (text, enabled) in [
+            ("enable_system_trust_store = true", true),
+            ("enable_system_trust_store = false", false),
+            ("", false),
+            ("[other]\nenable_system_trust_store = true", false),
+            ("enable_system_trust_store = 'true'", false),
+            ("[unterminated", false),
+        ] {
+            std::fs::write(&config, text).unwrap();
+            assert_eq!(super::system_trust_store(&config), enabled, "{text:?}");
+        }
+    }
+
     #[test]
     fn network_failures_name_the_current_vibe_without_an_old_version() {
         assert_eq!(

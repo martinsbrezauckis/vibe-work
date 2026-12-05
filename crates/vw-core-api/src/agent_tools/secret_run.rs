@@ -277,7 +277,7 @@ pub(super) fn command_text(program: &str, args: &[String]) -> String {
         .chain(args.iter().map(String::as_str))
         .map(|w| {
             if w.is_empty()
-                || w.contains(|c: char| c.is_whitespace() || "'\"\\$`;&|<>()".contains(c))
+                || w.contains(|c: char| c.is_whitespace() || "'\"\\$`;&|<>()#".contains(c))
             {
                 format!("'{}'", w.replace('\'', "'\\''"))
             } else {

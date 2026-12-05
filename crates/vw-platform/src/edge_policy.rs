@@ -173,7 +173,7 @@ mod tests {
         };
         let lists = |name: &str| match name {
             "NativeMessagingAllowlist" => vec![
-                RegistryValue::String("host.Mārtiņš ; $`&".into()),
+                RegistryValue::String("host.Vārtiņš ; $`&".into()),
                 RegistryValue::Other,
             ],
             "ExtensionInstallBlocklist" => vec![RegistryValue::String("  *  ".into())],
@@ -184,7 +184,7 @@ mod tests {
             json!({
                 "NativeMessagingUserLevelHosts":false,
                 "ExtensionSettings":{"*":{"installation_mode":"blocked"}},
-                "NativeMessagingAllowlist":["host.Mārtiņš ; $`&"],
+                "NativeMessagingAllowlist":["host.Vārtiņš ; $`&"],
                 "ExtensionInstallBlocklist":["*"]
             })
         );
@@ -230,14 +230,14 @@ mod tests {
         )
         .unwrap();
         let (list, _) = key.create_subkey("NativeMessagingAllowlist").unwrap();
-        list.set_value("1", &"host.Mārtiņš ; $`&").unwrap();
+        list.set_value("1", &"host.Vārtiņš ; $`&").unwrap();
         list.set_value("2", &1u32).unwrap();
         assert_eq!(
             read_key(&key),
             json!({
                 "NativeMessagingUserLevelHosts":false,
                 "ExtensionSettings":{"*":{"installation_mode":"blocked"}},
-                "NativeMessagingAllowlist":["host.Mārtiņš ; $`&"]
+                "NativeMessagingAllowlist":["host.Vārtiņš ; $`&"]
             })
         );
         key.set_value("ExtensionSettings", &vec!["wrong", "type"])
@@ -246,7 +246,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             read_key(&key),
-            json!({"NativeMessagingAllowlist":["host.Mārtiņš ; $`&"]})
+            json!({"NativeMessagingAllowlist":["host.Vārtiņš ; $`&"]})
         );
     }
 }

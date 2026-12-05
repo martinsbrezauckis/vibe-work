@@ -83,6 +83,9 @@ pub enum OcrError {
     /// No answer, or an answer that could not be read.
     #[error("Could not reach Mistral OCR: {0}.")]
     Network(String),
+    /// The selected proxy did not answer the connection attempt.
+    #[error("{}", crate::network::PROXY_UNREACHABLE_REASON)]
+    ProxyUnreachable,
     /// The key cannot be put in a header.
     #[error("{}", crate::status_text::MALFORMED_STORED_KEY)]
     MalformedKey,
@@ -145,6 +148,9 @@ fn status_error(status: u16) -> OcrError {
 }
 
 fn network(error: &reqwest::Error) -> OcrError {
+    if crate::network::proxy_dial_failed(error) {
+        return OcrError::ProxyUnreachable;
+    }
     OcrError::Network(
         if error.is_timeout() {
             "the request timed out"

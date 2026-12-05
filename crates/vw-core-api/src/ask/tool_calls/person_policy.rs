@@ -1,25 +1,21 @@
 //! Person-set tool rules shared by native hook calls and Vibe Work MCP tools.
 use super::{Arc, LockRecover, Shared, Value, approve_inner, explicit_rules, json, mcp_names};
 
-async fn person_rules(
-    shared: &Arc<Shared>,
-    owner: &str,
-    source: &str,
-) -> Result<(explicit_rules::Rules, explicit_rules::Context), String> {
-    let context = person_context(shared, owner, source);
-    let Some(tools) = shared.agent_tools.clone() else {
-        // No hook or MCP bridge exists in this core (offline fixtures and unavailable tools).
-        return Ok((explicit_rules::Rules::default(), context));
-    };
-    let lookup = context.clone();
-    let (rules, revisions) =
-        tokio::task::spawn_blocking(move || tools.tool_asks.rules.lock_or_recover().read(&lookup))
-            .await
-            .map_err(|_| "Not run: cannot check this chat's tool rules.".to_owned())?;
-    if shared.ask_grants.advance_revisions(&revisions) {
-        shared.emit(super::super::grants::event(shared));
+const RULE_CHANGED: &str = "Not run: the user's tool rule changed while approval was pending. Ask the user to approve a new call.";
+
+/// The rule, its governing config keys, and the source context sampled before approval.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ToolRule {
+    pub(super) rule: explicit_rules::Rule,
+    context: explicit_rules::Context,
+    keys: Option<Vec<String>>,
+    revisions: Vec<explicit_rules::Revision>,
+}
+
+impl ToolRule {
+    pub(crate) fn is_ask(&self) -> bool {
+        self.rule == explicit_rules::Rule::Ask
     }
-    Ok((rules?, context))
 }
 
 pub(super) fn person_context(
@@ -42,28 +38,26 @@ pub(super) fn person_context(
         })
         .map(|c| c.folders)
         .unwrap_or_default();
-    let agent = shared
-        .store
-        .runtime(source)
-        .or_else(|| shared.store.runtime(owner))
-        .and_then(|runtime| {
-            runtime
-                .pointer("/activeAgent/name")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
-        .or_else(|| {
-            shared
-                .store
-                .view(source)
-                .or_else(|| shared.store.view(owner))
-                .and_then(|view| {
+    let agent_of = |id: &str| {
+        shared
+            .store
+            .runtime(id)
+            .and_then(|runtime| {
+                runtime
+                    .pointer("/activeAgent/name")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .or_else(|| {
+                shared.store.view(id).and_then(|view| {
                     view.state
                         .pointer("/session/agent/name")
                         .and_then(Value::as_str)
                         .map(str::to_owned)
                 })
-        });
+            })
+    };
+    let agent = agent_of(source).or_else(|| (owner != source).then(|| agent_of(owner)).flatten());
     explicit_rules::Context {
         source: source.to_owned(),
         home: shared.instructions.own_home.clone(),
@@ -73,29 +67,33 @@ pub(super) fn person_context(
     }
 }
 
-async fn person_rule_with_context(
-    shared: &Arc<Shared>,
+pub(super) fn current_tool_rule(
+    shared: &Shared,
     owner: &str,
     source: &str,
     tool: &str,
-) -> Result<
-    (
-        explicit_rules::Rule,
-        bool,
-        explicit_rules::Context,
-        Vec<explicit_rules::Revision>,
-    ),
-    String,
-> {
-    let (rules, context) = person_rules(shared, owner, source).await?;
+) -> Result<ToolRule, String> {
+    let context = person_context(shared, owner, source);
+    let rules = if let Some(tools) = &shared.agent_tools {
+        let (rules, revisions) = tools.tool_asks.rules.lock_or_recover().read(&context);
+        if shared.ask_grants.advance_revisions(&revisions) {
+            shared.emit(super::super::grants::event(shared));
+        }
+        rules?
+    } else {
+        explicit_rules::Rules::default()
+    };
     let revisions = rules.revisions();
     let runtime = shared
         .store
         .runtime(source)
         .or_else(|| shared.store.runtime(owner))
         .unwrap_or(Value::Null);
-    let (rule, unmapped) = match mcp_names::resolve(tool, &runtime) {
-        mcp_names::Resolution::Exact { config_key, .. } => (rules.for_names(&[config_key]), false),
+    let (rule, keys) = match mcp_names::resolve(tool, &runtime) {
+        mcp_names::Resolution::Exact { config_key, .. } => {
+            let keys = vec![config_key];
+            (rules.for_names(&keys), Some(keys))
+        }
         mcp_names::Resolution::Unmapped { servers } => {
             // A provided route without a unique raw config key cannot bypass a person's rule.
             // If Vibe has not published the source catalogue, every explicit rule is a candidate.
@@ -108,13 +106,19 @@ async fn person_rule_with_context(
                         decision.stricter(rules.for_server(server))
                     })
             };
-            (rule, true)
+            (rule, None)
         }
         mcp_names::Resolution::NotProvided => {
-            (rules.for_names(&explicit_rules::governing(tool)), false)
+            let keys = explicit_rules::governing(tool);
+            (rules.for_names(&keys), Some(keys))
         }
     };
-    Ok((rule, unmapped, context, revisions))
+    Ok(ToolRule {
+        rule,
+        context,
+        keys,
+        revisions,
+    })
 }
 
 async fn person_rule(
@@ -122,23 +126,61 @@ async fn person_rule(
     owner: &str,
     source: &str,
     tool: &str,
-) -> Result<(explicit_rules::Rule, bool), String> {
-    person_rule_with_context(shared, owner, source, tool)
+) -> Result<ToolRule, String> {
+    let shared = shared.clone();
+    let (owner, source, tool) = (owner.to_owned(), source.to_owned(), tool.to_owned());
+    tokio::task::spawn_blocking(move || current_tool_rule(&shared, &owner, &source, &tool))
         .await
-        .map(|(rule, unmapped, _, _)| (rule, unmapped))
+        .map_err(|_| "Not run: cannot check this chat's tool rules.".to_owned())?
 }
 
-/// Observe previously sampled sources after a Vibe-owned settings write.
-pub(crate) async fn observe_sources(shared: &Arc<Shared>) {
+/// Observe the app-owned file before Settings writes it, so an earlier edit cannot be kept as part of this write.
+pub(crate) fn settings_before_write(shared: &Shared) -> Option<explicit_rules::SettingsRules> {
+    let tools = shared.agent_tools.as_ref()?;
+    let before = tools
+        .tool_asks
+        .rules
+        .lock_or_recover()
+        .settings_rules(&shared.instructions.own_home)?;
+    if shared
+        .ask_grants
+        .advance_revisions(&[before.file.clone(), before.binding.clone()])
+    {
+        shared.emit(super::super::grants::event(shared));
+    }
+    Some(before)
+}
+
+pub(crate) async fn settings_after_write(
+    shared: &Arc<Shared>,
+    before: Option<explicit_rules::SettingsRules>,
+) {
     let Some(tools) = shared.agent_tools.clone() else {
         return;
     };
-    let revisions = tokio::task::spawn_blocking(move || {
-        tools.tool_asks.rules.lock_or_recover().observe_sources()
+    let core = shared.clone();
+    let changed = tokio::task::spawn_blocking(move || {
+        let (after, revisions) = {
+            let mut cache = tools.tool_asks.rules.lock_or_recover();
+            let after = before
+                .as_ref()
+                .and_then(|_| cache.settings_rules(&core.instructions.own_home));
+            (after, cache.observe_sources())
+        };
+        if let Some((before, after)) = before.zip(after) {
+            let mut contexts = core.ask_grants.rule_contexts();
+            contexts.retain(|(owner, context)| {
+                person_context(&core, owner, &context.source) == *context
+            });
+            core.ask_grants
+                .advance_settings_revisions(&revisions, &before, &after, &contexts)
+        } else {
+            core.ask_grants.advance_revisions(&revisions)
+        }
     })
     .await;
-    match revisions {
-        Ok(revisions) if shared.ask_grants.advance_revisions(&revisions) => {
+    match changed {
+        Ok(true) => {
             shared.emit(super::super::grants::event(shared));
         }
         Err(error) => {
@@ -158,92 +200,89 @@ pub(super) async fn grant_rule(
     source_override: Option<&str>,
 ) -> Option<crate::ask::grants::RuleSnapshot> {
     let (owner, source, tool) = pending.rule_target()?;
-    person_rule_with_context(shared, owner, source_override.unwrap_or(source), tool)
+    person_rule(shared, owner, source_override.unwrap_or(source), tool)
         .await
         .ok()
-        .map(
-            |(rule, _, context, revisions)| crate::ask::grants::RuleSnapshot {
-                was_ask: rule == explicit_rules::Rule::Ask,
-                context,
-                revisions,
-            },
-        )
+        .map(|sample| crate::ask::grants::RuleSnapshot {
+            was_ask: sample.is_ask(),
+            context: sample.context,
+            keys: sample.keys,
+            revisions: sample.revisions,
+        })
 }
 
-fn never_reason(tool: &str, unmapped: bool) -> String {
+pub(super) fn never_reason(tool: &str, unmapped: bool) -> String {
     if unmapped {
         format!(
             "Not run: your rule says Never; the provided tool name {tool} could not be matched to one config entry."
         )
+    } else if let Some(plain) = tool
+        .strip_prefix("mcp_vw.")
+        .and_then(vw_vocabulary::own_tool)
+    {
+        format!("Not run: your rule for \"{plain}\" says Never.")
     } else {
         let tool = tool.strip_prefix("file_system.").unwrap_or(tool);
         format!("Not run: your rule for {tool} says Never.")
     }
 }
 
-/// Display Vibe's own Never refusal with the same sentence as the app hook. The upstream
-/// approval source and exact denial identify this rule; status, code and decision stay refused.
-pub(crate) fn project_never(value: &mut Value) {
-    fn state(value: &mut Value, tool: Option<&str>) {
-        let Some(upstream) = value["error"]["message"].as_str() else {
-            return;
-        };
-        let Some(name) = upstream
-            .strip_prefix("Tool 'vw_")
-            .and_then(|text| text.strip_suffix("' is permanently disabled"))
-            .filter(|name| vw_agent_tools::wire::tools::SESSION_TOOLS.contains(name))
-        else {
-            return;
-        };
-        let configured = format!("mcp_vw.{name}");
-        if value["approvalSource"] != "never"
-            || value["error"]["code"] != "tool_denied"
-            || tool.is_some_and(|tool| tool != configured)
-        {
-            return;
-        }
-        let upstream = upstream.to_owned();
-        let reason = never_reason(&configured, false);
-        for pointer in [
-            "/error/message",
-            "/output/error/message",
-            "/display/message",
-        ] {
-            if let Some(message) = value.pointer_mut(pointer)
-                && message.as_str() == Some(upstream.as_str())
-            {
-                *message = json!(reason);
-            }
-        }
-        value["outputText"] = json!(reason);
+fn check_answer(admitted: &ToolRule, current: &ToolRule, tool: &str) -> Result<(), String> {
+    if current.rule == explicit_rules::Rule::Never {
+        return Err(never_reason(tool, current.keys.is_none()));
     }
-    if value["type"] == "effect" {
-        let tool = value["detail"]["toolName"].as_str().map(str::to_owned);
-        if let Some(tool) = tool.filter(|tool| tool.starts_with("mcp_vw."))
-            && let Some(body) = value.get_mut("state")
-        {
-            state(body, Some(&tool));
-        }
-        return;
+    if admitted != current {
+        return Err(RULE_CHANGED.into());
     }
-    if value["path"] == "/state" {
-        if let Some(body) = value.get_mut("value") {
-            state(body, None);
-        }
-        return;
+    Ok(())
+}
+
+pub(super) async fn check_retained_ask(
+    shared: &Arc<Shared>,
+    owner: &str,
+    source: &str,
+    tool: &str,
+    admitted: &ToolRule,
+) -> Result<(), String> {
+    let configured = format!("mcp_vw.{tool}");
+    let current = person_rule(shared, owner, source, &configured).await?;
+    check_answer(admitted, &current, &configured)
+}
+
+/// A native card can precede the hook. Bind its original rule before the card is visible.
+pub(crate) fn record_native_card_rule(shared: &Shared, owner: &str, source: &str, entry: &Value) {
+    if let Some(ledger) = crate::one_ask::of(shared) {
+        let rule = entry["detail"]["effect"]["toolName"]
+            .as_str()
+            .filter(|_| entry["detail"]["kind"] == "approval")
+            .and_then(|tool| current_tool_rule(shared, owner, source, tool).ok());
+        ledger.card_opened_with_rule(entry, rule);
     }
-    match value {
-        Value::Array(items) => items.iter_mut().for_each(project_never),
-        Value::Object(fields) => {
-            // Only protocol containers: a tool's inputs and outputs remain verbatim.
-            for key in ["state", "history", "entries", "items", "entry", "patch"] {
-                if let Some(body) = fields.get_mut(key) {
-                    project_never(body);
-                }
-            }
-        }
-        _ => {}
-    }
+}
+
+fn earlier_ask(
+    shared: &Shared,
+    owner: &str,
+    source: &str,
+    call: &str,
+    tool: &str,
+    input: &Value,
+    current: &ToolRule,
+) -> Result<bool, String> {
+    let rule = crate::one_ask::of(shared).and_then(|ledger| {
+        ledger
+            .card_rule_for_call(source, call, tool, input)
+            .or_else(|| {
+                (owner != source)
+                    .then(|| ledger.card_rule_for_call(owner, call, tool, input))
+                    .flatten()
+            })
+    });
+    let Some(rule) = rule.filter(ToolRule::is_ask) else {
+        return Ok(false);
+    };
+    check_answer(&rule, current, tool)?;
+    Ok(true)
 }
 
 fn person_rule_effect(tool: &str, input: &Value) -> Value {
@@ -311,42 +350,48 @@ pub(crate) async fn person_rule_in_hook(
             .ok_or_else(|| format!("Not run: missing {key} in the tool check."))
     };
     let source = field("session_id")?;
-    let call = field("tool_call_id")?;
-    let tool = field("tool_name")?;
-    let owner = payload["parent_session_id"]
-        .as_str()
-        .filter(|id| !id.is_empty())
-        .unwrap_or(source);
-    let ticket = crate::stops::hook_ticket(shared, source, owner)?;
-    let (rule, unmapped) = person_rule(shared, owner, source, tool).await?;
-    let decision = match rule {
+    let (call, tool) = (field("tool_call_id")?, field("tool_name")?);
+    let owner = crate::agent_tools::hook_rules::parent_session_id(
+        payload,
+        "parent_session_id",
+        source,
+        "Not run: invalid parent_session_id in the tool check.",
+    )?;
+    let admission = crate::stops::HookAdmission::admit(shared, source, owner, payload).await?;
+    let admitted = person_rule(shared, owner, source, tool).await?;
+    admission.check(shared)?;
+    // The native bash card omits the hook-only timeout. Match the rest of the input exactly.
+    let native_effect = person_rule_runtime_effect(tool, &payload["tool_input"]);
+    let earlier_card = earlier_ask(
+        shared,
+        owner,
+        source,
+        call,
+        tool,
+        &native_effect["input"],
+        &admitted,
+    )?;
+    let decision = match admitted.rule {
         explicit_rules::Rule::Unset => Ok(()),
-        explicit_rules::Rule::Never => Err(never_reason(tool, unmapped)),
+        explicit_rules::Rule::Never => Err(never_reason(tool, admitted.keys.is_none())),
         explicit_rules::Rule::Ask => {
-            // Vibe's native card can arrive before the hook on Windows. Match the
-            // complete input on that card, whose bash shape omits hook-only timeout.
-            let native_effect = person_rule_runtime_effect(tool, &payload["tool_input"]);
-            let earlier_card = crate::one_ask::of(shared).is_some_and(|ledger| {
-                ledger.card_yes_for_call(source, call, tool, &native_effect["input"])
-                    || ledger.card_yes_for_call(owner, call, tool, &native_effect["input"])
-            });
             if !earlier_card {
                 let detail = json!({"kind":"approval", "vwPersonToolRule":true,
                     "effect":person_rule_effect(tool, &payload["tool_input"]),
                     "requiredPermissions":[]});
                 approve_person_rule(shared, owner, source, call, detail).await?;
+                admission.check(shared)?;
             }
-            let (rule, unmapped) = person_rule(shared, owner, source, tool).await?;
-            if rule == explicit_rules::Rule::Never {
-                return Err(never_reason(tool, unmapped));
-            }
+            let current = person_rule(shared, owner, source, tool).await?;
+            admission.check(shared)?;
+            check_answer(&admitted, &current, tool)?;
             if !earlier_card && let Some(ledger) = crate::one_ask::of(shared) {
                 ledger.note_person_ask_yes(&[source, owner], call, &native_effect);
             }
             Ok(())
         }
     };
-    crate::stops::hook_ticket_still(shared, source, owner, ticket)?;
+    admission.check(shared)?;
     decision
 }
 /// Match the same browser package scope as an ordinary app card, when one applies.
@@ -381,6 +426,7 @@ fn grant_entry(tool: &str, args: &Value) -> Value {
 }
 
 /// Applies the person-set rule before the ordinary access-mode card.
+#[cfg(test)]
 pub(super) async fn permission(
     shared: &Arc<Shared>,
     owner: &str,
@@ -389,9 +435,23 @@ pub(super) async fn permission(
     tool: &str,
     args: &Value,
 ) -> Result<bool, String> {
+    settle_permission(shared, owner, source, call, tool, args)
+        .await
+        .map(|rule| rule.is_ask())
+}
+
+pub(super) async fn settle_permission(
+    shared: &Arc<Shared>,
+    owner: &str,
+    source: &str,
+    call: &str,
+    tool: &str,
+    args: &Value,
+) -> Result<ToolRule, String> {
     let configured = format!("mcp_vw.{tool}");
-    let (explicit, _, context, _) =
-        person_rule_with_context(shared, owner, source, &configured).await?;
+    let admitted = person_rule(shared, owner, source, &configured).await?;
+    let earlier_card = earlier_ask(shared, owner, source, call, &configured, args, &admitted)?;
+    let explicit = admitted.rule;
     #[cfg(test)]
     if source == "grant-race-fixture" {
         super::race_tests::READY.notify_one();
@@ -401,37 +461,30 @@ pub(super) async fn permission(
         false
     } else {
         let entry = grant_entry(&configured, args);
-        let (covered, removed) = shared
-            .ask_grants
-            .person_rule_match(owner, &entry, explicit, &context);
+        let (covered, removed) =
+            shared
+                .ask_grants
+                .person_rule_match(owner, &entry, explicit, &admitted.context);
         if removed {
             shared.emit(super::super::grants::event(shared));
         }
         covered
     };
-    let explicit_approved = match explicit {
-        explicit_rules::Rule::Unset => false,
+    match explicit {
+        explicit_rules::Rule::Unset => (),
         explicit_rules::Rule::Never => return Err(never_reason(&configured, false)),
         explicit_rules::Rule::Ask => {
-            let earlier_card = crate::one_ask::of(shared).is_some_and(|ledger| {
-                ledger.card_yes_for_call(source, call, &configured, args)
-                    || ledger.card_yes_for_call(owner, call, &configured, args)
-            });
             if !earlier_card && !grant_covers {
                 let detail = json!({"kind":"approval", "vwPersonToolRule":true,
                     "effect":{"kind":"tool", "toolName":configured,
                     "input":args}, "requiredPermissions":[]});
                 approve_person_rule(shared, owner, source, call, detail).await?;
             }
-            if person_rule(shared, owner, source, &configured).await?.0
-                == explicit_rules::Rule::Never
-            {
-                return Err(never_reason(&configured, false));
-            }
-            true
+            let current = person_rule(shared, owner, source, &configured).await?;
+            check_answer(&admitted, &current, &configured)?;
         }
-    };
-    Ok(explicit_approved)
+    }
+    Ok(admitted)
 }
 
 async fn approve_person_rule(

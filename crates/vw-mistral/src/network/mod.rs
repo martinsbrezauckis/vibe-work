@@ -27,8 +27,8 @@
 //! (`network`: read, test, save), the app (`startup`: loads the saved settings before the first client exists), vw-gate
 //! (`confirm_text`: masking).
 //! Invariants:
-//! - Settings are applied at the start of the process (and by the Test button, to a throwaway client). A client
-//!   that already exists keeps what it was built with, so a saved change takes effect at the next start.
+//! - Settings are applied at launch and after a confirmed Save. The key service rebuilds its clients, and
+//!   retained app request clients check the current route before opening a new socket.
 //! - An invalid selected manual proxy refuses that request type before a direct socket opens.
 //!   Unreadable certificate values are logged without their content and skipped.
 //! - Nothing here logs a proxy address unmasked.
@@ -42,6 +42,8 @@ mod check;
 mod prepare;
 mod probe;
 mod record;
+mod route;
+pub use route::ProxyRoute;
 mod system;
 
 pub use system::{
@@ -60,7 +62,9 @@ pub use check::{
     has_sign_in, mask_proxy_url, scrub, with_loopback, without_loopback,
 };
 pub use prepare::{PreparedSettings, prepare_settings};
-pub use probe::{Probe, ProbeKind, classify_guarded_probe, classify_request_error, probe};
+pub use probe::{
+    Probe, ProbeKind, classify_guarded_probe, classify_request_error, probe, proxy_dial_failed,
+};
 pub use record::{LoadedSettings, NetworkMacKey, read_settings, seal_settings};
 
 /// Vibe's six keys, in the order its `/proxy-setup` lists them.
@@ -97,6 +101,8 @@ pub struct NetworkSettings {
     pub ssl_cert_file: Option<PathBuf>,
     /// `SSL_CERT_DIR`: a folder of extra trusted certificates.
     pub ssl_cert_dir: Option<PathBuf>,
+    // The app-only choice is authenticated in its own record, never taken from an environment or Vibe file.
+    proxy_disabled: bool,
     // Only verified records supply these snapshots; launch never rereads saved CA paths.
     file_certificates: Option<Vec<u8>>,
     dir_certificates: Option<Vec<Vec<u8>>>,
@@ -113,6 +119,7 @@ impl fmt::Debug for NetworkSettings {
             .field("https_proxy", &masked(&self.https_proxy))
             .field("all_proxy", &masked(&self.all_proxy))
             .field("no_proxy", &self.no_proxy)
+            .field("proxy_enabled", &self.proxy_enabled())
             .field("ssl_cert_file", &self.ssl_cert_file)
             .field("ssl_cert_dir", &self.ssl_cert_dir)
             .finish_non_exhaustive()
@@ -251,6 +258,7 @@ impl NetworkSettings {
                 .is_none()
                 .then(|| saved.dir_certificates.clone())
                 .flatten(),
+            proxy_disabled: saved.proxy_route(Some(environment)) == ProxyRoute::Direct,
             key_traffic_blocked: saved.key_traffic_blocked || environment.key_traffic_blocked,
         }
     }
@@ -278,7 +286,20 @@ impl NetworkSettings {
     /// True when no key is set.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        KEYS.iter().all(|key| self.get(key).is_none())
+        self.proxy_enabled() && KEYS.iter().all(|key| self.get(key).is_none())
+    }
+
+    /// Whether this record uses proxies. The default and legacy records use the proxy.
+    #[must_use]
+    pub fn proxy_enabled(&self) -> bool {
+        self.proxy_route(None) != ProxyRoute::Direct
+    }
+
+    /// Set the app-owned mode without changing the saved proxy addresses or exceptions.
+    #[must_use]
+    pub fn with_proxy_enabled(mut self, enabled: bool) -> Self {
+        self.proxy_disabled = !enabled;
+        self
     }
 
     /// True when at least one proxy address is set.
@@ -290,7 +311,11 @@ impl NetworkSettings {
     /// True when proxy routing or extra trust anchors require authenticated Save provenance.
     #[must_use]
     pub fn has_custom(&self) -> bool {
-        self.has_proxy() || self.ssl_cert_file.is_some() || self.ssl_cert_dir.is_some()
+        self.proxy_disabled
+            || self.has_proxy()
+            || self.no_proxy.is_some()
+            || self.ssl_cert_file.is_some()
+            || self.ssl_cert_dir.is_some()
     }
 
     /// The same settings with a different value for one key (`None` clears it).
@@ -338,15 +363,34 @@ impl NetworkSettings {
     /// The update client's route stays authorized for every new connection, including after a
     /// vault transition or relay shutdown while a check or package download is in progress.
     pub fn apply_update(&self, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+        self.apply_current_route(builder, true)
+    }
+
+    /// Apply a snapshot to an app-owned client that may still have clones in an ongoing operation.
+    pub(crate) fn apply_current_route(
+        &self,
+        builder: reqwest::ClientBuilder,
+        update: bool,
+    ) -> reqwest::ClientBuilder {
+        self.guard_current_route(self.apply(builder), update)
+    }
+
+    pub(crate) fn guard_current_route(
+        &self,
+        builder: reqwest::ClientBuilder,
+        update: bool,
+    ) -> reqwest::ClientBuilder {
         let route = self.clone();
-        self.apply(builder)
+        // A retained client must recheck the route even for a follow-up request. Idle HTTP/1
+        // connections and an active HTTP/2 session could otherwise bypass the connector check.
+        builder
+            .pool_max_idle_per_host(0)
+            .http1_only()
             .connector_layer(tower::filter::FilterLayer::new(move |request| {
-                if system::update_route_ready() && *current() == route {
+                if *current() == route && (!update || system::update_route_ready()) {
                     Ok(request)
                 } else {
-                    Err(std::io::Error::other(
-                        "the update network route is not ready",
-                    ))
+                    Err(std::io::Error::other("the network route changed"))
                 }
             }))
     }
@@ -358,6 +402,9 @@ impl NetworkSettings {
                     "saved Network settings were rejected",
                 ))
             }));
+        }
+        if self.proxy_route(None) == ProxyRoute::Direct {
+            return self.with_certificates(builder.no_proxy());
         }
         let invalid_http = self
             .http_proxy
@@ -417,6 +464,10 @@ impl NetworkSettings {
                 }
             }));
         }
+        self.with_certificates(builder)
+    }
+
+    fn with_certificates(&self, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
         let certificates = self.certificates();
         if certificates.is_empty() {
             builder
@@ -487,6 +538,15 @@ static ROUTE_VERIFIED: AtomicBool = AtomicBool::new(false);
 
 /// Fixed reason for refusing a key-bearing request after the saved route failed verification.
 pub const REJECTED_SETTINGS_REASON: &str = "Vibe Work could not verify the saved network settings. Open Settings > Network, save the settings again, then try again.";
+
+/// Shared reason code for an unreachable proxy selected by the app.
+pub const PROXY_UNREACHABLE_CODE: &str = "vibe_work_proxy_unreachable";
+
+/// Short proxy diagnosis for the live recording status, where the microphone keeps running.
+pub const PROXY_UNREACHABLE_SUMMARY: &str = "Vibe Work could not reach the proxy.";
+
+/// Shared user-facing explanation for a confirmed failure to reach the proxy.
+pub const PROXY_UNREACHABLE_REASON: &str = "Vibe Work could not reach the proxy. Your saved messages are kept. Check the proxy address and its port in Settings > Network, and that this computer is on the company network or VPN. Then try again.";
 
 /// Sets the settings every client built from now on uses. Update checks wait for the key service
 /// to accept this snapshot as the user's route.

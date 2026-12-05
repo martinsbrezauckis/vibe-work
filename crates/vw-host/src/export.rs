@@ -4,9 +4,7 @@
 //! Depends on: vw-core-api (`Core::export_page_to`), `host`. Called by: `app` (`export_page` command).
 //! Invariant: the destination comes from the OS save dialog (Rust side), never from a client request.
 
-use std::path::Path;
-
-use vw_core_api::{CoreError, PagesResult, SessionExportView};
+use vw_core_api::{CoreError, PagesResult, SaveDestination, SessionExportView};
 
 use crate::host::Host;
 
@@ -19,7 +17,7 @@ impl Host {
         &self,
         session_id: &str,
         path: &str,
-        destination: &Path,
+        destination: impl Into<SaveDestination>,
     ) -> Result<PagesResult, CoreError> {
         self.core_or_unavailable()?
             .export_page_to(session_id, path, destination)
@@ -33,7 +31,7 @@ impl Host {
     pub async fn export_session(
         &self,
         session_id: &str,
-        destination: &Path,
+        destination: impl Into<SaveDestination>,
     ) -> Result<SessionExportView, CoreError> {
         self.core_or_unavailable()?
             .export_session_to(session_id, destination)

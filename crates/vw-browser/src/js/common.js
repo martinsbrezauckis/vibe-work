@@ -465,7 +465,7 @@ const privateLabel = el => {
   return labelOf(el);
 };
 // The text of a field's own <label> elements and aria-labelledby targets, lower case and bounded (no layout read).
-function fieldLabelText(el, limit = 300) {
+function fieldLabelText(el, limit = 300, preserveCase = false) {
   const parts = [];
   try {
     for (const label of Array.from(el.labels || []).slice(0, 4)) parts.push(label.textContent || "");
@@ -477,7 +477,8 @@ function fieldLabelText(el, limit = 300) {
   } catch {
     // A detached or foreign element: judged by its attributes only.
   }
-  return parts.join(" ").slice(0, limit).toLowerCase();
+  const text = parts.join(" ").slice(0, limit);
+  return preserveCase ? text : text.toLowerCase();
 }
 const CARD_CODE = /^(code|cvc2?|cvv2?|csc|cid)$/;
 const CARD_NUMBER = /(card[-_ ]?(number|no|num)|cc[-_ ]?(num|number)|ccnum)/;
@@ -502,10 +503,10 @@ const loginRole = (el) => {
   const type = String(el.type || "").toLowerCase();
   const auto = String(el.getAttribute("autocomplete") || "").toLowerCase();
   const meta = fieldMeta(el);
-  if (personOnlyKind(el)) return null;
+  if (personOnlyKind(el, true)) return null;
   if (type === "password") return "password";
   if (!["text", "email", "tel"].includes(type)) return null;
-  if (secretKind(el)) return null;
+  if (secretKind(el) === "password") return null;
   if (/\busername\b/.test(auto)) return "username";
   // Otherwise only the user-name / email field of a form that has a password field.
   const form = el.form;

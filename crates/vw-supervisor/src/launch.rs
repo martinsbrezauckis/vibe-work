@@ -16,7 +16,7 @@ use vw_protocol::ServerInfo;
 use vw_rpc::{Connection, Multiplexer, MultiplexerBuilder};
 
 use crate::child::{self, Launch, ServerChild};
-use crate::config::{SupervisorConfig, SupervisorError};
+use crate::config::{ProxyLaunchEnvironment, SupervisorConfig, SupervisorError, SupervisorState};
 use crate::env::{EnvPlan, SecretProvider, build_env_with_proxy_relays};
 use crate::handshake::handshake;
 
@@ -35,6 +35,32 @@ pub(crate) struct Running {
     pub(crate) mcp_refresh_guard: bool,
 }
 
+/// A pending first launch waits outside the launch lock so stopping the supervisor can cancel it.
+pub(crate) async fn prepare_proxy_environment(
+    config: &SupervisorConfig,
+    environment: &tokio::sync::OnceCell<ProxyLaunchEnvironment>,
+    shutdown: &tokio::sync::watch::Sender<bool>,
+) -> Result<(), SupervisorError> {
+    if let Some(load) = &config.deferred_proxy_environment {
+        let mut shutdown = shutdown.subscribe();
+        tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|stopped| *stopped) => return Err(SupervisorError::Unsupported("the supervisor stopped")),
+            _ = environment.get_or_init(|| load()) => {},
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn first_start_failure_state(error: &SupervisorError) -> SupervisorState {
+    SupervisorState::NotInstalled {
+        reason: format!(
+            "Vibe was installed but did not start: {}",
+            start_failure(error)
+        ),
+    }
+}
+
 /// Spawns a server (`program`: the canonical executable; `config.program` is only the configured value),
 /// connects and runs the handshake, waiting up to `handshake_timeout` for its answer.
 pub(crate) async fn launch(
@@ -44,6 +70,7 @@ pub(crate) async fn launch(
     secrets: &dyn SecretProvider,
     pid_slot: &std::sync::Mutex<Option<u32>>,
     ids: &crate::live_ids::LiveIds,
+    proxy_environment: Option<&ProxyLaunchEnvironment>,
 ) -> Result<Running, SupervisorError> {
     if let Some(check) = &config.before_launch {
         check(program).map_err(SupervisorError::BeforeLaunch)?;
@@ -54,19 +81,27 @@ pub(crate) async fn launch(
         .parent_env
         .clone()
         .unwrap_or_else(|| std::env::vars_os().collect());
+    let proxy_extra = proxy_environment.map(|proxy| {
+        let mut extra = config.extra_env.clone();
+        extra.extend_from_slice(&proxy.variables);
+        extra
+    });
     let mut env = build_env_with_proxy_relays(
         &EnvPlan {
             parent,
-            extra: &config.extra_env,
+            extra: proxy_extra.as_deref().unwrap_or(&config.extra_env),
             vibe_home: &config.vibe_home,
             home: config.home.as_deref(),
             key: key.as_ref(),
             mcp_token: mcp_token.as_ref(),
         },
-        &config.proxy_relays,
+        proxy_environment.map_or(&config.proxy_relays, |proxy| &proxy.relay_urls),
     )?;
     crate::shell_env::prepare(&config.vibe_home)?;
     let (mut argv, mcp_refresh_guard) = server_argv(config, program)?;
+    if !mcp_refresh_guard {
+        env.retain(|(name, _)| !name.eq_ignore_ascii_case("VW_SHELLX_CUT_BRIDGE"));
+    }
     if mcp_refresh_guard {
         env.push(selected_runtime_entry(config, &argv)?);
     }
@@ -179,7 +214,15 @@ pub const CHILD_STOP_ADAPTER: &str = concat!(
     "\n",
     include_str!("vibe_mcp_refresh.py"),
     "\n",
+    include_str!("vibe_cut_connector.py"),
+    "\n",
     include_str!("vibe_skill_cleanup.py"),
+    "\n",
+    include_str!("vibe_retained_worktree_guard.py"),
+    "\n",
+    include_str!("vibe_managed_hook_guard.py"),
+    "\n",
+    include_str!("vibe_folder_case_trust.py"),
     "\n",
     include_str!("vibe_resume_guard.py"),
     "\n",
@@ -188,6 +231,8 @@ pub const CHILD_STOP_ADAPTER: &str = concat!(
     include_str!("vibe_remote_cache_guard.py"),
     "\n",
     include_str!("vibe_scheduled_model_guard.py"),
+    "\n",
+    include_str!("vibe_shell_ownership.py"),
     "\n",
     include_str!("vibe_child_stop.py")
 );

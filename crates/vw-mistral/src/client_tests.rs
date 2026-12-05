@@ -9,6 +9,6 @@ use std::sync::Arc;
 fn slot_preserves_its_settings_after_another_service_changes_the_global_snapshot() {
     let settings =
         Arc::new(network::NetworkSettings::default().with("NO_PROXY", Some("owner-a.test".into())));
-    let slot = ClientSlot::from_settings(Arc::clone(&settings), None).unwrap();
+    let slot = ClientSlot::from_settings(Arc::clone(&settings), None, false).unwrap();
     assert!(Arc::ptr_eq(&settings, &slot.settings()));
 }

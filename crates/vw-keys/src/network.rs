@@ -50,8 +50,23 @@ pub(crate) struct Network {
     migration_pending: bool,
     pub(crate) requires_vault: bool,
     pub(crate) browser: NetworkSettings,
+    child_proxy_enabled_at_launch: Option<bool>,
     core_locked: NetworkSettings,
     pub(crate) vibe_locked: NetworkSettings,
+}
+
+impl Network {
+    fn child_proxy_waits_for_unlock(&self) -> bool {
+        self.child_proxy_enabled_at_launch.is_none() && matches!(self.state, State::Waits(_))
+    }
+
+    pub(crate) fn child_proxy_settings_for_start(&mut self) -> &NetworkSettings {
+        if !self.child_proxy_waits_for_unlock() {
+            self.child_proxy_enabled_at_launch
+                .get_or_insert_with(|| self.vibe_locked.proxy_enabled());
+        }
+        &self.vibe_locked
+    }
 }
 
 /// The start: checks and applies the record before any key-bearing client exists. With the switch on, any copy
@@ -84,23 +99,12 @@ pub(crate) fn launch(
             .iter()
             .any(|key| vibe.get(key).is_some_and(|v| network::has_sign_in(&v)));
     if pending && !open {
-        // No agent process may read legacy files or their remnants while migration waits for the vault.
-        let core_locked = forwarder::locked(&environment);
-        forwarder::configure_locked(guard, &core_locked);
-        network::install_for_launch(
-            &NetworkSettings::default(),
-            &forwarder::public(&environment, guard),
-        );
-        return Ok(Network {
-            state: State::Waits(NetworkWait::ProxySignIn),
+        return Ok(waiting_for_proxy_migration(
             file,
             dotenv,
-            migration_pending: true,
-            requires_vault: true,
-            browser: NetworkSettings::default(),
-            core_locked,
-            vibe_locked: NetworkSettings::default(),
-        });
+            &environment,
+            guard,
+        ));
     }
     for settings in &remnants {
         credentials::store(vault, settings)?;
@@ -119,13 +123,21 @@ pub(crate) fn launch(
     if let Some(path) = &file {
         migration::cleanup(path)?;
     }
-    let needs_unlock = credentials::protected(&child) || credentials::protected(&environment);
+    let effective_child = NetworkSettings::effective(&child, &environment);
+    let needs_unlock = effective_child.proxy_enabled()
+        && (credentials::protected(&child) || credentials::protected(&environment));
     let core_locked =
         forwarder::locked(&NetworkSettings::effective(&loaded.settings, &environment));
-    let vibe_locked = forwarder::locked(&NetworkSettings::effective(&child, &environment));
+    let vibe_locked = forwarder::locked(&effective_child);
     let browser = if open || !needs_unlock {
-        let core = credentials::restore(vault, &loaded.settings)?;
-        let vibe = credentials::restore(vault, &child)?;
+        let (core, vibe) = if effective_child.proxy_enabled() {
+            (
+                credentials::restore(vault, &loaded.settings)?,
+                credentials::restore(vault, &child)?,
+            )
+        } else {
+            (loaded.settings.clone(), child.clone())
+        };
         forwarder::configure(guard, &NetworkSettings::effective(&core, &environment));
         forwarder::configure(vibe_guard, &NetworkSettings::effective(&vibe, &environment));
         network::guard_settings(&core, &environment)
@@ -163,9 +175,37 @@ pub(crate) fn launch(
         migration_pending: false,
         requires_vault: needs_unlock,
         browser,
+        child_proxy_enabled_at_launch: (!(loaded.rejected && locked))
+            .then(|| effective_child.proxy_enabled()),
         core_locked,
         vibe_locked,
     })
+}
+
+fn waiting_for_proxy_migration(
+    file: Option<PathBuf>,
+    dotenv: PathBuf,
+    environment: &NetworkSettings,
+    guard: &vw_netguard::NetGuard,
+) -> Network {
+    // No agent process may read legacy files or their remnants while migration waits for the vault.
+    let core_locked = forwarder::locked(environment);
+    forwarder::configure_locked(guard, &core_locked);
+    network::install_for_launch(
+        &NetworkSettings::default(),
+        &forwarder::public(environment, guard),
+    );
+    Network {
+        state: State::Waits(NetworkWait::ProxySignIn),
+        file,
+        dotenv,
+        migration_pending: true,
+        requires_vault: true,
+        browser: NetworkSettings::default(),
+        child_proxy_enabled_at_launch: Some(true),
+        core_locked,
+        vibe_locked: NetworkSettings::default(),
+    }
 }
 
 impl KeyService {
@@ -231,11 +271,11 @@ impl KeyService {
     /// into the proxy (the caller refreshes the key after this).
     pub(crate) async fn network_unlocked(&self) {
         let _ = self
-            .network_unlocked_with(&vw_mistral::ClientSlot::rebuild)
+            .activate_network_with(&vw_mistral::ClientSlot::rebuild, false)
             .await;
     }
 
-    async fn network_unlocked_with<F>(&self, rebuild: &F) -> bool
+    async fn activate_network_with<F>(&self, rebuild: &F, saving: bool) -> bool
     where
         F: Fn(&vw_mistral::ClientSlot) -> Result<(), vw_mistral::ClientError>,
     {
@@ -250,7 +290,7 @@ impl KeyService {
             if copy {
                 unlocked(&vault);
             }
-            let network = launch(
+            let mut network = launch(
                 &vault,
                 state.file.clone(),
                 !copy,
@@ -258,22 +298,29 @@ impl KeyService {
                 &guard,
                 &vibe_guard,
             )?;
+            let refresh_browser = !saving
+                || state.state != State::Used
+                || state.browser.proxy_enabled() != network.browser.proxy_enabled();
+            if !refresh_browser {
+                network.browser.clone_from(&state.browser);
+            }
             let rejected = network.state != State::Used;
+            network.child_proxy_enabled_at_launch = state.child_proxy_enabled_at_launch;
             *state = network;
-            Ok::<_, KeyError>(rejected)
+            Ok::<_, KeyError>((rejected, refresh_browser))
         })
         .await;
-        let rejected = if let Ok(Ok(rejected)) = checked {
-            rejected
+        let (rejected, refresh_browser) = if let Ok(Ok(outcome)) = checked {
+            outcome
         } else {
             self.network.lock_or_recover().state = State::Rejected;
             network::set_current(NetworkSettings::default().block_key_traffic());
             network::authorize_update_route(false);
             self.network_forwarder.set_enabled(false);
             self.vibe_forwarder.set_enabled(false);
-            true
+            (true, false)
         };
-        if !rejected {
+        if !rejected && refresh_browser {
             self.refresh_browser_guards();
         }
         let proxy = self.proxy.lock().await;
@@ -372,8 +419,6 @@ impl KeyService {
         F: Fn(&vw_mistral::ClientSlot) -> Result<(), vw_mistral::ClientError>,
     {
         let (vault, copy) = (self.vault(), !self.lock_on_quit());
-        self.network.lock_or_recover().dotenv.clone_from(&dotenv);
-        let guard = self.network_forwarder.clone();
         let vibe_guard = self.vibe_forwarder.clone();
         let state = self.network.clone();
         let transition = self.network_use.clone();
@@ -390,35 +435,50 @@ impl KeyService {
             }
             let child = child_settings(&vibe, &loaded.settings);
             migration::write(&dotenv, &child, &vibe_guard)?;
-            migration::cleanup(&file)?;
-            let environment = NetworkSettings::from_environment();
             let mut state = state.lock_or_recover();
             state.file = Some(file);
-            state.requires_vault =
-                credentials::protected(&child) || credentials::protected(&environment);
-            state.core_locked =
-                forwarder::locked(&NetworkSettings::effective(&loaded.settings, &environment));
-            state.vibe_locked =
-                forwarder::locked(&NetworkSettings::effective(&child, &environment));
-            let vibe = credentials::restore(&vault, &child)?;
-            let core = credentials::restore(&vault, &loaded.settings)?;
-            forwarder::configure(&guard, &NetworkSettings::effective(&core, &environment));
-            forwarder::configure(
-                &vibe_guard,
-                &NetworkSettings::effective(&vibe, &environment),
-            );
+            state.dotenv = dotenv;
             Ok(())
         })
         .await??;
-        if self.network_settings_rejected() {
-            let activated = self.network_unlocked_with(&rebuild).await;
-            if !activated || self.network_settings_rejected() {
-                return Err(KeyError::Settings(
-                    "The saved Network settings could not be activated.".into(),
-                ));
+        // A healthy route may still have clients built before Save, including their idle sockets.
+        if !self.activate_network_with(&rebuild, true).await || self.network_settings_rejected() {
+            return Err(KeyError::Settings(
+                "The saved Network settings could not be activated.".into(),
+            ));
+        }
+        vw_netguard::upstream::lookup_notice::settings_changed();
+        Ok(())
+    }
+
+    /// Whether Vibe Work must restart to update the child process's fixed proxy environment.
+    #[must_use]
+    pub fn child_proxy_restart_needed(&self, proxy_enabled: bool) -> bool {
+        self.network
+            .lock_or_recover()
+            .child_proxy_enabled_at_launch
+            .is_some_and(|applied| applied != proxy_enabled)
+    }
+
+    /// The first child must wait while a saved record still needs vault verification.
+    #[must_use]
+    pub fn child_proxy_waits_for_unlock(&self) -> bool {
+        self.network
+            .lock_or_recover()
+            .child_proxy_waits_for_unlock()
+    }
+
+    /// Waits until the saved startup record has been verified or refused after unlock.
+    pub async fn wait_for_child_proxy(&self) {
+        let mut events = self.subscribe();
+        while self.child_proxy_waits_for_unlock() {
+            if matches!(
+                events.recv().await,
+                Err(tokio::sync::broadcast::error::RecvError::Closed)
+            ) {
+                break;
             }
         }
-        Ok(())
     }
 
     /// Whether the saved network record is not in use (rejected, or waiting for the vault); the core replays one
@@ -449,7 +509,7 @@ fn child_settings(vibe: &NetworkSettings, core: &NetworkSettings) -> NetworkSett
         .clone()
         .with("SSL_CERT_FILE", None)
         .with("SSL_CERT_DIR", None);
-    NetworkSettings::effective(&routing, core)
+    NetworkSettings::effective(&routing, core).with_proxy_enabled(core.proxy_enabled())
 }
 
 fn migrate_core(

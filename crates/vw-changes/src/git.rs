@@ -348,29 +348,29 @@ impl<'a> Call<'a> {
         );
         let mut child = start(command, self.cwd)?;
         let input = self.stdin.map(<[u8]>::to_vec);
-        let writer = child.stdin.take().map(|mut pipe| {
-            std::thread::spawn(move || {
-                if let Some(bytes) = input {
-                    // A git that exits early closes the pipe: the write error is not the failure to report.
-                    let _ = pipe.write_all(&bytes);
-                }
-            })
-        });
         let overflow = Arc::new(AtomicBool::new(false));
-        let stdout = child
-            .stdout
-            .take()
-            .map(|pipe| spawn_reader(pipe, self.cap, Some(overflow.clone())));
-        let stderr = child
-            .stderr
-            .take()
-            .map(|pipe| spawn_reader(pipe, STDERR_CAP, None));
+        let writer_done = Arc::new(AtomicBool::new(input.is_none()));
+        let stdout_done = Arc::new(AtomicBool::new(child.stdout.is_none()));
+        let stderr_done = Arc::new(AtomicBool::new(child.stderr.is_none()));
+        let (writer, stdout, stderr) = spawn_pipe_workers(
+            &mut child,
+            input,
+            self.cap,
+            &overflow,
+            &writer_done,
+            &stdout_done,
+            &stderr_done,
+        );
         let deadline = Instant::now() + self.timeout;
         let mut nap = Duration::from_micros(200);
         let status = loop {
-            if let Some(status) = child
-                .try_wait()
-                .map_err(|e| ChangesError::io("wait for git in", self.cwd, e))?
+            let io_done = writer_done.load(Ordering::Acquire)
+                && stdout_done.load(Ordering::Acquire)
+                && stderr_done.load(Ordering::Acquire);
+            if io_done
+                && let Some(status) = child
+                    .try_wait()
+                    .map_err(|e| ChangesError::io("wait for git in", self.cwd, e))?
             {
                 break status;
             }
@@ -380,18 +380,10 @@ impl<'a> Call<'a> {
             {
                 stop(&mut child);
                 if overflow.load(Ordering::Relaxed) && self.prefix {
-                    if let Some(writer) = writer {
-                        let _ = writer.join();
-                    }
-                    let stdout = stdout
-                        .map(|h| h.join().unwrap_or_default())
-                        .unwrap_or_default();
-                    if let Some(stderr) = stderr {
-                        let _ = stderr.join();
-                    }
+                    let (out, _) = join_pipe_workers(writer, stdout, stderr);
                     return Ok(Output {
                         code: Some(0),
-                        stdout,
+                        stdout: out,
                         stderr: String::new(),
                     });
                 }
@@ -409,15 +401,7 @@ impl<'a> Call<'a> {
             std::thread::sleep(nap);
             nap = (nap * 2).min(Duration::from_millis(8));
         };
-        if let Some(writer) = writer {
-            let _ = writer.join();
-        }
-        let stdout = stdout
-            .map(|h| h.join().unwrap_or_default())
-            .unwrap_or_default();
-        let stderr = stderr
-            .map(|h| h.join().unwrap_or_default())
-            .unwrap_or_default();
+        let (stdout, stderr) = join_pipe_workers(writer, stdout, stderr);
         if overflow.load(Ordering::Relaxed) && !self.prefix {
             return Err(ChangesError::TooMuchOutput {
                 command: name,
@@ -430,6 +414,59 @@ impl<'a> Call<'a> {
             stderr: String::from_utf8_lossy(&stderr).into_owned(),
         })
     }
+}
+
+type PipeWorkers = (
+    Option<std::thread::JoinHandle<()>>,
+    Option<std::thread::JoinHandle<Vec<u8>>>,
+    Option<std::thread::JoinHandle<Vec<u8>>>,
+);
+
+fn spawn_pipe_workers(
+    child: &mut Child,
+    input: Option<Vec<u8>>,
+    cap: usize,
+    overflow: &Arc<AtomicBool>,
+    writer_done: &Arc<AtomicBool>,
+    stdout_done: &Arc<AtomicBool>,
+    stderr_done: &Arc<AtomicBool>,
+) -> PipeWorkers {
+    let writer = child.stdin.take().map(|mut pipe| {
+        let done = writer_done.clone();
+        std::thread::spawn(move || {
+            let _guard = DoneFlag(done);
+            if let Some(bytes) = input {
+                // A git that exits early closes the pipe: the write error is not the failure to report.
+                let _ = pipe.write_all(&bytes);
+            }
+        })
+    });
+    let stdout = child
+        .stdout
+        .take()
+        .map(|pipe| spawn_reader(pipe, cap, Some(overflow.clone()), stdout_done.clone()));
+    let stderr = child
+        .stderr
+        .take()
+        .map(|pipe| spawn_reader(pipe, STDERR_CAP, None, stderr_done.clone()));
+    (writer, stdout, stderr)
+}
+
+fn join_pipe_workers(
+    writer: Option<std::thread::JoinHandle<()>>,
+    stdout: Option<std::thread::JoinHandle<Vec<u8>>>,
+    stderr: Option<std::thread::JoinHandle<Vec<u8>>>,
+) -> (Vec<u8>, Vec<u8>) {
+    if let Some(writer) = writer {
+        let _ = writer.join();
+    }
+    let out = stdout
+        .map(|h| h.join().unwrap_or_default())
+        .unwrap_or_default();
+    let err = stderr
+        .map(|h| h.join().unwrap_or_default())
+        .unwrap_or_default();
+    (out, err)
 }
 
 fn start(mut command: Command, cwd: &Path) -> Result<Child, ChangesError> {
@@ -576,14 +613,24 @@ fn hook_env(upper: &str) -> bool {
     !DROP_PREFIX.iter().any(|p| upper.starts_with(p)) && !DROP.contains(&upper)
 }
 
+struct DoneFlag(Arc<AtomicBool>);
+
+impl Drop for DoneFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 /// Reads a pipe to the end, keeping at most `cap` bytes. With `overflow`, going over the cap sets the flag
 /// (the caller kills git) and the rest is drained and dropped so git never blocks on a full pipe.
 fn spawn_reader(
     mut pipe: impl Read + Send + 'static,
     cap: usize,
     overflow: Option<Arc<AtomicBool>>,
+    done: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<Vec<u8>> {
     std::thread::spawn(move || {
+        let _guard = DoneFlag(done);
         let mut kept = Vec::new();
         let mut buf = vec![0_u8; 64 * 1024];
         loop {
@@ -654,3 +701,7 @@ mod windows_tests {
         }
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "git_pipe_timeout_tests.rs"]
+mod pipe_timeout_tests;

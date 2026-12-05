@@ -59,6 +59,8 @@ impl KeyService {
         let state = self.network.clone();
         blocking(move || {
             let _transition = transition.lock_or_recover();
+            let saved_proxy_enabled = state.lock_or_recover().vibe_locked.proxy_enabled();
+            let settings = settings.with_proxy_enabled(saved_proxy_enabled);
             let restored = credentials::restore(&vault, &settings)?;
             migration::write(&dotenv, &settings, &guard)?;
             let environment = NetworkSettings::from_environment();

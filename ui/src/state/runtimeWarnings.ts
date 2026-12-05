@@ -36,7 +36,8 @@ export function withRuntimeWarning(
   params: JsonValue,
   generation: number | undefined,
 ): SessionEntry {
-  if (entry.state === null) return entry;
+  // A replayed notice already has an authoritative row. Never retain a second window-local copy.
+  if (entry.state === null || obj(params)?.["vwInSessionSnapshot"] === true) return entry;
   const warning = obj(obj(params)?.["warning"]);
   const raw = line(warning?.["message"]);
   const code = line(warning?.["code"]);

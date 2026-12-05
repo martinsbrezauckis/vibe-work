@@ -21,7 +21,7 @@ fn at(rig: &Rig, id: &str, folder: &Path) {
     .unwrap_or_else(|error| panic!("write chat folder: {error}"));
 }
 
-async fn project(rig: &Rig, folder: &Path) -> String {
+pub(super) async fn project(rig: &Rig, folder: &Path) -> String {
     std::fs::create_dir_all(folder)
         .unwrap_or_else(|error| panic!("create project folder: {error}"));
     rig.core

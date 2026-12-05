@@ -21,6 +21,7 @@ use vw_platform::clipboard_content::{PICTURE_MAX_BYTES, png_dimensions};
 use crate::command::{CommandResult, Origin};
 use crate::core::Core;
 use crate::error::{CoreError, ErrorCode};
+use crate::save_file::SaveDestination;
 
 /// The most base64 characters a picture of [`PICTURE_MAX_BYTES`] bytes takes; longer text is refused unread.
 const MAX_BASE64: usize = PICTURE_MAX_BYTES.div_ceil(3) * 4;
@@ -61,8 +62,11 @@ impl Picture {
     ///
     /// # Errors
     /// `invalidParams` for a relative path, a missing folder or a folder as the target; `internal` when the write
-    /// fails.
-    pub async fn save_to(self, destination: &Path) -> Result<String, CoreError> {
+    /// fails; `confirmationDeclined` when replacement of a file at a derived destination was declined.
+    pub async fn save_to(
+        self,
+        destination: impl Into<SaveDestination>,
+    ) -> Result<String, CoreError> {
         crate::save_file::write_whole(self.0, destination).await
     }
 }

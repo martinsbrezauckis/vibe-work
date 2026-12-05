@@ -43,6 +43,10 @@ pub enum NetworkRequest {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NetworkChanges {
+    /// Whether to use the saved proxy addresses or the system proxy. Only the person can change it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub proxy_enabled: Option<bool>,
     /// `HTTP_PROXY`: the proxy for http requests, `http://host:port` (a sign-in may precede the host).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
@@ -105,6 +109,18 @@ pub struct NetworkFieldView {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct NetworkView {
+    /// The saved mode. Absent for the default (proxy on).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub proxy_enabled: Option<bool>,
+    /// True if the current process environment forces use of a proxy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub proxy_forced: Option<bool>,
+    /// Whether the Vibe child needs Vibe Work to restart to get the saved proxy mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub proxy_restart_needed: Option<bool>,
     /// `HTTP_PROXY`.
     pub http_proxy: NetworkFieldView,
     /// `HTTPS_PROXY`.

@@ -10,7 +10,7 @@ pub(super) async fn produce(
     fetch: &dyn Fetch,
     url: &str,
     captured_at: &str,
-) -> Result<(Vec<u8>, usize), String> {
+) -> Result<(Vec<u8>, usize), crate::page::PageError> {
     let page_id = browser.page_of(session).await?;
     let mount = browser
         .service()
@@ -20,10 +20,10 @@ pub(super) async fn produce(
         PageFormat::Pdf => {
             #[cfg(target_os = "linux")]
             let links: super::pdf_links::Links = browser
-                .run_script(session, scripts::pdf_links(&page_id))
+                .run_script_typed(session, scripts::pdf_links(&page_id))
                 .await?;
             #[cfg(target_os = "linux")]
-            browser.check_answer(session, &page_id, &links.url)?;
+            browser.check_answer_typed(session, &page_id, &links.url)?;
             browser.admit_capture(session).await?;
             let bytes = browser
                 .service()
@@ -47,7 +47,7 @@ pub(super) async fn produce(
             (bytes, 0)
         }
         PageFormat::SingleHtml => {
-            let (text, cut) = page::read(browser, session, page::Format::SingleHtml).await?;
+            let (text, cut) = page::read_typed(browser, session, page::Format::SingleHtml).await?;
             if cut {
                 return Err("the page exceeds the 50 MB one-file limit".into());
             }
@@ -59,26 +59,33 @@ pub(super) async fn produce(
             (html.into_bytes(), kept)
         }
         PageFormat::Text(format) => {
-            let (text, cut) = page::read(browser, session, format).await?;
+            let (text, cut) = page::read_typed(browser, session, format).await?;
             (
                 page::file_text(format, &text, url, captured_at, cut).into_bytes(),
                 0,
             )
         }
-        PageFormat::Png => (super::shot::full_page(browser, session, None).await?.png, 0),
+        PageFormat::Png => (
+            super::shot::full_page_typed(browser, session, None)
+                .await?
+                .png,
+            0,
+        ),
     };
     // Fetching and printing can outlive a tab close or a navigation. Recheck the original document before writing.
     if browser.service().page_mount(session).as_ref() != Some(&mount) {
         return Err("the page closed during capture".into());
     }
     let answer: serde_json::Value = browser
-        .run_in_mount(
+        .run_act_typed(
             session,
             scripts::fullpage(&page_id, "metrics", 0.0),
             Some(&mount),
+            None,
+            false,
         )
         .await?;
-    browser.check_answer(
+    browser.check_answer_typed(
         session,
         &page_id,
         answer["url"].as_str().unwrap_or_default(),

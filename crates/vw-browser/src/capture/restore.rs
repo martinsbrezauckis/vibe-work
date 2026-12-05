@@ -36,19 +36,21 @@ impl CapturePage {
         })
     }
 
-    pub(super) async fn step(&self, op: &str, y: f64) -> Result<Metrics, String> {
+    pub(super) async fn step(&self, op: &str, y: f64) -> Result<Metrics, crate::page::PageError> {
         let answer: Metrics = self
             .browser
-            .run_in_mount(
+            .run_act_typed(
                 &self.mount.session_id,
                 scripts::fullpage_capture(&self.page, op, y, &self.token),
                 Some(&self.mount),
+                None,
+                false,
             )
             .await?;
         self.browser
-            .check_answer(&self.mount.session_id, &self.page, &answer.url)?;
+            .check_answer_typed(&self.mount.session_id, &self.page, &answer.url)?;
         if let Some(error) = &answer.error {
-            return Err(error.clone());
+            return Err(error.clone().into());
         }
         Ok(answer)
     }
@@ -101,7 +103,7 @@ impl CapturePage {
 pub(super) struct Restore {
     // Closing the channel, on either normal completion or Drop, releases the already-running restore task.
     done: Option<oneshot::Sender<()>>,
-    task: JoinHandle<Result<(), String>>,
+    task: JoinHandle<Result<(), crate::page::PageError>>,
 }
 
 impl Restore {
@@ -120,10 +122,10 @@ impl Restore {
         }
     }
 
-    pub(super) async fn finish(mut self) -> Result<(), String> {
+    pub(super) async fn finish(mut self) -> Result<(), crate::page::PageError> {
         self.done.take();
         (&mut self.task)
             .await
-            .map_err(|e| format!("restoring the capture page: {e}"))?
+            .map_err(|e| crate::page::PageError::from(format!("restoring the capture page: {e}")))?
     }
 }

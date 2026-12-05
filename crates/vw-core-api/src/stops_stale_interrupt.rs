@@ -241,7 +241,7 @@ fn steer_is_stale(shared: &Shared, session: &str, expected: &str) -> bool {
     running_turn(shared, &id).as_deref() != Some(expected)
 }
 
-fn stale_steer() -> CoreError {
+pub(crate) fn stale_steer() -> CoreError {
     // The answer the window already handles (`stale_turn`: the turn ended before the steer arrived).
     let mut error = CoreError::new(
         ErrorCode::ServerError,
@@ -250,6 +250,51 @@ fn stale_steer() -> CoreError {
     .with_method("turn/steer");
     error.server_code = Some("stale_turn".into());
     error
+}
+
+/// A steer keeps the channel and turn it was admitted against, even if a later channel
+/// happens to publish that same turn. Revalidation is a snapshot, not an atomic write fence.
+pub(crate) struct SteerAdmission {
+    session: String,
+    turn: String,
+    channel: crate::channels::ChannelKey,
+}
+
+impl SteerAdmission {
+    pub(crate) fn capture(
+        shared: &Shared,
+        method: &str,
+        params: &Value,
+    ) -> Result<Option<Self>, CoreError> {
+        if method != "turn/steer" {
+            return Ok(None);
+        }
+        let (Some(session), Some(turn)) = (
+            params["sessionId"].as_str(),
+            params["expectedTurnId"].as_str(),
+        ) else {
+            return Ok(None); // The gate retains its existing malformed-input refusal.
+        };
+        let session = shared.channels.canonical(session);
+        let channel = shared.channels.key_of(&session).ok_or_else(stale_steer)?;
+        let captured = Self {
+            session,
+            turn: turn.to_owned(),
+            channel,
+        };
+        captured.check(shared)?;
+        Ok(Some(captured))
+    }
+
+    pub(crate) fn check(&self, shared: &Shared) -> Result<(), CoreError> {
+        if shared.channels.canonical(&self.session) != self.session
+            || shared.channels.key_of(&self.session) != Some(self.channel)
+            || running_turn(shared, &self.session).as_deref() != Some(self.turn.as_str())
+        {
+            return Err(stale_steer());
+        }
+        Ok(())
+    }
 }
 
 /// The typed `SteerTurn` and a raw `turn/steer` call, refused before the core opens, interrupts or sends anything

@@ -65,6 +65,9 @@ pub enum WorkError {
     /// No answer, or an answer that could not be read.
     #[error("Could not reach Mistral: {0}.")]
     Network(String),
+    /// The selected proxy did not answer the connection attempt.
+    #[error("{}", crate::network::PROXY_UNREACHABLE_REASON)]
+    ProxyUnreachable,
     /// Caller input cannot be used; no provider request was sent.
     #[error("{0}")]
     InvalidParams(&'static str),
@@ -102,6 +105,9 @@ pub fn status_error(status: u16) -> WorkError {
 }
 
 pub(crate) fn network(error: &reqwest::Error) -> WorkError {
+    if crate::network::proxy_dial_failed(error) {
+        return WorkError::ProxyUnreachable;
+    }
     WorkError::Network(
         if error.is_timeout() {
             "the request timed out"

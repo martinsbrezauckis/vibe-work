@@ -12,6 +12,8 @@ publish = false
 workspace = true
 
 [features]
+# Enables only the disconnected published-fixture proof.
+cut-trust-probe = ["vw-platform/cut-trust-probe"]
 # TypeScript bindings of the catalog types, enabled by vw-core-api's `ts` feature (gen-core-ts).
 ts = ["dep:ts-rs"]
 
@@ -34,3 +36,7 @@ tokio = { workspace = true, features = ["fs", "process", "rt", "time", "io-util"
 vw-mistral = { workspace = true }
 reqwest = { workspace = true }
 ts-rs = { workspace = true, optional = true, features = ["serde-json-impl", "no-serde-warnings"] }
+
+[[example]]
+name = "cut_installer_probe"
+required-features = ["cut-trust-probe"]

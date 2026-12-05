@@ -24,6 +24,8 @@
 //!   plain explanations and command paragraphs; internal methods and JSON are never displayed. A request too long
 //!   for that (whoever asks) is shown visibly shortened and paged through in full before Allow.
 
+#[cfg(target_os = "linux")]
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -31,6 +33,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use tauri::{AppHandle, Manager, Runtime};
 use tauri_plugin_dialog::{DialogExt, FileDialogBuilder, FilePath};
 use tokio::sync::oneshot;
+use vw_core_api::SaveDestination;
 use vw_gate::{Confirmation, ConfirmationRequest};
 use vw_host::SharedConfirmer;
 
@@ -383,39 +386,68 @@ pub async fn pick_folder<R: Runtime>(
     choose_one(app, folder_title(purpose), Chooser::Folder, |dialog| dialog).await
 }
 
-/// Opens the native save dialog for a session exported as Markdown with `name` suggested; returns the
-/// chosen file, or `None` when cancelled. The webview never supplies the destination.
-pub async fn save_markdown<R: Runtime>(app: &AppHandle<R>, name: &str) -> Option<PathBuf> {
-    choose_one(
-        app,
-        "Export the chat as Markdown",
-        Chooser::Save,
-        |dialog| dialog.set_file_name(name).add_filter("Markdown", &["md"]),
-    )
-    .await
+/// Completes a bare save name using the selected format. `None` keeps the exact picker choice.
+#[cfg(target_os = "linux")]
+fn with_save_extension(path: &Path, extension: &str) -> Option<PathBuf> {
+    if path.extension().is_some() {
+        return None;
+    }
+    path.file_name()?;
+    Some(path.with_extension(extension))
 }
 
-/// Opens the native save dialog for an exported handbook page with `name` suggested and returns the chosen
-/// file, or `None` when cancelled. The webview supplies only the suggested name's page, never the destination.
-pub async fn save_page<R: Runtime>(app: &AppHandle<R>, name: &str) -> Option<PathBuf> {
-    choose_one(app, "Save the page as one file", Chooser::Save, |dialog| {
-        dialog.set_file_name(name).add_filter("Web page", &["html"])
+/// Linux's picker confirms the path entered in GTK. If the app supplies a suffix, the whole-file writer
+/// asks about the derived path only if that path is already occupied.
+async fn choose_save<R: Runtime>(
+    app: &AppHandle<R>,
+    title: &str,
+    name: &str,
+    filter: &str,
+    extension: &str,
+) -> Option<SaveDestination> {
+    let chosen = choose_one(app, title, Chooser::Save, |dialog| {
+        dialog.set_file_name(name).add_filter(filter, &[extension])
     })
-    .await
+    .await?;
+    #[cfg(target_os = "linux")]
+    if let Some(target) = with_save_extension(&chosen, extension) {
+        let file_name = target.file_name()?.to_string_lossy();
+        let question =
+            format!("A file named '{file_name}' already exists. Do you want to replace it?");
+        let app = app.clone();
+        return Some(SaveDestination::confirm_overwrite(target, async move {
+            let labels = ["Replace".to_owned(), "Cancel".to_owned()];
+            // The picker already brought the app forward. Let the confirmation take focus itself.
+            show_dialog(&app, question, &labels, true, None)
+                .await
+                .as_ref()
+                == Some(&labels[0])
+        }));
+    }
+    Some(chosen.into())
 }
 
-/// Opens the native save dialog for a diagram picture with `name` suggested and returns the chosen file, or `None`
-/// when cancelled. The webview never supplies the destination.
-pub async fn save_diagram_picture<R: Runtime>(app: &AppHandle<R>, name: &str) -> Option<PathBuf> {
-    choose_one(
+/// Opens the native save dialog for a session exported as Markdown. The webview never supplies the destination.
+pub async fn save_markdown<R: Runtime>(app: &AppHandle<R>, name: &str) -> Option<SaveDestination> {
+    choose_save(app, "Export the chat as Markdown", name, "Markdown", "md").await
+}
+
+/// Opens the native save dialog for an exported handbook page. The webview only supplies the page to export.
+pub async fn save_page<R: Runtime>(app: &AppHandle<R>, name: &str) -> Option<SaveDestination> {
+    choose_save(app, "Save the page as one file", name, "Web page", "html").await
+}
+
+/// Opens the native save dialog for a diagram picture. The webview never supplies the destination.
+pub async fn save_diagram_picture<R: Runtime>(
+    app: &AppHandle<R>,
+    name: &str,
+) -> Option<SaveDestination> {
+    choose_save(
         app,
         "Save the diagram as a picture",
-        Chooser::Save,
-        |dialog| {
-            dialog
-                .set_file_name(name)
-                .add_filter("PNG picture", &["png"])
-        },
+        name,
+        "PNG picture",
+        "png",
     )
     .await
 }
@@ -470,3 +502,7 @@ mod folder_title_tests {
         assert_eq!(FolderPurpose::named("Choose anything"), None);
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "dialogs/linux_save_tests.rs"]
+mod linux_save_tests;

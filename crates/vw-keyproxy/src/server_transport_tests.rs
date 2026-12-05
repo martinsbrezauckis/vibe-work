@@ -453,3 +453,82 @@ async fn model_header_timeout_receipt_names_the_delay() {
     );
     assert!(!body.contains("could not reach"), "{body}");
 }
+
+#[tokio::test]
+async fn matching_relay_lookup_failure_is_distinct_from_a_proxy_refusal() {
+    use vw_netguard::upstream::{Error, ProxyResolver};
+    use vw_netguard::{NetGuard, Resolve, ResolveFuture, Upstream};
+
+    struct Target;
+    impl Resolve for Target {
+        fn resolve<'a>(&'a self, _: &'a str, port: u16) -> ResolveFuture<'a> {
+            Box::pin(async move { Ok(vec![std::net::SocketAddr::from(([127, 0, 0, 1], port))]) })
+        }
+    }
+
+    struct Native(Result<Vec<String>, Error>);
+    impl ProxyResolver for Native {
+        fn resolve(&self, _: &str) -> Result<Vec<String>, Error> {
+            self.0.clone()
+        }
+    }
+
+    let guard = NetGuard::bind_system_client(Arc::new(Target)).expect("local relay");
+    let configure = |answer| {
+        guard.set_upstream(Upstream::none().with_resolver(Arc::new(Native(answer))));
+    };
+    configure(Err(Error::Discovery));
+    guard.serve();
+    let client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all(guard.proxy_url()).expect("owned relay"))
+        .timeout(Duration::from_secs(8))
+        .build()
+        .expect("model HTTP client");
+    let endpoint = "https://model.invalid/";
+    let pending = guard.last_seq();
+    let failed = client
+        .get(endpoint)
+        .send()
+        .await
+        .expect_err("native lookup refused");
+    assert!(relay_lookup_failed(&guard, pending, endpoint, &failed));
+    assert!(!relay_lookup_failed(
+        &guard,
+        pending,
+        "https://another.invalid/",
+        &failed
+    ));
+    assert!(!relay_lookup_failed(
+        &guard,
+        guard.last_seq(),
+        endpoint,
+        &failed
+    ));
+
+    let refusing = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("recording proxy");
+    let proxy = format!("http://{}", refusing.local_addr().expect("proxy address"));
+    let running = tokio::spawn(async move {
+        let (mut stream, _) = refusing.accept().await.expect("the chosen proxy");
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(stream.read_u8().await.expect("proxy CONNECT"));
+        }
+        assert!(head.starts_with(b"CONNECT 127.0.0.1:443 HTTP/1.1"));
+        stream
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("recording proxy refusal");
+    });
+    configure(Ok(vec![proxy]));
+    let fresh = guard.last_seq();
+    let refused = client
+        .get(endpoint)
+        .send()
+        .await
+        .expect_err("proxy rejected CONNECT");
+    running.await.expect("proxy saw the checked endpoint");
+    assert!(!relay_lookup_failed(&guard, fresh, endpoint, &refused));
+    assert!(!relay_lookup_failed(&guard, pending, endpoint, &refused));
+}

@@ -79,6 +79,15 @@ pub enum ChangesRequest {
         #[cfg_attr(feature = "ts", ts(optional))]
         review_id: Option<String>,
     },
+    /// Prepare a delete confirmation using the current bytes of any selected large untracked file.
+    PrepareRevert {
+        /// Session id.
+        session_id: String,
+        /// Reviewed file or full diff.
+        target: Target,
+        /// The review the confirmation is for.
+        review_id: String,
+    },
     /// Put a hunk, a file or everything back the way it was when the review started (working tree only).
     Revert {
         /// Session id.
@@ -89,6 +98,10 @@ pub enum ChangesRequest {
         #[serde(default)]
         #[cfg_attr(feature = "ts", ts(optional))]
         delete_paths: Option<Vec<String>>,
+        /// One-use confirmation for deleting large untracked files.
+        #[serde(default)]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        confirmation_id: Option<String>,
         /// The `reviewId` of the view the user saw (see `keep`).
         #[serde(default)]
         #[cfg_attr(feature = "ts", ts(optional))]
@@ -145,6 +158,7 @@ impl ChangesRequest {
             Self::Read { .. } => "read",
             Self::ReadRepo { .. } => "readRepo",
             Self::Keep { .. } => "keep",
+            Self::PrepareRevert { .. } => "prepareRevert",
             Self::Revert { .. } => "revert",
             Self::PreviewUndo { .. } => "previewUndo",
             Self::FolderSessions { .. } => "folderSessions",
@@ -156,6 +170,19 @@ impl ChangesRequest {
     }
 }
 
+/// What the deletion confirmation shows and the one-use id it sends back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct RevertPrompt {
+    /// Opaque id for the prepared Revert.
+    pub confirmation_id: String,
+    /// Paths shown for deletion.
+    pub delete_paths: Vec<String>,
+    /// Each path Revert keeps, with its notice.
+    pub kept: Vec<(String, String)>,
+}
+
 /// What a Changes request returns.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -165,6 +192,11 @@ impl ChangesRequest {
     rename_all_fields = "camelCase"
 )]
 pub enum ChangesResult {
+    /// The deletion confirmation for this action.
+    ConfirmDeletes {
+        /// Names and id for the dialog.
+        prompt: RevertPrompt,
+    },
     /// `read`, `keep`, `revert`, `enableHistory`, `dismissOffer`.
     View {
         /// The session's changes after the request.

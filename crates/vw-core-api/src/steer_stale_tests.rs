@@ -4,6 +4,7 @@
 //! Uses the fake Vibe of the registry's tests, the supervisor, the registry, the store and the gate.
 
 use serde_json::{Value, json};
+use std::future::Future;
 use vw_session::LoadKind;
 
 use crate::channels::test_server::Rig;
@@ -156,27 +157,27 @@ async fn a_forwarded_steer_whose_turn_ends_while_it_waits_is_refused_before_the_
         .await
         .unwrap();
     load(&rig, state("chat", "t1", true), LoadKind::Replace);
-    // The forward has no check of its own at the top: the only check that can refuse it is the one before the send.
-    // The chat's lock stands for every wait before that send; the turn ends while the steer holds there.
+    // Poll into the held chat lock before ending the turn, so the early check cannot
+    // accidentally replace the late-check proof when task scheduling changes.
     let held = rig.core.shared.plugin_refresh.lock("chat").await;
-    let core = rig.core.clone();
-    let steer = tokio::spawn(async move {
-        core.forward(
-            Origin::DebugApi,
-            "turn/steer",
-            json!({
-                "sessionId": "chat", "expectedTurnId": "t1",
-                "message": [{"type": "text", "text": "and also this"}],
-            }),
-            None,
-        )
-        .await
-    });
+    let mut steer = Box::pin(rig.core.forward(
+        Origin::DebugApi,
+        "turn/steer",
+        json!({
+            "sessionId": "chat", "expectedTurnId": "t1",
+            "message": [{"type": "text", "text": "and also this"}],
+        }),
+        None,
+    ));
+    std::future::poll_fn(|cx| {
+        assert!(steer.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
     load(&rig, state("chat", "t1", false), LoadKind::Replace);
     drop(held);
     let error = steer
         .await
-        .unwrap()
         .expect_err("the steer was sent after its turn ended");
     assert_stale(&error);
     assert_eq!(rig.sent("turn/steer"), 0);
@@ -234,25 +235,23 @@ async fn a_steer_whose_chat_loses_its_channel_while_it_waits_does_not_reopen_the
     // The steer passed its first check and waits for the chat's lock; the chat's channel goes (a server change drops
     // every channel of the old generation) while the store still shows the turn running.
     let held = rig.core.shared.plugin_refresh.lock("chat").await;
-    let core = rig.core.clone();
-    let steer = tokio::spawn(async move {
-        core.forward(
-            Origin::DebugApi,
-            "turn/steer",
-            json!({
-                "sessionId": "chat", "expectedTurnId": "t1",
-                "message": [{"type": "text", "text": "and also this"}],
-            }),
-            None,
-        )
-        .await
-    });
+    let mut steer = Box::pin(rig.core.forward(
+        Origin::DebugApi,
+        "turn/steer",
+        json!({
+            "sessionId": "chat", "expectedTurnId": "t1",
+            "message": [{"type": "text", "text": "and also this"}],
+        }),
+        None,
+    ));
+    std::future::poll_fn(|cx| {
+        assert!(steer.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
     assert!(channels.close("chat").await);
     drop(held);
-    let error = steer
-        .await
-        .unwrap()
-        .expect_err("the steer reopened the chat");
+    let error = steer.await.expect_err("the steer reopened the chat");
     assert_stale(&error);
     assert_eq!(rig.sent("session/resume"), resumes, "the chat was reopened");
     assert_eq!(rig.sent("turn/steer"), 0);
@@ -290,4 +289,269 @@ async fn other_calls_cannot_cancel_a_waiting_send() {
         );
     }
     rig.finish().await;
+}
+
+use std::pin::Pin;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+use std::task::{Context, Poll, Waker};
+use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+
+struct HeldWriter {
+    inner: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    entered: Option<tokio::sync::oneshot::Sender<()>>,
+    released: Arc<AtomicBool>,
+    waker: Arc<Mutex<Option<Waker>>>,
+}
+impl AsyncWrite for HeldWriter {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if !self.released.load(Ordering::SeqCst) {
+            *self
+                .waker
+                .lock()
+                .unwrap_or_else(|_| panic!("writer waker lock poisoned")) =
+                Some(cx.waker().clone());
+            if let Some(entered) = self.entered.take() {
+                entered
+                    .send(())
+                    .unwrap_or_else(|()| panic!("writer barrier receiver disappeared"));
+            }
+            return Poll::Pending;
+        }
+        Pin::new(&mut self.inner).poll_write(cx, bytes)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+struct CapacityBarrier {
+    core: crate::Core,
+    conn: vw_rpc::Connection,
+    peer: tokio::io::DuplexStream,
+    released: Arc<AtomicBool>,
+    waker: Arc<Mutex<Option<Waker>>>,
+}
+
+/// Stops the real writer and fills the outbound queue before the request is polled.
+async fn capacity_barrier(variant: &str) -> CapacityBarrier {
+    let core = crate::offline_core::start(&format!("steer-capacity-{variant}")).await;
+    let (client, peer) = tokio::io::duplex(16384);
+    let (read, write) = tokio::io::split(client);
+    let (entered, reached) = tokio::sync::oneshot::channel();
+    let released = Arc::new(AtomicBool::new(false));
+    let waker = Arc::new(Mutex::new(None::<Waker>));
+    let conn = vw_rpc::ConnectionBuilder::new(vw_rpc::ConnectionConfig {
+        outbound_queue: 1,
+        ..vw_rpc::ConnectionConfig::default()
+    })
+    .start(
+        read,
+        HeldWriter {
+            inner: write,
+            entered: Some(entered),
+            released: released.clone(),
+            waker: waker.clone(),
+        },
+    );
+    core.shared
+        .channels
+        .bind_test_peer("chat", conn.clone(), (0, 1));
+    drop(
+        core.shared
+            .store
+            .load(state("chat", "t1", true), LoadKind::New)
+            .unwrap_or_else(|error| panic!("initial chat state: {error:?}")),
+    );
+    conn.notify("barrier/first", json!({}))
+        .await
+        .unwrap_or_else(|error| panic!("first barrier: {error:?}"));
+    reached
+        .await
+        .unwrap_or_else(|error| panic!("writer never reached barrier: {error:?}"));
+    conn.notify("barrier/second", json!({}))
+        .await
+        .unwrap_or_else(|error| panic!("second barrier: {error:?}"));
+    CapacityBarrier {
+        core,
+        conn,
+        peer,
+        released,
+        waker,
+    }
+}
+
+fn change_steer_owner(core: &crate::Core, variant: &str) -> Option<tokio::io::DuplexStream> {
+    match variant {
+        "ended" | "wrong-turn" => {
+            let (turn, running) = if variant == "ended" {
+                ("t1", false)
+            } else {
+                ("t2", true)
+            };
+            drop(
+                core.shared
+                    .store
+                    .load(state("chat", turn, running), LoadKind::Replace)
+                    .unwrap_or_else(|error| panic!("updated chat state: {error:?}")),
+            );
+        }
+        "rebound" => core
+            .shared
+            .channels
+            .rebind("chat", "other")
+            .unwrap_or_else(|error| panic!("rebound channel: {error:?}")),
+        "replacement" => {
+            let (client, peer) = tokio::io::duplex(16384);
+            let (read, write) = tokio::io::split(client);
+            let conn = vw_rpc::ConnectionBuilder::new(vw_rpc::ConnectionConfig::default())
+                .start(read, write);
+            core.shared.channels.bind_test_peer("chat", conn, (0, 2));
+            return Some(peer);
+        }
+        "live" | "checked-live" => {}
+        _ => unreachable!(),
+    }
+    None
+}
+
+async fn count_steers(peer: tokio::io::DuplexStream) -> usize {
+    let (read, mut write) = tokio::io::split(peer);
+    let mut lines = BufReader::new(read).lines();
+    let mut steers = 0;
+    while let Some(line) = lines
+        .next_line()
+        .await
+        .unwrap_or_else(|error| panic!("read peer frame: {error:?}"))
+    {
+        let frame: Value = serde_json::from_str(&line)
+            .unwrap_or_else(|error| panic!("parse peer frame: {error:?}"));
+        if frame["method"] == "turn/steer" {
+            steers += 1;
+            write
+                .write_all(
+                    format!(
+                        "{}\n",
+                        json!({"jsonrpc":"2.0","id":frame["id"],"result":{}})
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap_or_else(|error| panic!("write peer reply: {error:?}"));
+        }
+    }
+    steers
+}
+
+async fn steer_after_capacity_wait(variant: &str) {
+    let CapacityBarrier {
+        core,
+        conn,
+        peer,
+        released,
+        waker,
+    } = capacity_barrier(variant).await;
+    let checks = Arc::new(AtomicUsize::new(0));
+    let checked = checks.clone();
+    let mut steering = Box::pin(async {
+        let params = json!({"sessionId":"chat","expectedTurnId":"t1","message":[{"type":"text","text":"late"}]});
+        if variant == "checked-live" {
+            core.shared
+                .channels
+                .request_checked(
+                    "turn/steer",
+                    params,
+                    Box::new(move |commit| {
+                        checked.fetch_add(1, Ordering::SeqCst);
+                        commit();
+                        Ok(())
+                    }),
+                )
+                .await
+                .map(|(value, _)| value)
+        } else {
+            core.shared.channels.request("turn/steer", params).await
+        }
+    });
+    std::future::poll_fn(|cx| {
+        assert!(
+            steering.as_mut().poll(cx).is_pending(),
+            "must wait at the full outbound queue"
+        );
+        Poll::Ready(())
+    })
+    .await;
+    let replacement = change_steer_owner(&core, variant);
+    let peer = tokio::spawn(count_steers(peer));
+    released.store(true, Ordering::SeqCst);
+    waker
+        .lock()
+        .unwrap_or_else(|_| panic!("writer waker lock poisoned"))
+        .take()
+        .unwrap_or_else(|| panic!("writer waker missing"))
+        .wake();
+    let result = steering.await;
+    conn.close_input().await;
+    let sent = peer
+        .await
+        .unwrap_or_else(|error| panic!("peer task failed: {error:?}"));
+    drop(replacement);
+    core.shutdown().await;
+    assert_eq!(
+        checks.load(Ordering::SeqCst),
+        usize::from(variant == "checked-live")
+    );
+    if matches!(variant, "live" | "checked-live") {
+        assert!(result.is_ok(), "live steer failed: {result:?}");
+        assert_eq!(sent, 1, "live steer must still work");
+    } else {
+        assert_eq!(
+            sent, 0,
+            "{variant}: a stale steer crossed the outbound barrier"
+        );
+        let error = match result {
+            Ok(value) => panic!("stale steer was accepted: {value:?}"),
+            Err(error) => error,
+        };
+        assert_stale(&crate::CoreError::from_rpc("turn/steer", &error));
+    }
+}
+
+#[tokio::test]
+async fn a_steer_is_rechecked_after_waiting_for_outbound_capacity() {
+    steer_after_capacity_wait("ended").await;
+}
+
+#[tokio::test]
+async fn wrong_turn_steer_is_rechecked_after_waiting_for_outbound_capacity() {
+    steer_after_capacity_wait("wrong-turn").await;
+}
+
+#[tokio::test]
+async fn rebound_steer_is_rechecked_after_waiting_for_outbound_capacity() {
+    steer_after_capacity_wait("rebound").await;
+}
+
+#[tokio::test]
+async fn live_steer_survives_waiting_for_outbound_capacity() {
+    steer_after_capacity_wait("live").await;
+}
+
+#[tokio::test]
+async fn replacement_channel_refuses_steer_after_waiting_for_outbound_capacity() {
+    steer_after_capacity_wait("replacement").await;
+}
+
+#[tokio::test]
+async fn live_steer_preserves_the_incoming_commit_check_after_waiting_for_outbound_capacity() {
+    steer_after_capacity_wait("checked-live").await;
 }

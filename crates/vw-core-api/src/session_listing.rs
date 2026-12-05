@@ -63,6 +63,7 @@ impl Core {
             params.insert("cursor".to_owned(), Value::String(cursor));
         }
         let params = Value::Object(params);
+        let archive_revision = self.shared.store.begin_archive_listing();
         let reply = self.forward(origin, "session/list", params, None).await?;
         let mut items = reply
             .result
@@ -84,7 +85,10 @@ impl Core {
         crate::plan_profile::note_listing(&self.shared, &items);
         // sessions seen for the first time are filed by their folder.
         crate::projects_filing::listed(&self.shared, &items).await;
-        let rows = self.shared.store.reconcile_listing(&items);
+        let rows = self
+            .shared
+            .store
+            .reconcile_listing(&items, archive_revision, reply.generation);
         let mut views = Vec::with_capacity(rows.len());
         for row in rows {
             let mut row = SessionRowView::from(row);

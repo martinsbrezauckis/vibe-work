@@ -243,8 +243,110 @@ async fn wait_completed(core: &crate::Core, id: &str) {
     .unwrap();
 }
 
+// A previous turn can still be the latest result just after Send, and completion
+// can precede the session becoming idle. Wait for this turn and for idle.
+async fn wait_for_sent_turn(core: &crate::Core, id: &str, started: &crate::CommandResult) {
+    let crate::CommandResult::Reply { result, .. } = started else {
+        panic!("Send must return the started turn");
+    };
+    let expected = result["turn"]["id"].as_str().expect("started turn id");
+    let mut events = core.subscribe(Some(id.to_owned()));
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let Some(view) = core.shared.store.view(id) {
+                let turn = view.state["turns"]
+                    .as_array()
+                    .and_then(|turns| turns.iter().find(|turn| turn["id"] == expected));
+                match turn.and_then(|turn| turn["status"].as_str()) {
+                    Some("completed") if view.state["session"]["status"]["type"] == "idle" => {
+                        return;
+                    }
+                    Some("failed" | "interrupted") => {
+                        panic!("sent turn did not complete: {turn:?}")
+                    }
+                    _ => {}
+                }
+            }
+            events.next().await.expect("core ended before turn settled");
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("turn {expected} did not complete and leave the session idle"));
+}
+
+/// Read Vibe's persisted checkpoint ids and destinations from the regular session endpoint.
+async fn model_changes(core: &crate::Core, id: &str) -> Vec<Value> {
+    let state = call(core, "session/read", json!({"sessionId":id})).await;
+    state["state"]["history"]
+        .as_array()
+        .expect("session history")
+        .iter()
+        .filter(|entry| entry["kind"] == "model_change")
+        .map(|entry| json!({"id":entry["id"],"details":entry["details"]}))
+        .collect()
+}
+
+async fn pick_and_send(
+    core: &crate::Core,
+    api: &LocalModelApi,
+    id: &str,
+    model: &str,
+    effort: &str,
+) {
+    core.execute(
+        crate::Origin::Ui,
+        crate::Command::PickModel {
+            model_name: None,
+            model_display_name: None,
+            session_id: id.into(),
+            model_alias: Some(model.into()),
+            reasoning_effort: Some(effort.into()),
+        },
+    )
+    .await
+    .unwrap();
+    send_and_check_model(core, api, id, model, effort).await;
+}
+
+async fn send_and_check_model(
+    core: &crate::Core,
+    api: &LocalModelApi,
+    id: &str,
+    model: &str,
+    effort: &str,
+) {
+    api.requests.lock().unwrap().clear();
+    let started = core
+        .execute(
+            crate::Origin::Ui,
+            crate::Command::StartTurn {
+                session_id: id.into(),
+                message: vec![
+                    json!({"type":"text","text":"Check this model on the local endpoint."}),
+                ],
+                client_user_message_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let request = api
+        .wait_request("the next streaming turn", |request| {
+            request["stream"] == true
+        })
+        .await;
+    assert_eq!(request["model"], model);
+    let sent_effort = request["reasoning_effort"].as_str().unwrap_or("off");
+    let sent_effort = if sent_effort == "none" {
+        "off"
+    } else {
+        sent_effort
+    };
+    assert_eq!(sent_effort, effort);
+    wait_for_sent_turn(core, id, &started).await;
+}
+
 #[tokio::test]
-async fn pinned_315_remembered_choice_runs_after_locked_cold_reopen_and_unlock() {
+async fn pinned_remembered_choice_runs_after_locked_cold_reopen_and_unlock() {
     for policy in ["accept-edits", "auto-approve"] {
         for generic in [false, true] {
             locked_reopen_and_unlock(generic, policy).await;
@@ -292,16 +394,17 @@ async fn locked_reopen_and_unlock(generic: bool, policy: &str) {
     );
     // A real turn confirms Vibe's session pin and clears pending. The local provider
     // returns a completed answer after capturing the request; no external model is called.
-    core.execute(
-        crate::Origin::Ui,
-        crate::Command::StartTurn {
-            session_id: id.clone(),
-            message: vec![json!({"type":"text","text":"First local turn."})],
-            client_user_message_id: None,
-        },
-    )
-    .await
-    .unwrap();
+    let started = core
+        .execute(
+            crate::Origin::Ui,
+            crate::Command::StartTurn {
+                session_id: id.clone(),
+                message: vec![json!({"type":"text","text":"First local turn."})],
+                client_user_message_id: None,
+            },
+        )
+        .await
+        .unwrap();
     let first = api.wait_for_model_request().await;
     assert_eq!(first["model"], SAVED, "{first}");
     assert_eq!(first["reasoning_effort"], "low", "{first}");
@@ -316,7 +419,20 @@ async fn locked_reopen_and_unlock(generic: bool, policy: &str) {
     })
     .await
     .unwrap();
-    wait_completed(&core, &id).await;
+    wait_for_sent_turn(&core, &id, &started).await;
+    let initial_checkpoints = model_changes(&core, &id).await;
+    assert!(
+        initial_checkpoints.is_empty(),
+        "the initial chat used its saved pick"
+    );
+    let default_model = "mistral-large-4-0";
+    let settings = call(&core, "config/read", json!({})).await;
+    let default_pick = &settings["config"]["activeModel"];
+    assert_eq!(default_pick["alias"], default_model);
+    let default_effort = default_pick["thinking"].as_str().unwrap();
+    let default_id = defaultpin_restart_runtime_tests::new_chat(&core, &work, policy).await;
+    send_and_check_model(&core, &api, &default_id, default_model, default_effort).await;
+    assert_eq!(model_changes(&core, &default_id).await, Vec::<Value>::new());
     api.requests.lock().unwrap().clear();
     api.authorized_saved.store(0, Ordering::Relaxed);
     let expected = saved(root.path(), &id);
@@ -389,7 +505,7 @@ async fn locked_reopen_and_unlock(generic: bool, policy: &str) {
             },
         )
     };
-    core.execute(origin, command).await.unwrap();
+    let started = core.execute(origin, command).await.unwrap();
     let request = api.wait_for_model_request().await;
     assert_eq!(request["model"], SAVED, "{request}");
     assert_eq!(request["reasoning_effort"], "low", "{request}");
@@ -407,7 +523,7 @@ async fn locked_reopen_and_unlock(generic: bool, policy: &str) {
         "{detached_runtime}"
     );
     assert!(api.authorized_saved.load(Ordering::Relaxed) >= 1);
-    wait_completed(&core, &id).await;
+    wait_for_sent_turn(&core, &id, &started).await;
     let runtime = call(&core, "runtime/read", json!({"sessionId":id})).await;
     assert_eq!(
         runtime["runtime"]["config"]["activeModel"]["alias"], SAVED,
@@ -419,8 +535,34 @@ async fn locked_reopen_and_unlock(generic: bool, policy: &str) {
     );
     assert_eq!(saved(root.path(), &id), expected);
     assert_eq!(saved_bytes(root.path()), expected_bytes);
+    let resumed_checkpoints = model_changes(&core, &id).await;
     eprintln!(
-        "PINNED_315_UNLOCKPICK policy={policy} generic={generic} alias={SAVED} effort=low request={}",
+        "COLD_REOPEN_MODEL_CHANGES policy={policy} generic={generic} first={initial_checkpoints:?} resumed={resumed_checkpoints:?}"
+    );
+    let (restored, earlier) = resumed_checkpoints
+        .split_last()
+        .expect("restore checkpoint");
+    assert_eq!(
+        restored["details"],
+        json!({"model":SAVED,"matchesPreviousChoice":true}),
+        "the first Send restored the choice already used by the preceding turn"
+    );
+    assert!(earlier.iter().all(|entry| {
+        entry["details"] == json!({"model":SAVED,"previousReasoningEffort":"low"})
+    }));
+    pick_and_send(&core, &api, &id, SAVED, "low").await;
+    assert_eq!(model_changes(&core, &id).await, resumed_checkpoints);
+    pick_and_send(&core, &api, &id, default_model, "high").await;
+    let changed = model_changes(&core, &id).await;
+    assert_eq!(changed.len(), resumed_checkpoints.len() + 1);
+    assert_eq!(
+        changed.last().unwrap()["details"],
+        json!({"model":default_model})
+    );
+    send_and_check_model(&core, &api, &default_id, default_model, default_effort).await;
+    assert_eq!(model_changes(&core, &default_id).await, Vec::<Value>::new());
+    eprintln!(
+        "PINNED_UNLOCKPICK policy={policy} generic={generic} alias={SAVED} effort=low request={} same_pick=0 real_change=1 default_chat=0",
         request["model"]
     );
     core.shutdown().await;

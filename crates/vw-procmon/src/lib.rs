@@ -52,7 +52,10 @@ pub use monitor::{ProcMon, ProcMonConfig};
 pub use os::{fill_cmdline, identity, is_alive, port_held_by, snapshot};
 pub use procnet::{ProcNetListener, parse_proc_net_tcp};
 pub use registry::{OwnProcess, OwnProcessRegistry, ProcessClass, ProcessGroup, RegistrationId};
-pub use stop::{Authority, StopConfig, StopError, StopOutcome, StopRefusal, stop};
+pub use stop::{
+    Authority, GroupStopOutcome, StopConfig, StopError, StopOutcome, StopRefusal, kill_group_now,
+    stop, stop_group,
+};
 pub use text::{BusyLine, LocalUrl, busy_port_line, local_urls};
 pub use types::{ProcessInfo, ProcessRef, SelfInfo, Snapshot, SocketListener, StartToken};
 pub use view::{BackgroundView, ListenerView, ProcessView, SessionEndReport, SessionProcesses};

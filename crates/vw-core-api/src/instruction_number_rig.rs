@@ -156,6 +156,10 @@ pub(super) fn params(method: &str, id: &str) -> Value {
 #[allow(clippy::unwrap_used)]
 impl Rig {
     pub(super) async fn new(name: &str) -> Self {
+        Self::with_managed_hooks(name, None).await
+    }
+
+    pub(super) async fn with_managed_hooks(name: &str, managed_hooks: Option<&str>) -> Self {
         use std::os::unix::fs::PermissionsExt;
         let root = std::env::temp_dir().join(format!(
             "vw-instruction-number-{name}-{}",
@@ -170,6 +174,11 @@ impl Rig {
             vw_supervisor::SupervisorConfig::new(program, home.clone(), root.clone());
         if name == "outbound-permit" {
             supervisor.connection.channel_max_in_flight = 1;
+        }
+        if let Some(text) = managed_hooks {
+            supervisor
+                .extra_env
+                .push(("VW_MANAGED_HOOKS".into(), text.into()));
         }
         let core = Box::pin(Core::start(
             supervisor,

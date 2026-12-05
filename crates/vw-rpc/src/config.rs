@@ -46,6 +46,26 @@ pub const DEFAULT_LONG_METHODS: &[(&str, Duration)] = &[
     ("mcp/login", Duration::from_secs(660)),
 ];
 
+/// Vibe answers a manual shell run after stopping the command and recording its effects.
+/// Leave room for that settlement after Vibe's own execution deadline.
+pub(crate) fn manual_shell_reply_timeout(
+    method: &str,
+    params: &serde_json::Value,
+) -> Option<Duration> {
+    if method != "session/shellCommand"
+        || params.get("action").is_some_and(|action| action != "run")
+    {
+        return None;
+    }
+    // Vibe's shell parameters accept at most 600 seconds. The adapter runs for 30
+    // seconds when timeoutSeconds is absent, independently of our RPC deadline.
+    let seconds = params["timeoutSeconds"]
+        .as_f64()
+        .filter(|seconds| *seconds > 0.0 && *seconds <= 600.0)
+        .unwrap_or(30.0);
+    Some(Duration::from_secs_f64(seconds) + Duration::from_secs(5))
+}
+
 /// Tuning for one connection. `Default` gives production values.
 #[derive(Debug, Clone)]
 pub struct ConnectionConfig {

@@ -199,13 +199,13 @@ fn profile(path: &Path, agents: &Path) -> bool {
 }
 
 #[cfg(unix)]
-type FileIdentity = (u64, u64);
+pub(super) type FileIdentity = (u64, u64);
 #[cfg(windows)]
-type FileIdentity = vw_platform::final_path::FileIdentity;
+pub(super) type FileIdentity = vw_platform::final_path::FileIdentity;
 #[cfg(not(any(unix, windows)))]
-type FileIdentity = ();
+pub(super) type FileIdentity = ();
 
-fn identity(path: &Path) -> io::Result<Option<(FileIdentity, u64)>> {
+pub(super) fn identity(path: &Path) -> io::Result<Option<(FileIdentity, u64)>> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -234,7 +234,7 @@ fn identity(path: &Path) -> io::Result<Option<(FileIdentity, u64)>> {
     }
 }
 
-fn same_link(target: FileIdentity, candidate: &Path) -> io::Result<bool> {
+pub(super) fn same_link(target: FileIdentity, candidate: &Path) -> io::Result<bool> {
     Ok(identity(candidate)?.is_some_and(|(candidate, _)| candidate == target))
 }
 
@@ -387,6 +387,7 @@ pub(super) fn refusal(
                 return Some(reserved_settings_reason(joined, own));
             }
             if let Some(refusal) = super::skill_write_refusal(
+                layout,
                 access,
                 &super::normalize_prefix(&super::normalize_separators(joined)),
                 real,

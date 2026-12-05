@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use vw_gate::{Confirmation, ConfirmationRequest, Confirmer};
 use vw_vault::SecretString;
 
-fn request(action: &str, named: bool) -> Value {
+pub(super) fn request(action: &str, named: bool) -> Value {
     let mut args = if action == "auth.basic" {
         json!({"url":"https://shop.example.test/login"})
     } else {
@@ -18,7 +18,7 @@ fn request(action: &str, named: bool) -> Value {
     json!({"sessionId":"t","action":action,"args":args})
 }
 
-fn profiles() -> Vec<&'static str> {
+pub(super) fn profiles() -> Vec<&'static str> {
     let mut profiles = vec!["chrome:p"];
     if cfg!(feature = "your-edge") {
         profiles.push("edge:p");
@@ -32,7 +32,7 @@ fn profiles() -> Vec<&'static str> {
     profiles
 }
 
-fn select_profile(shared: &Shared, profile: &str) {
+pub(super) fn select_profile(shared: &Shared, profile: &str) {
     shared
         .chrome_control
         .work
@@ -64,7 +64,7 @@ fn select_profile(shared: &Shared, profile: &str) {
 
 /// The calls that reached the helper as actions. The live status read made before a Chrome or Edge sign-in below
 /// Full access (`login_targets`) is not one.
-fn executed(seen: &Mutex<Vec<(String, Value)>>) -> Vec<(String, Value)> {
+pub(super) fn executed(seen: &Mutex<Vec<(String, Value)>>) -> Vec<(String, Value)> {
     seen.lock()
         .unwrap()
         .iter()
@@ -384,7 +384,7 @@ impl Confirmer for PersonAnswers {
     }
 }
 
-async fn person_core(
+pub(super) async fn person_core(
     name: &str,
 ) -> (
     crate::Core,
@@ -467,7 +467,7 @@ async fn person_core(
     (core, keys, prompts, root)
 }
 
-fn person_helper(args: &Value) -> Value {
+pub(super) fn person_helper(args: &Value) -> Value {
     if args.get("_loginValue").is_some() {
         assert_eq!(args["_approvedCapabilities"], json!(["auth.secrets"]));
         assert_eq!(args["_preflightOperationId"], "preflight-1");

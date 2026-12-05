@@ -1,7 +1,7 @@
 /** Plain labels for Vibe's built-in actions; keeps custom tool identities and command contents intact.
  * Depends on no UI state. Called by permission, transcript and saved-rule wording.
  */
-import { TEXT, term } from "../../../vocabulary";
+import { OWN_TOOLS } from "../../../vocabulary";
 interface ToolWords {
   name: string;
   permission: string;
@@ -109,43 +109,4 @@ export function toolText(tool: string, text: string, literal: string | null = nu
   return text;
 }
 
-const APP_ACTIONS: Readonly<Record<string, string>> = {
-  push: TEXT.agentPushToolName,
-  session_status: "Read this chat's access mode",
-  connectors_list: "List available connectors",
-  connector_suggest: "Offer a connector",
-  addon_suggest: "Offer an add-on",
-  document_read: "Read an attached document",
-  propose_protected_change: "Propose a change to Vibe's folder",
-  protected_change_status: "Read the change outcome",
-  read_aloud: "Read aloud",
-  processes_list: "List running programs",
-  port_lease: "Read this chat's ports",
-  process_start: "Start a background command",
-  process_stop: "Stop a program",
-  process_restart: "Restart a program",
-  use_headless_browser: "Use the background browser",
-  secret_list: "List project secrets",
-  secret_run: "Run a command with secrets",
-  secret_run_status: "Read the command outcome",
-  panel_read: "Read an open editor",
-  preview_list: "List this chat's servers",
-  preview_open: "Open a preview",
-  preview_screenshot: "Capture a preview",
-  preview_console: "Read the preview console",
-  preview_close: "Close a preview",
-  browser_tabs: "List browser tabs",
-  browser_open: "Open a browser page",
-  browser_read: "Read a browser page",
-  browser_act: "Use a browser page",
-  browser_screenshot: "Capture a browser page",
-  browser_close: "Close a browser page",
-  browser_fill_login: "Fill a saved login",
-  browser_check_view: "Check the page layout",
-  browser_capture_secret: "Save a selected secret",
-  chrome_tool_list: "List Chrome actions",
-  browser_capture: "Capture a browser page",
-  chrome_status: "Read Chrome status",
-  chrome_session: term("builtinSkills", "vw:chrome").name,
-  chrome_execute: term("builtinSkills", "vw:chrome").name,
-};
+const APP_ACTIONS: Readonly<Record<string, string>> = OWN_TOOLS;

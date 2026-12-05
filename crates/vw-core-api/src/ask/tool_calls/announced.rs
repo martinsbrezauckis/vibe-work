@@ -10,6 +10,7 @@
 use serde_json::Value;
 
 use super::names;
+use crate::browser_receipt_projection::{Effect, Ticket};
 use crate::channels::ChannelKey;
 
 /// How the core learned that Vibe carried a receipt.
@@ -29,6 +30,22 @@ pub(crate) enum Origin {
 pub(crate) struct Announcement {
     pub(crate) session: String,
     pub(crate) origin: Origin,
+    browser_effect: Option<Effect>,
+}
+
+impl Announcement {
+    pub(crate) fn browser_ticket(&self, tool: &str, args: &Value) -> Option<Ticket> {
+        Ticket::new(&self.session, tool, self.browser_effect.clone()?, args)
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub(crate) fn without_effect(session: &str, origin: Origin) -> Self {
+        Self {
+            session: session.into(),
+            origin,
+            browser_effect: None,
+        }
+    }
 }
 
 /// A running call entry of a Vibe Work tool: the session it belongs to, the tool (without `mcp_vw.`) and its receipt.
@@ -37,6 +54,17 @@ pub(crate) struct Entry<'a> {
     pub(crate) session: &'a str,
     pub(crate) tool: &'a str,
     pub(crate) receipt: &'a str,
+    browser_effect: Option<Effect>,
+}
+
+impl Entry<'_> {
+    pub(crate) fn announcement(self, origin: Origin) -> Announcement {
+        Announcement {
+            session: self.session.into(),
+            origin,
+            browser_effect: self.browser_effect,
+        }
+    }
 }
 
 /// The call a history entry describes, when it is a pending or running effect of a Vibe Work tool that carries a
@@ -70,6 +98,7 @@ pub(crate) fn entry<'a>(value: &'a Value, session: Option<&'a str>) -> Option<En
         session,
         tool,
         receipt,
+        browser_effect: Effect::announced(value, tool),
     })
 }
 
@@ -85,16 +114,19 @@ pub(crate) fn notification<'a>(method: &str, params: &'a Value) -> Option<Entry<
 }
 
 /// Whether a `session/read` reply for `session` shows the running call of `tool` that carries `receipt`.
-pub(crate) fn in_history(reply: &Value, session: &str, tool: &str, receipt: &str) -> bool {
+pub(crate) fn in_history<'a>(
+    reply: &'a Value,
+    session: &'a str,
+    tool: &str,
+    receipt: &str,
+) -> Option<Entry<'a>> {
     reply
         .pointer("/state/history")
-        .and_then(Value::as_array)
-        .is_some_and(|history| {
-            history.iter().rev().any(|value| {
-                entry(value, Some(session))
-                    .is_some_and(|e| e.session == session && e.tool == tool && e.receipt == receipt)
-            })
-        })
+        .and_then(Value::as_array)?
+        .iter()
+        .rev()
+        .filter_map(|value| entry(value, Some(session)))
+        .find(|e| e.session == session && e.tool == tool && e.receipt == receipt)
 }
 
 /// The binding rule at the final dispatch. The entry must name the receipt's own source session. A pushed entry
@@ -138,7 +170,8 @@ mod tests {
             Some(Entry {
                 session: "chat-a",
                 tool: "secret_run",
-                receipt: "k1"
+                receipt: "k1",
+                browser_effect: None,
             })
         );
         assert_eq!(notification("history/entryUpdated", &running), None);
@@ -172,19 +205,16 @@ mod tests {
             effect("child", "mcp_vw.process_start", "completed", "old"),
             effect("child", "mcp_vw.process_start", "running", "k1"),
         ]}});
-        assert!(in_history(&reply, "child", "process_start", "k1"));
-        assert!(!in_history(&reply, "child", "process_start", "old"));
-        assert!(!in_history(&reply, "child", "secret_run", "k1"));
-        assert!(!in_history(&reply, "parent", "process_start", "k1"));
-        assert!(!in_history(&json!({}), "child", "process_start", "k1"));
+        assert!(in_history(&reply, "child", "process_start", "k1").is_some());
+        assert!(in_history(&reply, "child", "process_start", "old").is_none());
+        assert!(in_history(&reply, "child", "secret_run", "k1").is_none());
+        assert!(in_history(&reply, "parent", "process_start", "k1").is_none());
+        assert!(in_history(&json!({}), "child", "process_start", "k1").is_none());
     }
 
     #[test]
     fn the_entry_must_name_the_source_and_reach_the_owner_on_its_own_channel() {
-        let seen = |session: &str, origin| Announcement {
-            session: session.into(),
-            origin,
-        };
+        let seen = Announcement::without_effect;
         let own = Some((1, 7));
         let pushed = seen("chat-a", Origin::Channel((1, 7)));
         assert!(started_by_vibe(

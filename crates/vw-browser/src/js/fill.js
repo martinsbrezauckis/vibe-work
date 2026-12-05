@@ -46,7 +46,8 @@
       return result("cancelled", { target });
     }
     // beforeinput is page code. Recheck before releasing a value: it may swap the field, its type or its form.
-    if (!el.isConnected || findRef(REQ.ref).length !== 1 || findRef(REQ.ref)[0] !== el) return result("stale");
+    if (!el.isConnected || findRef(REQ.ref).length !== 1 || findRef(REQ.ref)[0] !== el ||
+      !observedTarget(el, REQ.observedNode, REQ.observedName)) return result("stale");
     if (loginRole(el) !== REQ.role) return result("notCredential", { target });
     if (submitOrigins(el).some(o => o !== REQ.origin)) return result("formOrigin", { target });
     if (submitMethods(el).some(m => m !== "post")) return result("formMethod", { target });

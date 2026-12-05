@@ -93,7 +93,7 @@ pub enum SpeechError {
     #[error("Could not reach Mistral: {0}.")]
     Network(String),
     /// The user's selected upstream proxy could not be reached. No direct retry is permitted.
-    #[error("Vibe Work could not reach the proxy.")]
+    #[error("{}", crate::network::PROXY_UNREACHABLE_REASON)]
     ProxyUnreachable,
     /// The key cannot be put in a header.
     #[error("{}", crate::status_text::MALFORMED_STORED_KEY)]
@@ -130,6 +130,9 @@ pub fn is_guardrail_body(body: &[u8]) -> bool {
 
 /// A short reason for a transport failure (never the URL or anything from the request).
 pub(crate) fn network(error: &reqwest::Error) -> SpeechError {
+    if crate::network::proxy_dial_failed(error) {
+        return SpeechError::ProxyUnreachable;
+    }
     SpeechError::Network(
         if error.is_timeout() {
             "the request timed out"

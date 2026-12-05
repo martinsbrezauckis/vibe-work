@@ -92,7 +92,7 @@ fn attach(core: &Core, id: &str, peer: Arc<Peer>, channel: u64) {
         }
     });
 }
-async fn rig(name: &str) -> (Core, Arc<Peer>, std::path::PathBuf) {
+async fn rig_with_saved_chats(name: &str) -> (Core, Arc<Peer>, std::path::PathBuf) {
     let core = crate::offline_core::start_with(name, |config, dir| {
         config.agent_tools = Some(crate::AgentToolsConfig::new(
             dir.join("no-tool"),
@@ -109,6 +109,12 @@ async fn rig(name: &str) -> (Core, Arc<Peer>, std::path::PathBuf) {
     attach(&core, "chat", peer.clone(), 1);
     attach(&core, "other", peer.clone(), 2);
     (core, peer, file)
+}
+async fn rig(name: &str) -> (Core, Arc<Peer>, std::path::PathBuf) {
+    let fixture = rig_with_saved_chats(name).await;
+    fixture.0.shared.plugin_refresh.created("chat");
+    fixture.0.shared.plugin_refresh.created("other");
+    fixture
 }
 async fn send(core: &Core, id: &str) -> Result<vw_gate::Reply, crate::CoreError> {
     core.forward(
@@ -354,4 +360,67 @@ async fn unchanged_send_source_sample_cost_twenty_observations() {
         milliseconds[19]
     );
     core.shutdown().await;
+}
+
+#[tokio::test]
+async fn first_work_on_a_saved_chat_reloads_unobserved_rule_sources() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (core, peer, file) = rig_with_saved_chats("turn-source-first-reopen").await;
+    std::fs::write(file, "[tools.bash]\npermission = \"sometimes\"\n").unwrap();
+    peer.reject.store(true, SeqCst);
+    let result = send(&core, "chat").await;
+    let methods = peer.methods("chat");
+    assert!(
+        !methods.iter().any(|method| method == "turn/start"),
+        "{methods:?}"
+    );
+    assert!(
+        methods.iter().any(|method| method == "config/reload"),
+        "{methods:?}"
+    );
+    assert!(result.is_err());
+    assert_eq!(peer.methods("other"), Vec::<String>::new());
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn changed_rule_sources_are_checked_before_queue_retry_and_run_now() {
+    use std::sync::atomic::Ordering::SeqCst;
+    for (method, params) in [
+        (
+            "session/turn/enqueue",
+            json!({
+                "sessionId":"chat","entries":[{"role":"user","content":[{"type":"text","text":"queued"}]}]
+            }),
+        ),
+        (
+            "session/turn/queue/replace",
+            json!({
+                "sessionId":"chat","queueItemId":"q1","entries":[{"role":"user","content":[{"type":"text","text":"edited"}]}]
+            }),
+        ),
+        ("session/turn/queue/resume", json!({"sessionId":"chat"})),
+        (
+            "turn/retry",
+            json!({"sessionId":"chat","expectedTurnId":"t0"}),
+        ),
+        ("loops/run", json!({"sessionId":"chat","loopId":"loop1"})),
+    ] {
+        let (core, peer, file) = rig(&format!("turn-source-{}", method.replace('/', "-"))).await;
+        send(&core, "chat").await.unwrap();
+        std::fs::write(file, "[tools.bash]\npermission = \"sometimes\"\n").unwrap();
+        peer.reject.store(true, SeqCst);
+        let result = core.forward(Origin::Ui, method, params, None).await;
+        let methods = peer.methods("chat");
+        core.shutdown().await;
+        assert!(
+            methods.iter().any(|call| call == "config/reload"),
+            "{method}: {methods:?}"
+        );
+        assert!(
+            !methods.iter().any(|call| call == method),
+            "{method}: {methods:?}"
+        );
+        assert!(result.is_err());
+    }
 }

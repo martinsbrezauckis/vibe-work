@@ -43,7 +43,15 @@ pub(super) fn failed_path(error: &std::io::Error) -> Option<&Path> {
 /// # Errors
 /// A filesystem read fails for a reason other than a missing path, or a symlink chain exceeds 40 hops.
 pub fn resolve(path: &Path) -> std::io::Result<PathBuf> {
-    resolve_with_hops(path, &mut 0)
+    resolve_with_visit(path, &mut |_| {})
+}
+
+/// Resolves symlinks like [`resolve`], calling `visit` with each intermediate and resolved prefix.
+pub(super) fn resolve_with_visit(
+    path: &Path,
+    visit: &mut dyn FnMut(&Path),
+) -> std::io::Result<PathBuf> {
+    resolve_with_hops(path, &mut 0, visit)
         .map(|real| normalize_prefix(&real))
         .map_err(|error| {
             std::io::Error::new(
@@ -172,9 +180,11 @@ fn is_link(meta: &std::fs::Metadata) -> bool {
     }
 }
 
-fn resolve_with_hops(path: &Path, hops: &mut usize) -> std::io::Result<PathBuf> {
-    use std::io::ErrorKind::{InvalidFilename, NotFound};
-
+fn resolve_with_hops(
+    path: &Path,
+    hops: &mut usize,
+    visit: &mut dyn FnMut(&Path),
+) -> std::io::Result<PathBuf> {
     let path = normalize_separators(path);
     let mut out = PathBuf::new();
     let mut exists = true;
@@ -193,41 +203,9 @@ fn resolve_with_hops(path: &Path, hops: &mut usize) -> std::io::Result<PathBuf> 
             }
             Component::Normal(name) => {
                 out.push(name);
+                visit(&out);
                 if exists {
-                    let probe = path_for_probe(&out, &path);
-                    match std::fs::canonicalize(&probe) {
-                        Ok(real) => out = real,
-                        Err(error) => match std::fs::symlink_metadata(&probe) {
-                            Ok(meta) if is_link(&meta) => {
-                                *hops += 1;
-                                if *hops > 40 {
-                                    return Err(std::io::Error::other("too many symbolic links"));
-                                }
-                                let target = std::fs::read_link(&probe)?;
-                                let target = if target.is_absolute() {
-                                    target
-                                } else {
-                                    join_for_resolution(
-                                        out.parent().unwrap_or(Path::new("")),
-                                        &target,
-                                    )
-                                };
-                                out = resolve_with_hops(&target, hops)?;
-                                exists = path_for_probe(&out, &path).try_exists()?;
-                            }
-                            Ok(_) if matches!(error.kind(), NotFound | InvalidFilename) => {
-                                exists = false;
-                            }
-                            Err(meta_error)
-                                if matches!(meta_error.kind(), NotFound | InvalidFilename)
-                                    && matches!(error.kind(), NotFound | InvalidFilename) =>
-                            {
-                                exists = false;
-                            }
-                            Err(meta_error) => return Err(meta_error),
-                            _ => return Err(error),
-                        },
-                    }
+                    resolve_component(&mut out, &path, &mut exists, hops, visit)?;
                 }
             }
             Component::Prefix(_) | Component::RootDir => {
@@ -237,5 +215,55 @@ fn resolve_with_hops(path: &Path, hops: &mut usize) -> std::io::Result<PathBuf> 
             }
         }
     }
+    visit(&out);
     Ok(out)
+}
+
+fn resolve_component(
+    out: &mut PathBuf,
+    original_path: &Path,
+    exists: &mut bool,
+    hops: &mut usize,
+    visit: &mut dyn FnMut(&Path),
+) -> std::io::Result<()> {
+    use std::io::ErrorKind::{InvalidFilename, NotFound};
+
+    let probe = path_for_probe(out, original_path);
+    match std::fs::symlink_metadata(&probe) {
+        Ok(meta) if is_link(&meta) => {
+            *hops += 1;
+            if *hops > 40 {
+                return Err(std::io::Error::other("too many symbolic links"));
+            }
+            match std::fs::read_link(&probe) {
+                Ok(target) => {
+                    let target = if target.is_absolute() {
+                        target
+                    } else {
+                        join_for_resolution(out.parent().unwrap_or(Path::new("")), &target)
+                    };
+                    *out = resolve_with_hops(&target, hops, visit)?;
+                    *exists = path_for_probe(out, original_path).try_exists()?;
+                }
+                Err(read_error) => match std::fs::canonicalize(&probe) {
+                    Ok(real) => {
+                        *out = real;
+                        visit(out);
+                    }
+                    Err(_) => return Err(read_error),
+                },
+            }
+        }
+        Ok(_) => match std::fs::canonicalize(&probe) {
+            Ok(real) => {
+                *out = real;
+                visit(out);
+            }
+            Err(error) if matches!(error.kind(), NotFound | InvalidFilename) => *exists = false,
+            Err(error) => return Err(error),
+        },
+        Err(error) if matches!(error.kind(), NotFound | InvalidFilename) => *exists = false,
+        Err(error) => return Err(error),
+    }
+    Ok(())
 }

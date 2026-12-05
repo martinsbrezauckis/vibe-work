@@ -38,6 +38,10 @@ fn prose_permission(error: &vw_protocol::ProtocolError) -> Option<&str> {
     let sentence = error
         .message
         .strip_prefix("Cannot load the Vibe config. tools: tools.")?;
+    permission_sentence(sentence).map(|(tool, _)| tool)
+}
+
+fn permission_sentence(sentence: &str) -> Option<(&str, &str)> {
     let (tool, value) = sentence.split_once(": permission ")?;
     let value = value.strip_suffix(" is not one of 'always', 'never', 'ask'.")?;
     (tool.len() <= 256
@@ -46,7 +50,26 @@ fn prose_permission(error: &vw_protocol::ProtocolError) -> Option<&str> {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
         && !value.is_empty())
-    .then_some(tool)
+    .then_some((tool, value))
+}
+
+// Vibe 3.1.5 propagates the config reload failure during Send as an internal error.
+fn turn_start_permission(error: &vw_protocol::ProtocolError) -> Option<(&str, &str)> {
+    if error.code.as_str() != "internal_error"
+        || error.data.as_option()?.get("exceptionType")?.as_str()? != "InvalidConfigError"
+    {
+        return None;
+    }
+    let sentence = error.message.strip_prefix("tools: tools.")?;
+    let (tool, value) = permission_sentence(sentence)?;
+    let quote = value
+        .chars()
+        .next()
+        .filter(|&ch| matches!(ch, '\'' | '"'))?;
+    let value = value.strip_prefix(quote)?.strip_suffix(quote)?;
+    // Compare the unescaped string form directly with the app file. An escaped representation could
+    // otherwise match a different literal config value.
+    (!value.contains([quote, '\\'])).then_some((tool, value))
 }
 
 /// The same field/message detail Vibe's own client renders, without dumping arbitrary error data.
@@ -109,11 +132,18 @@ pub(crate) fn from_gate(shared: &Shared, method: &str, error: &GateError) -> Cor
     if !supports_repair(method) {
         return failure;
     }
-    let GateError::Transport(RpcError::Remote { error, .. }) = error else {
+    let GateError::Transport(RpcError::Remote {
+        method: remote_method,
+        error,
+    }) = error
+    else {
         return failure;
     };
     let structured = issues(error);
-    let reported_tool = prose_permission(error);
+    let send_rule = (method == "turn/start" && remote_method == method)
+        .then(|| turn_start_permission(error))
+        .flatten();
+    let reported_tool = prose_permission(error).or(send_rule.map(|(tool, _)| tool));
     if structured.is_none() && reported_tool.is_none() {
         return failure;
     }
@@ -130,9 +160,11 @@ pub(crate) fn from_gate(shared: &Shared, method: &str, error: &GateError) -> Cor
             .and_then(toml::Value::as_table)
             .and_then(|tools| tools.get(tool))
             .and_then(|settings| settings.get("permission"));
-        if permission
-            .is_some_and(|value| !matches!(value.as_str(), Some("always" | "never" | "ask")))
-        {
+        if permission.is_some_and(|value| {
+            let actual = value.as_str();
+            !matches!(actual, Some("always" | "never" | "ask"))
+                && send_rule.is_none_or(|(_, reported)| actual == Some(reported))
+        }) {
             failure.message = repair_message(&[Rejected::Permission(tool.to_owned())], &path);
             failure.repair = Some(crate::RepairTarget::AppConfig);
         }
@@ -633,3 +665,7 @@ for line in sys.stdin:
 #[cfg(test)]
 #[path = "config_validation_send_tests.rs"]
 mod send_tests;
+
+#[cfg(test)]
+#[path = "config_validation_turn_start_tests.rs"]
+mod turn_start_tests;

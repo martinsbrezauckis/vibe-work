@@ -25,7 +25,9 @@ function upsertById(
 ): JsonValue[] {
   const items = Array.isArray(list) ? [...list] : [];
   const idOf = (v: JsonValue | undefined): JsonValue | undefined =>
-    isObj(v) ? keys.map((k) => v[k]).find((x) => x !== undefined) : undefined;
+    isObj(v)
+      ? keys.map((k) => (Object.hasOwn(v, k) ? v[k] : undefined)).find((x) => x !== undefined)
+      : undefined;
   const id = idOf(item);
   const at = id === undefined ? -1 : items.findIndex((x) => idOf(x) === id);
   if (at >= 0) items[at] = item;
@@ -72,7 +74,9 @@ function reduce(entry: SessionEntry, change: SessionChange): SessionEntry {
     case "entryPatched":
       return withState(entry, (s) => {
         const history = Array.isArray(s["history"]) ? [...s["history"]] : [];
-        const at = history.findIndex((e) => isObj(e) && e["id"] === change.entryId);
+        const at = history.findIndex(
+          (e) => isObj(e) && Object.hasOwn(e, "id") && e["id"] === change.entryId,
+        );
         const target = history[at];
         if (at < 0 || target === undefined) throw new Error("entry not found");
         history[at] = applyPatch(target, change.patch);

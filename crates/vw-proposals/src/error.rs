@@ -76,6 +76,18 @@ pub enum Error {
         /// First relative path whose base no longer matches.
         path: PathBuf,
     },
+    /// A late conflict retained the approved original at a recoverable hold path.
+    /// Swaps at the proposal boundaries are refused; on Linux and macOS the shared primitive's
+    /// final by-name call is best-effort against a writer acting in that instant; Windows is handle-based.
+    #[error(
+        "This file changed before the approved change could finish. The earlier file is kept at {held_at}."
+    )]
+    StaleHeld {
+        /// Relative path that could not be changed.
+        path: PathBuf,
+        /// Relative path of the retained original file.
+        held_at: PathBuf,
+    },
     /// An operation failed; no later file operations are attempted.
     #[error("proposal I/O failed for {path}: {source}")]
     Io {
@@ -105,6 +117,7 @@ impl Error {
             | Self::MissingFile { path }
             | Self::DuplicatePath { path }
             | Self::Stale { path }
+            | Self::StaleHeld { path, .. }
             | Self::Io { path, .. } => Some(path),
             _ => None,
         }

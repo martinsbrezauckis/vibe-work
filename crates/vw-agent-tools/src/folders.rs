@@ -46,6 +46,7 @@ use crate::killparse_shell::{Segment, Word};
 pub mod diagnostics;
 mod resolution;
 pub mod rule_sources;
+mod skill_links;
 #[cfg(test)]
 use resolution::normalized_prefix;
 pub use resolution::resolve;
@@ -148,25 +149,41 @@ fn names_global_agents_skill(path: &Path, root: Option<&Path>) -> bool {
 }
 
 fn skill_write_refusal(
+    layout: &Layout,
     access: Access,
     named: &Path,
     real: &Path,
     joined: &Path,
     own: &str,
 ) -> Option<String> {
+    if access == Access::Read {
+        return None;
+    }
     let agents_root = configured_agents_skills_root();
-    if access != Access::Read
-        && (names_project_skill_area(named)
-            || names_project_skill_area(real)
-            || names_global_agents_skill(named, agents_root.as_deref())
-            || names_global_agents_skill(real, agents_root.as_deref()))
+    if names_project_skill_area(named)
+        || names_project_skill_area(real)
+        || names_global_agents_skill(named, agents_root.as_deref())
+        || names_global_agents_skill(real, agents_root.as_deref())
     {
         return Some(format!(
             "Not run: this is a skill folder ({}). {own} To change a skill, use propose_protected_change so the user can review the change, or ask the user to use the Skills editor.",
             shown::shown(joined)
         ));
     }
-    None
+    match skill_links::protected(layout, agents_root.as_deref(), real) {
+        Ok(true) => Some(format!(
+            "Not run: this is a skill folder ({}). {own} To change a skill, use propose_protected_change so the user can review the change, or ask the user to use the Skills editor.",
+            shown::shown(joined)
+        )),
+        Ok(false) => None,
+        Err(error) => {
+            eprintln!("skill folder identity {}: {error}", joined.display());
+            Some(format!(
+                "Not run: Vibe Work could not check the skill folders ({}). {own}",
+                shown::shown(joined)
+            ))
+        }
+    }
 }
 
 /// What a tool does with a path, for [`Layout::check`].
@@ -329,6 +346,27 @@ impl Layout {
         path_within(&self.vibe_home, named) || path_within(&self.vibe_home_named, named)
     }
 
+    fn path_enters_selected_runtime(&self, path: &Path) -> bool {
+        let normalized = normalize_prefix(&normalize_separators(path));
+        self.selected_runtime_named
+            .as_ref()
+            .is_some_and(|root| path_within(root, &normalized))
+            || self.selected_runtime_contains(&normalized)
+    }
+
+    fn selected_runtime_contains(&self, normalized: &Path) -> bool {
+        self.selected_runtime
+            .as_ref()
+            .is_some_and(|root| path_within(root, normalized))
+    }
+
+    fn selected_runtime_refusal(joined: &Path, own: &str) -> String {
+        format!(
+            "Not run: the selected Vibe installation ({}) is private to Vibe Work. {own}",
+            shown::shown(joined)
+        )
+    }
+
     /// The refusal for `path` (absolute or relative to `base`) used as `access`, or `None` when it may be used.
     /// `permits(copy, own)`: the core's answer whether this session may work in `copy` now (one active session per
     /// copy), `own` = the copy holding the session's folder; asked for every path inside a copy.
@@ -350,12 +388,14 @@ impl Layout {
                 .as_ref()
                 .is_some_and(|root| path_within(root, &named))
         {
-            return Some(format!(
-                "Not run: the selected Vibe installation ({}) is private to Vibe Work. {own}",
-                shown::shown(&joined)
-            ));
+            return Some(Self::selected_runtime_refusal(&joined, &own));
         }
-        let real = match resolve(&joined) {
+        let mut crossed_selected = false;
+        let real = match resolution::resolve_with_visit(&joined, &mut |step| {
+            if access != Access::Read && !crossed_selected {
+                crossed_selected = self.path_enters_selected_runtime(step);
+            }
+        }) {
             Ok(real) => real,
             Err(error) => {
                 eprintln!("folder path {}: {error}", joined.display());
@@ -368,20 +408,12 @@ impl Layout {
                 ));
             }
         };
-        if access != Access::Read
-            && self
-                .selected_runtime
-                .as_ref()
-                .is_some_and(|root| path_within(root, &real))
-        {
-            return Some(format!(
-                "Not run: the selected Vibe installation ({}) is private to Vibe Work. {own}",
-                shown::shown(&joined)
-            ));
+        if access != Access::Read && (crossed_selected || self.selected_runtime_contains(&real)) {
+            return Some(Self::selected_runtime_refusal(&joined, &own));
         }
         // The rule-file check runs before the wider skill-area refusal: a rule file gets the reason that fits it.
         if let Some(refusal) = rule_sources::refusal(self, access, &joined, &real, &own)
-            .or_else(|| skill_write_refusal(access, &named, &real, &joined, &own))
+            .or_else(|| skill_write_refusal(self, access, &named, &real, &joined, &own))
         {
             return Some(refusal);
         }
@@ -711,7 +743,7 @@ fn check_segments(
                 && let Some(refusal) = layout.check(
                     Path::new(&*mentions::native(part, native_windows)),
                     &dir,
-                    access,
+                    Access::Unknown,
                     permits,
                 )
             {

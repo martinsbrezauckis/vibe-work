@@ -25,6 +25,7 @@ export function FileReview(props: {
 }): ReactElement {
   const { changes, sessionId, file, busy } = props;
   const readOnly = props.readOnly === true;
+  const canActOnFile = fileActions(file) && !readOnly;
   const layout = useStore(changes.store, (s) => s.layout);
   const turn = fileTurnText(file, props.turns ?? []);
   return (
@@ -33,7 +34,7 @@ export function FileReview(props: {
         <span className="fname" title={file.path}>
           {file.path}
         </span>
-        {fileActions(file) && !readOnly && (
+        {canActOnFile && (
           <>
             <Button
               data-testid="changes.file-review-keep-file"
@@ -51,6 +52,7 @@ export function FileReview(props: {
               shape="outlined"
               variant="danger"
               disabled={busy || file.keptOnRevert}
+              aria-busy={busy}
               title={file.keptOnRevert ? revertReason(file) : undefined}
               data-action="revert-file"
               onClick={() => void changes.revertFile(sessionId, file)}
@@ -83,7 +85,7 @@ export function FileReview(props: {
         {file.hunks.length === 0 ? (
           <div className="review-note">
             {fileNote(file)}
-            {readOnly ? "." : ": keep or revert the whole file."}
+            {canActOnFile && !file.keptOnRevert ? ": keep or revert the whole file." : "."}
           </div>
         ) : (
           file.hunks.map((hunk, i) => (
@@ -101,7 +103,7 @@ export function FileReview(props: {
           ))
         )}
       </div>
-      {!readOnly && (
+      {canActOnFile && !file.keptOnRevert && (
         <p className="bnote">
           Revert puts the lines back the way they were when this chat started. Keep accepts them and
           leaves the file as it is.

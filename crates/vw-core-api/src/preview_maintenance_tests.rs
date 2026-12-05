@@ -233,3 +233,25 @@ async fn a_chat_server_exit_notice_refreshes_the_app_preview_rules_at_once() {
     );
     assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
 }
+
+#[test]
+fn missing_main_preview_error_keeps_the_platform_error_mapping() {
+    let typed = super::core_error(&vw_preview::PreviewError::Engine(
+        vw_preview::EngineError::MainDocumentUnavailable,
+    ));
+    let original = super::core_error(&vw_preview::PreviewError::Engine(
+        vw_preview::EngineError::Platform(vw_preview::MAIN_DOCUMENT_UNAVAILABLE.into()),
+    ));
+    assert_eq!(typed.code, original.code);
+    assert_eq!(typed.message, original.message);
+}
+
+#[test]
+fn error_page_preview_error_keeps_the_text_error_mapping() {
+    let typed = super::core_error(&vw_preview::PreviewError::ErrorPageRead);
+    let original = super::core_error(&vw_preview::PreviewError::Layout(
+        vw_preview::ERROR_PAGE_READ.into(),
+    ));
+    assert_eq!(typed.code, original.code);
+    assert_eq!(typed.message, original.message);
+}

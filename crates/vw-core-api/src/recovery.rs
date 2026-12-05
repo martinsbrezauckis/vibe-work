@@ -54,8 +54,13 @@ impl Core {
         bound: Duration,
         retry_owner: Option<(&str, &Arc<()>)>,
     ) -> Result<(), CoreError> {
+        let admission = if retry_owner.is_some() {
+            crate::stop_tree::ResumeAdmission::capture_retry(&self.shared, session_id)
+        } else {
+            crate::stop_tree::ResumeAdmission::capture(&self.shared, session_id)
+        };
         let _held = self.shared.plugin_refresh.lock(session_id).await;
-        self.reattach_session(origin, session_id, true, bound, retry_owner)
+        self.reattach_session(origin, session_id, bound, retry_owner, Some(admission))
             .await
     }
 
@@ -68,11 +73,41 @@ impl Core {
         self.reattach_session(
             origin,
             session_id,
-            false,
             self.shared.config.reopen_timeout,
+            None,
             None,
         )
         .await
+    }
+
+    /// Keep ownership and the Stop generation through the waits that can publish
+    /// interrupted-send state or begin a restore.
+    async fn prepare_admitted_restore(
+        &self,
+        id: &str,
+        admission: &crate::stop_tree::ResumeAdmission,
+    ) -> Result<crate::restore::Restoring, CoreError> {
+        admission
+            .during(
+                &self.shared,
+                "session/resume",
+                crate::interrupted_send::prepare(self, id),
+            )
+            .await??;
+        admission
+            .during(&self.shared, "session/resume", self.begin_restore(id, None))
+            .await
+    }
+
+    async fn wait_for_session_handoff(&self, id: &str) -> Result<(), CoreError> {
+        self.shared
+            .holders
+            .wait_for_handoff(&self.shared, id)
+            .await?;
+        if let Ok(Some(pid)) = self.session_holder(id).await {
+            return Err(crate::session_holder::held_refusal(pid));
+        }
+        Ok(())
     }
 
     /// Checks the project's command servers twice before the resume request is built, both times as an early refusal
@@ -85,34 +120,32 @@ impl Core {
         &self,
         origin: Origin,
         session_id: &str,
-        force: bool,
         bound: Duration,
         retry_owner: Option<(&str, &Arc<()>)>,
+        admission: Option<crate::stop_tree::ResumeAdmission>,
     ) -> Result<(), CoreError> {
         debug!(session_id, "opening a channel for the session");
         let canonical = self.shared.channels.canonical(session_id);
         let session_id = canonical.as_str();
+        let force = admission.is_some();
+        let mut admission = admission.unwrap_or_else(|| {
+            crate::stop_tree::ResumeAdmission::capture(&self.shared, session_id)
+        });
+        admission.check(&self.shared, "session/resume").await?;
         crate::project_mcp::admit(
             &self.shared,
             "session/resume",
             &json!({"sessionId": session_id}),
         )
         .await?;
-        crate::interrupted_send::prepare(self, session_id).await?;
-        let restore = self.begin_restore(session_id, None).await;
+        let restore = self
+            .prepare_admitted_restore(session_id, &admission)
+            .await?;
         if restore.attached && !force {
             return Ok(());
         }
         if !restore.attached {
-            self.shared
-                .holders
-                .wait_for_handoff(&self.shared, session_id)
-                .await?;
-        }
-        if !restore.attached
-            && let Ok(Some(pid)) = self.session_holder(session_id).await
-        {
-            return Err(crate::session_holder::held_refusal(pid));
+            self.wait_for_session_handoff(session_id).await?;
         }
         let _lease = self.claim_session(session_id).await?;
         let method = "session/resume";
@@ -123,6 +156,13 @@ impl Core {
         crate::project_mcp::admit(&self.shared, method, &json!({"sessionId": session_id})).await?;
         let (params, token) = restore.resume_request(stopping)?;
         let entry_project = crate::entry_projects::before_open(&self.shared, method, &params).await;
+        // A resume can recover work before Vibe binds the channel. Fence the
+        // uncertain Delete close until the recovered state is in the Core store.
+        let open_admission = self.shared.worktrees.copy_close_admission.read().await;
+        admission.check(&self.shared, method).await?;
+        if retry_owner.is_some() {
+            admission.pin_retry_producer(&self.shared, method)?;
+        }
         let mut model_hold = crate::resume_models::begin(&self.shared, session_id, bound)?;
         let resume_fence = self.shared.store.resume_fence(session_id);
         let mut reply = match self
@@ -182,6 +222,8 @@ impl Core {
         )
         .await?;
         self.restore_profile(origin, restore).await?;
+        // A plugin refresh can attach again and must take its own read guard.
+        drop(open_admission);
         Box::pin(self.refresh_removed_plugins(session_id)).await?;
         crate::instructions_refresh::after_attach(&self.shared, session_id);
         Ok(())
@@ -348,16 +390,20 @@ pub(crate) fn in_progress_turns(
 /// Closes the channels of quiet sessions that nobody views and that were unused for
 /// `CoreConfig::channel_idle_close` (or were archived).
 pub(crate) fn close_idle(shared: &Arc<Shared>) {
+    shared
+        .queue_returns
+        .retire_disconnected_prompts(&shared.channels);
     let idle = shared.config.channel_idle_close;
     let mut ids = shared.channels.idle(idle, |id| quiet(shared, id));
     // A quiet open chat that may hold older saved instructions is switched now, viewed or not.
     for open in shared.channels.open_channels() {
         let id = open.session_id;
-        if !ids.contains(&id)
-            && crate::instructions_refresh::stale(shared, &id)
-            && quiet(shared, &id)
-        {
-            ids.push(id);
+        if !ids.contains(&id) && crate::instructions_refresh::stale(shared, &id) {
+            if quiet(shared, &id) {
+                ids.push(id);
+            } else {
+                crate::instructions_refresh::warn_for_pending_queue(shared, &id);
+            }
         }
     }
     for id in ids {
@@ -485,6 +531,7 @@ pub(crate) fn working(shared: &Shared, id: &str) -> bool {
     if shared.channels.is_restoring(id) {
         return true;
     }
+    let key = shared.channels.key_of(id);
     let Some(view) = shared.store.view(id) else {
         return false;
     };
@@ -509,5 +556,6 @@ pub(crate) fn working(shared: &Shared, id: &str) -> bool {
     !matches!(status, "idle" | "failed" | "archived")
         || waiting("/activeCallbacks")
         || waiting("/turnQueue/items")
+        || key.is_some_and(|key| shared.queue_returns.promotion_pending(id, key, state))
         || gate_open
 }

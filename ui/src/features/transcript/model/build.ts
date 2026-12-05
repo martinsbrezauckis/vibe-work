@@ -23,10 +23,12 @@ import type { JsonValue } from "../../../protocol/core";
 import {
   type Obj,
   createdAt,
+  detailOf,
   effectView,
   entryId,
   entryType,
   inProgress,
+  loopMessage,
   num,
   obj,
   roleOf,
@@ -329,10 +331,33 @@ function blockRows(
     rows.push({
       kind: "turnEnd",
       key: `end:${block.turnId ?? ""}`,
-      turn: info.turn,
+      turn: status === "completed" ? completedLoopOutcome(block, info.turn) : info.turn,
       declined: block.turnId !== null && declined.has(block.turnId),
     });
   return rows;
+}
+
+const blockedLoopTurns = new WeakMap<Obj, Obj>();
+
+function completedLoopOutcome(block: Block, turn: Obj): Obj {
+  const exact = block.entries.filter((entry) => turnIdOf(entry) === block.turnId);
+  const isLoop = exact.some((entry) => roleOf(entry) === "user" && loopMessage(entry) !== null);
+  if (!isLoop) return turn;
+  const blocked = exact.some((entry) => {
+    const detail = detailOf(entry);
+    return (
+      isHookNotice(entry) &&
+      detail["kind"] === "hook_completed" &&
+      detail["scope"] === "pre_tool" &&
+      detail["status"] === "error"
+    );
+  });
+  if (!blocked) return turn;
+  const prior = blockedLoopTurns.get(turn);
+  if (prior !== undefined) return prior;
+  const outcome = { ...turn, vwLoopToolsBlocked: true };
+  blockedLoopTurns.set(turn, outcome);
+  return outcome;
 }
 
 /**

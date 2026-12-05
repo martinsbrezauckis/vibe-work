@@ -20,6 +20,10 @@ use std::time::Duration;
 use serde::Serialize;
 use vw_supervisor::{EnvPlan, build_env};
 
+mod chat_hint;
+pub use chat_hint::InactiveChatHint;
+pub(crate) use chat_hint::{ActiveChatHome, detect as detect_inactive_chat};
+
 /// How long `vibe --version` may take (Python start-up on a cold disk can need a few seconds).
 pub const VERSION_TIMEOUT: Duration = Duration::from_secs(8);
 

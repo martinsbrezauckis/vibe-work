@@ -58,6 +58,8 @@ pub(crate) struct Scan {
     /// Set while taking the baseline when there were too many untracked files to review them.
     pub(crate) tracked_only: bool,
     pub(crate) entries: Entries,
+    /// Working-tree SHA-256 digests keyed by raw repository-relative path.
+    pub(crate) digests: std::collections::HashMap<Vec<u8>, String>,
     pub(crate) large: Vec<LargeFile>,
     pub(crate) notes: Vec<String>,
     /// The saved ignore rules could not be checked, so new-looking paths are not safe to delete.
@@ -118,13 +120,13 @@ pub fn ignored(repo: &Repo, index: &Path) -> Result<Vec<String>, ChangesError> {
 }
 
 #[cfg(unix)]
-fn link_bytes(target: &Path) -> Vec<u8> {
+pub(crate) fn link_bytes(target: &Path) -> Vec<u8> {
     use std::os::unix::ffi::OsStrExt;
     target.as_os_str().as_bytes().to_vec()
 }
 
 #[cfg(not(unix))]
-fn link_bytes(target: &Path) -> Vec<u8> {
+pub(crate) fn link_bytes(target: &Path) -> Vec<u8> {
     target.to_string_lossy().replace('\\', "/").into_bytes()
 }
 
@@ -155,16 +157,14 @@ fn file_mode(_meta: &std::fs::Metadata, base: Option<&Entry>) -> &'static str {
 /// so the scan sees the old name gone and the new one present: a rename. Folder renames (`Docs/` -> `docs/`)
 /// are covered the same way. Case only: names that differ by Unicode normalization (APFS also ignores it) are
 /// not matched.
-struct ExactNames {
-    insensitive: bool,
+pub(crate) struct ExactNames {
     root: PathBuf,
     listings: std::collections::HashMap<PathBuf, std::collections::HashSet<std::ffi::OsString>>,
 }
 
 impl ExactNames {
-    fn new(root: &Path) -> Self {
+    pub(crate) fn new(root: &Path) -> Self {
         Self {
-            insensitive: case_insensitive_or_unknown(root),
             root: root.to_path_buf(),
             listings: std::collections::HashMap::new(),
         }
@@ -186,12 +186,8 @@ impl ExactNames {
             .unwrap_or_default()
     }
 
-    /// True when every component of `full` below the root exists exactly as written (always true on a
-    /// case-sensitive file system, where `lstat` already compares exactly).
+    /// True when every component below the root is listed exactly as written.
     fn exists_exactly(&mut self, full: &Path) -> bool {
-        if !self.insensitive {
-            return true;
-        }
         let mut dir = self.root.clone();
         for part in self.parts(full) {
             if !self.listing(&dir).contains(&part) {
@@ -203,12 +199,9 @@ impl ExactNames {
     }
 
     /// `full`'s repository-relative path as the file system spells it now, when that differs from how it is
-    /// written only by case; `None` when it exists exactly, does not exist, or the file system is
-    /// case-sensitive.
+    /// written only by case; the original spelling must actually resolve on this filesystem.
     fn case_twin(&mut self, full: &Path) -> Option<Vec<u8>> {
-        if !self.insensitive {
-            return None;
-        }
+        std::fs::symlink_metadata(full).ok()?;
         let mut dir = self.root.clone();
         let mut spelled: Vec<Vec<u8>> = Vec::new();
         let mut differs = false;
@@ -228,6 +221,16 @@ impl ExactNames {
             dir.push(actual);
         }
         (differs && !spelled.is_empty()).then(|| spelled.join(&b'/'))
+    }
+
+    /// The original spelling resolves to the same entry under the spelling listed by its parents.
+    pub(crate) fn aliases(&mut self, old: &[u8], new: &[u8]) -> bool {
+        let Ok(full) = paths::inside_bytes(&self.root, old) else {
+            return false;
+        };
+        !paths::has_symlinked_parent(&self.root, &full)
+            && !self.exists_exactly(&full)
+            && self.case_twin(&full).as_deref() == Some(new)
     }
 }
 
@@ -368,23 +371,28 @@ fn link_entry(
     full: &Path,
     key: String,
     stat: Stat,
-) -> Result<Entry, ChangesError> {
+) -> Result<(Entry, String), ChangesError> {
     let target = std::fs::read_link(full).map_err(|e| ChangesError::io("read link", full, e))?;
     let cached = cache
         .hit(&key, &stat, "120000")
         .filter(|_| trust)
-        .map(str::to_owned);
-    let id = if let Some(id) = cached {
-        id
+        .map(|(id, sha)| (id.to_owned(), sha.to_owned()));
+    let (id, sha256) = if let Some(pair) = cached {
+        pair
     } else {
-        let id = hash_bytes(repo, list_index, &link_bytes(&target))?;
-        cache.put(key, stat, "120000".into(), id.clone());
-        id
+        let bytes = link_bytes(&target);
+        let id = hash_bytes(repo, list_index, &bytes)?;
+        let sha256 = crate::files::sha256_bytes(&bytes);
+        cache.put(key, stat, "120000".into(), id.clone(), sha256.clone());
+        (id, sha256)
     };
-    Ok(Entry {
-        mode: "120000".into(),
-        id,
-    })
+    Ok((
+        Entry {
+            mode: "120000".into(),
+            id,
+        },
+        sha256,
+    ))
 }
 
 /// How [`scan`] compares a tracked file with its baseline blob.
@@ -501,8 +509,9 @@ pub(crate) fn scan(
         let key = paths::display(&rel);
         let tracked = base.get(&rel);
         if meta.file_type().is_symlink() {
-            let entry = link_entry(repo, list_index, cache, trust, &full, key, stat)?;
-            scan.entries.insert(rel, entry);
+            let (entry, sha256) = link_entry(repo, list_index, cache, trust, &full, key, stat)?;
+            scan.entries.insert(rel.clone(), entry);
+            scan.digests.insert(rel, sha256);
             continue;
         }
         if !meta.is_file() {
@@ -520,40 +529,68 @@ pub(crate) fn scan(
         }
         let mode = file_mode(&meta, tracked);
         match cache.hit(&key, &stat, mode).filter(|_| trust) {
-            Some(id) => {
+            Some((id, sha256)) => {
                 let id = id.to_owned();
+                let sha256 = sha256.to_owned();
                 scan.entries.insert(
-                    rel,
+                    rel.clone(),
                     Entry {
                         mode: mode.into(),
                         id,
                     },
                 );
+                scan.digests.insert(rel, sha256);
             }
             None => to_hash.push((rel, full, stat, mode)),
         }
     }
     if !to_hash.is_empty() {
-        let paths: Vec<PathBuf> = to_hash.iter().map(|t| t.1.clone()).collect();
-        let mut ids = hash_files(repo, list_index, &paths)?;
-        if compare == Compare::AsGit {
-            same_as_git(repo, list_index, base, &to_hash, &mut ids);
-        }
-        for ((rel, _, stat, mode), id) in to_hash.into_iter().zip(ids) {
-            cache.put(paths::display(&rel), stat, mode.into(), id.clone());
-            scan.entries.insert(
-                rel,
-                Entry {
-                    mode: mode.into(),
-                    id,
-                },
-            );
-        }
+        hash_pending(repo, list_index, base, cache, compare, to_hash, &mut scan)?;
     }
     let kept: std::collections::HashSet<String> =
         scan.entries.keys().map(|k| paths::display(k)).collect();
     cache.retain(|k| kept.contains(k));
     Ok(scan)
+}
+
+fn hash_pending(
+    repo: &Repo,
+    list_index: &Path,
+    base: &Entries,
+    cache: &mut StatCache,
+    compare: Compare,
+    to_hash: Vec<(Vec<u8>, PathBuf, Stat, &'static str)>,
+    scan: &mut Scan,
+) -> Result<(), ChangesError> {
+    let paths: Vec<PathBuf> = to_hash.iter().map(|t| t.1.clone()).collect();
+    let mut ids = hash_files(repo, list_index, &paths)?;
+    let mut sha256s = Vec::with_capacity(paths.len());
+    for path in &paths {
+        let digest =
+            crate::files::file_sha256(path).map_err(|e| ChangesError::io("read", path, e))?;
+        sha256s.push(digest);
+    }
+    if compare == Compare::AsGit {
+        same_as_git(repo, list_index, base, &to_hash, &mut ids);
+    }
+    for (((rel, _, stat, mode), id), sha256) in to_hash.into_iter().zip(ids).zip(sha256s) {
+        cache.put(
+            paths::display(&rel),
+            stat,
+            mode.into(),
+            id.clone(),
+            sha256.clone(),
+        );
+        scan.entries.insert(
+            rel.clone(),
+            Entry {
+                mode: mode.into(),
+                id,
+            },
+        );
+        scan.digests.insert(rel, sha256);
+    }
+    Ok(())
 }
 
 /// What the file watcher may drop for a session: paths ignored today *and* by the baseline's rules (a rule
@@ -654,18 +691,35 @@ fn case_rules(root: &Path) -> CaseRules {
 
 /// Whether names in the working tree at `root` compare without case (Windows, macOS by default): `.git`
 /// exists in every working tree root (folder or file), and its upper-case spelling opens the very same
-/// entry only then. Used by the diff to mark case-only renames (`FileChange::case_only`), which a revert
-/// renames back instead of deleting.
+/// entry only then. Tests use this to check the fixture's root case mode.
+#[cfg(test)]
 pub(crate) fn case_insensitive(root: &Path) -> bool {
     case_rules(root) == CaseRules::Insensitive
 }
 
-/// Like [`case_insensitive`], but also true when that cannot be decided (`.git` opens and `.GIT` fails for a
+/// Like `case_insensitive`, but also true when that cannot be decided (`.git` opens and `.GIT` fails for a
 /// reason other than not existing). Used wherever a wrong "no" could lose a file: the refusals of a revert
 /// (refusing a restore too often is safe, writing over a differently-cased file is not) and the protective
 /// keeps of the diff (a new-looking file that is a case variant of a tracked, ignored or large file is kept).
 pub(crate) fn case_insensitive_or_unknown(root: &Path) -> bool {
     case_rules(root) != CaseRules::Sensitive
+}
+
+/// Rechecks the person's index and ignore rules immediately before deleting a new path.
+pub(crate) fn check_delete(repo: &Repo, path: &[u8]) -> Result<(), ChangesError> {
+    let ignored = crate::ignored_start::ignored_now(repo, &[path])?;
+    let tracked = crate::ignored_start::tracked_now(repo)?;
+    let folded = String::from_utf8_lossy(path).to_lowercase();
+    let alias = case_insensitive_or_unknown(&repo.root)
+        && tracked
+            .iter()
+            .any(|entry| String::from_utf8_lossy(entry).to_lowercase() == folded);
+    if ignored.contains(path) || tracked.contains(path) || alias {
+        return Err(ChangesError::Stale {
+            path: paths::display(path),
+        });
+    }
+    Ok(())
 }
 
 #[cfg(all(test, unix))]

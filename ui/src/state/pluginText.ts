@@ -1,4 +1,6 @@
 /** Plugin display labels shared by notices and Tools; pure text helpers, independent of plugin identity. */
+import type { GenericEffectDetail } from "../protocol/generated/common_effect_models_1";
+import type { SkillEffectDetail } from "../protocol/generated/common_effect_models_2";
 
 // Keep this set aligned with vw_gate::is_hidden_char for native confirmations.
 const HIDDEN = /[\p{Cc}\u061c\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]/u;
@@ -25,4 +27,19 @@ export function displayPluginName(name: string): string {
     length += width;
   }
   return label;
+}
+
+/** A plugin-supplied label in secondary text, including its separator when present. */
+export function pluginAttribution(name: unknown): string {
+  return typeof name === "string" && name.trim() !== ""
+    ? ` · Plugin “${displayPluginName(name)}”`
+    : "";
+}
+
+/** Only Vibe's tool and skill effect variants carry native attribution. */
+export function effectPluginAttribution(detail: Record<string, unknown>): string {
+  const field = "pluginName" satisfies keyof (GenericEffectDetail | SkillEffectDetail);
+  return detail["kind"] === "tool" || detail["kind"] === "skill"
+    ? pluginAttribution(detail[field])
+    : "";
 }

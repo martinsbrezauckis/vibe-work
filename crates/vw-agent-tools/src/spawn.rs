@@ -122,8 +122,20 @@ fn windows_argv(script: &Path) -> Vec<OsString> {
 fn windows_script(command: &str) -> String {
     // Remove the transient script once PowerShell has loaded it. The reaper also removes it
     // after exit if this failed (for example, while a file indexer held it open).
+    // A PowerShell script launched with -File can return 0 after a command-resolution
+    // error. Keep handled errors and a successful last command working, while returning
+    // the final native program's failure or an unhandled PowerShell error.
     format!(
-        "$PORT = $env:PORT\nRemove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\n{command}\n"
+        "$PORT = $env:PORT\n\
+         Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\n\
+         try {{\n{command}\n\
+             if ($?) {{ exit 0 }}\n\
+             if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}\n\
+             exit 1\n\
+         }} catch {{\n\
+             Write-Error -ErrorRecord $_ -ErrorAction Continue\n\
+             exit 1\n\
+         }}\n"
     )
 }
 
@@ -318,6 +330,15 @@ mod long_command_tests {
         assert!(argv.iter().map(|arg| arg.len()).sum::<usize>() < 200);
     }
 
+    #[test]
+    fn windows_script_keeps_the_command_inside_an_exit_status_boundary() {
+        let script = windows_script("Write-Output 'ok'");
+        assert!(script.contains("try {\nWrite-Output 'ok'\n"), "{script}");
+        assert!(script.contains("if ($?) { exit 0 }"), "{script}");
+        assert!(script.contains("exit $LASTEXITCODE"), "{script}");
+        assert!(script.contains("catch {"), "{script}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn unix_shell_accepts_command_longer_than_ten_kib() {
@@ -415,7 +436,7 @@ mod exit_wait_tests {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod windows_tests {
     use super::{AgentCommand, Started, start, start_shell};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     fn run(command: &str, preferred: Option<&'static str>) -> (Started, String) {
         let root = std::env::temp_dir().join(format!(
@@ -425,7 +446,11 @@ mod windows_tests {
         ));
         std::fs::create_dir(&root).unwrap();
         let log = root.join("output.log");
-        let mut env = vec![("PORT".into(), "41234".into())];
+        // Match the native executable extensions present in the app's Windows environment.
+        let mut env = vec![
+            ("PORT".into(), "41234".into()),
+            ("PATHEXT".into(), ".COM;.EXE;.BAT;.CMD".into()),
+        ];
         for name in ["PATH", "SystemRoot", "TEMP", "TMP", "USERPROFILE"] {
             if let Some(value) = std::env::var_os(name) {
                 env.push((name.into(), value));
@@ -446,7 +471,20 @@ mod windows_tests {
             "shell did not exit: {started:?}"
         );
         let output = std::fs::read_to_string(&log).unwrap();
-        std::fs::remove_dir_all(root).unwrap();
+        // Windows can briefly retain a handle after the shell has exited.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match std::fs::remove_dir_all(&root) {
+                Ok(()) => break,
+                Err(error) if error.raw_os_error() == Some(32) && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(error) => panic!(
+                    "could not remove shell test fixture {}: {error}",
+                    root.display()
+                ),
+            }
+        }
         (started, output)
     }
 
@@ -463,6 +501,33 @@ mod windows_tests {
         assert_eq!(started.exited(), Some(Some(0)), "{output}");
         assert!(output.contains("port=41234 env=41234"), "{output}");
         assert!(output.contains("chain-ok"), "{output}");
+    }
+
+    #[test]
+    fn powershell_start_propagates_missing_commands_and_native_failure_codes() {
+        for shell in ["pwsh.exe", "powershell.exe"] {
+            let (missing, output) = run("vw-test-no-such-process-command", Some(shell));
+            assert_eq!(missing.shell, shell);
+            assert_eq!(missing.exited(), Some(Some(1)), "{shell}: {output}");
+            assert!(
+                output.contains("vw-test-no-such-process-command"),
+                "{output}"
+            );
+
+            let (fatal, output) = run("throw 'test process failed'", Some(shell));
+            assert_eq!(fatal.exited(), Some(Some(1)), "{shell}: {output}");
+            assert!(output.contains("test process failed"), "{output}");
+
+            let (native, output) = run("cmd.exe /d /c exit 139", Some(shell));
+            assert_eq!(native.exited(), Some(Some(139)), "{shell}: {output}");
+
+            let (ordinary, output) = run(
+                "cmd.exe /d /c exit 7; Write-Output 'started normally'",
+                Some(shell),
+            );
+            assert_eq!(ordinary.exited(), Some(Some(0)), "{shell}: {output}");
+            assert!(output.contains("started normally"), "{output}");
+        }
     }
 
     #[test]

@@ -7,7 +7,19 @@
 
 import type { JsonValue } from "./index";
 
-export type ProjectsRequest = { "op": "list", } | { "op": "refresh", } | { "op": "create",
+export type ProjectsRequest = { "op": "list", } | { "op": "listHooks",
+/**
+ * Project id.
+ */
+projectId: string,
+/**
+ * Folder shown in the window, checked against the saved main folder.
+ */
+expectedFolder: string,
+/**
+ * Affects display precedence only. It never grants trust or enables execution.
+ */
+trusted: boolean, } | { "op": "refresh", } | { "op": "create",
 /**
  * Its name (1-120 characters after cleaning).
  */
@@ -73,7 +85,19 @@ members: { [key in string]: string | null },
 /**
  * True once this run reconciled with Vibe's full session list.
  */
-swept: boolean, } | { "type": "created",
+swept: boolean, } | { "type": "hooks",
+/**
+ * Project file rows in declaration order.
+ */
+project: Array<ProjectHookRow>,
+/**
+ * Personal file rows in declaration order.
+ */
+user: Array<ProjectHookRow>,
+/**
+ * At least one of the app's managed entries applies.
+ */
+managed: boolean, } | { "type": "created",
 /**
  * The new project.
  */
@@ -108,3 +132,27 @@ auto: boolean,
  * Sessions filed in it (Vibe Work's count; archived ones included).
  */
 sessions: number, };
+
+export type ProjectHookRow = {
+/**
+ * Event kind from the pinned Vibe protocol.
+ */
+event: import("../generated/hooks").HookEventType,
+/**
+ * A bounded command preview, or no preview for an unsafe display value.
+ */
+command: string | null,
+/**
+ * A bounded source file label.
+ */
+source: string,
+/**
+ * A previous entry with the same name takes precedence.
+ */
+shadowed: boolean,
+/**
+ * Reports a name collision or an unresolved personal registration.
+ */
+safeguard: HookSafeguard | null, };
+
+export type HookSafeguard = "nameMatch" | "reserved" | "unverified";

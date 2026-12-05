@@ -55,6 +55,8 @@ struct Payload {
     values: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     proxy_credentials: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    proxy_disabled: bool,
     certificate_file: Option<Vec<u8>>,
     certificate_dir: Option<Vec<Vec<u8>>>,
 }
@@ -69,8 +71,8 @@ pub struct LoadedSettings {
 }
 
 /// Reads and verifies the record before exposing any settings or certificates.
-/// Missing files and legacy maps without custom proxy/CA need no vault. Every authenticated envelope
-/// requires the current key, including one saved when all custom settings were removed.
+/// Missing files and legacy maps without proxy addresses, exceptions or custom CAs need no vault.
+/// Every authenticated envelope requires the current key, including a Save that cleared all custom settings.
 #[must_use]
 pub fn read_settings(path: &Path, key: Option<&NetworkMacKey>) -> LoadedSettings {
     let read = || -> Option<NetworkSettings> {
@@ -93,6 +95,7 @@ pub fn read_settings(path: &Path, key: Option<&NetworkMacKey>) -> LoadedSettings
             .ok()?;
         let payload: Payload = serde_json::from_str(&record.settings).ok()?;
         let mut settings = NetworkSettings::from_lookup(|name| payload.values.get(name).cloned());
+        settings.proxy_disabled = payload.proxy_disabled;
         settings.proxy_credentials = payload.proxy_credentials;
         settings.file_certificates = payload.certificate_file;
         settings.dir_certificates = payload.certificate_dir;
@@ -117,6 +120,7 @@ pub(super) fn payload_text(settings: &NetworkSettings) -> io::Result<String> {
             .iter()
             .filter_map(|name| settings.get(name).map(|value| ((*name).to_owned(), value)))
             .collect(),
+        proxy_disabled: !settings.proxy_enabled(),
         certificate_file: settings.file_certificates.clone(),
         certificate_dir: settings.dir_certificates.clone(),
     })?;
@@ -164,4 +168,90 @@ pub fn seal_settings(
         .into_bytes()
         .to_vec();
     record_text(bytes, mac)
+}
+
+#[cfg(test)]
+#[test]
+fn the_off_setting_is_read_from_an_authenticated_record() {
+    let key = NetworkMacKey::new(Zeroizing::new([42; 32]));
+    let payload = r#"{"values":{"HTTPS_PROXY":"http://proxy.test:8080"},"proxy_disabled":true,"certificate_file":null,"certificate_dir":null}"#;
+    let mac = key.mac(VERSION, payload.as_bytes()).expect("fixture MAC");
+    let text = record_text(payload, mac.finalize().into_bytes().to_vec()).expect("fixture record");
+    let directory = tempfile::tempdir().expect("fixture directory");
+    let path = directory.path().join("network.json");
+    std::fs::write(&path, text).expect("write fixture");
+    let loaded = read_settings(&path, Some(&key));
+    assert!(!loaded.rejected, "an authenticated off setting is accepted");
+    assert_eq!(
+        loaded.settings.https_proxy.as_deref(),
+        Some("http://proxy.test:8080")
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(
+            &payload_text(&loaded.settings).expect("payload")
+        )
+        .expect("settings JSON")["proxy_disabled"],
+        true
+    );
+    assert!(read_settings(&path, None).rejected);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DESTINATION: &str = "service.invalid";
+    const ENVIRONMENT_PROXY: &str = "http://proxy.invalid:8080";
+
+    fn environment() -> NetworkSettings {
+        NetworkSettings::from_lookup(|name| {
+            (name == "HTTPS_PROXY").then(|| ENVIRONMENT_PROXY.to_owned())
+        })
+    }
+
+    #[test]
+    fn unsigned_exceptions_are_rejected_before_applying_the_environment_proxy() {
+        let directory = tempfile::tempdir().expect("fixture directory");
+        let path = directory.path().join("network.json");
+        let settings = NetworkSettings::default().with("NO_PROXY", Some(DESTINATION.to_owned()));
+        std::fs::write(&path, settings.to_file_text()).expect("write unsigned fixture");
+        let environment = environment();
+        let loaded = read_settings(&path, None);
+        assert!(
+            loaded.rejected,
+            "an exception-only record requires authentication"
+        );
+        let effective = NetworkSettings::effective(&loaded.settings, &environment);
+        assert_eq!(effective.https_proxy.as_deref(), Some(ENVIRONMENT_PROXY));
+        assert_eq!(effective.no_proxy, None);
+    }
+
+    #[test]
+    fn signed_exceptions_are_retained_with_the_environment_proxy() {
+        let directory = tempfile::tempdir().expect("fixture directory");
+        let path = directory.path().join("network.json");
+        let key = NetworkMacKey::new(Zeroizing::new([42; 32]));
+        let settings = NetworkSettings::default().with("NO_PROXY", Some(DESTINATION.to_owned()));
+        let prepared = super::super::prepare_settings(&settings).expect("prepare settings");
+        let signed = seal_settings(&prepared, Some(&key)).expect("seal settings");
+        std::fs::write(&path, signed).expect("write signed fixture");
+        let loaded = read_settings(&path, Some(&key));
+        assert!(!loaded.rejected);
+        let effective = NetworkSettings::effective(&loaded.settings, &environment());
+        assert_eq!(effective.https_proxy.as_deref(), Some(ENVIRONMENT_PROXY));
+        assert_eq!(effective.no_proxy.as_deref(), Some(DESTINATION));
+    }
+
+    #[test]
+    fn empty_legacy_record_still_loads_without_a_vault() {
+        let directory = tempfile::tempdir().expect("fixture directory");
+        let path = directory.path().join("network.json");
+        std::fs::write(&path, "{}").expect("write empty legacy fixture");
+        let loaded = read_settings(&path, None);
+        assert!(!loaded.rejected);
+        assert!(loaded.settings.is_empty());
+        let effective = NetworkSettings::effective(&loaded.settings, &environment());
+        assert_eq!(effective.https_proxy.as_deref(), Some(ENVIRONMENT_PROXY));
+        assert_eq!(effective.no_proxy, None);
+    }
 }

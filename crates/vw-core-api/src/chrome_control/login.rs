@@ -35,6 +35,44 @@ fn write_failure(action: &str) -> &'static str {
     }
 }
 
+async fn target_refusal(
+    shared: &Arc<Shared>,
+    session: &str,
+    args: &Value,
+    consent: Option<&super::read_consent::Consent>,
+) -> Result<Option<Execution>, String> {
+    let authority = super::check::authorize_read(shared, session, "chrome_execute", args, consent)?;
+    let browser = super::agent_browser::selected(shared, session, "chrome_execute", args);
+    Ok(super::login_targets::refused(shared, browser, authority, args).await)
+}
+
+impl ChromeLoginWriter {
+    fn approved_args(&self, login: &vw_keys::Login, value: &str) -> Value {
+        let mut args = self.args.clone();
+        args["_loginValue"] = if args["action"] == "auth.basic" {
+            json!(json!({"username":login.username,"password":value}).to_string())
+        } else {
+            json!(value)
+        };
+        args["_approvedCapabilities"] = json!(["auth.secrets"]);
+        args
+    }
+
+    async fn verify_write_target(&self, shared: &Arc<Shared>, action: &str) -> Result<(), String> {
+        if let Some(refused) =
+            target_refusal(shared, &self.session, &self.args, self.consent.as_ref()).await?
+        {
+            let answer = refused.await?;
+            return Err(answer
+                .pointer("/vwMcpResult/structuredContent/error/message")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| write_failure(action))
+                .to_owned());
+        }
+        Ok(())
+    }
+}
+
 impl LoginWriter for ChromeLoginWriter {
     async fn write(
         &self,
@@ -70,13 +108,7 @@ impl LoginWriter for ChromeLoginWriter {
             );
         }
         let action = self.args["action"].as_str().unwrap_or_default();
-        let mut args = self.args.clone();
-        args["_loginValue"] = if args["action"] == "auth.basic" {
-            json!(json!({"username":login.username,"password":value}).to_string())
-        } else {
-            json!(value)
-        };
-        args["_approvedCapabilities"] = json!(["auth.secrets"]);
+        let mut args = self.approved_args(login, value);
         // The write is checked in Chrome under the chat's network rule like every other call (escalation::send):
         // without it, Chrome judged a sign-in page on the local network with the switch off.
         super::network::prepare(&shared, session, &mut args).await?;
@@ -98,6 +130,7 @@ impl LoginWriter for ChromeLoginWriter {
             return Err(crate::ask::tool_calls::REVOKED_BROWSER_GRANT.to_owned());
         }
         super::batch::admit()?;
+        self.verify_write_target(&shared, action).await?;
         permit.dispatched();
         // Only a confirmed helper answer can be a fill receipt; a lost answer leaves the effect unconfirmed.
         let answer = shared
@@ -281,13 +314,11 @@ pub(super) async fn prepare_with_grant(
             "chrome_execute",
             &current_args,
         )?;
-        super::check::authorize_read(
-            &shared,
-            &current_session,
-            "chrome_execute",
-            &current_args,
-            consent.as_ref(),
-        )?;
+        if let Some(refused) =
+            target_refusal(&shared, &current_session, &current_args, consent.as_ref()).await?
+        {
+            return refused.await;
+        }
         let mut receipt = execution.await?;
         super::content::mark(&mut receipt);
         super::output::guard(&mut receipt);
@@ -683,3 +714,7 @@ mod tests {
         core.shutdown().await;
     }
 }
+
+#[cfg(test)]
+#[path = "login_target_parity_tests.rs"]
+mod target_parity_tests;

@@ -12,13 +12,10 @@
  * - A commit names the files and the HEAD the dialog showed; `stale` re-reads the dialog and says so.
  */
 import type {
-  BringPlanView,
   CommandResult,
-  CommitPlanView,
   GitRequest,
   GitResult,
   GitStatusView,
-  PrPlanView,
   PrListView,
   PrStatusView,
   PreparedKind,
@@ -33,45 +30,9 @@ import { pruneSessions } from "./prune";
 import { refreshPreparedPr } from "./gitPreparedPr";
 import { put } from "./gitMaps";
 import { openPrPage } from "./gitOpenPrPage";
-/** The Commit dialog. */
-export interface CommitDialog {
-  kind: "commit";
-  sessionId: string;
-  repo: string;
-  plan: CommitPlanView;
-  message: string;
-  /** Where the message came from (`model`, `fallback`, `user`), and a note. */
-  messageFrom: "model" | "fallback" | "user" | "loading";
-  messageNote: string | null;
-  /** Paths left out (unticked). */
-  excluded: readonly string[];
-  runHooks: boolean;
-  authorName: string;
-  authorEmail: string;
-}
+import { createGitDialogsState, type GitDialog } from "./gitDialogsState";
 
-/** The pull request dialog. */
-export interface PrDialog {
-  kind: "pr";
-  sessionId: string;
-  repo: string;
-  plan: PrPlanView;
-  title: string;
-  body: string;
-  base: string;
-  draft: boolean;
-}
-
-/** The Bring into main dialog. */
-export interface BringDialog {
-  kind: "bring";
-  sessionId: string;
-  repo: string;
-  plan: BringPlanView;
-}
-
-/** One open dialog. */
-type GitDialog = CommitDialog | PrDialog | BringDialog;
+export type { BringDialog, CommitDialog, PrDialog } from "./gitDialogsState";
 
 /** The git UI state. */
 export interface GitUi {
@@ -216,6 +177,7 @@ export function createGit(deps: {
   const controller = {
     store,
     run,
+    ...createGitDialogsState(store),
     /** Keeps the selected chat's automatic GitHub reads aligned with the existing reader setting. */
     setAutoRead(enabled: boolean): void {
       if (store.get().autoRead !== enabled) autoReadVersion++;
@@ -430,19 +392,6 @@ export function createGit(deps: {
       }
     },
 
-    /** Edits the open Commit dialog. */
-    editCommit(
-      change: Partial<
-        Pick<CommitDialog, "message" | "excluded" | "runHooks" | "authorName" | "authorEmail">
-      >,
-    ): void {
-      store.set((s) => {
-        if (s.dialog?.kind !== "commit") return s;
-        const typed = change.message !== undefined ? { messageFrom: "user" as const } : {};
-        return { ...s, dialog: { ...s.dialog, ...change, ...typed } };
-      });
-    },
-
     /** Commits as the dialog says; `then` continues with Push or the PR dialog. Returns true on success. */
     async commit(then: "none" | "push" | "pr" = "none"): Promise<boolean> {
       const d = store.get().dialog;
@@ -564,12 +513,6 @@ export function createGit(deps: {
       });
     },
 
-    /** Edits the open PR dialog. */
-    editPr(change: Partial<Pick<PrDialog, "title" | "body" | "base" | "draft">>): void {
-      store.set((s) =>
-        s.dialog?.kind === "pr" ? { ...s, dialog: { ...s.dialog, ...change } } : s,
-      );
-    },
     /** Creates the pull request (gh) or opens the forge's page; returns the address shown or opened. */
     async createPr(): Promise<string | null> {
       const d = store.get().dialog;
@@ -780,11 +723,6 @@ export function createGit(deps: {
       await act(sessionId, async () => {
         await run({ op: "setSettings", sessionId, ...change }, repo);
       });
-    },
-
-    /** Closes the open dialog. */
-    close(): void {
-      store.set((s) => ({ ...s, dialog: null }));
     },
 
     /** Stops following events. */

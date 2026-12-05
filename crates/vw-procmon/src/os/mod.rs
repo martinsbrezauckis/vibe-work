@@ -104,6 +104,22 @@ pub fn identity(pid: u32) -> Option<ProcessRef> {
     };
 }
 
+/// True while Unix process group `pgid` has at least one live (non-zombie) member, `Some(false)` when empty,
+/// or `None` when not supported or unreadable.
+#[cfg(unix)]
+#[must_use]
+pub(crate) fn group_has_live_member(pgid: u32) -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    return linux::group_has_live_member(pgid);
+    #[cfg(target_os = "macos")]
+    return vw_platform::group_has_live_member(pgid);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    return {
+        let _ = pgid;
+        None
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use crate::types::{ProcessRef, StartToken};

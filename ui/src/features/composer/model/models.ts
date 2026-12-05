@@ -180,7 +180,7 @@ export function selectedModel(
 
 /**
  * The current pick: the runtime's active model (`config.activeModel.alias`, its `thinking`) when known,
- * else the session's own `model` / `reasoningEffort` fields.
+ * else the session's own `model` / `reasoningEffort` fields. The active row can name a saved model outside the menu.
  */
 export function currentPick(runtime: JsonValue | undefined, session: Obj | undefined): CurrentPick {
   const unconfirmed = obj(obj(runtime)?.["modelChoiceUnconfirmed"]);
@@ -204,11 +204,19 @@ export function currentPick(runtime: JsonValue | undefined, session: Obj | undef
   const active = obj(configView(runtime)?.["activeModel"] ?? null);
   const alias = active?.["alias"];
   const thinking = active?.["thinking"];
+  const displayName = active?.["displayName"];
   const model = session?.["model"];
   const effort = session?.["reasoningEffort"];
+  const hasActiveLabel =
+    typeof alias === "string" &&
+    alias !== "" &&
+    typeof displayName === "string" &&
+    displayName.trim() !== "" &&
+    !offeredModelAlias(runtime, alias);
   return {
     alias: typeof alias === "string" ? alias : typeof model === "string" ? model : null,
     effort: typeof thinking === "string" ? thinking : typeof effort === "string" ? effort : null,
+    ...(hasActiveLabel ? { modelDisplayName: displayName } : {}),
   };
 }
 

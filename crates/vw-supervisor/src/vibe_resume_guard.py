@@ -3,6 +3,7 @@
 Installed by the app launcher only. Stop old work before resume answers; leave saved
 plugin pins for the core's verified refresh before it admits new work; let a chat that
 was cleared while its last turn was settling release its lease once that turn ends.
+Mark model checkpoints that restore the model and effort already used by the chat.
 """
 
 
@@ -72,3 +73,71 @@ def install_settled_session_release():
             logging.getLogger("vibe-work").warning("work-state notice after a settled turn failed", exc_info=True)
 
     UnifiedHarnessSessionBackend._reap_finished_turn_task = reap_and_notify
+
+
+def install_model_change_projection():
+    require_guarded_vibe("model-change projection")  # noqa: F821 - launch.rs prepends vibe_guard_versions.py
+    import asyncio
+    import logging
+    from contextvars import ContextVar
+
+    from mistralai_vibe_local_harness.vibe import _projection
+    from mistralai_vibe_local_harness.vibe._session import UnifiedHarnessSessionBackend
+    from mistralai_vibe_local_harness.vibe._storage import SessionPin
+    from vibe.app_server._completion_facts import CatalogueSnapshot
+
+    apply = UnifiedHarnessSessionBackend._apply_runtime_config_locked
+    model_change_entry = _projection._model_change_entry
+    compared_choice = ContextVar("compared_choice", default=None)
+
+    def provisional_change(runtime, model, effort):
+        for entry in reversed(runtime.projection.history.entries):
+            kind = entry.get("type")
+            if kind == "checkpoint" and entry.get("kind") == "model_change":
+                details = entry.get("details")
+                return (
+                    isinstance(details, dict)
+                    and details.get("model") == model
+                    and details.get("previousReasoningEffort") == effort
+                )
+            if kind not in ("checkpoint", "notice"):
+                break
+        return False
+
+    async def apply_config(self, runtime, core_config, local_config):
+        model = local_config.active_model
+        alias = local_config.active_model_alias
+        effort = self.pin(SessionPin.REASONING_EFFORT)
+        if not alias or alias != self.pin(SessionPin.ACTIVE_MODEL) or not effort:
+            return await apply(self, runtime, core_config, local_config)
+        saved_catalogue = self.pin(SessionPin.COMPLETION_CATALOGUE)
+        catalogue = CatalogueSnapshot.from_pin(saved_catalogue) if saved_catalogue else None
+        if catalogue is not None and catalogue.model != model.model:
+            return await apply(self, runtime, core_config, local_config)
+        confirmed = model.thinking == effort
+        token = compared_choice.set((asyncio.current_task(), self.session_id, model.model, effort, confirmed))
+        try:
+            await apply(self, runtime, core_config, local_config)
+            # Catalog reload can recover the pinned model before its effort.
+            # Confirm that checkpoint when the exact choice has landed.
+            if confirmed and provisional_change(runtime, model.model, effort):
+                try:
+                    await runtime.record_model_change(model.model)
+                except Exception:
+                    logging.getLogger("vibe-work").warning("model restore checkpoint failed", exc_info=True)
+        finally:
+            compared_choice.reset(token)
+
+    def project_change(session_id, model, sequence, observed_at):
+        entry = model_change_entry(session_id, model, sequence, observed_at)
+        comparison = compared_choice.get()
+        if comparison is not None and comparison[:3] == (asyncio.current_task(), session_id, model):
+            effort, confirmed = comparison[3:]
+            if confirmed:
+                entry["details"]["matchesPreviousChoice"] = True
+            else:
+                entry["details"]["previousReasoningEffort"] = effort
+        return entry
+
+    UnifiedHarnessSessionBackend._apply_runtime_config_locked = apply_config
+    _projection._model_change_entry = project_change

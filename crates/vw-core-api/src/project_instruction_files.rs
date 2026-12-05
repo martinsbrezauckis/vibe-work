@@ -5,6 +5,7 @@
 use crate::error::{CoreError, ErrorCode};
 use crate::instructions_view::InstructionsDoc;
 use crate::project_instructions::{invalid, io_error, refuse};
+use cap_fs_ext::MetadataExt as _;
 use cap_std::fs::{Dir, OpenOptions};
 use std::fs;
 use std::io::{Read, Write};
@@ -49,6 +50,52 @@ pub(crate) fn check_name(name: &str) -> Result<&str, CoreError> {
         ));
     }
     Ok(name)
+}
+
+#[cfg(not(unix))]
+fn is_std_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        meta.file_type().is_symlink() || meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn is_link_metadata(meta: &cap_std::fs::Metadata) -> bool {
+    crate::session_delete_files::plain(meta).is_err() || (meta.is_file() && meta.nlink() != 1)
+}
+
+fn check_open_file_links(file: &fs::File) -> Result<(), CoreError> {
+    #[cfg(unix)]
+    {
+        let meta = file.metadata().map_err(|error| io_error(&error))?;
+        if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
+            return Err(refuse(
+                "notEditable",
+                "This file is a link and cannot be edited here.",
+            ));
+        }
+    }
+    #[cfg(windows)]
+    {
+        let (_identity, links) = vw_platform::final_path::identity(file).map_err(|_| {
+            refuse(
+                "notEditable",
+                "This file is a link and cannot be edited here.",
+            )
+        })?;
+        if links != 1 {
+            return Err(refuse(
+                "notEditable",
+                "This file is a link and cannot be edited here.",
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn open_root(folder: &Path) -> Result<Dir, CoreError> {
@@ -97,7 +144,7 @@ pub(crate) fn open_root(folder: &Path) -> Result<Dir, CoreError> {
     }
     #[cfg(not(unix))]
     {
-        if fs::symlink_metadata(folder).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        if fs::symlink_metadata(folder).is_ok_and(|meta| is_std_link(&meta)) {
             return Err(refuse(
                 "folderUnavailable",
                 "the project's saved main folder is linked",
@@ -111,7 +158,7 @@ pub(crate) fn open_root(folder: &Path) -> Result<Dir, CoreError> {
 fn open_child(parent: &Dir, name: &str, create: bool) -> Result<Dir, CoreError> {
     let metadata = parent.symlink_metadata(name);
     match metadata {
-        Ok(meta) if meta.file_type().is_symlink() => {
+        Ok(meta) if crate::session_delete_files::plain(&meta).is_err() => {
             return Err(refuse(
                 "linkedPath",
                 "linked instruction folders cannot be opened here",
@@ -196,8 +243,9 @@ fn read_file(dir: &Dir, name: &str) -> Result<Vec<u8>, CoreError> {
         fs::File::from(fd)
     };
     #[cfg(not(unix))]
-    let file = dir.open(name).map_err(|error| io_error(&error))?;
+    let file = dir.open(name).map_err(|error| io_error(&error))?.into_std();
     let meta = file.metadata().map_err(|error| io_error(&error))?;
+    check_open_file_links(&file)?;
     if !meta.is_file() || meta.len() > LIMIT as u64 {
         return Err(refuse(
             "notEditable",
@@ -240,7 +288,7 @@ pub(crate) fn read_doc(folder: &Path, name: &str) -> Result<InstructionsDoc, Cor
         Err(error) => return Err(io_error(&error)),
     };
     doc.exists = true;
-    if metadata.file_type().is_symlink() {
+    if is_link_metadata(&metadata) {
         doc.editable = false;
         doc.note = Some("This file is a link and cannot be edited here.".to_owned());
     } else if !metadata.is_file() {
@@ -322,6 +370,15 @@ pub(crate) fn write_existing(
     expected: &str,
 ) -> Result<(), CoreError> {
     let (dir, leaf) = file_dir(folder, name, false)?;
+    let existing_meta = dir
+        .symlink_metadata(&leaf)
+        .map_err(|error| io_error(&error))?;
+    if is_link_metadata(&existing_meta) {
+        return Err(refuse(
+            "notEditable",
+            "This file is a link and cannot be edited here.",
+        ));
+    }
     let tmp = format!(
         ".pi1-{}-{}.tmp",
         std::process::id(),
@@ -336,7 +393,7 @@ pub(crate) fn write_existing(
         file.sync_all().map_err(|error| io_error(&error))?;
         check_expected(&dir, &leaf, expected)?;
         let permissions = dir
-            .metadata(&leaf)
+            .symlink_metadata(&leaf)
             .map_err(|error| io_error(&error))?
             .permissions();
         dir.set_permissions(&tmp, permissions)
@@ -348,4 +405,29 @@ pub(crate) fn write_existing(
         let _ = dir.remove_file(&tmp);
     }
     result
+}
+
+#[cfg(test)]
+mod hard_link_tests {
+    use super::*;
+
+    #[test]
+    fn hard_linked_instruction_file_is_not_editable_or_writable() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        let outside = dir.path().join("outside.md");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(&outside, "Outside instructions\n").unwrap();
+        std::fs::hard_link(&outside, project.join("AGENTS.md")).unwrap();
+
+        let doc = read_doc(&project, "AGENTS.md").unwrap();
+        assert!(!doc.editable, "hard-linked AGENTS.md must not be editable");
+        let err = write_existing(&project, "AGENTS.md", "Updated\n", "Outside instructions\n")
+            .expect_err("hard-linked AGENTS.md must not be overwritten");
+        assert_eq!(err.code, ErrorCode::Denied);
+        assert_eq!(
+            std::fs::read_to_string(&outside).unwrap(),
+            "Outside instructions\n"
+        );
+    }
 }

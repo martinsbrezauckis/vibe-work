@@ -34,10 +34,10 @@ const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ConfigEditError {
     /// The file could not be read or written.
-    #[error("Vibe's config could not be read or written: {0}")]
+    #[error("Vibe's settings file (config.toml) could not be read or written: {0}")]
     Io(String),
     /// The file is not valid TOML, too large, or `mcp_servers` is not a list of tables (left alone).
-    #[error("Vibe's config is not in a form Vibe Work can edit safely; nothing was changed")]
+    #[error("Vibe Work could not edit Vibe's settings file (config.toml). No changes were made.")]
     Unsupported,
     /// A server with that name exists.
     #[error("an MCP server with that name is already configured")]
@@ -240,6 +240,25 @@ pub(crate) fn add_imported(
         Ok(true)
     })
     .map(|_| ())
+}
+
+#[cfg(test)]
+#[test]
+fn adding_a_server_names_the_settings_file_when_it_cannot_be_read() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("config.toml");
+    for contents in [b"private_fixture = [".as_slice(), b"\xff"] {
+        std::fs::write(&path, contents).unwrap();
+        let error = add_unauthenticated_entry(home.path(), "notes", "https://example.test/mcp")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(std::fs::read(&path).unwrap(), contents);
+        assert!(
+            error.contains("Vibe's settings file (config.toml)"),
+            "{error}"
+        );
+        assert!(!error.contains("private_fixture"), "{error}");
+    }
 }
 
 #[cfg(test)]

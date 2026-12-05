@@ -2,7 +2,7 @@
 //! Records requests with synthetic credentials only; used by the parent runtime test modules.
 use super::*;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::AtomicU64;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -87,8 +87,6 @@ fn captured_completion(
 
 /// `catalog`: `None` serves no model list; `Some((has_glm, large_4_medium))` serves one with or without GLM,
 /// and with `large_4_medium` Large 4 offers the Medium thinking level instead of the default levels.
-/// `hold_auxiliary` keeps every answer to the title request waiting while it is set (the request is still recorded).
-#[allow(clippy::too_many_arguments)] // One explicit fixture control for a held title answer.
 fn spawn_local_model_api(
     listener: Arc<TcpListener>,
     catalog: Arc<Mutex<Catalog>>,
@@ -97,10 +95,14 @@ fn spawn_local_model_api(
     saved_auth: Arc<AtomicU64>,
     other_auth: Arc<AtomicU64>,
     arrivals: Arc<tokio::sync::Notify>,
-    hold_auxiliary: Arc<AtomicBool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        // Ending the listener must also end requests accepted by that endpoint.
+        let mut handlers = tokio::task::JoinSet::new();
         while let Ok((mut stream, _)) = listener.accept().await {
+            while let Some(completed) = handlers.try_join_next() {
+                completed.expect("local model request handler failed");
+            }
             let catalog = *catalog.lock().unwrap();
             if matches!(catalog, Catalog::Offline) {
                 // A transport outage yields no HTTP response while this fixture keeps the port.
@@ -111,8 +113,7 @@ fn spawn_local_model_api(
             let saved_auth = Arc::clone(&saved_auth);
             let other_auth = Arc::clone(&other_auth);
             let arrivals = Arc::clone(&arrivals);
-            let hold_auxiliary = Arc::clone(&hold_auxiliary);
-            tokio::spawn(async move {
+            handlers.spawn(async move {
                 let mut input = Vec::new();
                 let mut buffer = [0_u8; 8192];
                 let header = loop {
@@ -152,7 +153,6 @@ fn spawn_local_model_api(
                     }
                     input.extend_from_slice(&buffer[..n]);
                 }
-                let mut auxiliary = false;
                 let (status, content_type, body) = if route.starts_with("POST ") {
                     // Retain only the match, never a credential header or its value.
                     let has_test_key = headers.lines().any(|line| {
@@ -168,9 +168,6 @@ fn spawn_local_model_api(
                         if has_test_key && body["model"] == OTHER {
                             other_auth.fetch_add(1, Ordering::Relaxed);
                         }
-                        auxiliary = body["messages"]
-                            .to_string()
-                            .contains("You name coding-agent sessions");
                         captured_completion(body, &captured, &arrivals)
                     } else {
                         ("400 Bad Request", "application/json", "{}".to_owned())
@@ -182,9 +179,6 @@ fn spawn_local_model_api(
                 } else {
                     ("200 OK", "application/json", json!({"data":[]}).to_string())
                 };
-                while auxiliary && hold_auxiliary.load(Ordering::SeqCst) {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
                 let reply = format!(
                     "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -211,8 +205,6 @@ pub(super) struct LocalModelApi {
     pub(super) authorized_other: Arc<AtomicU64>,
     model_arrived: Arc<tokio::sync::Notify>,
     pub(super) task: tokio::task::JoinHandle<()>,
-    /// While set, the title request's answer is held (see `spawn_local_model_api`).
-    pub(super) hold_auxiliary: Arc<AtomicBool>,
 }
 
 impl LocalModelApi {
@@ -247,7 +239,6 @@ impl LocalModelApi {
         let authorized_saved = Arc::new(AtomicU64::new(0));
         let authorized_other = Arc::new(AtomicU64::new(0));
         let model_arrived = Arc::new(tokio::sync::Notify::new());
-        let hold_auxiliary = Arc::new(AtomicBool::new(false));
         let task = spawn_local_model_api(
             listener,
             Arc::clone(&catalog),
@@ -256,7 +247,6 @@ impl LocalModelApi {
             Arc::clone(&authorized_saved),
             Arc::clone(&authorized_other),
             Arc::clone(&model_arrived),
-            Arc::clone(&hold_auxiliary),
         );
         Self {
             base,
@@ -267,7 +257,6 @@ impl LocalModelApi {
             authorized_other,
             model_arrived,
             task,
-            hold_auxiliary,
         }
     }
 
@@ -463,4 +452,55 @@ async fn model_request_waiters_observe_their_own_models_in_reverse_order() {
     })
     .await;
     api.task.abort();
+}
+
+#[tokio::test]
+async fn a_live_local_model_listener_refuses_a_second_owner_and_rebinds_after_close() {
+    let api = LocalModelApi::start().await;
+    let address = api.base.trim_start_matches("http://");
+    let busy = TcpListener::bind(address).await;
+    assert!(matches!(busy, Err(error) if error.kind() == std::io::ErrorKind::AddrInUse));
+    api.task.abort();
+    let _ = api.task.await;
+    let rebound = TcpListener::bind(address)
+        .await
+        .expect("the awaited listener released its address");
+    assert_eq!(
+        format!("http://{}", rebound.local_addr().unwrap()),
+        api.base
+    );
+}
+
+#[tokio::test]
+async fn aborting_a_local_model_listener_releases_its_accepted_requests() {
+    let api = LocalModelApi::start().await;
+    let mut client = tokio::net::TcpStream::connect(api.base.trim_start_matches("http://"))
+        .await
+        .unwrap();
+    // Withhold the body so the accepted handler is still reading when the listener stops.
+    client
+        .write_all(
+            b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while api.routes.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the local listener accepted and read the request headers");
+
+    api.task.abort();
+    let _ = api.task.await;
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(1), client.read_to_end(&mut response))
+        .await
+        .expect("the accepted request remained alive after its listener task ended")
+        .expect("the closed accepted request reached EOF");
+    assert!(
+        response.is_empty(),
+        "an aborted endpoint still served a response"
+    );
 }

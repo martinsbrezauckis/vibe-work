@@ -49,6 +49,7 @@ fn facts(view: &NetworkView, env: &[(OsString, OsString)]) -> Value {
             .collect();
     json!({
         "vibeShell": {
+            "proxyEnabled": view.proxy_forced == Some(true) || view.proxy_enabled.unwrap_or(true),
             "httpProxy": effective(&view.http_proxy),
             "httpsProxy": effective(&view.https_proxy),
             "allProxy": effective(&view.all_proxy),
@@ -71,6 +72,9 @@ mod tests {
     #[test]
     fn facts_distinguish_saved_shell_routes_from_process_environment() {
         let view = NetworkView {
+            proxy_enabled: None,
+            proxy_forced: None,
+            proxy_restart_needed: None,
             http_proxy: NetworkFieldView {
                 value: "http://***@saved.example:8080".into(),
                 ..Default::default()

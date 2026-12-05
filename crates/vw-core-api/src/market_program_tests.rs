@@ -2,7 +2,7 @@
 //! and the fake records everything the finder asks, so the tests also prove what it never looks at.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::json;
 use vw_market::ProgramSpec;
@@ -17,6 +17,7 @@ struct Fake {
     vars: BTreeMap<&'static str, String>,
     /// path -> (what it is, may be run)
     files: BTreeMap<String, (EntryKind, bool)>,
+    protected: BTreeSet<String>,
     asked: RefCell<Vec<String>>,
 }
 
@@ -29,6 +30,11 @@ impl Fake {
     fn file(mut self, path: &str, runnable: bool) -> Self {
         self.files
             .insert(path.to_owned(), (EntryKind::File, runnable));
+        self
+    }
+
+    fn protect(mut self, path: &str) -> Self {
+        self.protected.insert(path.to_owned());
         self
     }
 
@@ -52,6 +58,10 @@ impl Site for Fake {
     fn is_executable(&self, path: &str) -> bool {
         self.asked.borrow_mut().push(format!("run-bit {path}"));
         self.files.get(path).is_some_and(|(_, runnable)| *runnable)
+    }
+
+    fn protected_program(&self, path: &str) -> bool {
+        self.protected.contains(path)
     }
 }
 
@@ -300,4 +310,96 @@ fn only_the_listed_base_folder_and_the_listed_files_are_asked_about() {
         *linux.asked.borrow(),
         ["kind /usr/bin/appd", "kind /opt/other/appd"]
     );
+}
+
+#[test]
+fn cut_checks_host_path_after_installer_places_and_skips_writable_directories() {
+    let catalog = vw_market::Catalog::built_in().unwrap();
+    let site = Fake::default()
+        .with_var("PATH", ":tools:/work/project/bin:/opt/cut/bin")
+        .file("/work/project/bin/cutd", true)
+        .file("/opt/cut/bin/cutd", true)
+        .protect("/opt/cut/bin/cutd");
+    let read = |site: &Fake| {
+        super::views(&catalog, Some("linux-x64"), site)
+            .remove("shellx-cut")
+            .unwrap()
+    };
+    assert_eq!(read(&site), found("/opt/cut/bin/cutd"));
+    assert_eq!(
+        read(&site.file("/usr/bin/cutd", true)),
+        found("/usr/bin/cutd")
+    );
+}
+
+#[test]
+fn cut_checks_its_catalogued_install_location_on_every_supported_system() {
+    let catalog = vw_market::Catalog::built_in().unwrap();
+    let local = r"C:\Users\Ana\AppData\Local\ShellX Cut\cutd.exe";
+    let mac = "/Applications/ShellX Cut.app/Contents/MacOS/cutd";
+    let linux = "/usr/bin/cutd";
+    let site = Fake::default()
+        .with_var("LOCALAPPDATA", WIN_LOCAL)
+        .file(local, true)
+        .file(mac, true)
+        .file(linux, true);
+    for (target, path) in [
+        ("win-x64", local),
+        ("darwin-arm64", mac),
+        ("linux-x64", linux),
+    ] {
+        assert_eq!(
+            super::views(&catalog, Some(target), &site)["shellx-cut"],
+            found(path)
+        );
+    }
+}
+
+#[test]
+fn only_cut_on_unix_can_use_the_protected_path_fallback() {
+    let mut catalog = vw_market::Catalog::built_in().unwrap();
+    let mut renamed = catalog
+        .entries
+        .iter()
+        .find(|entry| entry.id == "shellx-cut")
+        .unwrap()
+        .clone();
+    renamed.id = "renamed-cut".to_owned();
+    catalog.entries.push(renamed);
+    let alternative = "/opt/cut/cutd";
+    let site = Fake::default()
+        .with_var("PATH", "/opt/cut")
+        .file(alternative, true)
+        .protect(alternative);
+    let views = super::views(&catalog, Some("darwin-arm64"), &site);
+    assert_eq!(views["shellx-cut"], found(alternative));
+    assert_eq!(views["renamed-cut"], missing());
+    site.asked.borrow_mut().clear();
+    assert_eq!(
+        super::views(&catalog, Some("win-x64"), &site)["shellx-cut"],
+        missing()
+    );
+    assert!(!site.asked.borrow().iter().any(|query| query == "var PATH"));
+}
+
+#[cfg(unix)]
+#[test]
+fn host_discovery_rechecks_a_real_file_and_refuses_a_project_copy_for_path() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let file = project.join("cutd");
+    let path = file.to_str().unwrap();
+    let mut spec = spec();
+    let places = spec.places.get_mut("linux-x64").unwrap();
+    places.truncate(1);
+    places[0].path = path.to_owned();
+    let site = super::HostSite;
+    assert_eq!(view(&spec, Some("linux-x64"), &site), missing());
+    std::fs::write(&file, b"#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o555)).unwrap();
+    assert_eq!(view(&spec, Some("linux-x64"), &site), found(path));
+    assert!(!site.protected_program(path));
 }

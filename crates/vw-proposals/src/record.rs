@@ -110,7 +110,7 @@ impl Record {
     }
 
     pub(crate) fn fail(&mut self, error: &Error) {
-        self.decision = if matches!(error, Error::Stale { .. }) {
+        self.decision = if matches!(error, Error::Stale { .. } | Error::StaleHeld { .. }) {
             Status::Stale
         } else {
             Status::Failed

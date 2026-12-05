@@ -124,15 +124,15 @@ export function ChangesTab({ changes }: { changes: Changes }): ReactElement {
 
   let body: ReactElement;
   if (sessionId === null) body = <div className="empty">Choose a chat to see its changes.</div>;
-  else if (view === undefined)
-    // a first read that failed shows its error above and a way to read again, not a
-    // "Reading changes…" that never ends.
-    body =
-      error === null ? (
-        <div className="empty">Reading changes…</div>
-      ) : (
-        <div className="empty" data-testid="changes-read-failed">
-          The changes could not be read.{" "}
+  else if (view === undefined || view.mode === "unavailable") {
+    // Both failed read paths use the existing retry for this chat and repository.
+    if (view === undefined && error === null) body = <div className="empty">Reading changes…</div>;
+    else {
+      const retry = (
+        <>
+          {view === undefined
+            ? "The changes could not be read. This read made no edits to your files."
+            : "Vibe Work could not show the changes. This read made no edits to your files."}{" "}
           <Button
             data-testid="changes.changes-tab-load"
             type="button"
@@ -143,9 +143,18 @@ export function ChangesTab({ changes }: { changes: Changes }): ReactElement {
           >
             Read again
           </Button>
-        </div>
+        </>
       );
-  else if (view.mode === "git" || view.mode === "uncommitted")
+      body =
+        view === undefined ? (
+          <div className="empty" data-testid="changes-read-failed">
+            {retry}
+          </div>
+        ) : (
+          <div className="empty">{retry}</div>
+        );
+    }
+  } else if (view.mode === "git" || view.mode === "uncommitted")
     body = (
       <>
         {view.baselineLost && <LostBanner changes={changes} view={view} busy={busy} />}
@@ -160,8 +169,6 @@ export function ChangesTab({ changes }: { changes: Changes }): ReactElement {
     );
   else if (view.mode === "effects")
     body = <Effects git={git} changes={changes} view={view} busy={busy} />;
-  else if (view.mode === "unavailable")
-    body = <div className="empty">Changes cannot be shown: {view.reason ?? "unknown reason"}</div>;
   else if (completion === "history")
     body = <p className="key-success">{completionText(completion)}</p>;
   else

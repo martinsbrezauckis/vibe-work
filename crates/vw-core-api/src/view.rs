@@ -279,6 +279,9 @@ pub struct RecoveringView {
     pub expected_ms: u64,
 }
 
+pub(crate) const VIBE_WAITING_FOR_VAULT: &str =
+    "Vibe starts after you unlock the vault, so your saved proxy setting applies.";
+
 /// The supervisor's state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -288,6 +291,11 @@ pub struct RecoveringView {
     rename_all_fields = "camelCase"
 )]
 pub enum ServerStatus {
+    /// A saved network setting needs to be checked before Vibe starts.
+    WaitingForVault {
+        /// Why the first start is waiting.
+        reason: String,
+    },
     /// First start in progress.
     Starting {},
     /// Vibe is not installed yet: the setup screen offers the install; nothing runs.
@@ -342,6 +350,9 @@ fn millis(d: std::time::Duration) -> u64 {
 impl From<&SupervisorState> for ServerStatus {
     fn from(s: &SupervisorState) -> Self {
         match s {
+            SupervisorState::WaitingForVault => Self::WaitingForVault {
+                reason: VIBE_WAITING_FOR_VAULT.to_owned(),
+            },
             SupervisorState::Starting => Self::Starting {},
             SupervisorState::NotInstalled { reason } => Self::NotInstalled {
                 reason: reason.clone(),

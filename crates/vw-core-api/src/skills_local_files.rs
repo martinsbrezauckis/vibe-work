@@ -186,6 +186,107 @@ fn hash_bounded(mut reader: impl Read, remaining: u64) -> Result<([u8; 32], u64)
     Ok((hasher.finalize().into(), actual_bytes))
 }
 
+#[cfg(windows)]
+fn is_hard_linked(path: &Path, meta: &std::fs::Metadata) -> Result<bool, CoreError> {
+    if !meta.is_file() {
+        return Ok(false);
+    }
+    let entry = vw_platform::final_path::open_metadata_no_follow(path).map_err(|_| {
+        denied("The skill's files could not be checked here. Open it in its folder.")
+    })?;
+    let (_identity, links) = vw_platform::final_path::identity(&entry).map_err(|_| {
+        denied("The skill's files could not be checked here. Open it in its folder.")
+    })?;
+    Ok(links != 1)
+}
+
+#[cfg(unix)]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "Windows link inspection opens handle metadata and may fail"
+)]
+fn is_hard_linked(_path: &Path, meta: &std::fs::Metadata) -> Result<bool, CoreError> {
+    use std::os::unix::fs::MetadataExt as _;
+    Ok(meta.is_file() && meta.nlink() != 1)
+}
+
+#[cfg(not(any(unix, windows)))]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "Windows link inspection opens handle metadata and may fail"
+)]
+fn is_hard_linked(_path: &Path, _meta: &std::fs::Metadata) -> Result<bool, CoreError> {
+    Ok(false)
+}
+
+pub(super) fn single_segment(name: &str) -> bool {
+    let mut parts = Path::new(name).components();
+    matches!(
+        (parts.next(), parts.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
+}
+
+pub(super) fn skill_candidate(path: &Path) -> bool {
+    let Ok(meta) = path.symlink_metadata() else {
+        return false;
+    };
+    if link_like(&meta) {
+        return path.join("SKILL.md").symlink_metadata().is_ok() || path.join("SKILL.md").is_file();
+    }
+    meta.is_dir() && path.join("SKILL.md").symlink_metadata().is_ok()
+}
+
+pub(super) fn read_review(path: &Path) -> Result<(), CoreError> {
+    ordinary_skill_folder(path)?;
+    let skill_md = path.join("SKILL.md");
+    let skill_meta = skill_md
+        .symlink_metadata()
+        .map_err(|_| denied("This skill has no SKILL.md to show in the editor."))?;
+    if link_like(&skill_meta) || !skill_meta.is_file() || is_hard_linked(&skill_md, &skill_meta)? {
+        return Err(denied(
+            "This skill's SKILL.md is linked to another file. Edit it in its own folder.",
+        ));
+    }
+    if skill_meta.len() > MAX_BYTES {
+        return Err(denied(
+            "This skill has too much file data to show in the editor. Open it in its folder.",
+        ));
+    }
+    let (mut entries, mut bytes) = (0_usize, 0_u64);
+    for entry in WalkDir::new(path).min_depth(1).follow_links(false) {
+        let entry = entry.map_err(|_| {
+            denied("The skill's files could not be checked here. Open it in its folder.")
+        })?;
+        entries += 1;
+        if entries > MAX_ENTRIES {
+            return Err(denied(
+                "This skill has too many files to show in the editor. Open it in its folder.",
+            ));
+        }
+        let meta = entry.path().symlink_metadata().map_err(|_| {
+            denied("The skill's files could not be checked here. Open it in its folder.")
+        })?;
+        if link_like(&meta) || !meta.is_file() {
+            continue;
+        }
+        if is_hard_linked(entry.path(), &meta)? {
+            return Err(denied(
+                "This skill contains a linked file and cannot open in the editor. Open it in its folder.",
+            ));
+        }
+        bytes = bytes
+            .checked_add(meta.len())
+            .filter(|total| *total <= MAX_BYTES)
+            .ok_or_else(|| {
+                denied(
+                    "This skill has too much file data to show in the editor. Open it in its folder.",
+                )
+            })?;
+    }
+    Ok(())
+}
+
 pub(super) fn ordinary_skill_folder(path: &Path) -> Result<(), CoreError> {
     let meta = path
         .symlink_metadata()

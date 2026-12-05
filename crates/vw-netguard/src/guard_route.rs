@@ -12,23 +12,28 @@ pub(super) fn watch_route<T, F>(
     previous: Arc<Mutex<Option<T>>>,
     enabled: tokio::sync::watch::Sender<bool>,
     read: F,
+    active: impl Fn() -> bool + Send + Sync + 'static,
 ) -> tokio::task::JoinHandle<()>
 where
     T: Eq + Send + 'static,
     F: Fn() -> Result<T, &'static str> + Send + Sync + 'static,
 {
     let read = Arc::new(read);
+    let active = Arc::new(active);
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
         loop {
             interval.tick().await;
             let read = Arc::clone(&read);
+            let active = Arc::clone(&active);
             #[cfg(windows)]
             {
                 let worker_previous = Arc::clone(&previous);
                 let worker_enabled = enabled.clone();
                 if tokio::task::spawn_blocking(move || {
-                    poll_system_route(&worker_previous, &worker_enabled, || read())
+                    if active() {
+                        poll_system_route(&worker_previous, &worker_enabled, || read());
+                    }
                 })
                 .await
                 .is_err()
@@ -38,10 +43,12 @@ where
             }
             #[cfg(not(windows))]
             {
-                let next = tokio::task::spawn_blocking(move || read())
+                let next = tokio::task::spawn_blocking(move || active().then(|| read()))
                     .await
-                    .unwrap_or(Err("unavailable"));
-                observe_system_route(&mut lock(&previous), next, &enabled);
+                    .unwrap_or(Some(Err("unavailable")));
+                if let Some(next) = next {
+                    observe_system_route(&mut lock(&previous), next, &enabled);
+                }
             }
         }
     })
@@ -89,7 +96,11 @@ impl Inner {
 
     #[cfg(feature = "proxy-transports")]
     pub(crate) fn native_route_lease(&self) -> Result<ModelRouteLease, &'static str> {
-        if !self.system_client_mode {
+        if !self.system_client_mode
+            || self
+                .proxy_disabled
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
             return Ok(ModelRouteLease {
                 epoch: 0,
                 direct: false,
@@ -235,10 +246,18 @@ fn revoke_windows_refresh_guards() {
 impl NetGuard {
     #[cfg(feature = "proxy-transports")]
     pub(crate) fn spawn_route_watcher(&self) {
+        let guard = Arc::downgrade(&self.inner);
         lock(&self.inner.tasks).push(watch_route(
             std::sync::Arc::clone(&self.inner.system_proxy_fingerprint),
             self.inner.system_changed.clone(),
             vw_platform::proxy::fingerprint,
+            move || {
+                guard.upgrade().is_some_and(|inner| {
+                    !inner
+                        .proxy_disabled
+                        .load(std::sync::atomic::Ordering::Acquire)
+                })
+            },
         ));
     }
 
@@ -254,7 +273,10 @@ impl NetGuard {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                 let Some(inner) = weak.upgrade() else { break };
-                let enabled = *inner.enabled.borrow();
+                let enabled = *inner.enabled.borrow()
+                    && !inner
+                        .proxy_disabled
+                        .load(std::sync::atomic::Ordering::Acquire);
                 if enabled
                     && tokio::task::spawn_blocking(move || {
                         let mut hold = None;

@@ -26,6 +26,19 @@ use crate::statcache::StatCache;
 use crate::store::{BaselineState, CheckoutIdentity, STATE_VERSION, SessionDir, now_ms};
 use crate::worktree::{self, LargeFile, Scan};
 
+// Separating the metadata result keeps the unavailable-time path testable without simulating a filesystem.
+pub(crate) fn creation_time_ns(
+    path: &Path,
+    created: std::io::Result<std::time::SystemTime>,
+) -> Result<u64, ChangesError> {
+    created
+        .map_err(|error| ChangesError::io("identify", path, error))?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_nanos()).ok())
+        .ok_or_else(|| ChangesError::Refused("the checkout's creation time is unusable".into()))
+}
+
 fn checkout_identity(repo: &Repo) -> Result<CheckoutIdentity, ChangesError> {
     fn directory_id(path: &Path) -> Result<(u64, u64), ChangesError> {
         #[cfg(windows)]
@@ -71,14 +84,10 @@ fn checkout_identity(repo: &Repo) -> Result<CheckoutIdentity, ChangesError> {
             .map_err(|error| ChangesError::io("identify", path, error))
     }
     fn created_ns(path: &Path) -> Result<u64, ChangesError> {
-        let created = std::fs::metadata(path)
-            .and_then(|meta| meta.created())
-            .map_err(|error| ChangesError::io("identify", path, error))?;
-        created
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()
-            .and_then(|d| u64::try_from(d.as_nanos()).ok())
-            .ok_or_else(|| ChangesError::Refused("the checkout's creation time is unusable".into()))
+        creation_time_ns(
+            path,
+            std::fs::metadata(path).and_then(|meta| meta.created()),
+        )
     }
     let git_dir = std::fs::canonicalize(&repo.git_dir)
         .map_err(|error| ChangesError::io("identify", &repo.git_dir, error))?;
@@ -179,6 +188,7 @@ impl Baseline {
 
     fn build(mut repo: Repo, dir: SessionDir, with_worktree: bool) -> Result<Self, ChangesError> {
         let identity = checkout_identity(&repo)?;
+        let _ = crate::hold_recovery::recover_notes(&repo.root, identity.root_id, &dir);
         let base = dir.base_index();
         let current = dir.current_index();
         for stale in [&base, &current, &dir.path().join("stat.json")] {
@@ -261,7 +271,17 @@ impl Baseline {
     /// edited `base.idx` or `state.json`, objects that cannot be repaired) is `Lost`, never `None`, so the
     /// caller cannot take a new baseline without the user asking for it.
     #[must_use]
-    pub fn open(mut repo: Repo, dir: SessionDir) -> Loaded {
+    pub fn open(repo: Repo, dir: SessionDir) -> Loaded {
+        Self::open_with_recovery(repo, dir, true)
+    }
+
+    /// Opens a previously reviewed baseline without moving any Revert recovery entries.
+    #[must_use]
+    pub fn open_for_confirmation(repo: Repo, dir: SessionDir) -> Loaded {
+        Self::open_with_recovery(repo, dir, false)
+    }
+
+    fn open_with_recovery(mut repo: Repo, dir: SessionDir, recover: bool) -> Loaded {
         if !dir.has_state() {
             return Loaded::None;
         }
@@ -280,6 +300,9 @@ impl Baseline {
             .is_some_and(|expected| !expected.is_same_checkout(&identity))
         {
             return Loaded::Lost("the checkout changed since this review started".into());
+        }
+        if recover {
+            let _ = crate::hold_recovery::recover_notes(&repo.root, identity.root_id, &dir);
         }
         let entries = match read_index(&repo, &dir.base_index()) {
             Ok(entries) => entries,
@@ -365,6 +388,10 @@ impl Baseline {
 
     pub(crate) fn root_identity(&self) -> (u64, u64) {
         self.root_identity
+    }
+
+    pub(crate) fn opened_identity(&self) -> &CheckoutIdentity {
+        &self.identity
     }
 
     /// The persisted facts (tree id, times).

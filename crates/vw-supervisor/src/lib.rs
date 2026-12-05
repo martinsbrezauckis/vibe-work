@@ -37,8 +37,8 @@ mod supervisor;
 pub use adapter_file::{ADAPTER_BOOTSTRAP, adapter_digest, adapter_path};
 pub use backoff::Backoff;
 pub use config::{
-    Recovering, SupervisorConfig, SupervisorError, SupervisorState, UNPROVEN_INTERPRETER,
-    unproven_interpreter_sentence,
+    ProxyLaunchEnvironment, Recovering, SupervisorConfig, SupervisorError, SupervisorState,
+    UNPROVEN_INTERPRETER, unproven_interpreter_sentence,
 };
 pub use discovery::{
     BINARY_NAME, Discovered, Discovery, DiscoveryError, FoundVia, canonical_executable,

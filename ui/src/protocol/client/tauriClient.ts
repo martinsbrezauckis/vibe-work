@@ -19,6 +19,7 @@ import {
   type PickedFile,
   type HandOverView,
   type HostEvent,
+  type InactiveChatHintView,
   type SendToView,
   type TerminalChunkHandler,
   type TerminalStream,
@@ -27,6 +28,18 @@ import {
   type UiControlRequest,
   toCallError,
 } from "./types";
+
+declare global {
+  interface Window {
+    __VW_CUT_DOCUMENT?: string;
+  }
+}
+
+function requireCutGesture(gesture?: Event): void {
+  if (gesture?.isTrusted !== true) {
+    throw new Error("Use the ShellX Cut buttons in the Vibe Work window.");
+  }
+}
 
 async function call<T>(name: string, args: Record<string, unknown>): Promise<T> {
   try {
@@ -63,10 +76,26 @@ export function createTauriClient(): CoreClient {
           channel.onmessage = () => undefined;
         };
       },
+      async shellxCut(action, gesture, offer) {
+        if (action === "download" || action === "start") requireCutGesture(gesture);
+        return call("desktop_shellx_cut", {
+          doc: window.__VW_CUT_DOCUMENT ?? null,
+          action,
+          offer: offer ?? null,
+        });
+      },
+      async shellxCutConnector(action, gesture) {
+        if (action !== "state") requireCutGesture(gesture);
+        return call("desktop_shellx_cut_connector", {
+          doc: window.__VW_CUT_DOCUMENT ?? null,
+          action,
+        });
+      },
       attention: (count) => call("desktop_attention", { count }),
       preferences: (update) => call("desktop_preferences", { update: update ?? null }),
       settings: (enabled) => call("desktop_settings", { enabled: enabled ?? null }),
       startupAccessibilityNotice: () => call("desktop_startup_accessibility_notice", {}),
+      proxyLookupNotice: (retryId) => call("proxy_lookup_notice", { retryId: retryId ?? null }),
       async quit() {
         await flushPreferences();
         await call<null>("app_quit", {});
@@ -154,6 +183,7 @@ export function createTauriClient(): CoreClient {
     },
     sendTo: (request) => call<SendToView>("send_to", { request }),
     cliSharing: (share) => call<CliSharingView>("cli_sharing", { share: share ?? null }),
+    inactiveChatHint: () => call<InactiveChatHintView | null>("cli_sharing", { hintOnly: true }),
     async setDebugApi(enabled) {
       await call<null>("debug_api_set", { enabled });
     },

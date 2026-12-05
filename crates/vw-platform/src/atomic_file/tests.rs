@@ -111,3 +111,14 @@ fn colliding_temp_symlink_and_final_symlink_never_receive_writes() {
     );
     assert_eq!(fs::read(target).unwrap(), b"export");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn publish_new_file_leaves_an_existing_destination_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("diagram.png");
+    assert!(super::publish_new_file(&target, b"first").unwrap());
+    assert!(!super::publish_new_file(&target, b"second").unwrap());
+    assert_eq!(fs::read(&target).unwrap(), b"first");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}

@@ -205,6 +205,35 @@ pub fn stop(
     stop_inner(target, authority, inputs, config, None, || {})
 }
 
+/// Result of stopping an app-created Unix process group (`stop_group`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupStopOutcome {
+    /// No live member remains in the recorded process group.
+    pub gone: bool,
+    /// An escape was seen, or the leader exited before descendants could be checked reliably.
+    pub left_group: bool,
+}
+
+/// Stops an app-created Unix process group (`TERM` -> `term_grace` -> `KILL` -> `kill_grace`) and waits
+/// until no live member remains in `pgid`. Blocking; run off the async runtime.
+///
+/// # Errors
+/// [`StopError::Refused`] if `pgid` is invalid, our own group, or holds a foreign/ancestor process;
+/// `Scan` / `Signal` on OS failures.
+pub fn stop_group(
+    pgid: u32,
+    leader: Option<ProcessRef>,
+    config: &StopConfig,
+) -> Result<GroupStopOutcome, StopError> {
+    signal::stop_group(pgid, leader, config)
+}
+
+/// Synchronous last-resort `SIGKILL` to an app-created Unix process group (for destructors).
+/// Never signals group 0/1 or this process's own group.
+pub fn kill_group_now(pgid: u32) {
+    signal::kill_group_now(pgid);
+}
+
 /// Receipt-based stops require the exact registration in this admission snapshot, not just ancestry.
 pub(crate) fn stop_registered(
     target: ProcessRef,

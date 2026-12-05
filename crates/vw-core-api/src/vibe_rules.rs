@@ -211,8 +211,9 @@ impl Core {
                     "These rules are no longer in Vibe's settings."
                 }));
             }
+            let before = crate::ask::tool_calls::settings_before_write(&self.shared);
             self.write_removals(origin, &removals).await?;
-            crate::ask::tool_calls::observe_person_rule_sources(&self.shared).await;
+            crate::ask::tool_calls::settings_after_write(&self.shared, before).await;
             tracing::info!(?removals, "lasting Vibe tool rules removed");
             removed = count;
         }

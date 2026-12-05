@@ -52,16 +52,15 @@ async fn reaches_vibe(rig: &Rig, params: Value) -> bool {
 }
 
 fn assert_refused(error: &crate::CoreError, what: &str) {
-    assert_eq!(error.code, ErrorCode::Denied, "{what}: {error:?}");
-    assert_eq!(
-        error.server_code.as_deref(),
-        Some(CODE),
-        "{what}: {error:?}"
+    // Keep diagnostics to fixture labels and typed error codes.
+    assert_eq!(error.code, ErrorCode::Denied, "{what}");
+    assert!(
+        error.server_code.as_deref() == Some(CODE),
+        "{what}: unexpected server code"
     );
     assert!(
         error.message.contains("chat list"),
-        "{what}: the refusal does not say what to do: {}",
-        error.message
+        "{what}: the refusal does not say what to do"
     );
 }
 
@@ -75,16 +74,19 @@ async fn a_continue_in_a_repository_with_a_retained_or_live_copy_is_refused_befo
         assert!(reaches_vibe(&rig, params.clone()).await, "{file}: control");
         claim(&rig, "wt-1", file, &rig.root);
         // The repository's root, and a folder inside it (Vibe matches a chat stored below the asked folder).
-        for folder in [rig.root.clone(), rig.root.join("sub/deeper")] {
+        for (case, folder) in [
+            ("repository", rig.root.clone()),
+            ("nested folder", rig.root.join("sub/deeper")),
+        ] {
             let params = continue_in(&folder);
             let error = admitted(&rig, "session/continue", &params)
                 .await
-                .expect_err(&format!("{file}: a continue in {folder:?} was admitted"));
+                .expect_err(&format!("{file}: a continue in the {case} was admitted"));
             assert_refused(&error, file);
             let before = rig.sent("session/continue");
             assert!(
                 !reaches_vibe(&rig, params).await,
-                "{file}: {folder:?} reached Vibe"
+                "{file}: {case} reached Vibe"
             );
             assert_eq!(rig.sent("session/continue"), before);
         }
@@ -99,14 +101,17 @@ async fn a_continue_is_refused_through_a_link_to_the_repository_and_with_the_wor
     claim(&rig, "wt-1", "recovery.json", &rig.root);
     let link = rig.root.join("link");
     std::os::unix::fs::symlink(&rig.root, &link).unwrap();
-    for params in [
-        continue_in(&link.join("sub")),
-        json!({"agentConfig": {"workdir": rig.root}}),
+    for (case, params) in [
+        ("linked folder", continue_in(&link.join("sub"))),
+        (
+            "workdir spelling",
+            json!({"agentConfig": {"workdir": rig.root}}),
+        ),
     ] {
         let error = admitted(&rig, "session/continue", &params)
             .await
-            .expect_err(&format!("{params} was admitted"));
-        assert_refused(&error, &params.to_string());
+            .expect_err(&format!("{case} was admitted"));
+        assert_refused(&error, case);
     }
     rig.finish().await;
 }
@@ -121,7 +126,7 @@ async fn a_dot_dot_through_a_missing_folder_is_read_where_vibe_reads_it() {
     claim(&rig, "wt-1", "recovery.json", &rig.root);
     let name = rig.root.file_name().unwrap_or_default().to_owned();
     let missing = std::path::Path::new("/missing-vw-continue-target");
-    for folder in [
+    for (case, folder) in [
         // Vibe resolves both to the repository's root or a folder in it; the file system cannot.
         missing
             .join("..")
@@ -135,13 +140,19 @@ async fn a_dot_dot_through_a_missing_folder_is_read_where_vibe_reads_it() {
         // Relative to the default folder, which is the repository's root here.
         std::path::PathBuf::from("missing/../sub"),
         std::path::PathBuf::from(format!("../{}/sub", name.to_string_lossy())),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let params = continue_in(&folder);
         let error = admitted(&rig, "session/continue", &params)
             .await
-            .expect_err(&format!("{folder:?}: a continue was admitted"));
-        assert_refused(&error, &format!("{folder:?}"));
-        assert!(!reaches_vibe(&rig, params).await, "{folder:?} reached Vibe");
+            .expect_err(&format!("folder case {case}: a continue was admitted"));
+        assert_refused(&error, &format!("folder case {case}"));
+        assert!(
+            !reaches_vibe(&rig, params).await,
+            "folder case {case} reached Vibe"
+        );
     }
     rig.finish().await;
 }
@@ -151,11 +162,14 @@ async fn a_record_root_with_a_dot_dot_through_a_missing_folder_is_read_like_vibe
     let rig = Rig::new("continue-target-record-dotdot").await;
     let written = rig.root.join("missing/..");
     claim(&rig, "wt-1", "recovery.json", &written);
-    for folder in [rig.root.clone(), rig.root.join("sub")] {
+    for (case, folder) in [
+        ("repository", rig.root.clone()),
+        ("subfolder", rig.root.join("sub")),
+    ] {
         let error = admitted(&rig, "session/continue", &continue_in(&folder))
             .await
-            .expect_err(&format!("{folder:?}: a continue was admitted"));
-        assert_refused(&error, &format!("{folder:?}"));
+            .expect_err(&format!("{case}: a continue was admitted"));
+        assert_refused(&error, case);
     }
     rig.finish().await;
 }

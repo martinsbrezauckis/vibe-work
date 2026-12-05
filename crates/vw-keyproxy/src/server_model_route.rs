@@ -41,6 +41,8 @@ pub(crate) enum SendError {
     Route,
     #[error("the model client could not be built")]
     Build(#[from] vw_mistral::ClientError),
+    #[error("the system proxy lookup failed")]
+    Lookup,
     #[error("the model request could not be sent")]
     Request(#[from] reqwest::Error),
 }
@@ -80,15 +82,13 @@ impl ModelSender {
     }
 
     async fn send_legacy(
-        &self,
+        client: reqwest::Client,
         method: reqwest::Method,
         url: String,
         headers: reqwest::header::HeaderMap,
         body: reqwest::Body,
     ) -> Result<(reqwest::Response, Option<SendLease>), SendError> {
-        let response = self
-            .legacy
-            .get()
+        let response = client
             .request(method, url)
             .headers(headers)
             .body(body)
@@ -128,18 +128,14 @@ impl ModelSender {
         body: impl Into<reqwest::Body>,
     ) -> Result<(reqwest::Response, Option<SendLease>), SendError> {
         let body = body.into();
-        let settings = self.legacy.settings();
+        let (legacy, settings) = self.legacy.model_client()?;
         let parsed = reqwest::Url::parse(&url).ok();
         let manual = parsed.as_ref().is_some_and(|url| {
-            settings.all_proxy.is_some()
-                || match url.scheme() {
-                    "https" => settings.https_proxy.is_some(),
-                    "http" => settings.http_proxy.is_some(),
-                    _ => false,
-                }
+            matches!(url.scheme(), "http" | "https")
+                && settings.configured_proxy_for_scheme(url.scheme())
         });
         // Fully configured schemes do not use the native relay in 0.1.19. Preserve that
-        // admission and its ordinary reqwest pooling even when the OS snapshot is unreadable.
+        // admission even when the OS snapshot is unreadable.
         let owner_ready = !cfg!(any(windows, target_os = "macos"))
             || self
                 .owner
@@ -149,7 +145,7 @@ impl ModelSender {
             .as_ref()
             .is_none_or(|url| !matches!(url.scheme(), "http" | "https"));
         if manual || unsupported_url || self.admission.is_none() || !owner_ready {
-            return self.send_legacy(method, url, headers, body).await;
+            return Self::send_legacy(legacy, method, url, headers, body).await;
         }
         let slot = self.slots.iter().find_map(|slot| {
             slot.gate
@@ -164,7 +160,7 @@ impl ModelSender {
             self.admission.as_ref().ok_or(SendError::Route)?().map_err(|_| SendError::Route)?;
         let Some(mut route) = admitted else {
             drop(slot);
-            return self.send_legacy(method, url, headers, body).await;
+            return Self::send_legacy(legacy, method, url, headers, body).await;
         };
         let direct = route.direct && !settings.has_proxy();
         let can_pool = direct && owner_ready;
@@ -181,13 +177,18 @@ impl ModelSender {
             } else {
                 // All four slots are streaming. The 0.1.19 client opens a fresh relay
                 // connection, whose accept path rechecks the native route.
-                (self.legacy.get(), None)
+                (legacy.clone(), None)
             }
         } else {
             drop(slot);
-            (self.legacy.get(), None)
+            (legacy.clone(), None)
         };
-        if settings.as_ref() != self.legacy.settings().as_ref() {
+        let latest = if self.owner.is_some() {
+            vw_mistral::network::current()
+        } else {
+            self.legacy.settings()
+        };
+        if settings != latest {
             return Err(SendError::Route);
         }
         if can_pool
@@ -199,7 +200,7 @@ impl ModelSender {
         {
             // The exact owner stopped while the client was being built. Use its already
             // captured 0.1.19 client; the relay's own filter will make the final decision.
-            client = self.legacy.get();
+            client = legacy;
             slot_gate = None;
         }
         if route.changed.has_changed().unwrap_or(true) || !*route.changed.borrow() {

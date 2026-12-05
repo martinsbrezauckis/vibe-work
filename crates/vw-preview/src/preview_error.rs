@@ -12,6 +12,9 @@ pub enum PreviewError {
     /// A hidden native webview can return a blank PNG even though its page is loaded.
     #[error("Not run: {0}")]
     ScreenshotHidden(crate::CaptureRefusal),
+    /// The current main-document read reached the browser's own error page.
+    #[error("{}", crate::frames::ERROR_PAGE_READ)]
+    ErrorPageRead,
     /// The URL was refused.
     #[error(transparent)]
     Refused(#[from] crate::policy::UrlRefusal),
@@ -42,4 +45,18 @@ pub enum PreviewError {
     /// The page is no longer the selected, shown one (a tab switch overtook an overlay request).
     #[error("browser tab: page is no longer selected and visible")]
     NotInView,
+}
+
+impl PreviewError {
+    /// Whether this failure came from the native main-document selection.
+    #[must_use]
+    pub fn is_missing_main_document(&self) -> bool {
+        matches!(self, Self::Engine(EngineError::MainDocumentUnavailable))
+    }
+
+    /// Whether the current main-document read reached the browser's own error page.
+    #[must_use]
+    pub fn is_error_page_read(&self) -> bool {
+        matches!(self, Self::ErrorPageRead)
+    }
 }

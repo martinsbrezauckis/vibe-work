@@ -45,7 +45,7 @@ function wordsFor(
   if (leaf.key.startsWith("sessions/"))
     return {
       title: `Revoke ${all} ${n === 1 ? "answer" : "answers"} in ${leaf.title}?`,
-      body: "Vibe asks you again before each of these in this chat.",
+      body: "Future actions follow this chat's access mode unless a tool has an Ask or Never rule.",
       confirm: `Revoke ${plural(n, "answer")}`,
     };
   if (leaf.key === "vault/fills")

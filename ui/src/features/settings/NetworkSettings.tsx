@@ -22,7 +22,7 @@ import {
   ACT_TRY_AGAIN,
 } from "./actionLabels";
 
-import { Button } from "../../components/Controls";
+import { Button, SettingsRow, Switch } from "../../components/Controls";
 import type { NetworkFieldView } from "../../protocol/core";
 import { useNetwork } from "./useNetwork";
 
@@ -96,14 +96,14 @@ function Field(props: {
 export function NetworkSettings(): ReactElement | null {
   const n = useNetwork();
   if (n.core === null) return null;
-  const locked = n.busy !== null || n.view === null;
-  const view = n.view;
+  const view = n.vaultWait === null ? n.view : null;
+  const locked = n.busy !== null || view === null;
   return (
     <section className="net-section" aria-labelledby="network-title">
       <h3 id="network-title">Proxy and certificate</h3>
       {!n.running && (
         <p className="key-line" role="status">
-          Vibe is not running
+          {n.vaultWait ?? "Vibe is not running"}
         </p>
       )}
       {n.error !== null && (
@@ -123,7 +123,9 @@ export function NetworkSettings(): ReactElement | null {
           </div>
         </div>
       )}
-      {view === null && n.error === null && <p className="key-line">Reading the settings…</p>}
+      {view === null && n.error === null && n.vaultWait === null && (
+        <p className="key-line">Reading the settings…</p>
+      )}
       {view !== null && (
         <>
           {view.restartNeeded && n.note === null && (
@@ -136,7 +138,39 @@ export function NetworkSettings(): ReactElement | null {
               {n.note}
             </p>
           )}
-          <div data-setting="network-proxy">
+          <SettingsRow data-setting="network-use-proxy">
+            <span>
+              Use a proxy
+              <span className="d">
+                Use the saved proxy addresses or this computer's proxy settings.
+              </span>
+              {view.proxyRestartNeeded === true && (
+                <span className="d">
+                  Restart Vibe Work to apply the proxy change to open chats.
+                </span>
+              )}
+              {view.proxyForced === true && (
+                <span className="d">This computer's environment sets a proxy.</span>
+              )}
+            </span>
+            <Switch
+              data-testid="settings.network-use-proxy"
+              aria-label="Use a proxy"
+              aria-checked={n.proxyEnabled}
+              disabled={locked || view.proxyForced === true}
+              onClick={() => {
+                n.editProxy(!n.proxyEnabled);
+              }}
+            />
+          </SettingsRow>
+          {!n.proxyEnabled && (
+            <p className="key-field-hint ui-help">
+              {n.proxyChanged
+                ? "Save to turn off the proxy. You can still edit the saved addresses."
+                : "Proxy is off. You can still edit the saved addresses."}
+            </p>
+          )}
+          <div data-setting="network-proxy" data-proxy-off={!n.proxyEnabled}>
             <Field
               testId="settings.network-settings-set-https-proxy"
               label="HTTPS proxy"
@@ -180,7 +214,7 @@ export function NetworkSettings(): ReactElement | null {
               }}
             />
           </div>
-          <div data-setting="network-skip">
+          <div data-setting="network-skip" data-proxy-off={!n.proxyEnabled}>
             <Field
               testId="settings.network-settings-set-no-proxy"
               label="Addresses that skip the proxy (optional)"
@@ -272,11 +306,12 @@ export function NetworkSettings(): ReactElement | null {
               )}
             </div>
           )}
+          {n.proxyChanged && <p className="ui-help">Save the proxy setting before testing.</p>}
           <div className="set-actions">
             <Button
               data-testid="settings.network-settings-test-connection"
               shape="outlined"
-              disabled={locked}
+              disabled={locked || n.proxyChanged}
               onClick={n.testConnection}
             >
               {ACT_TEST_CONNECTION}

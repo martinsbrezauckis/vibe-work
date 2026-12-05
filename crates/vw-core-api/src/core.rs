@@ -8,6 +8,7 @@
 
 #[path = "core_start.rs"]
 mod start;
+pub(crate) use start::start_vibe_after_network_check;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -53,6 +54,10 @@ pub(crate) struct Shared {
     pub(crate) ask_grants: crate::ask::grants::Grants,
     /// Install offers the window showed before a one-click install.
     pub(crate) install_offers: crate::install_offers::Offers,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) cut_install: crate::cut_install::State,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) cut_connector: Option<Arc<crate::cut_connector::CutConnector>>,
     pub(crate) guard_refusals: crate::guard_refusals::Refusals,
     /// Edit and write previews of open approval cards (`edit_preview.rs`).
     pub(crate) edit_previews: crate::edit_preview::Previews,
@@ -445,8 +450,13 @@ impl Core {
         // The page viewer closes and the page servers stop (comments and settings stay in app data).
         crate::pages::shutdown(&self.shared).await;
         crate::files::shutdown(&self.shared).await;
-        // temporary sessions are deleted while Vibe still runs (bounded per session).
-        self.delete_temporary_all(false).await;
+        // A pending first launch has no server to delete from. Keep its records for the next start.
+        if !matches!(
+            *self.shared.supervisor.state().borrow(),
+            vw_supervisor::SupervisorState::WaitingForVault
+        ) {
+            self.delete_temporary_all(false).await;
+        }
         if let Some(keys) = &self.shared.config.keys {
             keys.begin_shutdown().await;
         }

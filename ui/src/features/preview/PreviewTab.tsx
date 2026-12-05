@@ -37,6 +37,8 @@ import type { Previews } from "./store";
 import { Toolbar } from "./Toolbar";
 import { Viewport } from "./Viewport";
 
+const DRAFT_SIGN_IN = "Website sign-in is temporary until you send the first message.";
+
 /** The tab. */
 export function PreviewTab({
   previews,
@@ -130,6 +132,7 @@ export function PreviewTab({
   }, [app, sessionId, shownLocal, shownWeb]);
 
   if (sessionId === null) return <div className="empty">Choose a chat to use its browser.</div>;
+  const beforeChat = sessionId === newChatOwner;
   const selected = tabs?.find((tab) => tab.active);
   const webTabId = selected?.kind === "web" ? selected.pageKey : undefined;
   const selectedTabId = selected?.pageKey ?? sessionId;
@@ -167,6 +170,11 @@ export function PreviewTab({
         tabs={tabs ?? []}
         busy={busy}
       />
+      {beforeChat && (
+        <p className="preview-focus" role="note" aria-label={DRAFT_SIGN_IN}>
+          {DRAFT_SIGN_IN}
+        </p>
+      )}
       {agent?.pendingNativeClick && (
         <p className="preview-focus" role="status">
           {agent.pendingNativeClick}
@@ -335,7 +343,7 @@ export function PreviewTab({
       <Viewport
         previews={previews}
         sessionId={sessionId}
-        beforeChat={sessionId === newChatOwner}
+        beforeChat={beforeChat}
         {...(webTabId ? { tabId: webTabId } : {})}
         live={open && !waiting && !stopped}
         waiting={waiting}

@@ -42,10 +42,12 @@ import {
   type Decision,
   type Picked,
   approvalOutput,
+  liveApprovalsOf,
   offeredDecisions,
   questionCancelOutput,
   questionOutput,
   questionsOf,
+  withLiveApprovals,
 } from "./model/callbacks";
 import { type Obj, detailOf, entryId, messageText, obj, statusOf, str } from "./model/entries";
 import { gatherSources, isWebSearch, searchSources } from "./model/sources";
@@ -175,10 +177,19 @@ export function registerTranscriptRoutes(app: App): () => void {
     if (entry === undefined) throw new UiControlError("notFound", `no chat ${sessionId} in the UI`);
     return entry;
   };
+  const historyOf = (sessionId: string) => {
+    const { state } = stateOf(sessionId);
+    return withLiveApprovals(
+      list(state?.["history"]),
+      state?.["activeCallbacks"],
+      app.core?.store.get().asks ?? {},
+      sessionId,
+    );
+  };
   const rowsOf = (sessionId: string) => {
     const entry = stateOf(sessionId);
     const built = createTranscriptBuilder().build(
-      list(entry.state?.["history"]),
+      historyOf(sessionId),
       list(entry.state?.["turns"]),
     );
     const children = subagentRows(
@@ -191,6 +202,7 @@ export function registerTranscriptRoutes(app: App): () => void {
   const read = (sessionId: string) => {
     const entry = stateOf(sessionId);
     const rows = rowsOf(sessionId);
+    const asks = app.core?.store.get().asks ?? {};
     const choices = app.transcript.store.get().open;
     const expanded = app.shell.store.get().showThinkingExpanded;
     return {
@@ -199,13 +211,25 @@ export function registerTranscriptRoutes(app: App): () => void {
       openCallbackIds: [
         ...new Set([
           ...entry.openCallbackIds,
-          ...rows.flatMap((row) =>
-            row.kind === "callback" &&
-            row.answerFor !== undefined &&
-            str(row.entry["callbackId"]) !== null
-              ? [str(row.entry["callbackId"])]
-              : [],
-          ),
+          ...liveApprovalsOf(entry.state?.["activeCallbacks"], asks, sessionId).keys(),
+          ...rows.flatMap((row) => {
+            if (row.kind !== "callback") return [];
+            const id = str(row.entry["callbackId"]);
+            if (id === null) return [];
+            if (row.answerFor !== undefined) return [id];
+            const ask = asks[`callback:${id}`];
+            return id !== "" &&
+              entryId(row.entry) === id &&
+              row.entry["vwToolAsk"] === true &&
+              row.entry["sessionId"] === sessionId &&
+              detailOf(row.entry)["kind"] === "approval" &&
+              statusOf(row.entry) === "open" &&
+              ask?.session === sessionId &&
+              ask.kind === "approval" &&
+              ask.surface === "card"
+              ? [id]
+              : [];
+          }),
         ]),
       ],
       answered: app.transcript.store.get().answered,
@@ -229,9 +253,14 @@ export function registerTranscriptRoutes(app: App): () => void {
     sessionId: string,
     callbackId: string,
   ): { entry: Obj; answerFor: string } => {
-    for (const raw of list(stateOf(sessionId).state?.["history"])) {
+    for (const raw of historyOf(sessionId)) {
       const entry = obj(raw);
-      if (entry !== null && entry["type"] === "callback" && entry["callbackId"] === callbackId)
+      if (
+        entry !== null &&
+        entry["type"] === "callback" &&
+        entry["sessionId"] === sessionId &&
+        entry["callbackId"] === callbackId
+      )
         return { entry, answerFor: sessionId };
     }
     const child = rowsOf(sessionId).find(

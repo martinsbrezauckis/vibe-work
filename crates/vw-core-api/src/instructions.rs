@@ -45,6 +45,8 @@ pub(crate) struct InstructionsPaths {
     pub(crate) own_home: PathBuf,
     /// The user's Vibe command-line home, when this run may look at it.
     pub(crate) cli_home: Option<PathBuf>,
+    /// Explicit launcher authorization for the Project settings hook display.
+    pub(crate) managed_hooks: crate::project_hooks::ManagedHookAuthority,
 }
 
 /// Tuning of the instructions part of a core.

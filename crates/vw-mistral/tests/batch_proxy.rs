@@ -126,3 +126,43 @@ async fn concurrent_dictations_keep_their_own_failure_causes() {
         SpeechError::Network("the connection failed".to_owned())
     );
 }
+
+#[tokio::test]
+async fn app_provider_requests_use_the_model_proxy_reason_for_a_closed_proxy() {
+    use vw_mistral::work::images::{FetchPolicy, ImageJob, Timeouts, make};
+
+    let proxy = closed_address().await;
+    let client = NetworkSettings::default()
+        .with("HTTPS_PROXY", Some(format!("http://{proxy}")))
+        .apply(vw_mistral::tls_builder().no_proxy())
+        .build()
+        .unwrap();
+    let base = "https://provider.invalid";
+    let key = "synthetic-key";
+    let image = ImageJob {
+        model: "fixture-model",
+        prompt: "An open notebook",
+        source: None,
+        policy: &FetchPolicy::default(),
+        timeouts: Timeouts::default(),
+    };
+    let (models, read_aloud, image) = tokio::join!(
+        vw_mistral::list_models(&client, base, key),
+        vw_mistral::tts::speak(
+            &client,
+            base,
+            key,
+            "A sentence",
+            vw_mistral::tts::DEFAULT_VOICE,
+            Duration::from_secs(30)
+        ),
+        make(&client, base, key, &image),
+    );
+    let actual = [
+        models.err().unwrap().to_string(),
+        read_aloud.err().unwrap().to_string(),
+        image.err().unwrap().to_string(),
+    ];
+    let expected = "Vibe Work could not reach the proxy. Your saved messages are kept. Check the proxy address and its port in Settings > Network, and that this computer is on the company network or VPN. Then try again.";
+    assert_eq!(actual, [expected; 3]);
+}

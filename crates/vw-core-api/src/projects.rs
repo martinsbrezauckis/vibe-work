@@ -6,7 +6,8 @@
 //! folders). Called by: `dispatch` (`Command::Projects`), Host (saved-main-folder reveal admission).
 //! Invariants:
 //! - Both clients act alike (the Debug API controls the app as the user; no native dialog, no
-//!   redaction for project requests). The origin is still logged with every failure by `Core::execute`.
+//!   redaction for project requests). The hook inventory is exclusive to the window. The origin is still logged
+//!   with every failure by `Core::execute`.
 //! - A main folder must be a folder a known session works in, a project's main folder already, or one the user
 //!   picked in the native dialog, for BOTH origins. The Debug API gets no wider rule: a `ui/projects` request's
 //!   window commands run as the window's, and a folder it names becomes usable through the Debug API's `pickFolder`
@@ -165,6 +166,14 @@ impl Core {
                 return self
                     .start_in_project(origin, project_id, agent_config)
                     .await;
+            }
+            ProjectsRequest::ListHooks {
+                project_id,
+                expected_folder,
+                trusted,
+            } => {
+                self.list_project_hooks(origin, &project_id, &expected_folder, trusted)
+                    .await?
             }
             ProjectsRequest::List {} => {
                 sweep_once(shared);

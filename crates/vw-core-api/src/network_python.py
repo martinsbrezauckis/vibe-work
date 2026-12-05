@@ -1,7 +1,7 @@
-"""Check a connection with installed Vibe's TLS and proxy code; network_python.rs supplies stdin.
+"""Make a key-free Settings HTTPS request with the guarded model adapter's trust policy.
 
-No model key, response body, address or exception text is returned. Python 3.14's strict certificate
-verification is retained, with the trust store Vibe's config selects. The parent bounds the process as well as this request.
+network_python.rs supplies the guard and stdin. The reply contains no address,
+response body or exception text.
 """
 import asyncio
 import json
@@ -9,22 +9,26 @@ import os
 import ssl
 import sys
 
-from vibe.utils.http import VibeAsyncHTTPClient, build_ssl_context, configure_ssl_context
+from vibe.utils.http import VibeAsyncHTTPClient
 
 
 async def main():
     request = json.load(sys.stdin)
     for key, value in request["settings"].items():
         os.environ[key] = value
-    # The same trust anchors the server pinned from its config: the OS store or the bundled certifi file.
-    configure_ssl_context(enable_system_trust_store=bool(request.get("systemTrustStore")))
+    install_system_trust_guard()  # noqa: F821 - the Rust caller prepends the launcher guard
+    from mistralai_vibe_local_harness.vibe._ssl import build_ssl_context
+
     try:
         async with VibeAsyncHTTPClient(
-            verify=build_ssl_context(), timeout=15, follow_redirects=False
+            verify=build_ssl_context(
+                use_system_trust_store=bool(request.get("systemTrustStore"))
+            ),
+            timeout=15,
+            follow_redirects=False,
         ) as client:
-            async with client.stream("GET", request["url"]):
-                pass
-        return {"kind": "reached"}
+            async with client.stream("GET", request["url"]) as response:
+                return {"kind": "reached", "status": response.status_code}
     except Exception as error:
         seen = set()
         while error is not None and id(error) not in seen:

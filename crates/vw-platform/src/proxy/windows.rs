@@ -24,7 +24,7 @@ use super::state::{Discovery, Signals};
 use super::windows_policy::{FAILED, Failure, Mode, Policy};
 
 static POLICY: OnceLock<Policy> = OnceLock::new();
-static LAST_CONFIG: OnceLock<Mutex<Option<super::ProxyFingerprint>>> = OnceLock::new();
+static SETTINGS_READ: Mutex<()> = Mutex::new(());
 type Waiters = Mutex<HashMap<usize, mpsc::Sender<Result<(), Failure>>>>;
 static WAITERS: OnceLock<Waiters> = OnceLock::new();
 static NEXT: AtomicUsize = AtomicUsize::new(1);
@@ -90,31 +90,44 @@ fn fingerprint_string(value: PWSTR) -> Result<Option<Vec<u8>>, &'static str> {
 struct Snapshot {
     fingerprint: super::ProxyFingerprint,
     signals: Signals,
+    ie: Option<Ie>,
+    default: Option<Info>,
 }
 
-fn configuration_fingerprint() -> Result<super::ProxyFingerprint, &'static str> {
-    Ok(snapshot()?.fingerprint)
+impl Snapshot {
+    fn mode(&self) -> Mode {
+        Mode::from_settings(
+            self.signals.discovery == Discovery::Unknown,
+            self.signals.pac,
+        )
+    }
+}
+
+fn current_settings() -> Result<(Snapshot, Option<u64>), &'static str> {
+    // Keep reading settings and binding them to a generation in the same order.
+    // The lock is released before automatic work that can block on the network.
+    let _settings_read = SETTINGS_READ.lock_or_recover();
+    let snapshot = snapshot()?;
+    let generation = (!snapshot.signals.unknown).then(|| {
+        POLICY
+            .get_or_init(Policy::default)
+            .confirm_configuration(&snapshot.fingerprint)
+    });
+    Ok((snapshot, generation))
 }
 
 pub(super) fn fingerprint() -> Result<super::ProxyFingerprint, &'static str> {
     Ok(POLICY
         .get_or_init(Policy::default)
-        .watcher_fingerprint(configuration_fingerprint()?))
+        .watcher_fingerprint(snapshot()?.fingerprint))
 }
 
 pub(super) fn observe() -> Result<super::ProxyObservation, &'static str> {
-    let snapshot = snapshot()?;
-    let last = LAST_CONFIG.get_or_init(|| Mutex::new(None));
-    let mut previous = last.lock_or_recover();
-    if previous.as_ref() != Some(&snapshot.fingerprint) {
-        POLICY.get_or_init(Policy::default).invalidate();
-    }
-    *previous = Some(snapshot.fingerprint.clone());
-    drop(previous);
+    let (snapshot, generation) = current_settings()?;
     let policy = POLICY.get_or_init(Policy::default);
-    let (pool_eligible, route_revision) = policy.observation();
+    let (pool_eligible, route_revision) = policy.observation(generation);
     let discovery = if snapshot.signals.discovery == Discovery::Unknown {
-        if pool_eligible {
+        if pool_eligible && generation.is_some() {
             Discovery::AbsentFresh
         } else {
             Discovery::Unknown
@@ -144,7 +157,7 @@ fn snapshot() -> Result<Snapshot, &'static str> {
         if !got_ie && !got_default {
             return Err(FAILED);
         }
-        let fields = vec![
+        let mut fields = vec![
             Some(vec![u8::from(got_ie)]),
             got_ie.then(|| vec![u8::from(ie.0.fAutoDetect.as_bool())]),
             if got_ie {
@@ -175,6 +188,18 @@ fn snapshot() -> Result<Snapshot, &'static str> {
                 None
             },
         ];
+        let automatic = got_ie && (ie.0.fAutoDetect.as_bool() || !ie.0.lpszAutoConfigUrl.is_null());
+        if automatic && got_default {
+            // A visible adapter-address change discards any answer from the previous network.
+            let mut addresses = crate::interface_addresses().map_err(|_| FAILED)?;
+            addresses.sort_unstable();
+            addresses.dedup();
+            fields.extend(
+                addresses
+                    .into_iter()
+                    .map(|address| Some(address.to_string().into_bytes())),
+            );
+        }
         if fields.iter().flatten().map(Vec::len).sum::<usize>() > 1024 * 1024 {
             return Err(FAILED);
         }
@@ -194,80 +219,86 @@ fn snapshot() -> Result<Snapshot, &'static str> {
                 },
                 unknown: !got_ie || !got_default,
             },
+            ie: got_ie.then_some(ie),
+            default: got_default.then_some(info),
         })
     }
 }
 
 pub(super) fn resolve(url: &str) -> Result<Vec<String>, &'static str> {
-    // SAFETY: all output structs are initialized, allocations are owned by RAII wrappers.
-    unsafe {
-        let mut ie = Ie(WINHTTP_CURRENT_USER_IE_PROXY_CONFIG::default());
-        let got_ie = WinHttpGetIEProxyConfigForCurrentUser(&raw mut ie.0).is_ok();
-        let mode = Mode::from_settings(
-            got_ie && ie.0.fAutoDetect.as_bool(),
-            got_ie && !ie.0.lpszAutoConfigUrl.is_null(),
-        );
-        POLICY.get_or_init(Policy::default).resolve(
-            mode,
-            || automatic(url, &ie.0),
-            || manual_or_default(url, got_ie.then_some(&ie.0)),
-        )
+    let (snapshot, generation) = current_settings()?;
+    let mode = snapshot.mode();
+    let Some(generation) = generation else {
+        // A complete manual IE proxy is usable without consulting the machine default.
+        if mode == Mode::Manual
+            && snapshot
+                .ie
+                .as_ref()
+                .is_some_and(|ie| !ie.0.lpszProxy.is_null())
+        {
+            return manual_or_default(url, &snapshot);
+        }
+        return Err(FAILED);
+    };
+    POLICY.get_or_init(Policy::default).resolve_scoped(
+        url,
+        generation,
+        mode,
+        || confirmed_automatic(url, &snapshot, generation),
+        || manual_or_default(url, &snapshot),
+    )
+}
+
+fn confirmed_automatic(
+    url: &str,
+    snapshot: &Snapshot,
+    generation: u64,
+) -> Result<Vec<String>, Failure> {
+    let ie = snapshot.ie.as_ref().ok_or(Failure::Internal)?;
+    let result = automatic(url, &ie.0);
+    let (_, after) = current_settings().map_err(|_| Failure::Internal)?;
+    if after != Some(generation) {
+        return Err(Failure::Internal);
     }
+    result
 }
 
 pub(super) fn refresh_discovery_if_due(hold: impl FnMut(bool), revoke: impl FnMut()) -> bool {
     POLICY.get_or_init(Policy::default).refresh_with_hold(
         || {
-            // SAFETY: IE owns the returned strings through this bounded WinHTTP probe.
-            unsafe {
-                let before = configuration_fingerprint().map_err(|_| Failure::Internal)?;
-                let mut ie = Ie(WINHTTP_CURRENT_USER_IE_PROXY_CONFIG::default());
-                if WinHttpGetIEProxyConfigForCurrentUser(&raw mut ie.0).is_err()
-                    || !ie.0.fAutoDetect.as_bool()
-                    || !ie.0.lpszAutoConfigUrl.is_null()
-                {
-                    return Err(Failure::Internal);
-                }
-                if before != configuration_fingerprint().map_err(|_| Failure::Internal)? {
-                    return Err(Failure::Internal);
-                }
-                let result = automatic("https://api.mistral.ai/v1/chat/completions", &ie.0);
-                let after = configuration_fingerprint().map_err(|_| Failure::Internal)?;
-                if before != after {
-                    return Err(Failure::Internal);
-                }
-                result
+            let (snapshot, generation) = current_settings().map_err(|_| Failure::Internal)?;
+            let generation = generation.ok_or(Failure::Internal)?;
+            if snapshot.mode() != Mode::Discover {
+                return Err(Failure::Internal);
             }
+            confirmed_automatic(
+                "https://api.mistral.ai/v1/chat/completions",
+                &snapshot,
+                generation,
+            )
         },
         hold,
         revoke,
     )
 }
 
-fn manual_or_default(
-    url: &str,
-    ie: Option<&WINHTTP_CURRENT_USER_IE_PROXY_CONFIG>,
-) -> Result<Vec<String>, &'static str> {
-    // SAFETY: IE settings are owned by the caller and default settings by the local RAII wrapper.
-    unsafe {
-        if let Some(ie) = ie.filter(|ie| !ie.lpszProxy.is_null()) {
-            return super::manual::routes(
-                url,
-                &string(ie.lpszProxy)?,
-                &string(ie.lpszProxyBypass)?,
-            );
-        }
-        let mut info = Info(WINHTTP_PROXY_INFO::default());
-        WinHttpGetDefaultProxyConfiguration(&raw mut info.0).map_err(|_| FAILED)?;
-        if info.0.dwAccessType == WINHTTP_ACCESS_TYPE_NO_PROXY {
-            return Ok(vec!["direct://".to_owned()]);
-        }
-        super::manual::routes(
+fn manual_or_default(url: &str, snapshot: &Snapshot) -> Result<Vec<String>, &'static str> {
+    if let Some(ie) = snapshot.ie.as_ref().filter(|ie| !ie.0.lpszProxy.is_null()) {
+        return super::manual::routes(
             url,
-            &string(info.0.lpszProxy)?,
-            &string(info.0.lpszProxyBypass)?,
-        )
+            &string(ie.0.lpszProxy)?,
+            &string(ie.0.lpszProxyBypass)?,
+        );
     }
+    let info = &snapshot.default.as_ref().ok_or(FAILED)?.0;
+    if info.dwAccessType == WINHTTP_ACCESS_TYPE_NO_PROXY {
+        return Ok(vec!["direct://".to_owned()]);
+    }
+    super::manual::routes(
+        url,
+        &string(info.lpszProxy)?,
+        &string(info.lpszProxyBypass)?,
+    )
 }
 
 unsafe extern "system" fn callback(

@@ -25,9 +25,8 @@ pub struct Policy {
 const ALWAYS_SETTINGS: &[(&str, &str)] = &[];
 const NATIVE: &[&str] = &[
     "worktrees/start",
-    "agents/install",
-    "agents/uninstall",
     "config/proxy/write",
+    "vibe-work/proxySwitch",
     "connector_catalog/auth/request",
     "connector_catalog/connect",
     "mcp/add",
@@ -35,9 +34,7 @@ const NATIVE: &[&str] = &[
     "mcp_catalog/add",
     "mcp_catalog/login",
     "projectLinks/inspectRoot",
-    "projectLinks/list",
     "projectLinks/resolveRoot",
-    "projectLinks/save",
     "projectLinks/unlink",
     "skills/convertLocal",
     "skills/import",
@@ -125,6 +122,7 @@ pub fn policy(kind: &str) -> Option<Policy> {
         "vibe-work/providerConsent" => "this account access",
         "vibe-work/developerPermissions" => vw_vocabulary::texts::DEVELOPER_PERMISSIONS_NAME,
         "chrome/control/pair" => "this browser connection",
+        "vibe-work/proxySwitch" => "this proxy setting",
         "vibe-work/localNetworkAccess" => "this site's access to your local network",
         // The canonical "New chat" name lives in the shared vocabulary.
         "newChat/restoreFolder" => {
@@ -142,6 +140,7 @@ pub fn policy(kind: &str) -> Option<Policy> {
                 key,
                 "vault_save"
                     | "chrome/control/pair"
+                    | "vibe-work/proxySwitch"
                     | "vibe-work/localNetworkAccess"
                     | "vibe-work/developerPermissions"
                     | "vibe-work/mcpCommandServer"

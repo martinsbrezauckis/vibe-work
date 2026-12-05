@@ -471,7 +471,9 @@ pub(crate) async fn install_steps(
 /// Kind of a failed download.
 fn fetch_kind(error: &FetchError) -> FailKind {
     match error {
-        FetchError::Network { .. } | FetchError::Status { .. } => FailKind::Network,
+        FetchError::Network { .. } | FetchError::Status { .. } | FetchError::ProxyUnreachable => {
+            FailKind::Network
+        }
         FetchError::Checksum { .. } | FetchError::TooLarge(_) | FetchError::Archive(_) => {
             FailKind::Checksum
         }

@@ -21,14 +21,17 @@ use crate::error::{CoreError, ErrorCode};
 mod checked_send;
 #[path = "stops_epoch.rs"]
 mod epoch;
+#[path = "stops_hook_admission.rs"]
+mod hook_admission;
 #[path = "stops_stale_interrupt.rs"]
 mod stale_interrupt;
 pub(crate) use checked_send::{admit, opened_after_stop, refused_as_stopped, sendable, still};
 #[cfg(test)]
 pub(crate) use checked_send::{retarget, sent};
 pub(crate) use epoch::{admit_generation, sent_from};
+pub(crate) use hook_admission::HookAdmission;
 pub(crate) use stale_interrupt::error as stale_interrupt_error;
-pub(crate) use stale_interrupt::{steer_error, steer_params_error};
+pub(crate) use stale_interrupt::{SteerAdmission, stale_steer, steer_error, steer_params_error};
 #[cfg(test)]
 pub(crate) use stale_interrupt::{test_ended_turn, test_live_turn};
 
@@ -42,6 +45,29 @@ enum HeldAskAtStop {
     Present,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HookFence {
+    Unsettled(u64),
+    Settled(u64),
+}
+
+impl HookFence {
+    fn generation(self) -> u64 {
+        match self {
+            Self::Unsettled(generation) | Self::Settled(generation) => generation,
+        }
+    }
+
+    fn set_settled(&mut self, settled: bool) {
+        let generation = self.generation();
+        *self = if settled {
+            Self::Settled(generation)
+        } else {
+            Self::Unsettled(generation)
+        };
+    }
+}
+
 #[derive(Default)]
 struct Chat {
     generation: u64,
@@ -50,9 +76,11 @@ struct Chat {
     /// The producer that installed `turn`, when known.
     turn_producer: Option<u64>,
     stopped_by_person: bool,
-    /// A runtime event or card may belong to replayed work after Stop. Only a newly accepted
-    /// person message clears this pre-tool hook fence.
-    hook_stop_generation: Option<u64>,
+    /// Only a new person message clears this fence. Scheduled hooks must prove their own turn
+    /// each time, so accepting one does not reopen the fenced turn's hooks.
+    hook_fence: Option<HookFence>,
+    /// The latest runtime-originated scheduled occurrence in this chat.
+    scheduled_turn: Option<(String, u64)>,
     /// The generation the person's latest Stop moved the chat to: a message sent at a generation below it was on its
     /// way when that Stop came and does not lift it (`sent`). A later failed or interrupted turn raises `generation`
     /// but not this.
@@ -124,6 +152,8 @@ pub(crate) struct Stops {
     /// Woken whenever a chat's generation rises (a Stop, a failed or interrupted turn), a chat is removed or
     /// [`conditions_changed`] runs, so a job waiting in [`until_ended`] re-checks at once.
     ended: tokio::sync::Notify,
+    /// Wakes an authenticated hook that overtook its own turn/occurrence notifications or Stop settlement.
+    scheduled_hook_changed: tokio::sync::Notify,
 }
 
 impl Stops {
@@ -209,6 +239,36 @@ pub(crate) fn generation(shared: &Shared, session: &str) -> u64 {
     let chat = chats.entry(id).or_default();
     epoch::sync(chat, current.generation());
     chat.generation
+}
+
+/// Resume may wait for its first Vibe producer. It still loses authority at a person Stop
+/// or when a producer it already knew is replaced.
+pub(crate) struct ResumeTicket {
+    stop_generation: u64,
+    producer: Option<u64>,
+}
+
+impl ResumeTicket {
+    pub(crate) fn same_person_stop(&self, current: &Self) -> bool {
+        self.stop_generation == current.stop_generation
+    }
+
+    pub(crate) fn still_current(&self, current: &Self) -> bool {
+        self.same_person_stop(current)
+            && self
+                .producer
+                .is_none_or(|producer| current.producer == Some(producer))
+    }
+}
+
+pub(crate) fn resume_ticket(shared: &Shared, session: &str) -> ResumeTicket {
+    let id = shared.channels.canonical(session);
+    let chats = shared.stops.chats();
+    let admitted = shared.store.generation_guard();
+    ResumeTicket {
+        stop_generation: chats.get(&id).map_or(0, |chat| chat.stop_generation),
+        producer: admitted.generation(),
+    }
 }
 
 /// Holds Stop's chat lock until a carried native approval has been claimed by the Gate.
@@ -315,7 +375,7 @@ pub(crate) fn stopped(shared: &Shared, session: &str) {
             chat.stopped_turns.clear();
         }
         chat.stopped_by_person = true;
-        chat.hook_stop_generation = Some(chat.generation);
+        chat.hook_fence = Some(HookFence::Unsettled(chat.generation));
         chat.stop_generation = chat.generation;
         chat.stopping += 1;
         if held_ask {
@@ -346,6 +406,7 @@ pub(crate) fn stopped(shared: &Shared, session: &str) {
         }
     }
     shared.stops.ended.notify_waiters();
+    shared.stops.scheduled_hook_changed.notify_waiters();
     // A held app prompt can keep Vibe's turn/interrupt waiting on the tool it asked for. The generation fence
     // above rejects any late approval before this wake-up can resume that tool; only this chat's asks are settled.
     shared
@@ -383,6 +444,11 @@ pub(crate) fn finished(shared: &Shared, sessions: &[String], took: bool) {
             chat.stopping = chat.stopping.saturating_sub(1);
             if chat.stopping == 0 {
                 chat.had_held_ask = HeldAskAtStop::None;
+                if let Some(fence) = &mut chat.hook_fence {
+                    let settled = matches!(fence, HookFence::Settled(_))
+                        || (chat.aimed && chat.stopped_by_person);
+                    fence.set_settled(took && settled);
+                }
             }
             // A turn that started after Vibe took the interrupt is a new one (a due loop starts as soon as the chat
             // is idle), so nothing seen since is added to the stopped turns.
@@ -403,6 +469,7 @@ pub(crate) fn finished(shared: &Shared, sessions: &[String], took: bool) {
                 .cancel_session(Some(&id), "the turn was stopped");
         }
     }
+    shared.stops.scheduled_hook_changed.notify_waiters();
 }
 
 /// Whether Vibe took a Stop command (`stopping`: the chats it counted, [`requested`]): it answered, or no turn was
@@ -432,7 +499,11 @@ pub(crate) fn taken(shared: &Shared, session: &str) {
         && chat.stopping <= 1
     {
         chat.settled = true;
+        if let Some(fence) = &mut chat.hook_fence {
+            fence.set_settled(true);
+        }
     }
+    shared.stops.scheduled_hook_changed.notify_waiters();
 }
 
 /// A card of `turn` registered for `session` (`stop_tree::cancel_late`, before it decides): a card of a turn other
@@ -464,7 +535,7 @@ pub(crate) fn hook_fenced(shared: &Shared, session: &str) -> bool {
         .stops
         .chats()
         .get(&shared.channels.canonical(session))
-        .is_some_and(|chat| chat.hook_stop_generation.is_some())
+        .is_some_and(|chat| chat.hook_fence.is_some())
 }
 
 const STOPPED_HOOK: &str = "Not run: this tool call belongs to a stopped turn.";
@@ -490,8 +561,8 @@ pub(crate) fn hook_ticket(
     );
     let source_chat = chats.get(&source);
     let owner_chat = chats.get(&owner);
-    if source_chat.is_some_and(|chat| chat.hook_stop_generation.is_some())
-        || owner_chat.is_some_and(|chat| chat.hook_stop_generation.is_some())
+    if source_chat.is_some_and(|chat| chat.hook_fence.is_some())
+        || owner_chat.is_some_and(|chat| chat.hook_fence.is_some())
     {
         return Err(STOPPED_HOOK.into());
     }
@@ -616,6 +687,17 @@ pub(crate) fn observe_from(
             if rose {
                 shared.stops.ended.notify_waiters();
             }
+            shared.stops.scheduled_hook_changed.notify_waiters();
+        }
+        vw_session::Change::EntryUpserted {
+            session_id,
+            entry,
+            replaced: false,
+        } => {
+            hook_admission::observe_schedule(shared, session_id, entry, producer);
+        }
+        vw_session::Change::SessionPatched { .. } => {
+            shared.stops.scheduled_hook_changed.notify_waiters();
         }
         // A chat that never saw a Stop is forgotten (its lookups answer 0 either way); a stopped one keeps its
         // generation, so an old continuation never sees 0 again.
@@ -628,6 +710,7 @@ pub(crate) fn observe_from(
                 }
             }
             shared.stops.ended.notify_waiters();
+            shared.stops.scheduled_hook_changed.notify_waiters();
         }
         _ => {}
     }

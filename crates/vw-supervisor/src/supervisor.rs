@@ -26,7 +26,9 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 use vw_rpc::{Connection, DeathReport, ExitInfo, Multiplexer, RequestOptions, TimeoutPolicy};
 
-use crate::config::{Recovering, SupervisorConfig, SupervisorError, SupervisorState};
+use crate::config::{
+    ProxyLaunchEnvironment, Recovering, SupervisorConfig, SupervisorError, SupervisorState,
+};
 use crate::discovery::canonical_executable;
 use crate::env::SecretProvider;
 use crate::launch::{self, Running};
@@ -47,6 +49,7 @@ pub struct OpenedChannel {
 
 struct Inner {
     config: SupervisorConfig,
+    proxy_environment: tokio::sync::OnceCell<ProxyLaunchEnvironment>,
     /// The canonical executable that is spawned (set at start, or by `launch_installed` after a deferred start).
     program: Mutex<PathBuf>,
     /// The selected Vibe environment remains guarded if its entry script changes or disappears.
@@ -108,6 +111,11 @@ impl Supervisor {
         config: SupervisorConfig,
         secrets: Arc<dyn SecretProvider>,
     ) -> Result<Self, SupervisorError> {
+        if config.deferred_proxy_environment.is_some() {
+            return Err(SupervisorError::Unsupported(
+                "the proxy environment requires a deferred start",
+            ));
+        }
         if !config.program.is_absolute() {
             return Err(SupervisorError::ProgramNotUsable(config.program));
         }
@@ -137,13 +145,25 @@ impl Supervisor {
         secrets: Arc<dyn SecretProvider>,
         reason: String,
     ) -> Self {
+        Self::pending(config, secrets, SupervisorState::NotInstalled { reason })
+    }
+
+    /// An installed server whose first launch is waiting for network settings to be checked.
+    #[must_use]
+    pub fn start_waiting_for_unlock(
+        config: SupervisorConfig,
+        secrets: Arc<dyn SecretProvider>,
+    ) -> Self {
+        Self::pending(config, secrets, SupervisorState::WaitingForVault)
+    }
+
+    fn pending(
+        config: SupervisorConfig,
+        secrets: Arc<dyn SecretProvider>,
+        state: SupervisorState,
+    ) -> Self {
         let program = config.program.clone();
-        let inner = Inner::new(
-            config,
-            program,
-            secrets,
-            SupervisorState::NotInstalled { reason },
-        );
+        let inner = Inner::new(config, program, secrets, state);
         let (shutdown, _) = watch::channel(false);
         Self {
             inner,
@@ -163,21 +183,35 @@ impl Supervisor {
     /// [`SupervisorError::Unsupported`] when a server already runs (or the supervisor was not deferred, or
     /// was stopped); [`SupervisorError::ProgramNotUsable`]; secret, env, spawn and handshake errors.
     pub async fn launch_installed(&self, program: &std::path::Path) -> Result<(), SupervisorError> {
+        launch::prepare_proxy_environment(
+            &self.inner.config,
+            &self.inner.proxy_environment,
+            &self.shutdown,
+        )
+        .await?;
         let _one = self.launching.lock().await;
         if !matches!(
             &*self.inner.state.borrow(),
-            SupervisorState::NotInstalled { .. }
+            SupervisorState::NotInstalled { .. } | SupervisorState::WaitingForVault
         ) || *self.shutdown.borrow()
         {
             return Err(SupervisorError::Unsupported(
                 "a server is already running or the supervisor stopped",
             ));
         }
-        if !program.is_absolute() {
-            return Err(SupervisorError::ProgramNotUsable(program.to_path_buf()));
-        }
-        let canonical = canonical_executable(program)
-            .ok_or_else(|| SupervisorError::ProgramNotUsable(program.to_path_buf()))?;
+        let canonical = program
+            .is_absolute()
+            .then(|| canonical_executable(program))
+            .flatten();
+        let Some(canonical) = canonical else {
+            let error = SupervisorError::ProgramNotUsable(program.to_path_buf());
+            if matches!(*self.inner.state.borrow(), SupervisorState::WaitingForVault) {
+                self.inner
+                    .state
+                    .send_replace(launch::first_start_failure_state(&error));
+            }
+            return Err(error);
+        };
         if let Some(runtime) = crate::python::server_environment(&canonical) {
             *self.inner.selected_runtime.lock_or_recover() = Some(runtime);
         }
@@ -197,12 +231,7 @@ impl Supervisor {
                 *self.start_stderr.lock_or_recover() = crate::launch::start_failure_stderr(&error);
                 self.inner
                     .state
-                    .send_replace(SupervisorState::NotInstalled {
-                        reason: format!(
-                            "Vibe was installed but did not start: {}",
-                            crate::launch::start_failure(&error)
-                        ),
-                    });
+                    .send_replace(launch::first_start_failure_state(&error));
                 Err(error)
             }
         }
@@ -291,7 +320,7 @@ impl Supervisor {
         self.connection_tagged(wait).await.map(|(conn, _)| conn)
     }
 
-    /// Waits for the lobby and returns it with the generation of the process that owns it.
+    /// Waits for a live lobby and returns it with the generation of the process that owns it.
     ///
     /// # Errors
     /// As [`Self::connection`].
@@ -303,8 +332,11 @@ impl Supervisor {
         let mut state = self.inner.state.subscribe();
         let deadline = tokio::time::Instant::now() + wait;
         loop {
-            if let Some(conn) = conn.borrow_and_update().clone() {
-                return Ok(conn);
+            if let Some((lobby, generation)) = conn.borrow_and_update().clone()
+                && !lobby.process_died()
+                && lobby.death().is_none()
+            {
+                return Ok((lobby, generation));
             }
             match &*state.borrow_and_update() {
                 SupervisorState::Stopped { .. } => {
@@ -515,6 +547,7 @@ impl Inner {
     ) -> Arc<Self> {
         Arc::new(Self {
             config,
+            proxy_environment: tokio::sync::OnceCell::new(),
             selected_runtime: Mutex::new(crate::python::server_environment(&program)),
             program: Mutex::new(program),
             secrets,
@@ -541,6 +574,7 @@ impl Inner {
             self.secrets.as_ref(),
             &self.pid,
             &self.live,
+            self.proxy_environment.get(),
         )
         .await
     }

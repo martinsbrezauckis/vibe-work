@@ -298,6 +298,28 @@ impl CoreError {
             }
             return local;
         }
+        // This typed reply means the exact turn interrupt was admitted, but
+        // the launcher could not prove that the command's native scope ended.
+        if matches!(
+            method,
+            "turn/interrupt" | "session/subagents/interrupt" | "callback/result"
+        ) && let RpcError::Remote { error, .. } = error
+            && error.code == vw_protocol::ProtocolErrorCode::Conflict
+            && error
+                .data
+                .as_option()
+                .and_then(|data| data.get("harnessCode"))
+                .and_then(serde_json::Value::as_str)
+                == Some("shell_stop_unconfirmed")
+        {
+            let mut mapped = Self::new(
+                ErrorCode::ServerError,
+                vw_vocabulary::texts::STOP_COMMAND_UNCONFIRMED,
+            )
+            .with_method(method);
+            mapped.server_code = Some("shell_stop_unconfirmed".to_owned());
+            return mapped;
+        }
         let (code, server_code) = match error {
             RpcError::ServerDead(_) | RpcError::Timeout { id: 0, .. } => {
                 (ErrorCode::ServerUnavailable, None)
@@ -559,3 +581,42 @@ mod close_tests;
 #[cfg(test)]
 #[path = "stop_refused_tests.rs"]
 mod stop_refused_tests;
+
+#[cfg(test)]
+mod shell_stop_tests {
+    use serde_json::json;
+
+    use super::{CoreError, ErrorCode, RpcError};
+
+    #[test]
+    fn only_a_stop_reply_projects_native_shell_uncertainty() {
+        let detail = "The command's exit could not be confirmed.";
+        for method in [
+            "turn/interrupt",
+            "session/subagents/interrupt",
+            "callback/result",
+        ] {
+            let error = RpcError::Remote {
+                method: method.to_owned(),
+                error: serde_json::from_value(json!({
+                    "code": "conflict",
+                    "message": detail,
+                    "data": {"harnessCode": "shell_stop_unconfirmed"},
+                }))
+                .unwrap(),
+            };
+            let mapped = CoreError::from_rpc(method, &error);
+            assert_eq!(mapped.code, ErrorCode::ServerError);
+            assert_eq!(
+                mapped.server_code.as_deref(),
+                Some("shell_stop_unconfirmed")
+            );
+            assert_eq!(
+                mapped.message,
+                vw_vocabulary::texts::STOP_COMMAND_UNCONFIRMED
+            );
+            let different_call = CoreError::from_rpc("session/read", &error);
+            assert_eq!(different_call.server_code.as_deref(), Some("conflict"));
+        }
+    }
+}

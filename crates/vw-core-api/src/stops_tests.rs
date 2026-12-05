@@ -17,6 +17,7 @@ fn queued(future: Pin<&mut impl Future>) {
 }
 
 use serde_json::json;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use vw_ask::{Choice, Outcome};
 
 use crate::{Command, Origin};
@@ -407,6 +408,7 @@ async fn a_removed_chat_without_a_stop_is_forgotten() {
 async fn a_secret_completion_queued_before_a_stop_is_not_sent() {
     let core = crate::offline_core::start("stops-secret-queued").await;
     let shared = core.shared.clone();
+    let peer = secret_completion_peer(&shared);
     let _ = shared.store.load(
         chat("s", &[("t1", "in_progress")]),
         vw_session::LoadKind::New,
@@ -421,14 +423,17 @@ async fn a_secret_completion_queued_before_a_stop_is_not_sent() {
     let sent = finished.await.expect("a running turn is woken");
     let error = sent.expect_err("nothing may be sent after the Stop");
     assert!(super::refused_as_stopped(&error), "{error:?}");
+    assert_no_secret_completion_frame(peer).await;
+    core.shutdown().await;
 }
 
-/// The person pressed Stop while the turn ran and Vibe refused it (the window named another turn): a secret-run
-/// completion that arrives afterwards does not steer that turn.
+/// Vibe accepted Stop, but its latest published status still shows the turn running. A late secret-run completion
+/// must obey the original turn's Stop fence.
 #[tokio::test]
 async fn a_secret_completion_after_an_accepted_stop_does_not_steer_the_turn() {
     let core = crate::offline_core::start("stops-secret-after").await;
     let shared = core.shared.clone();
+    let mut peer = secret_completion_peer(&shared);
     let _ = shared.store.load(
         chat("s", &[("t1", "in_progress")]),
         vw_session::LoadKind::New,
@@ -440,13 +445,62 @@ async fn a_secret_completion_after_an_accepted_stop_does_not_steer_the_turn() {
             turn: json!({"id": "t1", "status": "in_progress"}),
         },
     );
-    super::stopped(&shared, "s");
+    let stop = core.execute(
+        Origin::Ui,
+        Command::InterruptTurn {
+            session_id: "s".into(),
+            expected_turn_id: "t1".into(),
+        },
+    );
+    let accept = async {
+        let mut line = String::new();
+        tokio::io::BufReader::new(&mut peer)
+            .read_line(&mut line)
+            .await
+            .unwrap();
+        let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(request["method"], "turn/interrupt");
+        assert_eq!(request["params"]["sessionId"], "s");
+        assert_eq!(request["params"]["expectedTurnId"], "t1");
+        let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":{"accepted":true}});
+        peer.write_all(format!("{reply}\n").as_bytes())
+            .await
+            .unwrap();
+    };
+    let (stopped, ()) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::join!(stop, accept)
+    })
+    .await
+    .expect("the attached turn must receive its Stop");
+    let crate::CommandResult::Reply { result, .. } = stopped.unwrap() else {
+        panic!("Stop must return the native reply");
+    };
+    assert_eq!(result["accepted"], true);
     let sent =
         crate::ask::continuation::secret_finished(shared.clone(), "s".into(), "secret-2".into())
             .await
             .expect("a running turn is woken");
     let error = sent.expect_err("nothing may be sent after the Stop");
     assert!(super::refused_as_stopped(&error), "{error:?}");
+    assert_no_secret_completion_frame(peer).await;
+    core.shutdown().await;
+}
+
+fn secret_completion_peer(shared: &crate::core::Shared) -> tokio::io::DuplexStream {
+    let (client, peer) = tokio::io::duplex(8192);
+    let (read, write) = tokio::io::split(client);
+    let conn =
+        vw_rpc::ConnectionBuilder::new(vw_rpc::ConnectionConfig::default()).start(read, write);
+    shared.channels.bind_test_peer("s", conn, (0, 1));
+    peer
+}
+
+async fn assert_no_secret_completion_frame(mut peer: tokio::io::DuplexStream) {
+    let result = tokio::time::timeout(std::time::Duration::from_millis(50), peer.read_u8()).await;
+    assert!(
+        result.is_err(),
+        "unexpected peer traffic after Stop: {result:?}"
+    );
 }
 
 /// A Stop walks ownership to grandchildren, while a Branch's parentSessionId grants no ownership.

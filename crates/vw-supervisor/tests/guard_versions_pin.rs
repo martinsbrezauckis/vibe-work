@@ -14,7 +14,7 @@ const VERSIONS: &str = include_str!("../src/vibe_guard_versions.py");
 const PIN: &str = include_str!("../../../tools/public/codegen/vibe.pin");
 
 /// Every file that patches Vibe and therefore must run only on a guarded release, with the guards it installs.
-const GUARDS: [(&str, &str, usize); 9] = [
+const GUARDS: [(&str, &str, usize); 12] = [
     (
         "vibe_tls_guard.py",
         include_str!("../src/vibe_tls_guard.py"),
@@ -41,9 +41,24 @@ const GUARDS: [(&str, &str, usize); 9] = [
         1,
     ),
     (
+        "vibe_retained_worktree_guard.py",
+        include_str!("../src/vibe_retained_worktree_guard.py"),
+        1,
+    ),
+    (
+        "vibe_managed_hook_guard.py",
+        include_str!("../src/vibe_managed_hook_guard.py"),
+        1,
+    ),
+    (
+        "vibe_folder_case_trust.py",
+        include_str!("../src/vibe_folder_case_trust.py"),
+        1,
+    ),
+    (
         "vibe_resume_guard.py",
         include_str!("../src/vibe_resume_guard.py"),
-        3,
+        4,
     ),
     (
         "vibe_keychain_guard.py",

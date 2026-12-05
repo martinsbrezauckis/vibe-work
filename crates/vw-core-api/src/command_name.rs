@@ -13,6 +13,7 @@ impl Command {
             Self::SavePicture { .. } => "savePicture",
             Self::ListSessions { .. } => "listSessions",
             Self::ReadSession { .. } => "readSession",
+            Self::DismissSubagentStopNotice { .. } => "dismissSubagentStopNotice",
             Self::CancelOrphanedQueueEdit { .. } => "cancelOrphanedQueueEdit",
             Self::ConsumeRelayErrorReceipt { .. } => "consumeRelayErrorReceipt",
             Self::RefreshSession { .. } => "refreshSession",

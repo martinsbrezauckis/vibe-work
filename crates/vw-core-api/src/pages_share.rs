@@ -17,6 +17,7 @@ use crate::core::Core;
 use crate::error::{CoreError, ErrorCode};
 use crate::pages::{blocking, core_error, path_of};
 use crate::pages_view::PagesResult;
+use crate::save_file::SaveDestination;
 
 impl Core {
     /// `exportPage` (see the module header).
@@ -49,12 +50,12 @@ impl Core {
     ///
     /// # Errors
     /// `notFound` for an unknown session or page, `invalidParams` for a bad destination, `internal` when the file
-    /// cannot be written.
+    /// cannot be written, or `confirmationDeclined` when replacement at a derived destination was declined.
     pub async fn export_page_to(
         &self,
         session_id: &str,
         path: &str,
-        destination: &Path,
+        destination: impl Into<SaveDestination>,
     ) -> Result<PagesResult, CoreError> {
         let service = self
             .shared
@@ -109,6 +110,9 @@ fn result(exported: Exported, saved_to: Option<String>, with_html: bool) -> Page
 }
 
 /// Writes the export to `destination` (see `save_file::write_whole`).
-async fn write_export(exported: &Exported, destination: &Path) -> Result<String, CoreError> {
+async fn write_export(
+    exported: &Exported,
+    destination: impl Into<SaveDestination>,
+) -> Result<String, CoreError> {
     crate::save_file::write_whole(exported.html.clone().into_bytes(), destination).await
 }

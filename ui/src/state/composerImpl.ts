@@ -72,6 +72,7 @@ export function createComposerActions(deps: {
   send = createSendActions({
     core,
     composer,
+    toasts,
     origin: deps.origin,
     runCommand: (id, name, args) => controls.runCommand(id, name, args),
     chains,

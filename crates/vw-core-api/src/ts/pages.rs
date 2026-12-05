@@ -61,5 +61,7 @@ pub(super) fn projects_decls(cfg: &Config) -> Vec<String> {
         crate::ProjectsRequest::decl(cfg),
         crate::ProjectsResult::decl(cfg),
         crate::ProjectView::decl(cfg),
+        crate::projects_view::ProjectHookRow::decl(cfg),
+        crate::projects_view::HookSafeguard::decl(cfg),
     ]
 }

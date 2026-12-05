@@ -462,6 +462,9 @@ pub(crate) fn reason(error: &KeyError) -> &'static str {
             vw_mistral::TestCallError::Server(_) => "mistralServerError",
             vw_mistral::TestCallError::Unexpected(_) => "unexpectedStatus",
             vw_mistral::TestCallError::Network(_) => "network",
+            vw_mistral::TestCallError::ProxyUnreachable => {
+                vw_mistral::network::PROXY_UNREACHABLE_CODE
+            }
             vw_mistral::TestCallError::MalformedKey => "invalidKey",
         },
         KeyError::NotACandidate => "notACandidate",

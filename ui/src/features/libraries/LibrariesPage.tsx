@@ -8,7 +8,7 @@
 import { useErrorText } from "../../state/errorDetail";
 import { Button } from "../../components/Controls";
 import { type ReactElement, type SyntheticEvent, useEffect, useRef, useState } from "react";
-
+import "../../styles/libraries.css";
 import type { LibraryScope } from "../../protocol/core";
 import { scopeText } from "../../state/libraries";
 import { KeyNotice, useKeyReadiness } from "../shell/KeyNotice";

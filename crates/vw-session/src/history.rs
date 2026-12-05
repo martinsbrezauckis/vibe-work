@@ -133,6 +133,9 @@ impl SessionStore {
         mut items: Vec<Value>,
         next: Option<String>,
     ) -> bool {
+        items
+            .iter_mut()
+            .for_each(crate::reducer::strip_browser_receipt);
         self.with(|inner| {
             let Some(entry) = inner.sessions.get_mut(id) else {
                 return false;

@@ -12,6 +12,7 @@
 //! - `check-ignore` there reads patterns only (no index, no file content).
 
 use std::collections::HashSet;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -40,8 +41,30 @@ struct RuleManifest {
     global: Option<String>,
 }
 
-fn digest(path: &Path) -> std::io::Result<Option<String>> {
-    match std::fs::read(path) {
+const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_RULE_BYTES: u64 = crate::diff::MAX_COMPARE_BYTES as u64;
+
+fn read_private(session: &SessionDir, path: &Path, max: u64) -> io::Result<Vec<u8>> {
+    let root = session.path();
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| io::ErrorKind::InvalidInput)?;
+    vw_platform::private_read::bounded(root, relative, max)
+}
+
+fn write_private(path: &Path, bytes: &[u8], max: u64) -> Result<(), ChangesError> {
+    if bytes.len() as u64 > max {
+        return Err(ChangesError::io(
+            "write",
+            path,
+            io::ErrorKind::FileTooLarge.into(),
+        ));
+    }
+    std::fs::write(path, bytes).map_err(|e| ChangesError::io("write", path, e))
+}
+
+fn digest(session: &SessionDir, path: &Path) -> io::Result<Option<String>> {
+    match read_private(session, path, MAX_RULE_BYTES) {
         Ok(bytes) => Ok(Some(hex::encode(Sha256::digest(bytes)))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
@@ -67,17 +90,19 @@ impl IgnoreSnapshot {
         if !snapshot.root.join(".git").is_dir() || !snapshot.global.is_file() {
             return None;
         }
-        let manifest: RuleManifest =
-            serde_json::from_slice(&std::fs::read(&snapshot.manifest).ok()?).ok()?;
-        if digest(&snapshot.root.join(".git/info/exclude")).ok()? != manifest.info
-            || digest(&snapshot.root.join(".git/config")).ok()? != manifest.config
-            || digest(&snapshot.global).ok()? != manifest.global
+        let manifest: RuleManifest = serde_json::from_slice(
+            &read_private(session, &snapshot.manifest, MAX_MANIFEST_BYTES).ok()?,
+        )
+        .ok()?;
+        if digest(session, &snapshot.root.join(".git/info/exclude")).ok()? != manifest.info
+            || digest(session, &snapshot.root.join(".git/config")).ok()? != manifest.config
+            || digest(session, &snapshot.global).ok()? != manifest.global
         {
             return None;
         }
         for (path, expected) in manifest.ignores {
             let full = paths::inside_bytes(&snapshot.root, &path).ok()?;
-            if digest(&full).ok()?.as_deref() != Some(expected.as_str()) {
+            if digest(session, &full).ok()?.as_deref() != Some(expected.as_str()) {
                 return None;
             }
         }
@@ -118,19 +143,19 @@ impl IgnoreSnapshot {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| ChangesError::io("create", parent, e))?;
             }
-            std::fs::write(&target, bytes).map_err(|e| ChangesError::io("write", &target, e))?;
+            write_private(&target, bytes, MAX_RULE_BYTES)?;
             recorded.push((path.clone(), hex::encode(Sha256::digest(bytes))));
         }
         if let Some(exclude) = read_exclude(repo)? {
             let info = snapshot.root.join(".git/info");
             std::fs::create_dir_all(&info).map_err(|e| ChangesError::io("create", &info, e))?;
             let path = info.join("exclude");
-            std::fs::write(&path, exclude).map_err(|e| ChangesError::io("write", &path, e))?;
+            write_private(&path, &exclude, MAX_RULE_BYTES)?;
         }
         let global = read_global(repo).unwrap_or_default();
-        std::fs::write(&snapshot.global, global)
-            .map_err(|e| ChangesError::io("write", &snapshot.global, e))?;
-        let checksum = |path: &Path| digest(path).map_err(|e| ChangesError::io("read", path, e));
+        write_private(&snapshot.global, &global, MAX_RULE_BYTES)?;
+        let checksum =
+            |path: &Path| digest(session, path).map_err(|e| ChangesError::io("read", path, e));
         let manifest = RuleManifest {
             ignores: recorded,
             info: checksum(&snapshot.root.join(".git/info/exclude"))?,
@@ -139,8 +164,7 @@ impl IgnoreSnapshot {
         };
         let bytes = serde_json::to_vec(&manifest)
             .map_err(|e| ChangesError::Parse(format!("ignore manifest: {e}")))?;
-        std::fs::write(&snapshot.manifest, bytes)
-            .map_err(|e| ChangesError::io("write", &snapshot.manifest, e))?;
+        write_private(&snapshot.manifest, &bytes, MAX_MANIFEST_BYTES)?;
         Ok(snapshot)
     }
 
@@ -228,3 +252,97 @@ fn read_global(repo: &Repo) -> Option<Vec<u8>> {
 #[cfg(all(test, unix))]
 #[path = "ignoresnap_fifo_tests.rs"]
 mod fifo_tests;
+
+#[cfg(test)]
+mod private_snapshot_read_tests {
+    use super::*;
+    use std::fs;
+
+    struct Fixture {
+        root: PathBuf,
+        session: SessionDir,
+        snapshot: IgnoreSnapshot,
+    }
+
+    impl Fixture {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir()
+                .join(format!("vw-ignore-snapshot-{name}-{}", std::process::id()));
+            crate::prepare_root(&root).unwrap();
+            let session = SessionDir::open(&root, "chat").unwrap();
+            let snapshot = IgnoreSnapshot::at(&session);
+            fs::create_dir_all(snapshot.root.join(".git/info")).unwrap();
+            fs::write(&snapshot.global, b"*.tmp\n").unwrap();
+            let manifest = RuleManifest {
+                ignores: Vec::new(),
+                info: None,
+                config: None,
+                global: Some(hex::encode(Sha256::digest(b"*.tmp\n"))),
+            };
+            fs::write(&snapshot.manifest, serde_json::to_vec(&manifest).unwrap()).unwrap();
+            assert!(IgnoreSnapshot::load(&session).is_some());
+            Self {
+                root,
+                session,
+                snapshot,
+            }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn oversized_private_snapshot_manifest_is_unavailable() {
+        let fixture = Fixture::new("big-manifest");
+        let mut contents = fs::read(&fixture.snapshot.manifest).unwrap();
+        contents.extend(std::iter::repeat_n(b' ', 16 * 1024 * 1024));
+        fs::write(&fixture.snapshot.manifest, contents).unwrap();
+
+        assert!(IgnoreSnapshot::load(&fixture.session).is_none());
+    }
+
+    #[test]
+    fn oversized_private_snapshot_rule_is_unavailable_even_with_the_right_digest() {
+        let fixture = Fixture::new("big-rule");
+        let contents = vec![b' '; 32 * 1024 * 1024 + 1];
+        fs::write(&fixture.snapshot.global, &contents).unwrap();
+        let mut manifest: RuleManifest =
+            serde_json::from_slice(&fs::read(&fixture.snapshot.manifest).unwrap()).unwrap();
+        manifest.global = Some(hex::encode(Sha256::digest(&contents)));
+        fs::write(
+            &fixture.snapshot.manifest,
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        assert!(IgnoreSnapshot::load(&fixture.session).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_snapshot_refuses_linked_manifest_and_digest_sources() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = Fixture::new("links");
+        for (n, original) in [
+            &fixture.snapshot.manifest,
+            &fixture.snapshot.global,
+            &fixture.snapshot.root,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let moved = fixture.root.join(format!("moved-{n}"));
+            fs::rename(original, &moved).unwrap();
+            symlink(&moved, original).unwrap();
+            let refused = IgnoreSnapshot::load(&fixture.session).is_none();
+            fs::remove_file(original).unwrap();
+            fs::rename(moved, original).unwrap();
+            assert!(refused, "linked snapshot entry: {}", original.display());
+        }
+    }
+}

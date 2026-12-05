@@ -68,6 +68,7 @@ pub(crate) fn configure_locked(guard: &NetGuard, clean: &NetworkSettings) {
     guard.set_enabled(false);
     guard.set_upstream(Upstream::none());
     if cfg!(any(windows, target_os = "macos"))
+        || !clean.proxy_enabled()
         || PROXIES.iter().any(|key| {
             clean
                 .get(key)
@@ -79,22 +80,7 @@ pub(crate) fn configure_locked(guard: &NetGuard, clean: &NetworkSettings) {
 }
 
 pub(crate) fn configure(guard: &NetGuard, settings: &NetworkSettings) {
-    let upstream = Upstream::from_values(
-        settings.http_proxy.as_deref(),
-        settings.https_proxy.as_deref(),
-        settings.all_proxy.as_deref(),
-        settings.no_proxy.as_deref(),
-    );
-    let upstream = if guard.is_system_client() {
-        upstream.with_system_resolver()
-    } else {
-        upstream
-    };
-    guard.set_upstream(
-        upstream
-            .with_certificates(settings.guard_certificates())
-            .with_proxy_certificates(settings.proxy_certificates.clone()),
-    );
+    guard.set_upstream(settings.guard_upstream(guard.is_system_client()));
     guard.set_enabled(true);
 }
 
@@ -120,15 +106,14 @@ impl KeyService {
                 ]
             })
             .collect::<Vec<_>>();
-        #[cfg(any(windows, target_os = "macos"))]
-        let values = values
-            .into_iter()
-            .chain(automatic_env(
-                &self.network.lock_or_recover().vibe_locked,
-                &self.vibe_forwarder.proxy_url(),
-            ))
-            .collect();
-        values
+        let mut saved = self.network.lock_or_recover();
+        let relay = self.vibe_forwarder.proxy_url();
+        saved
+            .child_proxy_settings_for_start()
+            .child_proxy_environment(
+                values,
+                cfg!(any(windows, target_os = "macos")).then_some(relay.as_str()),
+            )
     }
 
     /// Exact owned capabilities selected by this launch's `proxy_env` snapshot, never upstream sign-ins.
@@ -152,7 +137,10 @@ impl KeyService {
         resolver: Option<Arc<dyn vw_netguard::Resolve>>,
     ) -> Result<(NetworkProbe, NetworkSettings), KeyError> {
         let _transition = self.network_use.lock_or_recover();
-        if crate::proxy_credentials::protected(settings) && !self.proxy_sign_in_ready() {
+        if settings.proxy_enabled()
+            && crate::proxy_credentials::protected(settings)
+            && !self.proxy_sign_in_ready()
+        {
             return Err(KeyError::InvalidSecret(
                 "Unlock the vault to use the proxy sign-in.",
             ));
@@ -160,7 +148,8 @@ impl KeyService {
         let guard = bind(resolver.unwrap_or_else(|| Arc::new(SystemResolver)))?;
         configure(&guard, settings);
         guard.serve();
-        let public = network::system_proxy_settings(&public(settings, &guard), &guard.proxy_url());
+        let public = network::system_proxy_settings(&public(settings, &guard), &guard.proxy_url())
+            .child_probe_proxy_settings();
         self.network_probes.lock_or_recover().push(guard.clone());
         Ok((
             NetworkProbe {
@@ -208,18 +197,11 @@ impl KeyService {
         let network = self.network.lock_or_recover();
         let settings = &network.browser;
         for guard in self.browser_guards.lock_or_recover().iter() {
-            if self.proxy_sign_in_ready() || !crate::proxy_credentials::protected(settings) {
-                guard.set_upstream(
-                    Upstream::from_values(
-                        settings.http_proxy.as_deref(),
-                        settings.https_proxy.as_deref(),
-                        settings.all_proxy.as_deref(),
-                        settings.no_proxy.as_deref(),
-                    )
-                    .with_system_resolver()
-                    .with_certificates(settings.guard_certificates())
-                    .with_proxy_certificates(settings.proxy_certificates.clone()),
-                );
+            if !settings.proxy_enabled()
+                || self.proxy_sign_in_ready()
+                || !crate::proxy_credentials::protected(settings)
+            {
+                guard.set_upstream(settings.guard_upstream(true));
                 guard.set_enabled(true);
             }
         }
@@ -270,14 +252,12 @@ impl NetworkProbe {
         let url = url::Url::parse(target).ok()?;
         let matches = |settings: &NetworkSettings| {
             let bypass = network::with_loopback(settings.no_proxy.as_deref().unwrap_or_default());
-            Upstream::from_values(
-                settings.http_proxy.as_deref(),
-                settings.https_proxy.as_deref(),
-                settings.all_proxy.as_deref(),
-                Some(&bypass),
-            )
-            .configured_proxy_for(&url)
-            .ok()
+            settings
+                .clone()
+                .with("NO_PROXY", Some(bypass))
+                .guard_upstream(false)
+                .configured_proxy_for(&url)
+                .ok()
         };
         let scheme = if url.scheme() == "https" {
             &child.https_proxy
@@ -306,26 +286,6 @@ impl Drop for NetworkProbe {
             .lock_or_recover()
             .retain(|guard| guard.proxy_url() != self.guard.proxy_url());
     }
-}
-
-#[cfg(any(windows, target_os = "macos", test))]
-fn automatic_env(settings: &NetworkSettings, endpoint: &str) -> Vec<(String, OsString)> {
-    if settings.all_proxy.is_some() {
-        return Vec::new();
-    }
-    let mut values = Vec::new();
-    for key in ["HTTP_PROXY", "HTTPS_PROXY"] {
-        if settings.get(key).is_none() {
-            values.push((key.to_owned(), OsString::from(endpoint)));
-            values.push((key.to_ascii_lowercase(), OsString::from(endpoint)));
-        }
-    }
-    if !values.is_empty() {
-        let bypass = network::with_loopback(settings.no_proxy.as_deref().unwrap_or_default());
-        values.push(("NO_PROXY".into(), OsString::from(&bypass)));
-        values.push(("no_proxy".into(), OsString::from(bypass)));
-    }
-    values
 }
 
 #[cfg(test)]
@@ -380,8 +340,10 @@ mod tests {
         let settings = NetworkSettings::default()
             .with("HTTPS_PROXY", Some("http://manual.test:8080".into()))
             .with("NO_PROXY", Some("inside.test".into()));
-        let values: std::collections::BTreeMap<_, _> =
-            automatic_env(&settings, RELAY).into_iter().collect();
+        let values: std::collections::BTreeMap<_, _> = settings
+            .child_proxy_environment(Vec::new(), Some(RELAY))
+            .into_iter()
+            .collect();
         assert_eq!(values.get("HTTP_PROXY"), Some(&OsString::from(RELAY)));
         assert_eq!(values.get("http_proxy"), Some(&OsString::from(RELAY)));
         assert!(!values.contains_key("HTTPS_PROXY"));
@@ -405,7 +367,10 @@ mod tests {
                 .with("HTTP_PROXY", Some("http://manual.test:8080".into()))
                 .with("HTTPS_PROXY", Some("http://manual.test:8081".into())),
         ] {
-            assert_eq!(automatic_env(&settings, RELAY), Vec::new());
+            assert_eq!(
+                settings.child_proxy_environment(Vec::new(), Some(RELAY)),
+                Vec::new()
+            );
         }
     }
 

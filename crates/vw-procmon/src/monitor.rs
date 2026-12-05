@@ -147,6 +147,14 @@ impl ProcMon {
         }
     }
 
+    /// Returns the bounded output already seen for this exact chat and process.
+    #[must_use]
+    pub fn background_output_tail(&self, session_id: &str, process_id: &str) -> Option<String> {
+        lock(&self.inner.outputs)
+            .get(&(session_id.to_owned(), process_id.to_owned()))
+            .cloned()
+    }
+
     /// Drops the output notes of a session that ended (archive, delete).
     pub fn forget_outputs(&self, session_id: &str) {
         lock(&self.inner.outputs).retain(|(session, _), _| session != session_id);

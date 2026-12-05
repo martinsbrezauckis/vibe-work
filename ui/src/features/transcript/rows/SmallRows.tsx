@@ -9,11 +9,12 @@
  * Adapted from ShellX.
  * Depends on: model/entries, Time, state/errorDetail. Called by: RowView.
  */
-import { Badge } from "../../../components/Controls";
+import { Badge, Button } from "../../../components/Controls";
 import { type ReactElement, memo } from "react";
 
 import { useErrorText } from "../../../state/errorDetail";
 import { TEXT } from "../../../vocabulary";
+import { useOptionalApp } from "../../shell/AppContext";
 import { type Obj, detailOf, entryId, entryType, num, obj, str } from "../model/entries";
 import { noticeText } from "../model/notices";
 import { formatElapsed } from "./Time";
@@ -26,25 +27,38 @@ export const NoticeRow = memo(function NoticeRow({
   entry: Obj;
   sessionId?: string;
 }): ReactElement {
+  const core = useOptionalApp()?.core;
+  const id = entryId(entry);
+  const kind = str(detailOf(entry)["kind"]) ?? "";
   const level = str(entry["level"]) ?? "info";
   const message = useErrorText(
     noticeText(entry),
     sessionId === undefined ? undefined : { sessionId, rowId: entryId(entry), persistent: true },
   );
   return (
-    <Badge
-      presentation="notice"
-      state={level}
-      as="div"
-      data-entry-id={entryId(entry)}
-      data-kind={str(detailOf(entry)["kind"]) ?? ""}
-    >
+    <Badge presentation="notice" state={level} as="div" data-entry-id={id} data-kind={kind}>
       <span
         className={`px ${level === "error" ? "err" : level === "warning" ? "warn" : "ok"}`}
         aria-hidden="true"
       />
       {level === "error" ? <span className="sr">Error: </span> : null}
       {message}
+      {kind === "subagent_stop_unconfirmed" &&
+      id !== "" &&
+      sessionId !== undefined &&
+      core != null ? (
+        <Button
+          appearance="compact"
+          data-testid="transcript.dismiss-subagent-stop"
+          onClick={() => {
+            void core
+              .run({ type: "dismissSubagentStopNotice", sessionId, noticeId: id })
+              .catch(() => undefined);
+          }}
+        >
+          Dismiss
+        </Button>
+      ) : null}
     </Badge>
   );
 });
@@ -127,11 +141,16 @@ export const TurnEndRow = memo(function TurnEndRow({
       </div>
     );
   }
-  const limit = turn["stopReason"] === "limit";
+  const loopBlocked = turn["vwLoopToolsBlocked"] === true;
+  const label = loopBlocked
+    ? TEXT.loopRunToolsBlocked
+    : turn["stopReason"] === "limit"
+      ? "Stopped at the turn limit"
+      : "Turn complete";
   return (
-    <div className="turn-end ok" data-turn-id={str(turn["id"]) ?? ""}>
-      <span className="px ok" aria-hidden="true" />
-      {limit ? "Stopped at the turn limit" : "Turn complete"}
+    <div className={`turn-end ${loopBlocked ? "int" : "ok"}`} data-turn-id={str(turn["id"]) ?? ""}>
+      <span className={`px ${loopBlocked ? "warn" : "ok"}`} aria-hidden="true" />
+      {label}
       {took === null ? "" : ` · ${took}`}
     </div>
   );

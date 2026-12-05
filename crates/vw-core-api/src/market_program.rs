@@ -1,17 +1,22 @@
 //! Finding the program of a Marketplace entry of kind `program` (an MCP server in an app the person installs
-//! separately): a look at the few fixed places the catalog lists for this system, and nothing else.
+//! separately): look in the catalogued places, then in protected host PATH directories for ShellX Cut on Unix.
 //!
 //! Depends on: vw-market (the entry's places), `market_view` (the answer), `vw_platform::command_resolve` (the
 //! host's variables and file facts). Called by: `market` (the Marketplace view).
 //! Invariants:
 //! - Only files are looked at: a place is a path built from the catalog's text and, on Windows, a folder the
-//!   operating system names in an environment variable. The program is never run, not even for its version. Nothing
-//!   searches `PATH`, nothing starts a shell, nothing asks a local port. [`Site`] has no way to run anything.
+//!   operating system names in an environment variable. Only ShellX Cut checks the Unix host's `PATH`, after the
+//!   catalogued places, and only considers a link-free path protected from ordinary user writes. The finder starts
+//!   no program or shell and asks no local port. It does not authenticate publishers.
 //! - A missing file, a folder instead of a file, a file that may not run (macOS and Linux), a missing or relative
 //!   base folder, or an unsupported system all mean "not found"; none of them is an error.
 //! - A link to a file counts as the file. A found path is plain text for the person's window; it is never logged.
 
 use std::collections::BTreeMap;
+use std::path::{Component, Path};
+
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 
 use vw_market::{Catalog, Kind, PlaceBase, ProgramPlace, ProgramSpec};
 use vw_platform::command_resolve::{EntryKind, HostProbe, Probe};
@@ -27,6 +32,8 @@ pub(crate) trait Site {
     fn kind(&self, path: &str) -> Option<EntryKind>;
     /// True when the file may be run (the execute bit on macOS and Linux).
     fn is_executable(&self, path: &str) -> bool;
+    /// Whether the file and every directory controlling its path resist ordinary writes by the desktop user.
+    fn protected_program(&self, path: &str) -> bool;
 }
 
 /// This computer. Reuses the command resolver's host facts; its login-shell probe is never reached from here.
@@ -44,6 +51,18 @@ impl Site for HostSite {
     fn is_executable(&self, path: &str) -> bool {
         HostProbe.is_executable(path)
     }
+
+    fn protected_program(&self, path: &str) -> bool {
+        #[cfg(unix)]
+        {
+            protected_unix_path(Path::new(path))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            false
+        }
+    }
 }
 
 /// The view of every `program` entry of `catalog` for `target` (the platform key of this build).
@@ -57,10 +76,17 @@ pub(crate) fn views(
         .iter()
         .filter(|entry| entry.kind == Kind::Program)
         .filter_map(|entry| {
-            Some((
-                entry.id.clone(),
-                view(entry.program.as_ref()?, target, site),
-            ))
+            let spec = entry.program.as_ref()?;
+            let mut view = view(spec, target, site);
+            if entry.id == "shellx-cut"
+                && view.find == ProgramFind::Missing
+                && target.is_some_and(|target| matches!(target, "darwin-arm64" | "linux-x64"))
+                && let Some(path) = cut_on_path(site)
+            {
+                view.find = ProgramFind::Found;
+                view.path = Some(path);
+            }
+            Some((entry.id.clone(), view))
         })
         .collect()
 }
@@ -96,6 +122,41 @@ pub(crate) fn view(spec: &ProgramSpec, target: Option<&str>, site: &dyn Site) ->
         },
         path: found,
     }
+}
+
+/// Look at absolute host PATH entries only. Never accept the working directory or a relative component.
+fn cut_on_path(site: &dyn Site) -> Option<String> {
+    let path = site.var("PATH")?;
+    path.split(':')
+        .filter(|dir| {
+            dir.starts_with('/')
+                && !dir.chars().any(char::is_control)
+                && Path::new(dir)
+                    .components()
+                    .all(|component| component != Component::ParentDir)
+        })
+        .map(|dir| format!("{}/cutd", dir.trim_end_matches('/')))
+        .find(|path| is_program(path, false, site) && site.protected_program(path))
+}
+
+#[cfg(unix)]
+fn protected_unix_path(path: &Path) -> bool {
+    use rustix::fs::{Access, access};
+    use rustix::io::Errno;
+
+    path.ancestors().all(|part| {
+        // Check each component so the selected path cannot depend on an intermediate symlink.
+        // access() also checks ACLs that can grant the desktop user write access.
+        std::fs::symlink_metadata(part).is_ok_and(|metadata| {
+            !metadata.is_symlink()
+                && metadata.uid() == 0
+                && metadata.mode() & 0o022 == 0
+                && matches!(
+                    access(part, Access::WRITE_OK),
+                    Err(Errno::ACCESS | Errno::ROFS)
+                )
+        })
+    })
 }
 
 /// The full path of `place`, or `None` when its base folder is missing or not a full local path.

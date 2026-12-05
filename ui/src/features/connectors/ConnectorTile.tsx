@@ -1,23 +1,35 @@
 /**
- * One connector tile: generic category icon, the name, one line, the status in words and,
- * for a connector that needs it, the Sign in or (no sign-in needed) the Connect button. A click on the tile opens its details.
- * Depends on: CategoryIcon, model/view, hooks. Called by: ConnectorsPage.
- * Invariant: no vendor logo; the status words are Vibe's states in plain language (`model/view`).
+ * The shared connector tile and the actions for a Mistral-hosted connector.
+ * Depends on: Card, Controls, CategoryIcon, model/view and connector hooks. Called by: ConnectorsPage.
  */
+import type { ReactElement, ReactNode, Ref } from "react";
+
 import { Card } from "../../components/Card";
 import { Badge, Button } from "../../components/Controls";
-import type { ReactElement } from "react";
-
-import { CategoryIcon } from "./CategoryIcon";
+import { TEXT } from "../../vocabulary";
 import { useKeyReadiness } from "../shell/KeyNotice";
+import { CategoryIcon } from "./CategoryIcon";
 import { useConnectorActions } from "./hooks";
 import type { Tile } from "./model/view";
-import { TEXT } from "../../vocabulary";
 
-/** A tile. */
-export function ConnectorTile({ tile, selected }: { tile: Tile; selected: boolean }): ReactElement {
-  const actions = useConnectorActions();
-  const keyBlocked = useKeyReadiness() !== null;
+/** The same tile, status badge and action placement for hosted and local connectors. */
+export function ConnectorTileCard({
+  tile,
+  selected,
+  onSelect,
+  selectRef,
+  source,
+  children,
+  feedback,
+}: {
+  tile: Pick<Tile, "alias" | "meta" | "status" | "statusText">;
+  selected: boolean;
+  onSelect: () => void;
+  selectRef?: Ref<HTMLButtonElement>;
+  source: string;
+  children?: ReactNode;
+  feedback?: ReactNode;
+}): ReactElement {
   return (
     <Card
       variant="connector"
@@ -27,13 +39,12 @@ export function ConnectorTile({ tile, selected }: { tile: Tile; selected: boolea
       data-status={tile.status}
     >
       <button
+        ref={selectRef}
         data-testid="connectors.connector-tile-select"
         type="button"
         className="ctile-main"
         aria-pressed={selected}
-        onClick={() => {
-          actions?.select(selected ? null : `c:${tile.alias}`);
-        }}
+        onClick={onSelect}
       >
         <span className="ctile-ico">
           <CategoryIcon name={tile.meta.category} />
@@ -47,37 +58,54 @@ export function ConnectorTile({ tile, selected }: { tile: Tile; selected: boolea
         <Badge presentation="connector-status" state={tile.status}>
           {tile.statusText}
         </Badge>
-        <span className="ctile-via">via Mistral</span>
+        <span className="ctile-via">{source}</span>
         {tile.meta.experimental === true ? (
           <Badge presentation="connector-status">Experimental (Vibe)</Badge>
         ) : null}
-        {tile.status === "signin" ? (
-          <Button
-            data-testid="connectors.connector-tile-sign-in"
-            type="button"
-            shape="outlined"
-            disabled={keyBlocked}
-            onClick={() => {
-              void actions?.signIn(tile.alias);
-            }}
-          >
-            Sign in
-          </Button>
-        ) : null}
-        {tile.status === "connect" ? (
-          <Button
-            data-testid="connectors.connector-tile-connect"
-            type="button"
-            shape="outlined"
-            disabled={keyBlocked}
-            onClick={() => {
-              void actions?.connect(tile.alias, tile.meta.name);
-            }}
-          >
-            {TEXT.connectorConnect}
-          </Button>
-        ) : null}
+        {children}
       </div>
+      {feedback}
     </Card>
+  );
+}
+
+/** A hosted connector and its sign-in or connection action. */
+export function ConnectorTile({ tile, selected }: { tile: Tile; selected: boolean }): ReactElement {
+  const actions = useConnectorActions();
+  const keyBlocked = useKeyReadiness() !== null;
+  return (
+    <ConnectorTileCard
+      tile={tile}
+      selected={selected}
+      onSelect={() => actions?.select(selected ? null : `c:${tile.alias}`)}
+      source="via Mistral"
+    >
+      {tile.status === "signin" ? (
+        <Button
+          data-testid="connectors.connector-tile-sign-in"
+          type="button"
+          shape="outlined"
+          disabled={keyBlocked}
+          onClick={() => {
+            void actions?.signIn(tile.alias);
+          }}
+        >
+          Sign in
+        </Button>
+      ) : null}
+      {tile.status === "connect" ? (
+        <Button
+          data-testid="connectors.connector-tile-connect"
+          type="button"
+          shape="outlined"
+          disabled={keyBlocked}
+          onClick={() => {
+            void actions?.connect(tile.alias, tile.meta.name);
+          }}
+        >
+          {TEXT.connectorConnect}
+        </Button>
+      ) : null}
+    </ConnectorTileCard>
   );
 }

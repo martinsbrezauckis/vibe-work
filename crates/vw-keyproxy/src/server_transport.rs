@@ -110,7 +110,10 @@ fn answer_cause(cause: Cause, session: Option<&str>) -> Response {
             "vibe_work_proxy_lookup_failed",
             sentences::PROXY_LOOKUP_FAILED,
         ),
-        Cause::ProxyUnreachable => ("vibe_work_proxy_unreachable", sentences::PROXY_UNREACHABLE),
+        Cause::ProxyUnreachable => (
+            vw_mistral::network::PROXY_UNREACHABLE_CODE,
+            sentences::PROXY_UNREACHABLE,
+        ),
         Cause::ProxyRouteFailed => (
             "vibe_work_proxy_route_failed",
             sentences::PROXY_ROUTE_FAILED,
@@ -197,15 +200,16 @@ async fn send_once(
     body: reqwest::Body,
     pooled_model: bool,
 ) -> Result<Sent, SendError> {
-    if pooled_model {
+    let guard = shared.config.model_route_diagnostics.as_ref();
+    let since = guard.map(vw_netguard::NetGuard::last_seq);
+    let sent = if pooled_model {
         shared
             .model_sender
             .send(method, url.to_owned(), headers, body)
             .await
     } else {
-        shared
-            .client
-            .get()
+        let (client, _) = shared.client.model_client()?;
+        client
             .request(method, url)
             .headers(headers)
             .body(body)
@@ -213,7 +217,50 @@ async fn send_once(
             .await
             .map(|response| (response, None))
             .map_err(SendError::Request)
+    };
+    if let (Err(SendError::Request(error)), Some(guard), Some(since)) = (&sent, guard, since)
+        && relay_lookup_failed(guard, since, url, error)
+    {
+        return Err(SendError::Lookup);
     }
+    sent
+}
+
+fn relay_lookup_failed(
+    guard: &vw_netguard::NetGuard,
+    since: u64,
+    url: &str,
+    error: &reqwest::Error,
+) -> bool {
+    if !error.is_connect() || !format!("{error:?}").contains("TunnelUnsuccessful") {
+        return false;
+    }
+    let Ok(target) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let (Some(host), Some(port)) = (target.host_str(), target.port_or_known_default()) else {
+        return false;
+    };
+    let host = host.trim_matches(['[', ']']);
+    let mut refusals = guard
+        .refusals_since(since)
+        .into_iter()
+        .filter(|refusal| refusal.host.eq_ignore_ascii_case(host) && refusal.port == port)
+        .peekable();
+    // CONNECT itself discards the status and detail. Preserve the established broad reason when
+    // this guard has no matching evidence, or matching attempts disagree about the failure.
+    refusals.peek().is_some()
+        && refusals
+            .all(|refusal| refusal.reason == vw_netguard::upstream::Error::Discovery.outcome())
+}
+
+fn client_build_failed(template: &str, session: Option<&str>) -> Response {
+    warn!(
+        template,
+        cause = "client_build_failed",
+        "model proxy: local client could not be built"
+    );
+    answer_cause(Cause::UpstreamUnreachable, session)
 }
 
 impl SendRequest<'_> {
@@ -266,6 +313,7 @@ impl SendRequest<'_> {
         match tokio::time::timeout_at(deadline, sent).await {
             Ok(Ok(response)) => Ok(response),
             Ok(Err(SendError::Route)) => Err(Box::new(route_unreachable_for_session(self.session))),
+            Ok(Err(SendError::Lookup)) => Err(boxed_cause(Cause::LookupFailed, self.session)),
             Ok(Err(SendError::Request(error))) if !error.is_connect() => {
                 Err(boxed_cause(Cause::RequestInterrupted, self.session))
             }
@@ -305,13 +353,11 @@ impl SendRequest<'_> {
             Ok(Err(SendError::Route)) => {
                 return Err(Box::new(route_unreachable_for_session(self.session)));
             }
+            Ok(Err(SendError::Lookup)) => {
+                return Err(boxed_cause(Cause::LookupFailed, self.session));
+            }
             Ok(Err(SendError::Build(_))) => {
-                warn!(
-                    template = self.template,
-                    cause = "client_build_failed",
-                    "model proxy: local client could not be built"
-                );
-                return Err(boxed_cause(Cause::UpstreamUnreachable, self.session));
+                return Err(Box::new(client_build_failed(self.template, self.session)));
             }
             Ok(Err(SendError::Request(error))) => error,
             Err(_) => {
@@ -346,13 +392,11 @@ impl SendRequest<'_> {
                 Ok(Err(SendError::Route)) => {
                     return Err(Box::new(route_unreachable_for_session(self.session)));
                 }
+                Ok(Err(SendError::Lookup)) => {
+                    return Err(boxed_cause(Cause::LookupFailed, self.session));
+                }
                 Ok(Err(SendError::Build(_))) => {
-                    warn!(
-                        template = self.template,
-                        cause = "client_build_failed",
-                        "model proxy: local client could not be built"
-                    );
-                    return Err(boxed_cause(Cause::UpstreamUnreachable, self.session));
+                    return Err(Box::new(client_build_failed(self.template, self.session)));
                 }
                 Ok(Err(SendError::Request(second))) => {
                     let second_cause = cause(&second, self.via_proxy);

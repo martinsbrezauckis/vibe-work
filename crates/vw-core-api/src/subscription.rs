@@ -137,6 +137,11 @@ impl CoreSubscription {
                     &snapshot.session_id,
                     &snapshot.state["session"],
                 );
+                crate::browser_receipt_projection::snapshot(
+                    &shared,
+                    Some(&snapshot.session_id),
+                    &mut snapshot.state,
+                );
             }
             CoreEvent::Change {
                 change:
@@ -200,7 +205,10 @@ impl CoreSubscription {
             self.lag_seen = lag;
             return Some(CoreEvent::Lagged {});
         }
-        while let Some(delivery) = self.store.try_next() {
+        while let Some(mut delivery) = self.store.try_next() {
+            if let Some(shared) = self.shared.upgrade() {
+                crate::browser_receipt_projection::delivery(&shared, &mut delivery);
+            }
             if let Some(event) = CoreEvent::from_delivery(delivery)
                 && self.wanted(&event)
             {

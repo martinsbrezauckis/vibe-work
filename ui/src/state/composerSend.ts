@@ -45,6 +45,8 @@ import {
   isPluginReloadFailure,
 } from "./composerStore";
 import type { CoreController } from "./coreStore";
+import { repairOf } from "./notifications";
+import type { Toasts } from "./toastStore";
 import { cardIdOf, hostOf } from "../features/ask/waiting";
 import { arr, obj, str } from "../features/transcript/model/entries";
 import { TEXT } from "../vocabulary";
@@ -54,6 +56,18 @@ export type SendMode = "send" | "steer" | "queue";
 
 /** Failures after which Vibe may have received the request: keep the keys for an identical resend. */
 const MAYBE_DELIVERED = new Set(["timeout", "serverUnavailable", "internal"]);
+
+function commandStopNote(result: CommandResult): string | null {
+  const reply = result.type === "reply" ? obj(result.result) : null;
+  if (reply?.["vwCommandStopped"] !== true) return null;
+  const note =
+    reply["vwCommandDescendantsUnknown"] === true
+      ? TEXT.stopCommandGroupConfirmed
+      : TEXT.stopCommandConfirmed;
+  return reply["vwSubagentStop"] === "unconfirmed"
+    ? `${note} ${TEXT.stopSubagentNotConfirmed}`
+    : note;
+}
 
 /** Random hex for ids and keys (`crypto.getRandomValues`, available in the webview and in jsdom). */
 function randomHex(bytes: number): string {
@@ -74,6 +88,7 @@ export type RetryAttempts = Map<string, { turnId: string; outcome: Promise<SendO
 export function createSendActions(deps: {
   core: CoreController;
   composer: ComposerStore;
+  toasts?: Toasts;
   origin: "ui" | "debug-api" | "window";
   runCommand: (sessionId: string, name: string, args: string) => Promise<SendOutcome>;
   /** Shared by the user's and the Debug API's action sets, so their sends of one session stay in order. */
@@ -95,7 +110,7 @@ export function createSendActions(deps: {
    */
   isTemporary?: ((sessionId: string) => boolean) | undefined;
 }) {
-  const { core, composer, runCommand, chains, afterTurn } = deps;
+  const { core, composer, toasts, runCommand, chains, afterTurn } = deps;
   const retries: RetryAttempts =
     deps.retries ?? new Map<string, { turnId: string; outcome: Promise<SendOutcome> }>();
   const entry = (id: string) => core.store.get().sessions[id];
@@ -357,6 +372,9 @@ export function createSendActions(deps: {
       };
     } catch (thrown) {
       const error = toCallError(thrown);
+      const repair = repairOf(error.error);
+      if (repair.repair !== undefined)
+        toasts?.push({ kind: "error", bellKind: "failure", text: error.error.message, ...repair });
       // A refused steer can name a turn from before a restart. Re-read it for the person's next Send.
       if (mode === "steer")
         void core.run({ type: "refreshSession", sessionId }).catch(() => undefined);
@@ -400,10 +418,10 @@ export function createSendActions(deps: {
     async stop(sessionId: string): Promise<boolean> {
       if (composer.store.get().compacting[sessionId] === true) {
         try {
-          await core.run({ type: "stopSession", sessionId });
+          const result = await core.run({ type: "stopSession", sessionId });
           composer.setCompacting(sessionId, false);
           // Stop closes the channel; no later result tells this window when background compaction ends.
-          composer.note(sessionId, null);
+          composer.note(sessionId, commandStopNote(result));
           return true;
         } catch (thrown) {
           fail(sessionId, "stop", toCallError(thrown));
@@ -418,8 +436,12 @@ export function createSendActions(deps: {
       if (turnId === null && !waiting) return false;
       composer.setStopRequested(sessionId, turnId ?? "");
       try {
-        if (turnId === null) await core.run({ type: "stopSession", sessionId });
-        else await core.run({ type: "interruptTurn", sessionId, expectedTurnId: turnId });
+        const result =
+          turnId === null
+            ? await core.run({ type: "stopSession", sessionId })
+            : await core.run({ type: "interruptTurn", sessionId, expectedTurnId: turnId });
+        const note = commandStopNote(result);
+        if (note !== null) composer.note(sessionId, note);
         return true;
       } catch (thrown) {
         composer.setStopRequested(sessionId, null);

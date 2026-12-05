@@ -12,6 +12,13 @@ use crate::error::DeathCause;
 use crate::shared::{Shared, WriterCmd};
 
 impl Connection {
+    /// An admitted request was abandoned before its effect on the attachment
+    /// could be established. A saved idle snapshot cannot clear this flag.
+    #[must_use]
+    pub fn attachment_uncertain(&self) -> bool {
+        self.shared.close_state().1
+    }
+
     /// Retires an unconfirmed Stop's whole process before returning to the caller. Cached
     /// channels refuse new requests immediately; the supervisor owns killing and restarting it.
     pub fn abort_close(&self) {

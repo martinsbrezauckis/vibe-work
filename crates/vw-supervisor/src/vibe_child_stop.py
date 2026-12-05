@@ -196,24 +196,21 @@ def install_builtin_skill_filter():
 
 
 def install_agent_worktree_policy():
-    """The agent's own working copies follow the chat's access mode, with nothing added to the agent's prompt.
+    """Leave working-copy creation to Vibe and suppress its separate worktree prompt instruction.
 
-    Vibe pins `enter_worktree` to "allow". Here it goes through Vibe's permission resolver like the other tools
-    that act on real work: Ask and Accept edits show a card before the copy is made, Full access makes it
-    directly. Vibe's rule that has the agent ask "new worktree or this checkout?" before every edit is left out:
-    the user chose the folder or a copy at chat start, and the agent does not steer that choice.
+    Vibe creates a copy directly in Accept edits and Full access. The app's tool hook still honors a person's
+    explicit Ask or Never rule for `enter_worktree`. The user chooses the folder or copy at chat start.
     """
     from functools import wraps
-    # Checked against Vibe's `enter_worktree` permission table and prompt builder.
+    # Checked against Vibe's prompt builder.
     require_guarded_vibe("agent worktree policy")  # noqa: F821 - launch.rs prepends vibe_guard_versions.py
-    from vibe.app_server import _provided_tools, _runtime
+    from vibe.app_server import _runtime
 
-    _provided_tools.VIBE_PROVIDED_TOOL_MODES[_provided_tools.ENTER_WORKTREE_TOOL_NAME] = "ask"
     original = _runtime._build_unified_system_instructions
 
     @wraps(original)
     def without_worktree_rule(*args, **kwargs):
-        kwargs["worktree_rule"] = None
+        kwargs["worktree_rule"] = False
         return original(*args, **kwargs)
 
     _runtime._build_unified_system_instructions = without_worktree_rule
@@ -294,6 +291,8 @@ def install():
     require_guarded_vibe("launcher")  # noqa: F821 - launch.rs prepends vibe_guard_versions.py
     install_privacy_guard()  # noqa: F821 - launch.rs prepends vibe_privacy_guard.py
     install_system_trust_guard()  # noqa: F821 - launch.rs prepends vibe_tls_guard.py
+    install_folder_case_trust_guard()  # noqa: F821 - launch.rs prepends vibe_folder_case_trust.py
+    install_managed_hook_guard()  # noqa: F821 - launch.rs prepends vibe_managed_hook_guard.py
     from vibe.app_server import _unified_harness_backend_adapter as adapter
     from mistralai_vibe_local_harness.vibe._subagents._models import IdleChild, RunningChild, TurnFailedChild
     from mistralai_vibe_local_harness.vibe._subagents._controller import success_output
@@ -304,9 +303,12 @@ def install():
     install_agent_worktree_policy()
     install_mcp_projection_guard(adapter)  # noqa: F821 - launch.rs prepends vibe_mcp_projection.py
     install_mcp_refresh_guard()  # noqa: F821 - launch.rs prepends vibe_mcp_refresh.py
+    install_cut_connector()  # noqa: F821 - launch.rs prepends vibe_cut_connector.py
     install_skill_cleanup_guard()  # noqa: F821 - launch.rs prepends vibe_skill_cleanup.py
+    install_retained_worktree_guard()  # noqa: F821 - launch.rs prepends vibe_retained_worktree_guard.py
     install_restored_turn_guard()  # noqa: F821 - launch.rs prepends vibe_resume_guard.py
     install_resumed_plugin_guard()  # noqa: F821 - launch.rs prepends vibe_resume_guard.py
+    install_model_change_projection()  # noqa: F821 - launch.rs prepends vibe_resume_guard.py
     install_settled_session_release()  # noqa: F821 - launch.rs prepends vibe_resume_guard.py
     install_macos_keychain_guard()  # noqa: F821 - launch.rs prepends vibe_keychain_guard.py
     install_windows_credential_guard()  # noqa: F821 - launch.rs prepends vibe_keychain_guard.py
@@ -357,6 +359,7 @@ def install():
         return await original(self, params)
 
     adapter.UnifiedHarnessBackendAdapter.interrupt_turn = interrupt_turn
+    install_shell_ownership_guard(adapter)  # noqa: F821 - launch.rs prepends vibe_shell_ownership.py
 
 
 install()

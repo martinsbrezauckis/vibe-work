@@ -83,6 +83,7 @@ impl KeyService {
         let key = KeyCell::new(KeyState::Missing(KeyNeed::Unlock));
         let hook_events = events.clone();
         let mut proxy_config = config.proxy;
+        proxy_config.model_route_diagnostics = Some(network_forwarder.clone());
         let model_guard = network_forwarder.clone();
         proxy_config.model_route_check =
             Some(Arc::new(move || model_guard.model_route_admission()));
@@ -158,7 +159,8 @@ async fn start_model_clients(
         .await
         .map_err(|e| KeyError::Settings(e.to_string()))?;
     // No redirects: the key goes only to the host we chose.
-    let client = vw_mistral::ClientSlot::new().map_err(|e| KeyError::Settings(e.to_string()))?;
+    let client = vw_mistral::ClientSlot::new_for_app_requests()
+        .map_err(|e| KeyError::Settings(e.to_string()))?;
     Ok((proxy, client))
 }
 

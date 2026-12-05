@@ -49,6 +49,7 @@ pub(crate) struct SessionEntry {
     /// A turn listed from Vibe's `turn/start` reply before any event of Vibe's named it
     /// (`SessionStore::note_accepted_turn`); cleared when Vibe reports that turn or the state is replaced.
     pub(crate) accepted_turn: Option<String>,
+    pub(crate) subagent_stop: Option<crate::subagent_stop::SubagentStopNotice>,
 }
 
 /// Reads `state.eventId` as an unsigned integer (0 when absent: a fresh session has none).
@@ -76,6 +77,7 @@ impl SessionEntry {
             hole_read: None,
             reread_later: false,
             accepted_turn: None,
+            subagent_stop: None,
         }
     }
 
@@ -102,6 +104,9 @@ impl SessionEntry {
         let mut state = self.state.clone();
         if self.history_paging.truncated {
             state["historyTruncated"] = Value::Bool(true);
+        }
+        if let Some(notice) = &self.subagent_stop {
+            notice.project(self.id(), &mut state);
         }
         SessionView {
             history_version: self.history_paging.version,

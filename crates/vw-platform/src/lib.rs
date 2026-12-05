@@ -38,6 +38,12 @@ pub mod confirm_window;
 #[cfg(all(feature = "webview", target_os = "macos"))]
 #[allow(unsafe_code)]
 pub mod content_rules;
+#[cfg(any(
+    test,
+    all(windows, target_arch = "x86_64"),
+    all(feature = "cut-trust-probe", target_os = "macos")
+))]
+pub mod cut_trust;
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 pub mod dock_icon;
@@ -50,6 +56,7 @@ mod event_target;
 mod exec_inherit;
 pub mod extension_registry;
 pub mod final_path;
+pub mod fs_no_replace;
 mod harden;
 mod in_front;
 #[allow(unsafe_code)]
@@ -80,6 +87,8 @@ mod paths;
 mod private_file;
 mod process;
 pub mod process_command;
+#[cfg(windows)]
+pub mod proposal_mutation;
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 pub mod safari_extension;
@@ -161,6 +170,8 @@ pub mod video;
 #[allow(unsafe_code)]
 #[path = "video/isolation/mod.rs"]
 pub mod video_sandbox;
+
+pub mod private_read;
 
 #[cfg(feature = "proxy-resolver")]
 #[allow(unsafe_code)]

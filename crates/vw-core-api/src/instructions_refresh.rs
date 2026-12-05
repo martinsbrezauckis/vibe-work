@@ -108,6 +108,7 @@ fn not_free(shared: &Shared, id: &str) -> Option<Why> {
     if shared.channels.is_restoring(id) {
         return Some(Why::Other);
     }
+    let key = shared.channels.key_of(id);
     let Some(view) = shared.store.view(id) else {
         return Some(Why::Other);
     };
@@ -136,6 +137,7 @@ fn not_free(shared: &Shared, id: &str) -> Option<Why> {
         || gate_open
         || crate::stop_tree::working(shared, id)
         || (queued && !paused)
+        || key.is_some_and(|key| shared.queue_returns.promotion_pending(id, key, state))
     {
         return Some(Why::Working);
     }
@@ -254,6 +256,53 @@ pub(crate) fn is_refusal_at_send(error: &GateError) -> bool {
             .is_some_and(|inner| inner.server_code.as_deref() == Some("instructionsNotApplied")))
 }
 
+/// Warn once when saved instructions are blocked by hidden queued work in an otherwise idle chat.
+pub(crate) fn warn_for_pending_queue(shared: &Arc<Shared>, id: &str) {
+    let Some(key) = idle_promotion_channel(shared, id) else {
+        return;
+    };
+    if let Some(deadline) = shared.queue_returns.start_prompt_deferral(id, key) {
+        let weak = Arc::downgrade(shared);
+        let id = id.to_owned();
+        tokio::spawn(async move {
+            tokio::time::sleep_until(deadline).await;
+            if let Some(shared) = weak.upgrade()
+                && idle_promotion_channel(&shared, &id) == Some(key)
+            {
+                emit_prompt_deferral(&shared, &id, key);
+            }
+        });
+    }
+    emit_prompt_deferral(shared, id, key);
+}
+
+fn idle_promotion_channel(shared: &Shared, id: &str) -> Option<crate::channels::ChannelKey> {
+    let key = shared.channels.key_of(id)?;
+    if !stale(shared, id) || !shared.queue_returns.had_queued_prompts(id, key) {
+        return None;
+    }
+    let view = shared.store.view(id)?;
+    let status = &view.state["session"]["status"];
+    ((status["type"] == "idle" || status == "idle")
+        && view.state["turnQueue"]["items"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+        && shared.channels.key_of(id) == Some(key)
+        && shared.queue_returns.promotion_pending(id, key, &view.state))
+    .then_some(key)
+}
+
+fn emit_prompt_deferral(shared: &Shared, id: &str, key: crate::channels::ChannelKey) {
+    if shared.queue_returns.warn_after_deferral(id, key) && shared.channels.key_of(id) == Some(key)
+    {
+        shared.emit(crate::CoreEvent::Alert {
+            session_id: Some(id.to_owned()),
+            kind: crate::AlertKind::ReopenFailed,
+            message: vw_vocabulary::texts::SAVED_INSTRUCTIONS_DEFERRED.to_owned(),
+        });
+    }
+}
+
 /// Opening never makes a chat's number newer: an older loaded copy that was attached is switched as soon as the
 /// chat's send lock is free, also when no message follows (Try again, a saved loop, a new chat).
 pub(crate) fn after_attach(shared: &Arc<Shared>, id: &str) {
@@ -352,7 +401,12 @@ impl Core {
             }
             match self.finish_instruction_refresh(id).await? {
                 Finish::Done => {}
-                Finish::Busy(why) => return Ok(Switched::Busy(why)),
+                Finish::Busy(why) => {
+                    if why == Why::Working {
+                        warn_for_pending_queue(&self.shared, id);
+                    }
+                    return Ok(Switched::Busy(why));
+                }
             }
         }
         Ok(Switched::Busy(Why::Other))
@@ -413,6 +467,40 @@ impl Core {
             .is_empty();
         if let Some(why) = not_free(&self.shared, id) {
             return Ok(Finish::Busy(why));
+        }
+        if self.shared.queue_returns.had_queued_prompts(id, key) {
+            let read = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                self.shared.gate.call(
+                    "session/read",
+                    json!({"sessionId":id,"turns":{"limit":1},"history":{"limit":1}}),
+                    None,
+                ),
+            )
+            .await;
+            let Ok(Ok(reply)) = read else {
+                return Ok(Finish::Busy(Why::Other));
+            };
+            let state = &reply.result["state"];
+            if channels.key_of(id) != Some(key)
+                || state["session"]["id"] != id
+                || !matches!(
+                    state["session"]["status"]["type"].as_str(),
+                    Some("idle" | "failed" | "archived")
+                )
+                || state["turns"]
+                    .as_array()
+                    .is_none_or(|turns| turns.iter().any(|turn| turn["status"] == "in_progress"))
+                || state["turnQueue"]["items"]
+                    .as_array()
+                    .is_some_and(|items| !items.is_empty())
+                || self.shared.queue_returns.promotion_pending(id, key, state)
+            {
+                return Ok(Finish::Busy(Why::Working));
+            }
+            if let Some(why) = not_free(&self.shared, id) {
+                return Ok(Finish::Busy(why));
+            }
         }
         let method = "session/stop";
         let reply = self
@@ -518,3 +606,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "instructions_queue_promotion_tests.rs"]
+mod queue_promotion_tests;

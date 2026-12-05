@@ -7,6 +7,7 @@ mod rig;
 
 mod ordinary;
 mod project;
+mod project_hooks;
 mod races;
 mod refusals;
 mod routes;

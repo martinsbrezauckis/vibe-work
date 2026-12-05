@@ -194,7 +194,7 @@ pub(crate) fn core_error(error: &PagesError) -> CoreError {
             ErrorCode::Denied
         }
         PagesError::Engine(EngineError::Timeout(_)) => ErrorCode::Timeout,
-        PagesError::Engine(EngineError::Platform(_))
+        PagesError::Engine(EngineError::Platform(_) | EngineError::MainDocumentUnavailable)
         | PagesError::Comment(vw_pages::CommentError::Io(_))
         | PagesError::Answer(vw_pages::AnswerError::Io(_))
         | PagesError::Other(_) => ErrorCode::Internal,

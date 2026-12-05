@@ -1,5 +1,5 @@
 /**
- * One readable toast: a three-line prefix with an explicit full-text action, independent dismiss
+ * One readable toast: a three-line preview with an explicit full-text action, independent dismiss
  * control and length-aware timer. Docked in the status bar it shows its own message on one line (cut with an
  * ellipsis) with Show all. Depends on toastReading/Icon; called by Toasts. Pointer, keyboard
  * focus and an open notifications panel pause expiry; warnings and errors persist.

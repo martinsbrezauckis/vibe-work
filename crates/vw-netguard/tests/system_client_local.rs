@@ -175,7 +175,7 @@ async fn automatic_pac_error_for_local_target_never_falls_back_to_direct() {
     assert!(
         guard.refusals_since(0)[0]
             .reason
-            .contains("OS proxy/PAC resolver failed")
+            .contains("The proxy did not answer.")
     );
     assert_eq!(native.calls.load(Ordering::SeqCst), 1);
     assert!(
@@ -380,4 +380,63 @@ async fn concurrent_reconfiguration_closes_the_pending_old_route() {
     );
     assert_eq!(native.calls.load(Ordering::SeqCst), 0);
     dns.release.notify_one();
+}
+
+#[tokio::test]
+async fn turning_the_proxy_off_updates_live_relays_without_widening_browser_permissions() {
+    let direct = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = direct.local_addr().unwrap().port();
+    let target = format!("127.0.0.1:{port}");
+    let native = Arc::new(Native {
+        answer: Err(Error::Discovery),
+        calls: AtomicUsize::new(0),
+    });
+    let automatic = || Upstream::none().with_resolver(native.clone());
+    let model = NetGuard::bind_system_client(Arc::new(Dns)).unwrap();
+    let child = NetGuard::bind_system_client(Arc::new(Dns)).unwrap();
+    let browser = NetGuard::bind(Arc::new(Dns)).unwrap();
+    for guard in [&model, &child, &browser] {
+        guard.set_upstream(automatic());
+        guard.serve();
+    }
+    let (model_red, child_red) = tokio::join!(request(&model, &target), request(&child, &target));
+    assert!(model_red.starts_with("HTTP/1.1 490"));
+    assert!(child_red.starts_with("HTTP/1.1 490"));
+    assert!(request(&browser, &target).await.starts_with("HTTP/1.1 403"));
+    assert_eq!(native.calls.load(Ordering::SeqCst), 2);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), direct.accept())
+            .await
+            .is_err()
+    );
+
+    for guard in [&model, &child, &browser] {
+        guard.set_upstream(Upstream::without_proxy());
+    }
+    let (model_direct, child_direct) =
+        tokio::join!(request(&model, &target), request(&child, &target));
+    assert!(model_direct.starts_with("HTTP/1.1 200"));
+    assert!(child_direct.starts_with("HTTP/1.1 200"));
+    for _ in 0..2 {
+        tokio::time::timeout(Duration::from_secs(2), direct.accept())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert!(request(&browser, &target).await.starts_with("HTTP/1.1 403"));
+    assert_eq!(native.calls.load(Ordering::SeqCst), 2);
+
+    for guard in [&model, &child, &browser] {
+        guard.set_upstream(automatic());
+    }
+    let (model_again, child_again) =
+        tokio::join!(request(&model, &target), request(&child, &target));
+    assert!(model_again.starts_with("HTTP/1.1 490"));
+    assert!(child_again.starts_with("HTTP/1.1 490"));
+    assert_eq!(native.calls.load(Ordering::SeqCst), 4);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), direct.accept())
+            .await
+            .is_err()
+    );
 }

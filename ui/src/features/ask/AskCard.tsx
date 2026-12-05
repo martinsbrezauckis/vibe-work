@@ -33,6 +33,8 @@ export interface AskCardProps {
   whoTitle?: string;
   /** `.summary`: the exact what (mono). */
   summary?: string;
+  /** Display metadata about the source of the action. */
+  attribution?: string;
   /** `.reason` (orange): why it asks above a level, or a protected change's reason. */
   reason?: string | null;
   /** The covers words of "Allow for this session" (`null`/absent: no covers line). */
@@ -238,7 +240,7 @@ function PermissionCard(props: AskCardProps): ReactElement {
       data-testid="transcript.approval-card-div"
       className={`approval${props.className === undefined ? "" : ` ${props.className}`}${fresh ? " arrive" : ""}`}
       role="group"
-      aria-label={`${props.question}${props.summary === undefined ? "" : `: ${props.summary}`}`}
+      aria-label={`${props.question}${props.summary === undefined ? "" : `: ${props.summary}${props.attribution ?? ""}`}`}
       aria-description={description(buttons, props.keys !== false)}
       data-card-id={props.id}
       onKeyDown={onKey}
@@ -274,6 +276,7 @@ function PermissionCard(props: AskCardProps): ReactElement {
             {props.summary === undefined ? null : (
               <span className="summary" id={`${textId}-s`}>
                 {props.summary}
+                {props.attribution ? <span className="cmuted">{props.attribution}</span> : null}
               </span>
             )}
             {props.reason ? <span className="reason">{props.reason}</span> : null}

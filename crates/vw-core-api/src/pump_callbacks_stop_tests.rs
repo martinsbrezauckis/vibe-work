@@ -14,7 +14,7 @@ async fn person_rule_carry_waiting_for_admission_ends_not_run_after_stop() {
     shared.channels.bind_test_peer("chat", connection, (0, 1));
 
     let effect = json!({"toolName":"file_system.bash","input":{"command":"printf ran"}});
-    let card = json!({"id":"approval-call-12345678","sessionId":"chat",
+    let card = json!({"id":"approval-call-12345678","callbackId":"approval-call-12345678","sessionId":"chat",
         "detail":{"kind":"approval","effect":effect,"requiredPermissions":[],
             "choices":["approve","approve_for_session","deny","cancel_turn"]}});
     let ledger = crate::one_ask::of(&shared).expect("fixture has the hook ledger");
@@ -98,7 +98,7 @@ async fn person_rule_carry_checked_before_stop_cannot_claim_after_stop() {
     shared.channels.bind_test_peer("chat", connection, (0, 1));
 
     let effect = json!({"toolName":"file_system.bash","input":{"command":"printf later"}});
-    let card = json!({"id":"approval-later-12345678","sessionId":"chat",
+    let card = json!({"id":"approval-later-12345678","callbackId":"approval-later-12345678","sessionId":"chat",
         "detail":{"kind":"approval","effect":effect,"requiredPermissions":[],
             "choices":["approve","approve_for_session","deny","cancel_turn"]}});
     let ledger = crate::one_ask::of(&shared).expect("fixture has the hook ledger");

@@ -232,7 +232,10 @@ async fn rule_grant_never_after_grant_refuses_and_ends_it() {
     config(&f, "[tools.vw_process_start]\npermission='never'\n");
     assert_eq!(
         rule(&f.core.shared, "first").await,
-        Err("Not run: your rule for mcp_vw.process_start says Never.".into())
+        Err(format!(
+            "Not run: your rule for \"{}\" says Never.",
+            vw_vocabulary::own_tools::PROCESS_START
+        ))
     );
     assert_eq!(
         f.core.shared.ask_grants.list(),

@@ -164,6 +164,10 @@ locked: boolean,
  */
 lockReason: string | null,
 /**
+ * Display only: the owning plugin from the same chat's native catalog.
+ */
+pluginName?: string,
+/**
  * Exact active/sole copy's scope.
  */
 scope: string | null,

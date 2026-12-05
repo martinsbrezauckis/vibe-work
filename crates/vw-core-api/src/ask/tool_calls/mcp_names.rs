@@ -319,12 +319,18 @@ mod tests {
             eprintln!("VIBE_PYTHON absent: pinned naming parity requires the pinned runtime");
             return;
         };
+        let pin = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tools/public/codegen/vibe.pin"
+        ))
+        .trim();
         let script = r"
 import json
+import sys
 from types import SimpleNamespace as S
 import vibe
 from mistralai_vibe_local_harness.vibe._mcp_naming import _group_names, _tool_names
-assert vibe.__version__ == '3.1.5', vibe.__version__
+assert vibe.__version__ == sys.argv[1], vibe.__version__
 cases = {
   'data-api': ['create-issue', 'create_issue', '9starts', 'café', 'cafe', 'a' * 120],
   'data_api': ['create-issue', 'create_issue', '$price', 'a' * 120],
@@ -342,6 +348,7 @@ print(json.dumps(out, ensure_ascii=True))
         let output = std::process::Command::new(python)
             .arg("-c")
             .arg(script)
+            .arg(pin)
             .output()
             .expect("run pinned Vibe naming function");
         assert!(

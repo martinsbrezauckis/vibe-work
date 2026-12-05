@@ -4,13 +4,18 @@ The pinned Vibe store, adapter admission and child binding materializer run here
 A recording host replaces the provider turn, so no credential or model call occurs.
 """
 
+import ast
 import asyncio
 from datetime import datetime, timezone
+from functools import cache
+from hashlib import sha256
 import importlib.metadata
+import inspect
 import json
 import os
 from pathlib import Path
 import tempfile
+from textwrap import dedent
 import time
 from types import MethodType, SimpleNamespace
 import unittest
@@ -31,8 +36,8 @@ from mistralai_vibe_local_harness.vibe._session import UnifiedHarnessSessionBack
 from vibe.app_server._deferred_config import DeferredConfiguration
 from vibe.app_server._unified_harness_backend_adapter import UnifiedHarnessBackendAdapter
 from vibe.app_server._unified_scheduled_loops import UnifiedScheduledLoops
-from mistralai_vibe_local_harness.vibe import _host as native_host
-from vibe.app_server import _projection
+from mistralai_vibe_local_harness.vibe import _host as native_host, _session as native_session
+from vibe.app_server import _projection, _unified_harness_backend_adapter as native_adapter
 
 SOURCE = Path(__file__).resolve().parents[3] / "crates/vw-supervisor/src"
 GUARD = Path(os.environ.get(
@@ -43,6 +48,15 @@ if GUARD.exists():
     exec((SOURCE / "vibe_guard_versions.py").read_text(), namespace)
     exec(GUARD.read_text(), namespace)
     namespace["install_scheduled_model_guard"]()
+
+
+@cache
+def constructor_fields(cls):
+    """Find the fields the pinned class initializes directly on itself."""
+    constructor = ast.parse(dedent(inspect.getsource(cls.__init__)))
+    return {node.attr for node in ast.walk(constructor)
+            if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store)
+            and isinstance(node.value, ast.Name) and node.value.id == "self"}
 
 
 class ModelConfig:
@@ -95,6 +109,8 @@ class RecordingSession(UnifiedHarnessSessionBackend):
 
     def __init__(self, settle):
         self._session_id = "root"
+        if "_client_tools" in constructor_fields(UnifiedHarnessSessionBackend):
+            self._client_tools = native_session.SessionClientTools(self._session_id)
         self._discard_on_shutdown = None
         self._turn_start_lock = CountingLock()
         self._lifecycle_lock = CountingLock()
@@ -283,6 +299,10 @@ class ChildScheduleFixture(unittest.IsolatedAsyncioTestCase):
         adapter._settle_configuration = MethodType(settle, adapter)
         adapter._session = RecordingSession(adapter._settle_configuration)
         host.session = adapter._session
+        if "_turn_starts" in constructor_fields(UnifiedHarnessBackendAdapter):
+            adapter._turn_starts = native_adapter.TurnStartGate(
+                runtime_boundary=lambda: adapter._session.turn_admission_boundary(),
+            )
         adapter._context = SimpleNamespace(
             session_logging_enabled=True,
             config_orchestrator=SimpleNamespace(config=model_config),
@@ -420,6 +440,31 @@ class ChildScheduleFixture(unittest.IsolatedAsyncioTestCase):
         await adapter._fire_due_child_loops()
         self.assertEqual(len(host.dispatched), 1, "one recovered occurrence fires once")
         return host.dispatched[0]
+
+
+class RecordingConstructorState(ChildScheduleFixture):
+    async def test_pinned_constructors_add_no_unreviewed_state(self):
+        fixture = await self.prepare(saved_model="saved", runtime_model="saved", child_model=None)
+        # The doubles only initialize state used by these scenarios. Pin the omitted names so
+        # runtime constructor changes prompt a review before the doubles can drift again.
+        expected = {
+            "3.1.5": (
+                "0110e1f91d8a48b5edc5465fb3ce4b954884b9db85f1fe51d0d60aba13db6bf3",
+                "4f02c48b5ee82ea0eb4f96dc5efef1bbc65b0bd3e3be7377c4cfdd9600388306",
+            ),
+            "3.2.1": (
+                "6ce5793cfce36016780a46db8509835ea7f7c163cc4ca5dac149a05b9a208a41",
+                "9fac16dc36d86fcf963163b9f7905adeca77d752dde10639ecf8403abe78e6ce",
+            ),
+        }[importlib.metadata.version("mistral-vibe")]
+        for (cls, recording), baseline in zip((
+            (UnifiedHarnessSessionBackend, fixture.session),
+            (UnifiedHarnessBackendAdapter, fixture.adapter),
+        ), expected, strict=True):
+            with self.subTest(runtime_class=cls.__name__):
+                omitted = sorted(constructor_fields(cls) - vars(recording).keys())
+                digest = sha256("\n".join(omitted).encode()).hexdigest()
+                self.assertEqual(digest, baseline, f"Review constructor state on {cls.__name__}: {omitted}")
 
 
 class RestoredChildSchedule(ChildScheduleFixture):

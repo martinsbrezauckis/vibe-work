@@ -76,6 +76,37 @@ impl crate::Browser {
         self.run(session_id, script).await
     }
 
+    pub(crate) async fn run_script_typed<T: serde::de::DeserializeOwned>(
+        &self,
+        session_id: &str,
+        script: String,
+    ) -> Result<T, crate::page::PageError> {
+        self.run_act_typed(session_id, script, None, None, false)
+            .await
+    }
+
+    pub(crate) fn check_answer_typed(
+        &self,
+        session_id: &str,
+        page: &str,
+        url: &str,
+    ) -> Result<(), crate::page::PageError> {
+        self.check_read_mount()?;
+        self.service
+            .reading_allowed_typed(session_id, page, url)
+            .map_err(|error| {
+                let error_page = error.is_error_page_read();
+                crate::page::PageError {
+                    text: error.to_string(),
+                    kind: if error_page {
+                        crate::page::PageErrorKind::ErrorPage
+                    } else {
+                        crate::page::PageErrorKind::Other
+                    },
+                }
+            })
+    }
+
     /// The answer of a script built for `page` that reports `url` may be used (the document-bound authorization rule).
     pub(crate) fn check_answer(
         &self,

@@ -194,7 +194,7 @@ async fn tls_child() {
         ),
         "proxy-fail" => assert_eq!(
             result.err().unwrap().to_string(),
-            "Vibe Work could not reach the proxy."
+            vw_mistral::network::PROXY_UNREACHABLE_REASON
         ),
         _ => panic!("unknown expected outcome"),
     }

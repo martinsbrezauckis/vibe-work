@@ -3,37 +3,147 @@
  * Chrome Control often answers "queued" and
  * reports the end later; the line then says that it has not reported yet, never "done". A failure whose reason did
  * not reach Vibe Work (Vibe passes only "The MCP tool returned an error") says so plainly.
- * the step that turns Chrome Control's (or the headless browser's) tools on for the chat gets one line too:
+ * The step that turns the headless browser on for the chat gets one line too:
  * they turn on when the reply ends and Vibe continues by itself, they are already on, or it was refused.
  * Pure. Depends on: entries. Called by: StepItem.
- * Invariant: `null` for a step that is not Chrome Control's or still runs.
+ * Fixed outcomes require the core's projection of the exact app-produced result. History entries
+ * without that projection still show their ordinary tool details.
  * Receipt-owned error reasons use a short sanitised line. From the untrusted page envelope only the error code is
  * normally read as a key into a closed list. Safari's extension-copy line also checks one exact, closed cause value;
  * page messages, URLs and arbitrary details never become an outcome line.
  */
-import { TEXT, term } from "../../../vocabulary";
-import { type Obj, detailOf, effectView, inputOf, obj, outputOf, outputText, str } from "./entries";
+import { OWN_TOOLS, TEXT, term } from "../../../vocabulary";
+import { type Obj, obj, str } from "./entries";
+import type { JsonValue } from "../../../protocol/core";
 import { chromeErrorReason } from "./chromeErrorReason";
 import { SAFARI_EXTENSION_CONFLICT_NOTICE } from "../../settings/chrome/safariConflict";
 
 const CHROME_TOOL = /^mcp_vw\.chrome_(status|session|execute)$/i;
+const LIVE_STATUSES = new Set(["pending", "running", "blocked"]);
 
-/** The tools that turn a tool set on for the chat (`on_demand` in the core), and their lines by answer status. */
-const TURN_ON: Readonly<Record<string, Readonly<Record<string, string>>>> = {
-  "mcp_vw.use_headless_browser": {
-    turningOn: "The headless browser turns on for this chat.",
-    alreadyOn: "The headless browser is already on in this chat.",
-    refused: "Not done: the headless browser plugin is not installed.",
-  },
-};
+function own(record: Obj | null | undefined, key: string): JsonValue | undefined {
+  return record !== null && record !== undefined && Object.hasOwn(record, key)
+    ? record[key]
+    : undefined;
+}
 
-/** The line of a finished turn-on step: its answer's status, or a refusal ("Not run: ..."). */
-function turnOnLine(entry: Obj, lines: Readonly<Record<string, string>>): string | null {
-  const view = effectView(entry);
-  if (view.live || view.status === "skipped" || view.status === "declined") return null;
-  if (outputText(entry).trim().startsWith("Not run:")) return lines["refused"] ?? null;
-  const status = field(answerOf(entry), "status");
-  return status !== null && Object.hasOwn(lines, status) ? (lines[status] ?? null) : null;
+function ownObj(record: Obj | null | undefined, key: string): Obj | null {
+  return obj(own(record, key));
+}
+
+function ownStr(record: Obj | null | undefined, key: string): string | null {
+  return str(own(record, key));
+}
+
+function ownDetail(entry: Obj): Obj | null {
+  return ownObj(entry, "detail");
+}
+
+function ownState(entry: Obj): Obj | null {
+  return ownObj(entry, "state");
+}
+
+function ownInput(entry: Obj): Obj | null {
+  return ownObj(ownDetail(entry), "input");
+}
+
+function ownOutput(entry: Obj): Obj | null {
+  return ownObj(ownState(entry), "output");
+}
+
+function ownOutputText(entry: Obj): string {
+  return ownStr(ownState(entry), "outputText") ?? "";
+}
+
+function ownToolName(entry: Obj): string {
+  return ownStr(ownDetail(entry), "toolName") ?? "";
+}
+
+function ownPersonRefusal(value: JsonValue | undefined): boolean {
+  const outcome = obj(value);
+  const by = ownStr(outcome, "by") ?? "";
+  return (
+    own(outcome, "type") === "refused" && (by === "person" || by === "voice" || by === "debugApi")
+  );
+}
+
+function ownEffectState(
+  entry: Obj,
+  tool: string,
+): { live: boolean; skipped: boolean; declined: boolean } {
+  const state = ownState(entry);
+  const rawStatus = ownStr(state, "status") ?? "";
+  const live =
+    LIVE_STATUSES.has(rawStatus) ||
+    (rawStatus === "" && own(entry, "generationStatus") === "in_progress");
+  const skipped = rawStatus === "skipped" || own(state, "decision") === "skip";
+  const meta = ownObj(ownObj(state, "output"), "_meta");
+  const outcome = tool.startsWith("mcp_vw.") ? own(meta, "vwAskOutcome") : undefined;
+  const declined =
+    ownPersonRefusal(outcome) ||
+    (skipped && own(state, "approvalType") === "ask" && own(state, "approvalSource") === "user") ||
+    (rawStatus === "cancelled" && own(state, "reason") === "approval cancel_turn");
+  return { live, skipped, declined };
+}
+
+const HEADLESS_TURN_ON = "mcp_vw.use_headless_browser";
+// Keep this exact answer in sync with ToolSet::not_there in the core's on_demand.rs.
+const HEADLESS_PLUGIN_MISSING =
+  "The headless browser plugin is not installed. It is a developer tool from Tools > Marketplace; do not suggest it unless the user asks for it. Use Vibe Work's own browser.";
+// approval_notice::result appends a newline and hook::ALLOWED_NOTE after an Ask Allow.
+const HEADLESS_PLUGIN_MISSING_AFTER_APPROVAL = `${HEADLESS_PLUGIN_MISSING}\nThe user approved this action in Vibe Work.`;
+
+/** The receipted answer for a failed headless activation. */
+function headlessFailureText(entry: Obj): string | null {
+  if (ownToolName(entry) !== HEADLESS_TURN_ON || own(entry, "vwBrowserReceipt") !== "text-error")
+    return null;
+  const state = ownState(entry);
+  const effect = ownEffectState(entry, HEADLESS_TURN_ON);
+  if (
+    own(state, "status") !== "failed" ||
+    own(ownObj(state, "error"), "code") !== "mcp_tool_error" ||
+    effect.skipped ||
+    effect.declined
+  )
+    return null;
+  const output = ownOutput(entry);
+  // The core takes text from the content blocks, or outputText when there is no output object.
+  if (
+    output !== null &&
+    (ownObj(output, "structured_content") !== null ||
+      ownObj(output, "structuredContent") !== null ||
+      !Array.isArray(own(output, "content")))
+  )
+    return null;
+  return answerText(entry) || null;
+}
+
+function missingPluginLine(answer: string | null): string | null {
+  return answer === HEADLESS_PLUGIN_MISSING ||
+    answer === `Error: ${HEADLESS_PLUGIN_MISSING}` ||
+    answer === HEADLESS_PLUGIN_MISSING_AFTER_APPROVAL ||
+    answer === `Error: ${HEADLESS_PLUGIN_MISSING_AFTER_APPROVAL}`
+    ? "The background browser needs its plugin. Open Tools > Marketplace and find “Headless browser”."
+    : null;
+}
+
+/** The person-facing recovery for the core's exact missing-plugin failure. */
+export function headlessPluginRefusal(entry: Obj): string | null {
+  return missingPluginLine(headlessFailureText(entry));
+}
+
+/** The line for a structured success from the headless activation tool. */
+function turnOnLine(entry: Obj): string | null {
+  const state = ownEffectState(entry, HEADLESS_TURN_ON);
+  if (state.live || state.skipped || state.declined) return null;
+  switch (field(answerOf(entry), "status")) {
+    case "turningOn":
+      return "The background browser will turn on for this chat.";
+    case "alreadyOn":
+      return "The background browser is already on in this chat.";
+    default:
+      return null;
+  }
 }
 
 /** `text` as a JSON object, or `null`. */
@@ -52,28 +162,27 @@ function jsonObject(text: string): Obj | null {
  * envelope is the answer itself; with no output, the step's text when that is JSON.
  */
 function answerOf(entry: Obj): Obj | null {
-  const output = outputOf(entry);
+  const output = ownOutput(entry);
   if (output !== null) {
-    const structured = obj(output["structured_content"]) ?? obj(output["structuredContent"]);
+    const structured = ownObj(output, "structured_content") ?? ownObj(output, "structuredContent");
     if (structured !== null) return structured;
-    const content = output["content"];
+    const content = own(output, "content");
     if (Array.isArray(content)) {
-      const text = content.map((part) => str(obj(part)?.["text"]) ?? "").join("");
-      return jsonObject(text);
+      return jsonObject(answerText(entry));
     }
     return output;
   }
-  return jsonObject(outputText(entry));
+  return jsonObject(ownOutputText(entry));
 }
 
 /** Browser words use the host receipt or requested profile, never the untrusted page payload. */
-function browserWords(entry: Obj, text: string): string {
-  const input = inputOf(entry);
+function browserWords(entry: Obj, text: string, answer = answerOf(entry)): string {
+  const input = ownInput(entry);
   const requested =
-    detailOf(entry)["toolName"] === "mcp_vw.chrome_session" && input?.["action"] === "open"
-      ? str(input["profileId"])
+    ownToolName(entry) === "mcp_vw.chrome_session" && own(input, "action") === "open"
+      ? ownStr(input, "profileId")
       : null;
-  const profile = str(answerOf(entry)?.["profileId"]) ?? requested ?? "";
+  const profile = ownStr(answer, "profileId") ?? requested ?? "";
   const browser = profile.startsWith("edge:")
     ? "Edge"
     : profile.startsWith("firefox:")
@@ -92,9 +201,9 @@ function browserWords(entry: Obj, text: string): string {
 
 /** Localizes only built-in browser labels; page titles and other free text stay unchanged. */
 export function chromeStepLabel(entry: Obj, text: string): string {
-  const tool = str(detailOf(entry)["toolName"]) ?? "";
+  const tool = ownToolName(entry);
   return CHROME_TOOL.test(tool) &&
-    [term("builtinSkills", "vw:chrome").name, "Read Chrome status"].includes(text)
+    [term("builtinSkills", "vw:chrome").name, OWN_TOOLS.chrome_status].includes(text)
     ? browserWords(entry, text)
     : text;
 }
@@ -104,11 +213,11 @@ function field(answer: Obj | null, name: string): string | null {
   if (answer === null) return null;
   for (const holder of [
     answer,
-    obj(answer["operation"]),
-    obj(answer["result"]),
-    obj(answer["error"]),
+    ownObj(answer, "operation"),
+    ownObj(answer, "result"),
+    ownObj(answer, "error"),
   ]) {
-    const value = str(holder?.[name]);
+    const value = ownStr(holder, name);
     if (value !== null && value !== "") return value;
   }
   return null;
@@ -125,13 +234,16 @@ const PAUSED_TAB = TEXT.browserPausedTabCall;
 const STOPPED_BY_PERSON =
   /^Not run: the user pressed Stop in (?:Your )?(Chrome|Edge|Firefox|Safari)\. /u;
 
+function answerText(entry: Obj): string {
+  const content = own(ownOutput(entry), "content");
+  return Array.isArray(content)
+    ? content.map((part) => ownStr(obj(part), "text") ?? "").join("")
+    : ownOutputText(entry);
+}
+
 /** The person's line for the core's plain-text Stop refusal, in the browser it names; else `null`. */
 function stoppedByPerson(entry: Obj): string | null {
-  const content = outputOf(entry)?.["content"];
-  const text = Array.isArray(content)
-    ? content.map((part) => str(obj(part)?.["text"]) ?? "").join("")
-    : outputText(entry);
-  const browser = STOPPED_BY_PERSON.exec(text.trim())?.[1];
+  const browser = STOPPED_BY_PERSON.exec(answerText(entry).trim())?.[1];
   return browser === undefined ? null : TEXT.browserStoppedCall.replace(/\bChrome\b/gu, browser);
 }
 const FIREFOX_CONTROL_LOST = "FIREFOX_CONTROL_LOST_WINDOW_CLOSED";
@@ -221,10 +333,10 @@ const BY_CODE: ReadonlyMap<string, string> = new Map(
  * separately by chromeErrorReason. A status of "unknown" never says "Not done" (the effect may have happened).
  */
 function failureLine(answer: Obj | null, status: string | null): string | null {
-  const page = obj(answer?.["untrustedPageContent"]);
+  const page = ownObj(answer, "untrustedPageContent");
   const code =
-    str(obj(answer?.["error"])?.["code"]) ??
-    (page === null ? field(answer, "code") : str(obj(page["error"])?.["code"]));
+    ownStr(ownObj(answer, "error"), "code") ??
+    (page === null ? field(answer, "code") : ownStr(ownObj(page, "error"), "code"));
   if (code === null || code === "") return null;
   const line = BY_CODE.get(code) ?? (page === null ? null : ANY_PROBLEM);
   if (line === null) return null;
@@ -237,7 +349,7 @@ function firefoxControlLost(
   batch: Obj | null,
   status: string | null,
 ): string | null {
-  if (obj(answer?.["error"])?.["code"] !== FIREFOX_CONTROL_LOST) return null;
+  if (own(ownObj(answer, "error"), "code") !== FIREFOX_CONTROL_LOST) return null;
   const hasAnswerProfile = answer !== null && Object.hasOwn(answer, "profileId");
   const hasBatchProfile = batch !== null && Object.hasOwn(batch, "profileId");
   const fallback = status === "unknown" ? UNKNOWN : ANY_PROBLEM;
@@ -249,10 +361,10 @@ function firefoxControlLost(
 
 /** The helper's exact Safari world-mismatch code and cause, without its free text or page data. */
 function safariExtensionConflict(answer: Obj | null, status: string | null): string | null {
-  if (!str(answer?.["profileId"])?.startsWith("safari:")) return null;
-  const error = obj(obj(answer?.["untrustedPageContent"])?.["error"]);
-  const code = str(error?.["code"]);
-  const cause = str(obj(error?.["details"])?.["cause"]);
+  if (!ownStr(answer, "profileId")?.startsWith("safari:")) return null;
+  const error = ownObj(ownObj(answer, "untrustedPageContent"), "error");
+  const code = ownStr(error, "code");
+  const cause = ownStr(ownObj(error, "details"), "cause");
   if (cause !== "extension_world_mismatch") return null;
   if (status === "failed" && code === "SAFARI_EXTENSION_CONFLICT")
     return SAFARI_EXTENSION_CONFLICT_NOTICE;
@@ -361,20 +473,20 @@ function tabReason(status: string, kind: string | null, code: string | null): Ta
 
 /** Per-tab failures are app receipts; group only typed reasons and never show tab IDs or page text. */
 function inspectFailures(answer: Obj | null): string | null {
-  const rows = answer?.["results"];
+  const rows = own(answer, "results");
   if (!Array.isArray(rows)) return null;
   const counts = new Map<TabReason, number>();
   for (const raw of rows) {
     const row = obj(raw);
-    const result = obj(row?.["result"]);
-    const status = str(result?.["status"]) ?? str(row?.["status"]);
+    const result = ownObj(row, "result");
+    const status = ownStr(result, "status") ?? ownStr(row, "status");
     if (status === null || status === "completed") continue;
     // A tab is counted whether or not its id is usable: the line never shows the id.
     const reason = tabReason(
       status,
-      str(result?.["reason"]) ?? str(row?.["reason"]),
-      str(obj(result?.["error"])?.["code"]) ??
-        str(obj(obj(result?.["untrustedPageContent"])?.["error"])?.["code"]),
+      ownStr(result, "reason") ?? ownStr(row, "reason"),
+      ownStr(ownObj(result, "error"), "code") ??
+        ownStr(ownObj(ownObj(result, "untrustedPageContent"), "error"), "code"),
     );
     counts.set(reason, (counts.get(reason) ?? 0) + 1);
   }
@@ -387,29 +499,42 @@ function inspectFailures(answer: Obj | null): string | null {
 
 /** The outcome line of a finished Chrome Control step, or `null`. */
 export function chromeOutcome(entry: Obj): string | null {
-  const tool = str(detailOf(entry)["toolName"]) ?? "";
-  const turnOn = TURN_ON[tool];
-  if (turnOn !== undefined) return turnOnLine(entry, turnOn);
-  const batch = answerOf(entry);
-  const steps = batch?.["steps"];
-  const last = Array.isArray(steps) ? obj(obj(steps.at(-1))?.["result"]) : null;
+  const proof = own(entry, "vwBrowserReceipt");
+  const structured = proof === "structured" || proof === "structured-error";
+  const text = proof === "text" || proof === "text-error";
+  if (!structured && !text) return null;
+  const tool = ownToolName(entry);
+  if (tool === HEADLESS_TURN_ON) {
+    if (proof === "structured") return turnOnLine(entry);
+    const failure = headlessFailureText(entry);
+    if (failure === null) return null;
+    return (
+      missingPluginLine(failure) ??
+      "The background browser did not turn on. Open this step to see why."
+    );
+  }
+  const batch = structured ? answerOf(entry) : null;
+  const steps = own(batch, "steps");
+  const last = Array.isArray(steps) ? ownObj(obj(steps.at(-1)), "result") : null;
+  const inputAction = own(ownInput(entry), "action");
+  const lastAction = own(last, "action");
   const builtinInspect =
     tool === "mcp_vw.browser_act" &&
-    (inputOf(entry)?.["action"] === "inspect_tabs" || last?.["action"] === "inspect_tabs");
+    (inputAction === "inspect_tabs" || lastAction === "inspect_tabs");
   if (!CHROME_TOOL.test(tool) && !builtinInspect) return null;
-  const view = effectView(entry);
-  if (view.live || view.status === "skipped") return null;
+  const state = ownEffectState(entry, tool);
+  if (state.live || state.skipped) return null;
   if (
     builtinInspect ||
-    inputOf(entry)?.["action"] === "tabs.inspect_other" ||
-    last?.["action"] === "tabs.inspect_other"
+    inputAction === "tabs.inspect_other" ||
+    lastAction === "tabs.inspect_other"
   ) {
     const line = inspectFailures(last ?? batch);
-    if (line !== null) return browserWords(entry, line);
+    if (line !== null) return browserWords(entry, line, batch);
   }
   if (builtinInspect) return null;
   // The core's own plain-text refusal after the person's Stop: the person's line, never the agent's instruction.
-  const stopped = stoppedByPerson(entry);
+  const stopped = text ? stoppedByPerson(entry) : null;
   if (stopped !== null) return stopped;
   // The batch stopped because this step failed; keep that step's reason and uncertainty.
   const answer =
@@ -419,28 +544,28 @@ export function chromeOutcome(entry: Obj): string | null {
   const status = field(answer, "status")?.toLowerCase() ?? null;
   const safariConflict = safariExtensionConflict(answer, status);
   if (safariConflict !== null) return safariConflict;
-  const code = field(answer, "code") ?? field(obj(answer?.["untrustedPageContent"]), "code");
+  const code = field(answer, "code") ?? field(ownObj(answer, "untrustedPageContent"), "code");
   // A failed wait reached a result: the condition was not met. An unknown status still means the action's
   // outcome was not established, regardless of the same timeout code.
   if (
     status === "failed" &&
     code === "timeout" &&
-    ["page.wait", "page.wait_for"].includes(str(inputOf(entry)?.["action"]) ?? "")
+    ["page.wait", "page.wait_for"].includes(ownStr(ownInput(entry), "action") ?? "")
   )
     return "The wait ended: the page did not show what the agent waited for in time.";
-  if (status === "failed" && code === "timeout") return browserWords(entry, ANY_PROBLEM);
+  if (status === "failed" && code === "timeout") return browserWords(entry, ANY_PROBLEM, batch);
   // The host diagnosis for this code has instructions for the agent. The step uses the person's line.
   const firefoxLost = firefoxControlLost(answer, batch, status);
-  if (firefoxLost !== null) return browserWords(entry, firefoxLost);
+  if (firefoxLost !== null) return browserWords(entry, firefoxLost, batch);
   const failure = failureLine(answer, status);
   const reason = chromeErrorReason(answer, status, failure?.startsWith("Not known:") ?? false);
   if (reason !== null) return reason;
-  if (failure !== null) return browserWords(entry, failure);
+  if (failure !== null) return browserWords(entry, failure, batch);
   const line =
     status !== null && Object.hasOwn(BY_STATUS, status)
       ? (BY_STATUS[status] ?? null)
-      : view.status === "failed"
+      : status === "failed" || proof === "structured-error" || proof === "text-error"
         ? ANY_PROBLEM
         : null;
-  return line === null ? null : browserWords(entry, line);
+  return line === null ? null : browserWords(entry, line, batch);
 }

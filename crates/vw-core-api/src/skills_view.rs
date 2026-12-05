@@ -152,6 +152,10 @@ pub struct SkillRow {
     pub locked: bool,
     /// Plugin/config explanation, absent for an unlocked skill.
     pub lock_reason: Option<String>,
+    /// Display only: the owning plugin from the same chat's native catalog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub plugin_name: Option<String>,
     /// Exact active/sole copy's scope.
     pub scope: Option<String>,
     /// Exact active/sole registry identity, or sole catalog id.

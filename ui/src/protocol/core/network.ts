@@ -17,6 +17,10 @@ changes: NetworkChanges, };
 
 export type NetworkChanges = {
 /**
+ * Whether to use the saved proxy addresses or the system proxy. Only the person can change it.
+ */
+proxyEnabled?: boolean,
+/**
  * `HTTP_PROXY`: the proxy for http requests, `http://host:port` (a sign-in may precede the host).
  */
 httpProxy?: string,
@@ -66,6 +70,18 @@ outcome: NetworkTestView, } | { "kind": "refused",
 problems: Array<NetworkProblem>, };
 
 export type NetworkView = {
+/**
+ * The saved mode. Absent for the default (proxy on).
+ */
+proxyEnabled?: boolean,
+/**
+ * True if the current process environment forces use of a proxy.
+ */
+proxyForced?: boolean,
+/**
+ * Whether the Vibe child needs Vibe Work to restart to get the saved proxy mode.
+ */
+proxyRestartNeeded?: boolean,
 /**
  * `HTTP_PROXY`.
  */

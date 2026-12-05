@@ -170,12 +170,14 @@ pub(crate) fn owned_by_parent<'a>(
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, CoreError>> + Send + 'a>> {
     Box::pin(async move { OwnershipReads::default().owned(shared, session).await })
 }
-/// Keeps the shared dispatch future bounded while checking session-end admission.
+/// Checks session-end admission and returns the fresh, guarded session for a Delete dialog.
 pub(crate) fn check_delete<'a>(
     shared: &'a Shared,
     method: &'a str,
     params: &'a Value,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), CoreError>> + Send + 'a>> {
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<Option<Value>, CoreError>> + Send + 'a>,
+> {
     Box::pin(check_delete_inner(shared, method, params))
 }
 /// Refuses only a still-owned child, for UI and raw Debug API deletes alike.
@@ -183,15 +185,15 @@ async fn check_delete_inner(
     shared: &Shared,
     method: &str,
     params: &Value,
-) -> Result<(), CoreError> {
+) -> Result<Option<Value>, CoreError> {
     crate::session_end::check_archive(shared, method, params)?;
     if method != "session/delete" {
-        return Ok(());
+        return Ok(None);
     }
     let Some(id) = params["sessionId"].as_str() else {
-        return Ok(());
+        return Ok(None);
     };
-    let state = match read(shared, id).await {
+    let mut state = match read(shared, id).await {
         Ok(state) => state,
         // Damaged stores still need the existing confirmed deletion repair path. An
         // unreadable target provides no ownership evidence; the gate and no-follow cleanup still
@@ -202,12 +204,15 @@ async fn check_delete_inner(
                 Some("not_found" | "internal_error")
             ) =>
         {
-            return Ok(());
+            return Ok(None);
         }
         Err(error) => return Err(error),
     };
     if owned_by_parent(shared, &state["session"]).await? {
         return Err(CoreError::new(ErrorCode::Denied, REFUSAL).with_method(method));
     }
-    Ok(())
+    Ok(state.get_mut("session").map(|session| {
+        crate::title_guard::withhold_in(shared, session);
+        std::mem::take(session)
+    }))
 }

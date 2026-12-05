@@ -116,8 +116,6 @@ fn mcp_add_parts(params: &Value, parts: &mut Vec<String>) {
 /// Plain action for each confirmed method, or the gate rule's specific description.
 fn action_sentence<'a>(method: &str, params: &Value, base: &'a str) -> &'a str {
     match method {
-        "agents/install" => "Install an agent that can run code in Vibe Work?",
-        "agents/uninstall" => "Uninstall an agent from Vibe Work?",
         // Name the certificate only when this write sets one (SSL_CERT_FILE / SSL_CERT_DIR with a value).
         "config/proxy/write"
             if ["SSL_CERT_FILE", "SSL_CERT_DIR"].iter().any(|key| {
@@ -138,9 +136,7 @@ fn action_sentence<'a>(method: &str, params: &Value, base: &'a str) -> &'a str {
         }
         "mcp/login" | "mcp_catalog/login" => "Open the sign-in page for this MCP server?",
         "projectLinks/inspectRoot" => "Inspect this project root for a link?",
-        "projectLinks/list" => "List project links?",
         "projectLinks/resolveRoot" => "Resolve this project-link root?",
-        "projectLinks/save" => "Save this project link?",
         "projectLinks/unlink" => "Unlink this project location?",
         "skills/convertLocal" => {
             "Convert a local skill for use in Vibe? It may provide instructions or code to an agent."

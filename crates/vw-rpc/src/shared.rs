@@ -37,6 +37,7 @@ struct Pending {
     method: String,
     attaches: bool,
     stops: Option<String>,
+    committed: bool,
     tx: oneshot::Sender<Reply>,
 }
 
@@ -202,6 +203,7 @@ impl Shared {
                         | "session/history/clear"
                 ) || (method == "session/fork" && params["attach"] != false),
                 stops,
+                committed: false,
                 tx,
             },
         );
@@ -215,7 +217,8 @@ impl Shared {
         let removed = state.pending.remove(&id);
         if self.config.interrupt_before_close
             && removed.as_ref().is_some_and(|pending| {
-                !matches!(pending.method.as_str(), "session/read" | "runtime/read")
+                pending.committed
+                    && !matches!(pending.method.as_str(), "session/read" | "runtime/read")
             })
         {
             // Vibe can execute an admitted request after its caller abandons the response.
@@ -226,8 +229,24 @@ impl Shared {
         removed.is_some()
     }
 
-    /// Removes a request whose frame was never written (a local commit check refused it). Nothing
-    /// reached Vibe, so unlike `forget` this never marks the channel uncertain.
+    /// Marks and enqueues the frame under the same lock used to remove pending requests.
+    pub(crate) fn commit(&self, id: i64, send: impl FnOnce()) {
+        let mut state = locked(&self.state);
+        if let Some(pending) = state.pending.get_mut(&id) {
+            pending.committed = true;
+        }
+        send();
+    }
+
+    pub(crate) fn has_committed_request(&self, method: &str) -> bool {
+        locked(&self.state)
+            .pending
+            .values()
+            .any(|pending| pending.committed && pending.method == method)
+    }
+
+    /// Removes a request whose frame never reached the writer queue because its commit check
+    /// refused it. This leaves the channel's existing uncertainty unchanged.
     pub(crate) fn forget_unsent(&self, id: i64) {
         locked(&self.state).pending.remove(&id);
     }
@@ -246,6 +265,7 @@ impl Shared {
             attaches,
             stops,
             tx,
+            ..
         }) = pending
         else {
             drop(state);

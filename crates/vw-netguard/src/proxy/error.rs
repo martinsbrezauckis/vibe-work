@@ -1,5 +1,8 @@
 //! Proxy failure states and agent instructions, shared by discovery and transports. Never hold remote text.
 
+/// The reason shared by app-owned relay failures and the agent's model reply.
+pub const PROXY_LOOKUP_FAILED: &str = "The proxy did not answer. Your saved messages are kept. Turn the proxy off in Settings or retry in the app window.";
+
 /// A proxy failure with fixed, credential-free text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -30,7 +33,7 @@ impl Error {
     pub fn state(self) -> &'static str {
         match self {
             Self::Configuration => "The proxy settings are not valid.",
-            Self::Discovery => "The system proxy could not be resolved.",
+            Self::Discovery => PROXY_LOOKUP_FAILED,
             Self::Unreachable | Self::ProxyUnreachable => "The proxy could not be reached.",
             Self::Timeout => "The proxy did not answer in time.",
             Self::Certificate => "The proxy certificate could not be verified.",
@@ -49,9 +52,7 @@ impl Error {
             Self::Configuration => {
                 "The configured proxy or PAC result is invalid or unsupported. Ask the user to check Settings > Network or the system proxy. Do not bypass the guard."
             }
-            Self::Discovery => {
-                "The OS proxy/PAC resolver failed or is unavailable. Ask the user to check the system proxy; on Linux install libproxy with the desktop/PAC backend or set a manual proxy in Settings > Network. Do not retry directly."
-            }
+            Self::Discovery => PROXY_LOOKUP_FAILED,
             Self::Unreachable => {
                 "The configured proxy could not be reached. Ask the user to check their network and proxy address, then retry. Do not bypass the proxy."
             }

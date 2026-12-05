@@ -17,7 +17,7 @@ export function ServerList(): ReactElement {
   const servers = useConnectors((s) => s.view?.servers ?? null);
   const selected = useConnectors((s) => s.selected);
   const actions = useConnectorActions();
-  const list = servers ?? [];
+  const list = (servers ?? []).filter((server) => server.source !== "verified-cut");
   return (
     <section className="cgroup cservers" aria-labelledby="cservers-h">
       <div className="cgroup-head">

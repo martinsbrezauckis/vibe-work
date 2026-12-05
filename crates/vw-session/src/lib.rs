@@ -23,6 +23,7 @@ mod patch;
 mod reducer;
 mod session;
 mod store;
+mod subagent_stop;
 
 pub use activity::Activity;
 pub use anomaly::{Anomalies, AnomalyCounts, AnomalyKind, AnomalyRecord};

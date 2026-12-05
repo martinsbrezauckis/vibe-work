@@ -100,6 +100,14 @@ pub enum Command {
         /// Session id.
         session_id: String,
     },
+    /// Dismisses the displayed child Stop notice in one chat. Only the app's own window or
+    /// a client connected through the Debug API can dismiss it, never the agent's own tools.
+    DismissSubagentStopNotice {
+        /// Chat showing the notice.
+        session_id: String,
+        /// Identity from the displayed notice.
+        notice_id: String,
+    },
     /// Cancel a server-held queue edit belonging to this core after its editor has disappeared.
     CancelOrphanedQueueEdit {
         /// Session id.

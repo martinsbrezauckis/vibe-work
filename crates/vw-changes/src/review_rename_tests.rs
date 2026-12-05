@@ -48,6 +48,9 @@ impl Fixture {
         git(&repo, &["config", "user.name", "Example"]);
         git(&repo, &["config", "user.email", "example@example.test"]);
         for (name, bytes) in files {
+            if let Some(folder) = Path::new(name).parent() {
+                std::fs::create_dir_all(repo.join(folder)).unwrap();
+            }
             std::fs::write(repo.join(name), bytes).unwrap();
             git(&repo, &["add", name]);
         }
@@ -230,11 +233,12 @@ fn a_new_name_that_changed_after_the_diff_is_not_deleted_by_revert_on_the_row() 
     f.mv("notes.txt", "moved.txt");
     let hook = swap_same_length(&f, "moved.txt");
     let result = revert_row(&baseline, "moved.txt", &["moved.txt"], hook);
-    assert!(
-        matches!(result, Err(ChangesError::Stale { .. })),
-        "{result:?}"
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "Revert stopped after changing some files. The other files were not changed. Open Changes again to see what remains."
     );
     assert_eq!(f.text("moved.txt").as_deref(), Some("kept in g1t\n"));
+    assert_eq!(f.text("notes.txt").as_deref(), Some("kept in git\n"));
 }
 
 #[test]
@@ -243,11 +247,12 @@ fn a_new_name_that_changed_after_the_diff_is_not_deleted_by_revert_all() {
     f.mv("notes.txt", "moved.txt");
     let hook = swap_same_length(&f, "moved.txt");
     let result = revert_all(&baseline, &["moved.txt"], hook);
-    assert!(
-        matches!(result, Err(ChangesError::Stale { .. })),
-        "{result:?}"
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "Revert stopped after changing some files. The other files were not changed. Open Changes again to see what remains."
     );
     assert_eq!(f.text("moved.txt").as_deref(), Some("kept in g1t\n"));
+    assert_eq!(f.text("notes.txt").as_deref(), Some("kept in git\n"));
 }
 
 /// A binary file is re-read in full at the action (up to the comparison limit), so an older one that the chat
@@ -323,10 +328,11 @@ fn a_large_renamed_binary_that_changed_after_the_diff_is_not_deleted() {
     f.mv("data.bin", "moved.bin");
     let hook = flip_last_byte(f.repo.join("moved.bin"));
     let result = revert_all(&baseline, &["moved.bin"], hook);
-    assert!(
-        matches!(result, Err(ChangesError::Stale { .. })),
-        "{result:?}"
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "Revert stopped after changing some files. The other files were not changed. Open Changes again to see what remains."
     );
+    assert_eq!(std::fs::read(f.repo.join("data.bin")).unwrap(), base);
     let mut now = base;
     *now.last_mut().unwrap() = 2;
     assert_eq!(std::fs::read(f.repo.join("moved.bin")).unwrap(), now);
@@ -566,4 +572,149 @@ fn an_unchanged_too_large_edit_can_be_reverted() {
     let result = revert_row(&baseline, "big.txt", &[], || {});
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(std::fs::read(f.repo.join("big.txt")).unwrap(), base);
+}
+
+fn git_bytes(repo: &Path, args: &[&str]) -> Vec<u8> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "git {args:?}");
+    output.stdout
+}
+
+#[test]
+fn a_new_file_added_to_git_during_revert_is_kept() {
+    let (f, baseline) = Fixture::new(&[("tracked", NOTES)], &[]);
+    std::fs::write(f.repo.join("new.txt"), b"new content\n").unwrap();
+    let head = git_bytes(&f.repo, &["rev-parse", "HEAD"]);
+    for target_all in [false, true] {
+        let result = if target_all {
+            revert_all(&baseline, &["new.txt"], || {
+                git(&f.repo, &["add", "new.txt"]);
+            })
+        } else {
+            revert_row(&baseline, "new.txt", &["new.txt"], || {
+                git(&f.repo, &["add", "new.txt"]);
+            })
+        };
+        assert!(
+            result.is_err(),
+            "newly tracked file must be kept (all={target_all}): {result:?}"
+        );
+        assert_eq!(
+            std::fs::read(f.repo.join("new.txt")).unwrap(),
+            b"new content\n"
+        );
+        assert_eq!(std::fs::read(f.repo.join("tracked")).unwrap(), NOTES);
+        let indexed = git_bytes(&f.repo, &["show", ":new.txt"]);
+        assert_eq!(indexed, b"new content\n");
+        assert_eq!(git_bytes(&f.repo, &["rev-parse", "HEAD"]), head);
+        git(&f.repo, &["reset", "-q", "HEAD", "--", "new.txt"]);
+    }
+}
+
+#[test]
+fn a_new_file_ignored_during_revert_is_kept() {
+    let (f, baseline) = Fixture::new(&[("tracked", NOTES)], &[]);
+    std::fs::write(f.repo.join("new.txt"), b"new content\n").unwrap();
+    let head = git_bytes(&f.repo, &["rev-parse", "HEAD"]);
+    let index = std::fs::read(f.repo.join(".git/index")).unwrap();
+    let result = revert_row(&baseline, "new.txt", &["new.txt"], || {
+        std::fs::write(f.repo.join(".gitignore"), b"new.txt\n").unwrap();
+    });
+    assert!(
+        result.is_err(),
+        "newly ignored file must be kept: {result:?}"
+    );
+    assert_eq!(
+        std::fs::read(f.repo.join("new.txt")).unwrap(),
+        b"new content\n"
+    );
+    assert_eq!(
+        std::fs::read(f.repo.join(".gitignore")).unwrap(),
+        b"new.txt\n"
+    );
+    assert_eq!(git_bytes(&f.repo, &["rev-parse", "HEAD"]), head);
+    assert_eq!(std::fs::read(f.repo.join(".git/index")).unwrap(), index);
+    assert_eq!(std::fs::read(f.repo.join("tracked")).unwrap(), NOTES);
+
+    // Control: removing the ignore rule lets ordinary chat-created Revert delete new.txt.
+    std::fs::remove_file(f.repo.join(".gitignore")).unwrap();
+    let ok = revert_row(&baseline, "new.txt", &["new.txt"], || {});
+    assert!(ok.is_ok(), "ordinary new file can be reverted: {ok:?}");
+    assert!(!f.repo.join("new.txt").exists());
+    assert_eq!(std::fs::read(f.repo.join("tracked")).unwrap(), NOTES);
+    assert_eq!(git_bytes(&f.repo, &["rev-parse", "HEAD"]), head);
+    assert_eq!(std::fs::read(f.repo.join(".git/index")).unwrap(), index);
+}
+
+#[test]
+fn indistinguishable_file_identifiers_refuse_with_an_accurate_reason() {
+    let (f, baseline) = Fixture::new(&[("tracked", NOTES)], &[]);
+    let link = f.repo.join("new.txt");
+    std::fs::hard_link(f.repo.join("tracked"), &link).unwrap();
+    // A hard link inherits the original file's modified time. Make the row eligible
+    // for deletion so this test reaches the separate alias check.
+    set_time(&link, SystemTime::now());
+    assert!(!row(&baseline, "new.txt").kept_on_revert);
+    let head = git_bytes(&f.repo, &["rev-parse", "HEAD"]);
+    let index = std::fs::read(f.repo.join(".git/index")).unwrap();
+    let result = revert_row(&baseline, "new.txt", &["new.txt"], || {});
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "Revert could not tell whether these paths refer to the same file. The files were kept. Check their names and try again."
+    );
+    assert_eq!(std::fs::read(f.repo.join("new.txt")).unwrap(), NOTES);
+    assert_eq!(std::fs::read(f.repo.join("tracked")).unwrap(), NOTES);
+    assert_eq!(git_bytes(&f.repo, &["rev-parse", "HEAD"]), head);
+    assert_eq!(std::fs::read(f.repo.join(".git/index")).unwrap(), index);
+}
+
+#[test]
+fn non_unique_inode_identifiers_refuse_deleting_revert_but_keep_edits_revertable() {
+    let (f, baseline) = Fixture::new(&[("tracked", NOTES)], &[]);
+    std::fs::write(f.repo.join("new.txt"), b"new content\n").unwrap();
+    std::fs::write(f.repo.join("tracked"), b"edited\n").unwrap();
+    let head = git_bytes(&f.repo, &["rev-parse", "HEAD"]);
+    let index = std::fs::read(f.repo.join(".git/index")).unwrap();
+    let fresh = crate::refresh(&baseline).unwrap();
+    let file = fresh.file("new.txt").unwrap();
+    let root =
+        crate::files::CheckedRoot::open(&baseline.repo().root, baseline.root_identity()).unwrap();
+    crate::files::NON_UNIQUE_IDENTITIES.with(|flag| flag.set(true));
+    let row_err = super::refuse_aliases(&baseline, &root, &fresh, &[file], false);
+    let edit_ok = super::refuse_aliases(
+        &baseline,
+        &root,
+        &fresh,
+        &[fresh.file("tracked").unwrap()],
+        false,
+    );
+    crate::files::NON_UNIQUE_IDENTITIES.with(|flag| flag.set(false));
+    assert_eq!(
+        row_err.unwrap_err().to_string(),
+        "Revert could not tell whether these paths refer to the same file. The files were kept. Check their names and try again."
+    );
+    assert!(edit_ok.is_ok(), "{edit_ok:?}");
+    assert_eq!(
+        std::fs::read(f.repo.join("new.txt")).unwrap(),
+        b"new content\n"
+    );
+    assert_eq!(git_bytes(&f.repo, &["rev-parse", "HEAD"]), head);
+    assert_eq!(std::fs::read(f.repo.join(".git/index")).unwrap(), index);
+}
+
+#[test]
+fn case_twin_cache_lists_parent_folder_once_across_multiple_targets() {
+    let (_f, baseline) = Fixture::new(&[("sub/a.txt", b"a\n"), ("sub/b.txt", b"b\n")], &[]);
+    let root =
+        crate::files::CheckedRoot::open(&baseline.repo().root, baseline.root_identity()).unwrap();
+    let mut cache = crate::files::CaseTwinCache::default();
+    assert!(cache.has_case_twin(&root, b"sub/A.txt").unwrap());
+    assert!(cache.has_case_twin(&root, b"sub/B.txt").unwrap());
+    assert!(!cache.has_case_twin(&root, b"sub/c.txt").unwrap());
+    assert_eq!(cache.dir_reads, 1);
 }

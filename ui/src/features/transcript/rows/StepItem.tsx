@@ -11,11 +11,12 @@
  */
 import { type ReactElement, memo } from "react";
 import { Walker } from "../../../components/Walker";
+import { effectPluginAttribution } from "../../../state/pluginText";
 
 import { useApp } from "../../shell/AppContext";
 import { useTranscriptUi } from "../hooks";
-import { chromeOutcome, chromeStepLabel } from "../model/chromeOutcome";
-import { type Obj, effectView, entryId } from "../model/entries";
+import { chromeOutcome, chromeStepLabel, headlessPluginRefusal } from "../model/chromeOutcome";
+import { type Obj, detailOf, effectView, entryId } from "../model/entries";
 import { VideoFrames } from "./VideoFrames";
 import { videoView } from "../model/video";
 import { StepBody } from "./StepBody";
@@ -50,8 +51,10 @@ export const StepItem = memo(function StepItem({ entry }: { entry: Obj }): React
   if (video !== null && !["declined", "skipped", "cancelled"].includes(view.status))
     view.verb = view.live ? "Reading video…" : "Video";
   const state = stateClass(view);
-  const label = `${open ? "Hide" : "Show"} details for ${view.verb} ${view.target}`;
-  const outcome = chromeOutcome(entry);
+  const plugin = effectPluginAttribution(detailOf(entry));
+  const label = `${open ? "Hide" : "Show"} details for ${view.verb} ${view.target}${plugin}`;
+  const refusal = open ? headlessPluginRefusal(entry) : null;
+  const outcome = refusal === null ? chromeOutcome(entry) : null;
   return (
     <div className={`step ${state}`} data-kind={view.kind || "generic"} data-entry-id={id}>
       <button
@@ -66,8 +69,9 @@ export const StepItem = memo(function StepItem({ entry }: { entry: Obj }): React
         }}
       >
         <span className="verb">{view.verb}</span>
-        <span className="target" title={view.target}>
+        <span className="target" title={view.target + plugin}>
           {view.target}
+          {plugin === "" ? null : <span className="cmuted">{plugin}</span>}
         </span>
         <span className="smeta">
           {view.live ? (
@@ -90,7 +94,7 @@ export const StepItem = memo(function StepItem({ entry }: { entry: Obj }): React
         </p>
       )}
       <VideoFrames entry={entry} />
-      {open ? <StepBody entry={entry} view={view} /> : null}
+      {open ? <StepBody entry={entry} view={view} refusal={refusal} /> : null}
     </div>
   );
 });

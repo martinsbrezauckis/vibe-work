@@ -37,7 +37,7 @@ import { useApp } from "../shell/AppContext";
 import { useKeyReadiness } from "../shell/KeyNotice";
 import { useHeldBy } from "../sessions/SessionHeldNote";
 import { useCoreState, useShellState } from "../shell/hooks";
-import { ChipsRow, QueueList, RetryRow, RunBar } from "./ComposerParts";
+import { ChipsRow, QueueList, RetryRow, RunBar, composerKeyHint } from "./ComposerParts";
 import { openCodeRef } from "../files/openCodeRef";
 import { DocPreview } from "./DocPreview";
 import { DocumentChips } from "./DocumentChips";
@@ -640,8 +640,8 @@ export default function Composer({ sessionId }: { sessionId: string }): ReactEle
             )
           ) : (
             <>
-              {running ? "Enter to steer · Tab to queue" : "Enter to send"} · Shift+Enter for a new
-              line ·{" "}
+              {/* A displayed turn can outlive the server that started it. */}
+              {composerKeyHint(running, staleTurn)} · Shift+Enter for a new line ·{" "}
               <span
                 title="Type / to choose commands and skills; arrows to select, Enter or Tab to choose, Escape to close"
                 aria-label="Type / to choose commands and skills; arrows to select, Enter or Tab to choose, Escape to close"

@@ -9,8 +9,8 @@ use serde_json::Value;
 /// Methods that need the session on a channel: Vibe answers them only for the session a channel has
 /// attached (`_handler.py` calls `_require_attached` / `_require_session` for them;
 /// `turn/start` for a session from a channel that does not hold it answers `not_found`). Before one
-/// of these, only a person's action may resume a detached session (`attaches_session`). Reads
-/// use an existing channel or let Vibe answer from the lobby; they never recover old work.
+/// of these, only a person's action may resume a detached session (`attaches_session`). Passive
+/// reads use an existing channel or let Vibe answer from the lobby; they never recover old work.
 /// Everything else that names a session
 /// works from the lobby for a stored session (read, rename, pin, archive, markAsSeen) or is not
 /// used yet. Session-channel methods include `turn/start`, `callback/result`, and
@@ -18,6 +18,8 @@ use serde_json::Value;
 const NEEDS_CHANNEL: &[&str] = &[
     // Runtime reads use an attached session; a deferred key refresh may leave the chat detached.
     "runtime/read",
+    // The composer calls this only for an explicit /reload-plugins, before and after the reload.
+    "plugin/info",
     "loops/list",
     "loops/create",
     // "Run now" starts a turn of the chat's runtime: a chat that was switched to its saved instructions first has no

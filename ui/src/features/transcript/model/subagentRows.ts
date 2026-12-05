@@ -10,7 +10,12 @@ export function subagentRows(
   childSessions: JsonValue | undefined,
 ): Row[] {
   return subagentCardsOf(cards, sessionId, childSessions).flatMap((card): Row[] =>
-    card.entry !== null && typeof card.entry === "object" && !Array.isArray(card.entry)
+    card.entry !== null &&
+    typeof card.entry === "object" &&
+    !Array.isArray(card.entry) &&
+    card.entry["id"] === card.callbackId &&
+    card.entry["callbackId"] === card.callbackId &&
+    card.entry["sessionId"] === card.sessionId
       ? [
           {
             kind: "callback",

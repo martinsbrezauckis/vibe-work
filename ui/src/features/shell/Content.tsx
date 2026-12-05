@@ -15,7 +15,7 @@
 import { FoldChatButton } from "./WindowStrips";
 import { TEXT } from "../../vocabulary";
 import { type ReactNode, useLayoutEffect, useRef } from "react";
-
+import { loadToolsPage } from "./loadToolsPage";
 import { BrandMark } from "../../components/BrandMark";
 import { Icon } from "../../components/Icon";
 import { createLazyComponent } from "../../components/LazyChunk";
@@ -66,23 +66,23 @@ export const LazyProjectsPage = createLazyComponent({
 export const LazyConnectorsPage = createLazyComponent({
   label: "Connectors",
   testIdPrefix: "shell.connectors-page",
-  load: async () => ({ default: (await import("../connectors/ConnectorsPage")).ConnectorsPage }),
+  load: () => loadToolsPage(import("../connectors/ConnectorsPage"), "ConnectorsPage"),
 });
 /** Skills page loaded on demand when opened. */
 export const LazySkillsPage = createLazyComponent({
   label: "Skills",
   testIdPrefix: "shell.skills-page",
-  load: async () => ({ default: (await import("../skills/SkillsPage")).SkillsPage }),
+  load: () => loadToolsPage(import("../skills/SkillsPage"), "SkillsPage"),
 });
 /** Marketplace page loaded on demand when opened. */
 export const LazyMarketplacePage = createLazyComponent({
   label: "Marketplace",
   testIdPrefix: "shell.marketplace-page",
-  load: async () => ({
-    default: (await import("../marketplace/MarketplacePage")).MarketplacePage,
-  }),
+  load: () => loadToolsPage(import("../marketplace/MarketplacePage"), "MarketplacePage"),
 });
-/** Libraries page loaded on demand when opened. */
+/**
+ * Libraries uses its own stylesheet when it opens.
+ */
 export const LazyLibrariesPage = createLazyComponent({
   label: "Libraries",
   testIdPrefix: "shell.libraries-page",
@@ -93,7 +93,7 @@ function ServerNote() {
   const server = useCoreState((s) => s.server);
   if (server.phase === "running" || server.phase === "connecting") return null;
   const text =
-    server.phase === "unavailable" || server.phase === "dead"
+    server.phase === "unavailable" || server.phase === "dead" || server.phase === "waitingForVault"
       ? server.reason
       : server.phase === "restarting"
         ? "Vibe stopped and is restarting."

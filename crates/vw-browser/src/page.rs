@@ -9,6 +9,42 @@ use crate::refs::PAGE_CLOSED;
 use crate::sessions::Actor;
 use vw_preview::{EngineError, MountId, PreviewError};
 
+/// The origin of a page read failure, established by the host rather than the error text.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PageErrorKind {
+    Other,
+    MissingMain,
+    ErrorPage,
+}
+
+/// A page read keeps native main-document failures distinct from ordinary refusals.
+#[derive(Debug)]
+pub(crate) struct PageError {
+    pub(crate) text: String,
+    pub(crate) kind: PageErrorKind,
+}
+
+impl std::fmt::Display for PageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl From<String> for PageError {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            kind: PageErrorKind::Other,
+        }
+    }
+}
+
+impl From<&str> for PageError {
+    fn from(text: &str) -> Self {
+        text.to_owned().into()
+    }
+}
+
 /// Longest wait for a page that is between documents to answer a script.
 pub(crate) const PAGE_SWAP_WAIT: Duration = Duration::from_secs(8);
 
@@ -152,6 +188,19 @@ impl Browser {
         allowed: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
         input: bool,
     ) -> Result<T, String> {
+        self.run_act_typed(session_id, script, mount, allowed, input)
+            .await
+            .map_err(|error| error.text)
+    }
+
+    pub(crate) async fn run_act_typed<T: serde::de::DeserializeOwned>(
+        &self,
+        session_id: &str,
+        script: String,
+        mount: Option<&MountId>,
+        allowed: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+        input: bool,
+    ) -> Result<T, PageError> {
         // A page between documents answers nothing ("the page changed while it was read"): WebKitGTK reports a load
         // that a newer navigation cancelled as finished with the NEW URL, so a
         // receipt can start while the page is still on its way. Such an answer is retried until the page is there,
@@ -164,7 +213,7 @@ impl Browser {
                 tokio::time::sleep(Duration::from_millis(300)).await;
             }
             if allowed.as_ref().is_some_and(|allowed| !allowed()) {
-                return Err("Not run: page ownership ended before input.".to_owned());
+                return Err("Not run: page ownership ended before input.".into());
             }
             let admitted_mount = mount.cloned().or_else(|| {
                 allowed
@@ -172,7 +221,7 @@ impl Browser {
                     .and_then(|_| self.service.page_mount(session_id))
             });
             if allowed.is_some() && admitted_mount.is_none() {
-                return Err(PAGE_CLOSED.to_owned());
+                return Err(PAGE_CLOSED.into());
             }
             let result = if let Some(frame) = self.frame_for_script(session_id, &script) {
                 let id = admitted_mount
@@ -196,7 +245,9 @@ impl Browser {
                 }
             };
             let raw = result.map_err(|error| {
-                if let Some((url, reason)) = self.navigation_refusal(session_id, None) {
+                let refusal = self.navigation_refusal(session_id, None);
+                let missing_main = refusal.is_none() && error.is_missing_main_document();
+                let text = if let Some((url, reason)) = refusal {
                     format!("{url} is not opened: {reason}")
                 } else if mount.is_some()
                     && matches!(error, PreviewError::Engine(EngineError::NotMounted))
@@ -204,13 +255,21 @@ impl Browser {
                     PAGE_CLOSED.to_owned()
                 } else {
                     preview_text(&error)
+                };
+                PageError {
+                    text,
+                    kind: if missing_main {
+                        PageErrorKind::MissingMain
+                    } else {
+                        PageErrorKind::Other
+                    },
                 }
             })?;
             match parse_answer(&raw) {
                 Ok(value) => return Ok(value),
                 Err(reason) => {
                     if let Some((url, reason)) = self.navigation_refusal(session_id, None) {
-                        return Err(format!("{url} is not opened: {reason}"));
+                        return Err(format!("{url} is not opened: {reason}").into());
                     }
                     let swapping = reason.starts_with("the page changed while it was read");
                     last = reason;
@@ -220,6 +279,6 @@ impl Browser {
                 }
             }
         }
-        Err(last)
+        Err(last.into())
     }
 }

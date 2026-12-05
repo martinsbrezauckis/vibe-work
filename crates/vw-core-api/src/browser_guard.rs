@@ -431,28 +431,10 @@ pub(crate) fn refresh_network_guard(shared: &Shared) {
     // set, else the guard keeps the system's proxy settings it read when it was bound.
     #[cfg(not(feature = "proxy-transports"))]
     let network = vw_mistral::network::current();
-    #[cfg(not(feature = "proxy-transports"))]
-    if network.has_proxy() {
-        guard.set_upstream(vw_netguard::Upstream::from_values(
-            network.http_proxy.as_deref(),
-            network.https_proxy.as_deref(),
-            network.all_proxy.as_deref(),
-            network.no_proxy.as_deref(),
-        ));
-    }
     #[cfg(feature = "proxy-transports")]
-    {
-        let network = vw_mistral::network::guard_current();
-        guard.set_upstream(
-            vw_netguard::Upstream::from_values(
-                network.http_proxy.as_deref(),
-                network.https_proxy.as_deref(),
-                network.all_proxy.as_deref(),
-                network.no_proxy.as_deref(),
-            )
-            .with_system_resolver()
-            .with_certificates(network.guard_certificates()),
-        );
+    let network = vw_mistral::network::guard_current();
+    if let Some(upstream) = network.browser_upstream(cfg!(feature = "proxy-transports")) {
+        guard.set_upstream(upstream);
     }
 }
 

@@ -175,6 +175,10 @@ pub struct FileChange {
     #[serde(skip)]
     #[cfg_attr(feature = "ts", ts(skip))]
     pub mode: Option<String>,
+    /// SHA-256 of the working-tree bytes (or symlink target) when computed (kept by core, never sent).
+    #[serde(skip)]
+    #[cfg_attr(feature = "ts", ts(skip))]
+    pub(crate) content_sha256: Option<String>,
 }
 
 /// The turn a file change is attributed to.

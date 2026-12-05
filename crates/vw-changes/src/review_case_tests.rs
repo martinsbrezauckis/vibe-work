@@ -747,7 +747,7 @@ fn a_single_symlink_is_refused_and_an_ordinary_row_can_still_revert() {
 
 #[cfg(windows)]
 #[test]
-fn a_deleted_baseline_symlink_is_refused_before_revert() {
+fn a_deleted_baseline_symlink_is_restored_as_a_link() {
     let created = std::cell::Cell::new(false);
     let (f, baseline) = Fixture::new_with(&[("a.txt", "base\n")], |repo| {
         git(repo, &["config", "core.symlinks", "true"]);
@@ -762,11 +762,35 @@ fn a_deleted_baseline_symlink_is_refused_before_revert() {
     if !created.get() {
         return;
     }
+    let target = std::fs::read_link(f.repo.join("z-link")).unwrap();
+    let index = std::fs::read(f.repo.join(".git/index")).unwrap();
+    let head = Command::new("git")
+        .arg("-C")
+        .arg(&f.repo)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap()
+        .stdout;
     std::fs::remove_file(f.repo.join("z-link")).unwrap();
     let result = revert_file(&baseline, "z-link", &[]);
+    assert!(result.is_ok(), "{result:?}");
     assert!(
-        matches!(result, Err(ChangesError::Refused(_))),
-        "{result:?}"
+        std::fs::symlink_metadata(f.repo.join("z-link"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
     );
-    assert!(std::fs::symlink_metadata(f.repo.join("z-link")).is_err());
+    assert_eq!(std::fs::read_link(f.repo.join("z-link")).unwrap(), target);
+    assert_eq!(std::fs::read(f.repo.join("a.txt")).unwrap(), b"base\n");
+    assert_eq!(std::fs::read(f.repo.join(".git/index")).unwrap(), index);
+    assert_eq!(
+        Command::new("git")
+            .arg("-C")
+            .arg(&f.repo)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+        head
+    );
 }

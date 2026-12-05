@@ -129,6 +129,7 @@ impl Core {
         let _write = if matches!(
             request,
             ExplorerRequest::Revert { .. }
+                | ExplorerRequest::PrepareRevert { .. }
                 | ExplorerRequest::Review {}
                 | ExplorerRequest::EnableHistory { .. }
         ) {
@@ -136,7 +137,8 @@ impl Core {
         } else {
             None
         };
-        let scratch = self.shared.changes.dir.clone();
+        let shared = self.shared.clone();
+        let scratch = shared.changes.dir.clone();
         crate::worktrees::blocking(move || match request {
             ExplorerRequest::Folder {
                 path,
@@ -162,19 +164,30 @@ impl Core {
             } => crate::explorer_history::history(&root, cursor.as_deref(), &query, path.as_deref()),
             ExplorerRequest::ReadAt { id, path } => crate::explorer_history::read_at(&root, &id, &path),
             ExplorerRequest::Version { id } => crate::explorer_history::version(&root, &id),
+            ExplorerRequest::PrepareRevert { head, fingerprint } => crate::explorer_history::prepare_revert(
+                root,
+                scratch.as_deref().ok_or_else(crate::explorer_read::failed)?,
+                head,
+                fingerprint,
+                &shared.changes.reverts,
+            ),
             ExplorerRequest::Revert {
                 head,
                 fingerprint,
                 delete_paths,
-            } => crate::explorer_history::revert(
-                &root,
-                scratch
-                    .as_deref()
-                    .ok_or_else(crate::explorer_read::failed)?,
-                &head,
-                &fingerprint,
-                &delete_paths,
-            ),
+                confirmation_id,
+            } => {
+                let scope = crate::changes::RevertScope::Folder { root: root.clone(), head: head.clone() };
+                let prepared = confirmation_id.map(|id| shared.changes.reverts.take(&id, &scope)).transpose()?;
+                crate::explorer_history::revert(
+                    &root,
+                    scratch.as_deref().ok_or_else(crate::explorer_read::failed)?,
+                    &head,
+                    &fingerprint,
+                    &delete_paths,
+                    prepared,
+                )
+            },
             ExplorerRequest::Review {} => workspace_review(&root, scratch.as_deref().ok_or_else(crate::explorer_read::failed)?),
             ExplorerRequest::PlanHistory {} => vw_changes::plan_init(&root)
                 .map(|plan| ExplorerResult::InitPlan { plan })

@@ -93,11 +93,11 @@ export function AgentDefaultsSettings(): ReactElement | null {
             <SelectRow
               id="stream-idle-timeout"
               label="A silent answer counts as stalled after"
-              detail="Off: no silence limit."
+              detail={TEXT.streamIdleTimeoutDefaultDescription}
               value={String(view.streamIdleTimeout.value ?? 0)}
               options={TIMEOUTS.map((t) => ({
                 value: String(t),
-                label: t === 0 ? "Off" : `${String(t)} seconds`,
+                label: t === 0 ? "Default timeout" : `${String(t)} seconds`,
               }))}
               disabled={busy}
               setBy={view.streamIdleTimeout.setBy}

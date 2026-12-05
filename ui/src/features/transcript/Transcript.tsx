@@ -27,6 +27,7 @@ import { useStepTarget } from "./useStepTarget";
 import { FindBar } from "./FindBar";
 import { SourcesPanel } from "./SourcesPanel";
 import type { Row } from "./model/build";
+import { withLiveApprovals } from "./model/callbacks";
 import { createTranscriptBuilder } from "./model/memo";
 import { subagentRows } from "./model/subagentRows";
 import { latestTodos } from "./model/todos";
@@ -73,7 +74,13 @@ export function Transcript({ sessionId }: { sessionId: string }): ReactElement {
   const loading = useTranscriptUi((s) => s.loading[sessionId] === true);
   const builder = useMemo(() => createTranscriptBuilder(), []);
   const history = list(entry?.state?.["history"]);
-  const built = builder.build(history, list(entry?.state?.["turns"]));
+  const activeCallbacks = entry?.state?.["activeCallbacks"];
+  const asks = useCoreState((s) => s.asks);
+  const displayHistory = useMemo(
+    () => withLiveApprovals(history, activeCallbacks, asks, sessionId),
+    [history, activeCallbacks, asks, sessionId],
+  );
+  const built = builder.build(displayHistory, list(entry?.state?.["turns"]));
   // a subagent's open card (its child session is not loaded) is shown at the end of the parent's
   // transcript, under "Waiting for a subagent", and answered for the child.
   const cards = useCoreState((s) => s.subagentCards);

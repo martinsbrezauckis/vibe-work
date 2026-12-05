@@ -331,3 +331,91 @@ async fn missing_monitor_ownership_cannot_send_an_upstream_stop() {
     process.wait().await.unwrap();
     f.finish().await;
 }
+
+#[tokio::test]
+async fn direct_stop_uses_only_the_exact_terminal_record_after_process_unavailable() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let f = Fixture::new().await;
+    load(&f, "first", &f.root.join("direct-race"), &[VIBE_ID]);
+    load(&f, "other", &f.root.join("other-race"), &[]);
+    let mut process = child();
+    let identity = vw_procmon::identity(process.id().unwrap()).unwrap();
+    let mut other = child();
+    let other_identity = vw_procmon::identity(other.id().unwrap()).unwrap();
+    track(&f, "first", VIBE_ID, identity).await;
+    track(&f, "other", "other-process", other_identity).await;
+    let (client, server) = tokio::io::duplex(16_384);
+    let (read, write) = tokio::io::split(client);
+    let conn =
+        vw_rpc::ConnectionBuilder::new(vw_rpc::ConnectionConfig::default()).start(read, write);
+    f.core.shared.channels.bind_test_peer("first", conn, (0, 1));
+    let peer = tokio::spawn(async move {
+        let (read, mut write) = tokio::io::split(server);
+        let mut lines = BufReader::new(read).lines();
+        let mut stop_calls = 0;
+        loop {
+            let line = tokio::time::timeout(Duration::from_secs(4), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let id = &request["id"];
+            let method = request["method"].as_str().unwrap();
+            let response = match method {
+                "session/backgroundProcess/output" => {
+                    json!({"jsonrpc":"2.0","id":id,"result":{"availability":"unavailable","processId":VIBE_ID}})
+                }
+                "session/backgroundProcess/stop" => {
+                    stop_calls += 1;
+                    assert_eq!(
+                        request["params"],
+                        json!({"sessionId":"first","processId":VIBE_ID})
+                    );
+                    json!({"jsonrpc":"2.0","id":id,"error":{
+                        "code":"internal_error",
+                        "message":"Background process is not attached to this runtime",
+                        "data":{"harnessCode":"process_unavailable","details":{"process_id":VIBE_ID}}
+                    }})
+                }
+                "session/read" => {
+                    assert_eq!(stop_calls, 1);
+                    assert_eq!(request["params"]["sessionId"], "first");
+                    json!({"jsonrpc":"2.0","id":id,"result":{"state":{
+                        "session":{"id":"first"},
+                        "backgroundProcesses":[{"processId":VIBE_ID,"status":"completed","exitCode":139}]
+                    }}})
+                }
+                _ => panic!("unexpected direct Stop request: {method}"),
+            };
+            write
+                .write_all(format!("{response}\n").as_bytes())
+                .await
+                .unwrap();
+            if method == "session/read" {
+                break;
+            }
+        }
+    });
+    let result = f
+        .core
+        .forward(
+            crate::Origin::DebugApi,
+            "session/backgroundProcess/stop",
+            json!({"sessionId":"first","processId":VIBE_ID}),
+            None,
+        )
+        .await;
+    let stopped = !vw_procmon::is_alive(identity);
+    let isolated = vw_procmon::is_alive(other_identity);
+    let _ = process.wait().await;
+    let _ = other.kill().await;
+    peer.await.unwrap();
+    f.finish().await;
+    assert!(stopped && isolated);
+    assert_eq!(
+        result.unwrap().result,
+        json!({"processId":VIBE_ID,"status":"completed","exitCode":139})
+    );
+}

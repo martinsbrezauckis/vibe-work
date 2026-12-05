@@ -24,9 +24,7 @@ pub const ERROR_PAGE_READ: &str = "The page did not load: the browser shows its 
 /// The native main document is unavailable or ambiguous.
 pub fn main_answer(answers: Vec<FrameAnswer>) -> Result<FrameAnswer, EngineError> {
     let mut main = answers.into_iter().filter(|answer| answer.main);
-    let answer = main
-        .next()
-        .ok_or_else(|| EngineError::Platform(MAIN_DOCUMENT_UNAVAILABLE.into()))?;
+    let answer = main.next().ok_or(EngineError::MainDocumentUnavailable)?;
     if main.next().is_some() {
         return Err(EngineError::Platform(
             "the main document is ambiguous".into(),
@@ -166,6 +164,98 @@ pub fn validate_frame_point(
 }
 
 impl PreviewService {
+    /// Checks the current main document while preserving the error-page origin.
+    ///
+    /// # Errors
+    /// A stale mount, policy refusal, or browser error page.
+    pub fn reading_allowed_typed(
+        &self,
+        session_id: &str,
+        accessor: &str,
+        url: &str,
+    ) -> Result<(), crate::PreviewError> {
+        self.frame_reading_allowed_typed(session_id, accessor, url)?;
+        let state = self.inner.lock();
+        let engine = state
+            .entries
+            .get(session_id)
+            .filter(|entry| {
+                entry
+                    .ready_mount()
+                    .is_some_and(|mount| mount.page == accessor)
+            })
+            .and_then(|entry| entry.url.as_ref());
+        let reported = url::Url::parse(url).map_err(|_| {
+            crate::PreviewError::Layout("the page reported an unreadable address".into())
+        })?;
+        if !matches!(reported.scheme(), "http" | "https")
+            || engine.is_none_or(|engine| engine.origin() != reported.origin())
+        {
+            return Err(crate::PreviewError::Layout(
+                "the page address differs from the browser engine: call browser_read again".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn frame_reading_allowed_typed(
+        &self,
+        session_id: &str,
+        accessor: &str,
+        url: &str,
+    ) -> Result<(), crate::PreviewError> {
+        let state = self.inner.lock();
+        let entry = state
+            .entries
+            .get(session_id)
+            .ok_or_else(|| crate::PreviewError::Layout("this chat has no preview open".into()))?;
+        let mount = entry
+            .ready_mount()
+            .filter(|m| m.page == accessor)
+            .ok_or_else(|| {
+                crate::PreviewError::Layout(
+                    "the page was replaced while it was read: call browser_read again".into(),
+                )
+            })?;
+        if url.is_empty() {
+            return Err(crate::PreviewError::Layout(
+                "the page gave no address with its answer: call browser_read again".into(),
+            ));
+        }
+        // Documents the page made itself: read under the page's own rule (the frame reader checks the parent first).
+        if matches!(url, "about:blank" | "about:srcdoc") || url.starts_with("data:") {
+            return Ok(());
+        }
+        let mut parsed = url::Url::parse(url).map_err(|_| {
+            crate::PreviewError::Layout("the page reported an unreadable address".into())
+        })?;
+        // A `blob:` document belongs to the origin that made it: that origin's rule applies.
+        if parsed.scheme() == "blob" {
+            parsed = url::Url::parse(&format!("{}/", parsed.origin().ascii_serialization()))
+                .map_err(|_| {
+                    crate::PreviewError::Layout("the page reported an unreadable address".into())
+                })?;
+        }
+        if self.inner.policy.is_canary(&parsed) {
+            return Err(crate::PreviewError::Layout(
+                "the page is still loading: call browser_read again".into(),
+            ));
+        }
+        self.inner
+            .policy
+            .navigation(&parsed, &entry.allowed, mount.class, entry.mount_lan_host())
+            .map_err(|why| {
+                // The engine's own error page (the app's parsed address, never page text) says the page did not load.
+                if parsed.scheme() == "chrome-error" {
+                    crate::PreviewError::ErrorPageRead
+                } else {
+                    crate::PreviewError::Layout(format!(
+                        "the page that answered is not one this browser reads here ({why})"
+                    ))
+                }
+            })
+    }
+
     /// Evaluates in all live frames, or in one named frame. The same mount and input admission apply to both.
     /// `None` is returned only by engines without frame evaluation.
     ///

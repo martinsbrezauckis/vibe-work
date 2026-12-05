@@ -14,7 +14,7 @@ An independent open-source project, part of the ShellX family of apps
   <img src="docs/public/images/vibe-work-016-dark.webp" alt="Vibe Work with three projects, a pending one-line edit to approve, and the Changes panel." width="1920">
 </picture>
 
-Version 0.1.21 is built for Vibe 3.1.5 on Python 3.14.8.
+Version 0.1.22 is built for Vibe 3.2.1 on Python 3.14.8.
 Something specific you want Vibe Work to do? Post it in
 [Discussions](https://github.com/martinsbrezauckis/vibe-work/discussions). Changes per version: `CHANGELOG.md`.
 Questions and reports: `CONTRIBUTING.md`.
@@ -78,7 +78,8 @@ Questions and reports: `CONTRIBUTING.md`.
 - **Your Chrome, Your Edge, Your Safari and Your Firefox.** Connect the extension in Settings > Browser > Your Chrome
   or Your Edge (Connect Chrome or Connect Edge), or on macOS in Settings > Browser > Your Safari. The agent works in
   your own Chrome, Microsoft Edge or Safari: each chat in its own window, as far as the chat's access mode allows,
-  with Stop, Pause and Resume in the extension frame (extension 0.1.15). A chat uses one of these browsers next to the
+  with Stop, Pause and Resume in the extension frame. Chrome and Edge use the browser extension 0.1.21 from the Chrome Web Store.
+  The Safari extension is built into the app and carries the app version. A chat uses one of these browsers next to the
   built-in one: it locks to it once the agent uses it, and closing its window ends that session. In Firefox the agent works in its own
   window: once Your Firefox is turned on under Settings > Browser, Vibe Work opens it with an empty profile when a chat
   starts using Firefox (on Linux also Ubuntu's Snap Firefox).
@@ -161,7 +162,7 @@ is too old.
 
 Updates are signed and installed when you click Install and restart. How to check a download's checksum and
 signature: [docs/public/RELEASE_VERIFICATION.md](docs/public/RELEASE_VERIFICATION.md). Vibe Work installs the Vibe versions it has been
-tested with (3.1.5 for this release); newer tested versions arrive through a signed list, without a new app release.
+tested with (3.2.1 for this release); newer tested versions arrive through a signed list, without a new app release.
 
 ## Send files or text to a chat
 

@@ -4,7 +4,7 @@ use crate::explorer_view::ExplorerResult;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 #[cfg(unix)]
 #[test]
@@ -55,6 +55,50 @@ fn plain_search_file_swapped_after_check_returns() {
         swapped && finished && normal && missing,
         "search FIFO results: swapped={swapped} finished={finished} normal={normal} missing={missing}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn plain_search_file_swapped_to_oversized_or_symlink_is_skipped() {
+    let folder = Folder::plain();
+    let outside = Folder::plain();
+    assert!(std::fs::write(outside.0.join("secret.txt"), b"hello\n").is_ok());
+    let path = folder.0.join("notes.txt");
+    assert!(std::fs::write(&path, b"initial\n").is_ok());
+
+    let mut oversized = vec![b'a'; (1 << 20) + 64];
+    oversized.extend_from_slice(b"\nhello\n");
+    crate::explorer_read::AFTER_SEARCH_CHECK.with(|hook| {
+        let oversized = oversized.clone();
+        *hook.borrow_mut() = Some(Box::new(move |checked| {
+            if checked.file_name().is_some_and(|name| name == "notes.txt") {
+                assert!(std::fs::write(checked, &oversized).is_ok());
+            }
+        }));
+    });
+    let oversized_res = crate::explorer_read::search(&folder.0, "hello", None, None);
+    crate::explorer_read::AFTER_SEARCH_CHECK.with(|hook| *hook.borrow_mut() = None);
+    assert!(matches!(
+        oversized_res,
+        Ok(ExplorerResult::Search { ref hits, .. }) if hits.is_empty()
+    ));
+
+    assert!(std::fs::write(&path, b"initial\n").is_ok());
+    let secret = outside.0.join("secret.txt");
+    crate::explorer_read::AFTER_SEARCH_CHECK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |checked| {
+            if checked.file_name().is_some_and(|name| name == "notes.txt") {
+                assert!(std::fs::remove_file(checked).is_ok());
+                assert!(std::os::unix::fs::symlink(&secret, checked).is_ok());
+            }
+        }));
+    });
+    let symlink_res = crate::explorer_read::search(&folder.0, "hello", None, None);
+    crate::explorer_read::AFTER_SEARCH_CHECK.with(|hook| *hook.borrow_mut() = None);
+    assert!(matches!(
+        symlink_res,
+        Ok(ExplorerResult::Search { ref hits, .. }) if hits.is_empty()
+    ));
 }
 static NEXT: AtomicU64 = AtomicU64::new(0);
 struct Folder(PathBuf);
@@ -372,7 +416,7 @@ fn folder_review_keeps_files_ignored_by_uncommitted_rules() {
     let scratch = f.0.join(".data");
     let agent_file = f.0.join("agent.txt");
     std::fs::write(&agent_file, "new\n").unwrap();
-    set_fixture_modified(&agent_file, SystemTime::now());
+    set_fixture_modified(&agent_file, SystemTime::now() + FIXTURE_AGE_MARGIN);
     let (_, diff) = crate::explorer_history::review(&f.0, &scratch).unwrap();
     assert!(
         diff.file(".env").is_none(),
@@ -388,14 +432,13 @@ fn folder_review_keeps_files_ignored_by_uncommitted_rules() {
     let head =
         String::from_utf8(crate::explorer_read::git(&f.0, &["rev-parse", "HEAD"], 256).unwrap())
             .unwrap();
-    // Revert starts another review against HEAD. Refresh the age without changing the bytes.
-    set_fixture_modified(&agent_file, SystemTime::now());
     crate::explorer_history::revert(
         &f.0,
         &scratch,
         head.trim(),
         &diff.fingerprint,
         &["agent.txt".into()],
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -420,9 +463,9 @@ fn folder_review_rejects_changes_after_confirmation_and_deletes_only_named_new_f
     let new_file = f.0.join("new.txt");
     std::fs::write(f.0.join("notes.txt"), "after\n").unwrap();
     std::fs::write(&new_file, "new\n").unwrap();
+    set_fixture_modified(&new_file, SystemTime::now() + FIXTURE_AGE_MARGIN);
 
-    let review_recent = || {
-        set_fixture_modified(&new_file, SystemTime::now());
+    let review_new = || {
         let (_, diff) = crate::explorer_history::review(&f.0, &scratch).unwrap();
         let new = diff.file("new.txt").expect("review should list new.txt");
         assert!(
@@ -431,44 +474,46 @@ fn folder_review_rejects_changes_after_confirmation_and_deletes_only_named_new_f
         );
         diff
     };
-    let revert_recent = |diff: &vw_changes::Diff, delete_paths: &[String]| {
-        // Revert starts another review against HEAD. Refresh the age without changing the bytes.
-        set_fixture_modified(&new_file, SystemTime::now());
+    let revert_review = |diff: &vw_changes::Diff, delete_paths: &[String]| {
         crate::explorer_history::revert(
             &f.0,
             &scratch,
             head.trim(),
             &diff.fingerprint,
             delete_paths,
+            None,
         )
     };
 
-    let diff = review_recent();
+    let diff = review_new();
     assert_eq!(diff.files.len(), 2);
     std::fs::write(f.0.join("notes.txt"), "arrived later\n").unwrap();
-    let stale = revert_recent(&diff, &["new.txt".into()])
+    let stale = revert_review(&diff, &["new.txt".into()])
         .expect_err("editing notes.txt after review must invalidate confirmation");
     assert_eq!(stale.code, ErrorCode::Stale, "{stale:?}");
     assert!(new_file.exists());
 
-    let diff = review_recent();
+    let diff = review_new();
     let unnamed =
-        revert_recent(&diff, &[]).expect_err("an empty list must not authorize deleting new.txt");
+        revert_review(&diff, &[]).expect_err("an empty list must not authorize deleting new.txt");
     assert_eq!(unnamed.code, ErrorCode::ConfirmDeletes, "{unnamed:?}");
     assert_eq!(unnamed.summary.as_deref(), Some("new.txt"));
 
-    let unchanged = review_recent();
+    let unchanged = review_new();
     assert_eq!(
         unchanged.fingerprint, diff.fingerprint,
         "rejecting the empty delete list must preserve the reviewed changes"
     );
-    revert_recent(&unchanged, &["new.txt".into()]).expect("the named deletion should succeed");
+    revert_review(&unchanged, &["new.txt".into()]).expect("the named deletion should succeed");
     assert_eq!(
         std::fs::read_to_string(f.0.join("notes.txt")).unwrap(),
         "before\n"
     );
     assert!(!new_file.exists());
 }
+
+// Review and Revert take separate baselines. Leave both file ages clear of the two-second cutoff.
+const FIXTURE_AGE_MARGIN: Duration = Duration::from_secs(3_600);
 
 fn set_fixture_modified(path: &Path, time: SystemTime) {
     std::fs::OpenOptions::new()
@@ -494,10 +539,7 @@ fn folder_review_keeps_an_old_untracked_file_without_delete_confirmation() {
     std::fs::write(&notes, "after\n").unwrap();
     let old_file = f.0.join("old.txt");
     std::fs::write(&old_file, b"keep these bytes\n").unwrap();
-    set_fixture_modified(
-        &old_file,
-        SystemTime::now() - std::time::Duration::from_secs(60),
-    );
+    set_fixture_modified(&old_file, SystemTime::now() - FIXTURE_AGE_MARGIN);
     let scratch = f.0.join(".data");
     let (_, diff) = crate::explorer_history::review(&f.0, &scratch).unwrap();
     assert!(
@@ -506,10 +548,74 @@ fn folder_review_keeps_an_old_untracked_file_without_delete_confirmation() {
             .kept_on_revert,
         "old.txt must be kept during revert"
     );
-    crate::explorer_history::revert(&f.0, &scratch, head.trim(), &diff.fingerprint, &[])
+    crate::explorer_history::revert(&f.0, &scratch, head.trim(), &diff.fingerprint, &[], None)
         .expect("revert should succeed without delete confirmation when old.txt is kept");
     assert_eq!(std::fs::read_to_string(notes).unwrap(), "before\n");
     assert_eq!(std::fs::read(old_file).unwrap(), b"keep these bytes\n");
+}
+
+#[test]
+fn folder_review_applies_confirmed_revert_after_two_seconds_without_clock_refresh() {
+    let f = Folder::new();
+    f.init();
+    std::fs::write(f.0.join(".gitignore"), ".data/\n").unwrap();
+    let notes = f.0.join("notes.txt");
+    std::fs::write(&notes, "before\n").unwrap();
+    f.git(&["add", "."]);
+    f.git(&["commit", "-qm", "Start"]);
+    let head =
+        String::from_utf8(crate::explorer_read::git(&f.0, &["rev-parse", "HEAD"], 256).unwrap())
+            .unwrap();
+    std::fs::write(&notes, "after\n").unwrap();
+    let new_file = f.0.join("new.txt");
+    std::fs::write(&new_file, "new\n").unwrap();
+    set_fixture_modified(&new_file, SystemTime::now());
+    let old_file = f.0.join("old.txt");
+    std::fs::write(&old_file, b"keep these bytes\n").unwrap();
+    set_fixture_modified(
+        &old_file,
+        SystemTime::now() - std::time::Duration::from_secs(60),
+    );
+    let scratch = f.0.join(".data");
+    let (_, diff) = crate::explorer_history::review(&f.0, &scratch).unwrap();
+    assert!(!diff.file("new.txt").expect("new.txt").kept_on_revert);
+    assert!(diff.file("old.txt").expect("old.txt").kept_on_revert);
+    let unnamed =
+        crate::explorer_history::revert(&f.0, &scratch, head.trim(), &diff.fingerprint, &[], None)
+            .expect_err("empty delete list must still require confirmation");
+    assert_eq!(unnamed.code, ErrorCode::ConfirmDeletes, "{unnamed:?}");
+
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+    crate::explorer_history::revert(
+        &f.0,
+        &scratch,
+        head.trim(),
+        &diff.fingerprint,
+        &["new.txt".into()],
+        None,
+    )
+    .expect("confirmed revert must succeed after >2 s without changing bytes");
+    assert_eq!(std::fs::read_to_string(&notes).unwrap(), "before\n");
+    assert!(!new_file.exists());
+    assert_eq!(std::fs::read(&old_file).unwrap(), b"keep these bytes\n");
+
+    // Control: editing bytes after review still returns Stale after >2 s.
+    std::fs::write(&new_file, "v1\n").unwrap();
+    set_fixture_modified(&new_file, SystemTime::now());
+    let (_, diff2) = crate::explorer_history::review(&f.0, &scratch).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+    std::fs::write(&new_file, "v2\n").unwrap();
+    let stale = crate::explorer_history::revert(
+        &f.0,
+        &scratch,
+        head.trim(),
+        &diff2.fingerprint,
+        &["new.txt".into()],
+        None,
+    )
+    .expect_err("byte changes after review must still return Stale");
+    assert_eq!(stale.code, ErrorCode::Stale, "{stale:?}");
+    assert_eq!(std::fs::read_to_string(&new_file).unwrap(), "v2\n");
 }
 
 #[test]

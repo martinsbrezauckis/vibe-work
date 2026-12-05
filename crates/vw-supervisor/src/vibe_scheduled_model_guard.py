@@ -206,13 +206,13 @@ def install_scheduled_model_guard():
     from mistralai_vibe_local_harness.vibe._host import UnifiedHarnessSessionBackendHost
     from mistralai_vibe_local_harness.vibe._subagents._controller import ChildMessageResult
 
-    async def start_scheduled_turn(self, params, loop_id):
+    async def start_scheduled_turn(self, params, loop_id, **kwargs):
         # Keep the native turn-start boundary: it lands parked configuration
         # while holding the same lock that excludes a concurrent model write.
         async with self._locked_turn_start():
             adapter = getattr(self._settle_configuration, "__self__", None)
             _require_scheduled_model(adapter)
-            return await self._start_turn(params, scheduled_loop_id=loop_id)
+            return await self._start_turn(params, scheduled_loop_id=loop_id, **kwargs)
 
     UnifiedHarnessSessionBackend.start_scheduled_turn = start_scheduled_turn
 

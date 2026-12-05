@@ -102,6 +102,8 @@ pub struct ProxyConfig {
     /// Native route admission for the three model POST paths. The key service supplies
     /// its owned guard; standalone proxy users keep the legacy client.
     pub model_route_check: Option<ModelRouteCheck>,
+    /// Refusals from the exact app-owned model/service relay; absent for stand-alone clients.
+    pub model_route_diagnostics: Option<vw_netguard::NetGuard>,
     /// Exact live native relay captured with `model_route_check` by the key service. A missing
     /// owner keeps model requests on the legacy client.
     pub model_relay_owner: Option<vw_mistral::network::SystemProxyLease>,
@@ -130,6 +132,7 @@ impl Default for ProxyConfig {
         Self {
             upstreams: Upstreams::default(),
             model_route_check: None,
+            model_route_diagnostics: None,
             model_relay_owner: None,
             key_wait: Duration::from_secs(600),
             compaction_deadline: Duration::from_secs(60),

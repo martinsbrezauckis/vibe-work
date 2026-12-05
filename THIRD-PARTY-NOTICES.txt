@@ -116,7 +116,7 @@ Production dependency notices
 -----------------------------
 
 The npm closure below contains 182 production packages of the user interface. The Cargo rows
-contain 651 unique package/version/licence/source records of the shipped binaries; each lists the
+contain 652 unique package/version/licence/source records of the shipped binaries; each lists the
 supported target graphs that include it. Build-only and test-only dependencies are excluded.
 
 npm production dependency closure
@@ -368,7 +368,7 @@ Cargo normal dependency graphs
 - bytes@1.12.1 — MIT; crates.io; linux,macos,windows
 - cairo-rs@0.18.5 — MIT; crates.io; linux
 - cairo-sys-rs@0.18.2 — MIT; crates.io; linux
-- calamine@0.38.0 — MIT; crates.io; linux,macos,windows
+- calamine@0.39.0 — MIT; crates.io; linux,macos,windows
 - camino@1.2.6 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - cap-fs-ext@4.0.3 — Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT; crates.io; linux,macos,windows
 - cap-primitives@4.0.3 — Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT; crates.io; linux,macos,windows
@@ -378,6 +378,7 @@ Cargo normal dependency graphs
 - cbc@0.1.2 — MIT OR Apache-2.0; crates.io; linux
 - cbc@0.2.1 — MIT OR Apache-2.0; crates.io; linux
 - cfb@0.14.0 — MIT; crates.io; linux,macos,windows
+- cfb@0.16.0 — MIT; crates.io; linux,macos,windows
 - cff-parser@0.2.0 — MIT OR Apache-2.0; crates.io; linux
 - cfg-if@1.0.5 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - chacha20@0.10.2 — MIT OR Apache-2.0; crates.io; linux,macos,windows

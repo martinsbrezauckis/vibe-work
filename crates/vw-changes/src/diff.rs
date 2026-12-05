@@ -39,13 +39,27 @@ pub fn refresh(baseline: &Baseline) -> Result<Diff, ChangesError> {
 /// [`refresh`] plus the working tree's entries (keep all uses them). `trust` false reads and hashes every
 /// file again (before every keep/revert: an action never relies on the stat cache).
 pub(crate) fn compute(baseline: &Baseline, trust: bool) -> Result<(Diff, Entries), ChangesError> {
-    match compute_once(baseline, trust) {
+    compute_with_recovery(baseline, trust, true)
+}
+
+pub(crate) fn compute_for_confirmation(
+    baseline: &Baseline,
+) -> Result<(Diff, Entries), ChangesError> {
+    compute_with_recovery(baseline, false, false)
+}
+
+fn compute_with_recovery(
+    baseline: &Baseline,
+    trust: bool,
+    recover: bool,
+) -> Result<(Diff, Entries), ChangesError> {
+    match compute_once(baseline, trust, recover) {
         Err(error) if error.is_missing_object() => {
             tracing::info!(%error, "changes: objects missing (gc?), repairing the baseline");
             baseline.ensure_objects()?;
             baseline.forget_stat_cache();
             // Still missing after the repair: the starting point cannot be trusted (fail closed).
-            compute_once(baseline, false).map_err(|error| {
+            compute_once(baseline, false, recover).map_err(|error| {
                 if error.is_missing_object() {
                     ChangesError::BaselineLost(format!(
                         "objects are missing from the repository ({error})"
@@ -59,7 +73,20 @@ pub(crate) fn compute(baseline: &Baseline, trust: bool) -> Result<(Diff, Entries
     }
 }
 
-fn compute_once(baseline: &Baseline, trust: bool) -> Result<(Diff, Entries), ChangesError> {
+fn compute_once(
+    baseline: &Baseline,
+    trust: bool,
+    recover: bool,
+) -> Result<(Diff, Entries), ChangesError> {
+    let recovery_notes = if recover {
+        crate::hold_recovery::recover_notes(
+            &baseline.repo().root,
+            baseline.root_identity(),
+            baseline.dir(),
+        )
+    } else {
+        Vec::new()
+    };
     let base = baseline.entries();
     let scan = baseline.scan(&base, trust)?;
     let removals: Vec<Vec<u8>> = base
@@ -79,19 +106,18 @@ fn compute_once(baseline: &Baseline, trust: bool) -> Result<(Diff, Entries), Cha
     let mut files: Vec<FileChange> = if entries.is_empty() {
         Vec::new()
     } else {
-        describe(baseline, &entries)?
+        describe(baseline, &entries, &scan.digests)?
     };
-    // Case-only renames are one file on a case-insensitive file system.
-    if files.iter().any(|f| f.status == FileStatus::Renamed)
-        && crate::worktree::case_insensitive(&baseline.repo().root)
+    // Case-only renames are one file on a case-insensitive file system or folder.
+    let mut exact = crate::worktree::ExactNames::new(&baseline.repo().root);
+    for file in files
+        .iter_mut()
+        .filter(|file| file.status == FileStatus::Renamed)
     {
-        for file in &mut files {
-            file.case_only = file.status == FileStatus::Renamed
-                && file.raw_old_path.as_deref().is_some_and(|old| {
-                    String::from_utf8_lossy(old).to_lowercase()
-                        == String::from_utf8_lossy(&file.raw_path).to_lowercase()
-                });
-        }
+        file.case_only = file
+            .raw_old_path
+            .as_deref()
+            .is_some_and(|old| exact.aliases(old, &file.raw_path));
     }
     for large in &scan.large {
         let known = baseline.large().iter().any(|b| {
@@ -107,8 +133,7 @@ fn compute_once(baseline: &Baseline, trust: bool) -> Result<(Diff, Entries), Cha
                 removed: 0,
                 old_mode: None,
                 new_mode: None,
-                // No blob exists for a file this large: its size and modified time stand in, so an action
-                // and the fingerprint notice any change to it.
+                // The listing tracks size and modified time. Revert binds the bytes when preparing its confirmation.
                 blob: Some(format!("large:{}:{}", large.size, large.modified_ms)),
                 size: Some(large.size),
                 hunks: Vec::new(),
@@ -123,10 +148,12 @@ fn compute_once(baseline: &Baseline, trust: bool) -> Result<(Diff, Entries), Cha
                 base_id: None,
                 base_mode: None,
                 mode: None,
+                content_sha256: None,
             });
         }
     }
     let mut notes = scan.notes;
+    notes.extend(recovery_notes);
     protect_new_files(baseline, &mut files, scan.unsafe_new, &mut notes);
     let fingerprint = fingerprint(&files);
     Ok((
@@ -378,7 +405,11 @@ fn zero(id: &str) -> bool {
 /// File changes with their hunks, from `diff-tree` records and the two blobs of each file. Blobs over
 /// [`MAX_COMPARE_BYTES`] are not read (their files are listed as too large, not compared); the others are
 /// read in batches that stay under the output cap.
-fn describe(baseline: &Baseline, entries: &[RawEntry]) -> Result<Vec<FileChange>, ChangesError> {
+fn describe(
+    baseline: &Baseline,
+    entries: &[RawEntry],
+    digests: &HashMap<Vec<u8>, String>,
+) -> Result<Vec<FileChange>, ChangesError> {
     let repo = baseline.repo();
     let index = baseline.dir().current_index();
     let mut wanted: Vec<&str> = Vec::new();
@@ -422,7 +453,13 @@ fn describe(baseline: &Baseline, entries: &[RawEntry]) -> Result<Vec<FileChange>
         .iter()
         .map(|e| {
             let stored = forms.get(&e.path).map(Vec::as_slice);
-            file_of(e, side(&e.old_id), side(&e.new_id), stored)
+            file_of(
+                e,
+                side(&e.old_id),
+                side(&e.new_id),
+                stored,
+                digests.get(&e.path).cloned(),
+            )
         })
         .collect())
 }
@@ -518,6 +555,7 @@ fn file_of(
     old: Option<&[u8]>,
     new: Option<&[u8]>,
     new_stored: Option<&[u8]>,
+    content_sha256: Option<String>,
 ) -> FileChange {
     let status = match entry.status {
         'A' | 'C' => FileStatus::Added,
@@ -552,6 +590,7 @@ fn file_of(
         base_id: (!zero(&entry.old_id)).then(|| entry.old_id.clone()),
         base_mode: (!absent(&entry.old_mode)).then(|| entry.old_mode.clone()),
         mode: (!absent(&entry.new_mode)).then(|| entry.new_mode.clone()),
+        content_sha256,
     };
     if entry.old_mode == "160000" || entry.new_mode == "160000" {
         file.content = ContentKind::Submodule;
@@ -588,20 +627,25 @@ fn file_of(
         file.content = ContentKind::TooLarge;
         return file;
     }
-    let path = entry.path.clone();
-    file.hunks = found
+    file.hunks = build_hunks(&entry.path, &old_lines, &new_lines, found);
+    file
+}
+
+fn build_hunks(
+    path: &[u8],
+    old_lines: &[&[u8]],
+    new_lines: &[&[u8]],
+    found: Vec<crate::linediff::LineHunk>,
+) -> Vec<Hunk> {
+    let to_u32 = |v: usize| u32::try_from(v).unwrap_or(u32::MAX);
+    found
         .into_iter()
         .map(|h| {
             let old_part: Vec<u8> = old_lines[h.old_at..h.old_at + h.old_len].concat();
             let new_part: Vec<u8> = new_lines[h.new_at..h.new_at + h.new_len].concat();
             let position = format!("{}:{}", h.old_at, h.new_at);
             Hunk {
-                id: fnv_hex(&[
-                    path.as_slice(),
-                    position.as_bytes(),
-                    old_part.as_slice(),
-                    new_part.as_slice(),
-                ]),
+                id: fnv_hex(&[path, position.as_bytes(), &old_part, &new_part]),
                 old_start: to_u32(if h.old_len == 0 {
                     h.old_at
                 } else {
@@ -620,29 +664,27 @@ fn file_of(
                 new_at: to_u32(h.new_at),
             }
         })
-        .collect();
-    file
+        .collect()
 }
 
-/// A hash over every file's path, status, content kind and blob id.
+/// A SHA-256 digest over every file's path, status, content kind, Git blob id, and working SHA-256.
 fn fingerprint(files: &[FileChange]) -> String {
-    let parts: Vec<Vec<u8>> = files
-        .iter()
-        .map(|f| {
-            format!(
-                "{}\0{:?}\0{:?}\0{}\0{}\0{}\0{:?}\0{:?}",
-                f.path,
-                f.status,
-                f.content,
-                f.blob.as_deref().unwrap_or(""),
-                f.size.unwrap_or(0),
-                f.kept_on_revert,
-                f.ignored_now,
-                f.tracked_now
-            )
-            .into_bytes()
-        })
-        .collect();
-    let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
-    fnv_hex(&refs)
+    use sha1::Digest as _;
+    let mut hasher = sha2::Sha256::new();
+    for f in files {
+        let row = format!(
+            "{}\0{:?}\0{:?}\0{}\0{}\0{}\0{}\0{:?}\0{:?}\n",
+            f.path,
+            f.status,
+            f.content,
+            f.blob.as_deref().unwrap_or(""),
+            f.content_sha256.as_deref().unwrap_or(""),
+            f.size.unwrap_or(0),
+            f.kept_on_revert,
+            f.ignored_now,
+            f.tracked_now
+        );
+        hasher.update(row.as_bytes());
+    }
+    hex::encode(hasher.finalize())
 }

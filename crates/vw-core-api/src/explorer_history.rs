@@ -185,11 +185,10 @@ pub(crate) fn version(root: &Path, id: &str) -> Result<ExplorerResult, CoreError
     Ok(ExplorerResult::Version { files, truncated })
 }
 
-/// A workspace review uses its own scratch baseline against HEAD, leaving session baselines intact.
-pub(crate) fn review(
+fn review_dir(
     root: &Path,
     scratch: &Path,
-) -> Result<(vw_changes::Baseline, vw_changes::Diff), CoreError> {
+) -> Result<(vw_changes::Repo, vw_changes::SessionDir), CoreError> {
     let repo = vw_changes::discover(root)
         .map_err(crate::changes_view::core_error)?
         .ok_or_else(failed)?;
@@ -199,33 +198,99 @@ pub(crate) fn review(
     );
     let dir =
         vw_changes::SessionDir::open(scratch, &id).map_err(crate::changes_view::core_error)?;
+    Ok((repo, dir))
+}
+
+/// A workspace review uses its own scratch baseline against HEAD, leaving session baselines intact.
+pub(crate) fn review(
+    root: &Path,
+    scratch: &Path,
+) -> Result<(vw_changes::Baseline, vw_changes::Diff), CoreError> {
+    let (repo, dir) = review_dir(root, scratch)?;
     let baseline = vw_changes::against_head(repo, &dir).map_err(crate::changes_view::core_error)?;
     let diff = vw_changes::refresh(&baseline).map_err(crate::changes_view::core_error)?;
     Ok((baseline, diff))
 }
+
+fn reviewed_baseline(
+    root: &Path,
+    scratch: &Path,
+    head: &str,
+    prepared_review: bool,
+) -> Result<vw_changes::Baseline, CoreError> {
+    let stale_head = || {
+        CoreError::new(
+            ErrorCode::Stale,
+            "The last commit changed. Review the changes again before reverting.",
+        )
+    };
+    let current = git(root, &["rev-parse", "--verify", "HEAD"], 256).unwrap_or_default();
+    if String::from_utf8_lossy(&current).trim() != head {
+        return Err(stale_head());
+    }
+    let (repo, dir) = review_dir(root, scratch)?;
+    let child = dir
+        .child("against-head")
+        .map_err(crate::changes_view::core_error)?;
+    // Reuse the reviewed baseline so elapsed wall time cannot reset taken_at_ms and flip kept_on_revert.
+    let loaded = if prepared_review {
+        vw_changes::Baseline::open_for_confirmation(repo.clone(), child)
+    } else {
+        vw_changes::Baseline::open(repo.clone(), child)
+    };
+    match loaded {
+        vw_changes::Loaded::Ready(baseline) => {
+            let tree = vw_changes::head_tree(baseline.repo(), &baseline.dir().base_index())
+                .map_err(crate::changes_view::core_error)?;
+            if tree.as_deref() != Some(baseline.state().tree.as_str()) {
+                return Err(stale_head());
+            }
+            Ok(*baseline)
+        }
+        vw_changes::Loaded::None if !prepared_review => {
+            vw_changes::against_head(repo, &dir).map_err(crate::changes_view::core_error)
+        }
+        vw_changes::Loaded::None => Err(stale_head()),
+        vw_changes::Loaded::Lost(reason) => Err(CoreError::new(ErrorCode::Stale, reason)),
+    }
+}
+
+pub(crate) fn prepare_revert(
+    root: std::path::PathBuf,
+    scratch: &Path,
+    head: String,
+    fingerprint: String,
+    pending: &crate::changes::PendingReverts,
+) -> Result<ExplorerResult, CoreError> {
+    let baseline = reviewed_baseline(&root, scratch, &head, true)?;
+    let confirmation =
+        vw_changes::prepare_revert(&baseline, &vw_changes::Target::All { fingerprint })
+            .map_err(crate::changes_view::core_error)?;
+    let prompt = pending.insert(
+        crate::changes::RevertScope::Folder { root, head },
+        confirmation,
+    )?;
+    Ok(ExplorerResult::ConfirmDeletes { prompt })
+}
+
 pub(crate) fn revert(
     root: &Path,
     scratch: &Path,
     head: &str,
     fingerprint: &str,
     delete_paths: &[String],
+    prepared: Option<vw_changes::RevertConfirmation>,
 ) -> Result<ExplorerResult, CoreError> {
-    let current = git(root, &["rev-parse", "--verify", "HEAD"], 256).unwrap_or_default();
-    if String::from_utf8_lossy(&current).trim() != head {
-        return Err(CoreError::new(
-            ErrorCode::Stale,
-            "The last commit changed. Review the changes again before reverting.",
-        ));
-    }
-    let (baseline, _) = review(root, scratch)?;
-    vw_changes::revert(
-        &baseline,
-        &vw_changes::Target::All {
-            fingerprint: fingerprint.to_owned(),
-        },
-        delete_paths,
-    )
-    .map_err(crate::changes_view::core_error)?;
+    let baseline = reviewed_baseline(root, scratch, head, prepared.is_some())?;
+    let target = vw_changes::Target::All {
+        fingerprint: fingerprint.to_owned(),
+    };
+    let result = if let Some(prepared) = prepared {
+        vw_changes::revert_confirmed(&baseline, &target, delete_paths, prepared)
+    } else {
+        vw_changes::revert(&baseline, &target, delete_paths)
+    };
+    result.map_err(crate::changes_view::core_error)?;
     Ok(ExplorerResult::Done {})
 }
 

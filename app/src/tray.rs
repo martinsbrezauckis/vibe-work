@@ -79,6 +79,7 @@ pub(crate) fn reveal_main_window<R: tauri::Runtime>(app: &AppHandle<R>) -> tauri
     #[cfg(target_os = "macos")]
     app.show()?;
     window.set_focus()?;
+    #[cfg(not(target_os = "linux"))]
     crate::report_native_window_visibility(&window);
     Ok(())
 }
@@ -395,6 +396,7 @@ pub(crate) fn close(window: &tauri::Window, api: &tauri::CloseRequestApi) {
         tracing::warn!(%error, "window could not hide");
         return;
     }
+    #[cfg(not(target_os = "linux"))]
     crate::report_native_window_visibility(window);
     let first = state
         .preferences

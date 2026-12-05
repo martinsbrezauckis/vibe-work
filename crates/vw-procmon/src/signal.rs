@@ -14,11 +14,12 @@ mod imp {
     use nix::sys::signal::{Signal, killpg};
     use nix::unistd::Pid;
 
+    use crate::attribution::{Attribution, Inputs};
     use crate::os;
-    use crate::stop::{Plan, StopConfig, StopError};
-    use crate::types::ProcessRef;
+    use crate::stop::{GroupStopOutcome, Plan, StopConfig, StopError, StopRefusal};
+    use crate::types::{ProcessRef, Snapshot};
 
-    fn send(group: u32, signal: Signal) -> Result<(), StopError> {
+    pub(crate) fn send_group(group: u32, signal: Signal) -> Result<(), StopError> {
         let raw = i32::try_from(group).map_err(|_| StopError::Signal {
             pid: group,
             reason: "group id out of range".to_owned(),
@@ -141,7 +142,7 @@ mod imp {
             return Ok((false, false, plan.alive_members()));
         }
         if let Some(group) = plan.group {
-            send(group, Signal::SIGTERM)?;
+            send_group(group, Signal::SIGTERM)?;
         }
         let remaining = wait(&plan.members, config.term_grace, config);
         if remaining.is_empty() {
@@ -154,9 +155,154 @@ mod imp {
         }
         let _ = pinned.signal(Signal::SIGKILL)?;
         if let Some(group) = plan.group {
-            send(group, Signal::SIGKILL)?;
+            send_group(group, Signal::SIGKILL)?;
         }
         Ok((true, true, wait(&plan.members, config.kill_grace, config)))
+    }
+
+    fn has_escaped_descendant(snapshot: &Snapshot, pgid: u32, leader: Option<ProcessRef>) -> bool {
+        let Some(target) = leader else {
+            return false;
+        };
+        let Some(info) = snapshot.alive(target.pid) else {
+            return false;
+        };
+        if info.start != Some(target.start) {
+            return false;
+        }
+        if info.pgid != Some(pgid) {
+            return true;
+        }
+        snapshot.processes.values().any(|p| {
+            p.alive
+                && p.pid != target.pid
+                && p.pgid != Some(pgid)
+                && snapshot.descends_from(p.pid, target)
+        })
+    }
+
+    fn validate_group(snapshot: &Snapshot, pgid: u32) -> Result<(), StopError> {
+        if snapshot.me.pgid == Some(pgid) {
+            return Err(StopRefusal::SharesAppGroup { pid: pgid, pgid }.into());
+        }
+        for process in snapshot
+            .processes
+            .values()
+            .filter(|p| p.alive && p.pgid == Some(pgid))
+        {
+            if process.same_user != Some(true) || snapshot.is_self_or_ancestor(process.pid) {
+                return Err(StopRefusal::GroupShared {
+                    pid: pgid,
+                    member: process.pid,
+                    owner: Attribution::new(snapshot, &Inputs::default())
+                        .process(process.pid)
+                        .owner,
+                }
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    fn group_alive(pgid: u32) -> Result<bool, StopError> {
+        if let Some(alive) = os::group_has_live_member(pgid) {
+            Ok(alive)
+        } else {
+            let snap = os::snapshot()?;
+            Ok(snap
+                .processes
+                .values()
+                .any(|p| p.alive && p.pgid == Some(pgid)))
+        }
+    }
+
+    fn wait_group_empty(
+        pgid: u32,
+        grace: std::time::Duration,
+        poll: std::time::Duration,
+    ) -> Result<bool, StopError> {
+        let deadline = Instant::now() + grace;
+        loop {
+            if !group_alive(pgid)? {
+                return Ok(true);
+            }
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            sleep(poll);
+        }
+    }
+
+    pub(crate) fn stop_group(
+        pgid: u32,
+        leader: Option<ProcessRef>,
+        config: &StopConfig,
+    ) -> Result<GroupStopOutcome, StopError> {
+        if !(2..=i32::MAX.unsigned_abs()).contains(&pgid) {
+            return Err(StopRefusal::InvalidPid {
+                pid: u64::from(pgid),
+            }
+            .into());
+        }
+        let snapshot = os::snapshot()?;
+        validate_group(&snapshot, pgid)?;
+        // Once the recorded leader has exited, an out-of-group child can have been reparented
+        // before this scan. An empty group then proves only that the group is empty, not that every
+        // key-bearing descendant stopped. Keep that uncertainty in the receipt.
+        let leader_unavailable = leader.is_none_or(|target| {
+            snapshot
+                .alive(target.pid)
+                .is_none_or(|info| info.start != Some(target.start))
+        });
+        let mut left_group = leader_unavailable || has_escaped_descendant(&snapshot, pgid, leader);
+        if !snapshot
+            .processes
+            .values()
+            .any(|p| p.alive && p.pgid == Some(pgid))
+        {
+            return Ok(GroupStopOutcome {
+                gone: true,
+                left_group,
+            });
+        }
+        send_group(pgid, Signal::SIGTERM)?;
+        if wait_group_empty(pgid, config.term_grace, config.poll)? {
+            let after = os::snapshot()?;
+            left_group |= has_escaped_descendant(&after, pgid, leader);
+            return Ok(GroupStopOutcome {
+                gone: true,
+                left_group,
+            });
+        }
+        let mid = os::snapshot()?;
+        validate_group(&mid, pgid)?;
+        left_group |= has_escaped_descendant(&mid, pgid, leader);
+        if !mid
+            .processes
+            .values()
+            .any(|p| p.alive && p.pgid == Some(pgid))
+        {
+            return Ok(GroupStopOutcome {
+                gone: true,
+                left_group,
+            });
+        }
+        send_group(pgid, Signal::SIGKILL)?;
+        let gone = wait_group_empty(pgid, config.kill_grace, config.poll)?;
+        if gone {
+            let after = os::snapshot()?;
+            left_group |= has_escaped_descendant(&after, pgid, leader);
+        }
+        Ok(GroupStopOutcome { gone, left_group })
+    }
+
+    pub(crate) fn kill_group_now(pgid: u32) {
+        if let Ok(raw) = i32::try_from(pgid)
+            && raw > 1
+            && Pid::from_raw(raw) != nix::unistd::getpgrp()
+        {
+            let _ = send_group(pgid, Signal::SIGKILL);
+        }
     }
 
     #[cfg(test)]
@@ -199,7 +345,8 @@ mod imp {
     //! Terminate each member through a handle on which its start token was checked, target first (so it
     //! cannot respawn children while they are terminated).
     use crate::os;
-    use crate::stop::{Plan, StopConfig, StopError};
+    use crate::stop::{GroupStopOutcome, Plan, StopConfig, StopError};
+    use crate::types::ProcessRef;
     use vw_platform::{TerminateError, terminate_verified_outcome};
 
     /// Returns (target signalled, escalated = false, remaining pids).
@@ -250,11 +397,25 @@ mod imp {
         }
         Ok((true, false, remaining))
     }
+
+    pub(crate) fn stop_group(
+        pgid: u32,
+        _leader: Option<ProcessRef>,
+        _config: &StopConfig,
+    ) -> Result<GroupStopOutcome, StopError> {
+        Err(StopError::Signal {
+            pid: pgid,
+            reason: "unsupported platform".to_owned(),
+        })
+    }
+
+    pub(crate) fn kill_group_now(_pgid: u32) {}
 }
 
 #[cfg(not(any(unix, windows)))]
 mod imp {
-    use crate::stop::{Plan, StopConfig, StopError};
+    use crate::stop::{GroupStopOutcome, Plan, StopConfig, StopError};
+    use crate::types::ProcessRef;
 
     pub(crate) fn run(
         plan: &Plan,
@@ -265,9 +426,22 @@ mod imp {
             reason: "unsupported platform".to_owned(),
         })
     }
+
+    pub(crate) fn stop_group(
+        pgid: u32,
+        _leader: Option<ProcessRef>,
+        _config: &StopConfig,
+    ) -> Result<GroupStopOutcome, StopError> {
+        Err(StopError::Signal {
+            pid: pgid,
+            reason: "unsupported platform".to_owned(),
+        })
+    }
+
+    pub(crate) fn kill_group_now(_pgid: u32) {}
 }
 
-pub(crate) use imp::run;
+pub(crate) use imp::{kill_group_now, run, stop_group};
 
 #[cfg(all(test, unix))]
 #[allow(clippy::unwrap_used, clippy::expect_used)]

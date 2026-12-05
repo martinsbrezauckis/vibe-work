@@ -26,6 +26,7 @@ use crate::command::Origin;
 use crate::core::Core;
 use crate::error::{CoreError, ErrorCode};
 use crate::export_md::{ExportHead, render};
+use crate::save_file::SaveDestination;
 use crate::session_tools_view::SessionExportView;
 
 /// Entries per history page (Vibe's maximum).
@@ -192,11 +193,11 @@ impl Core {
     ///
     /// # Errors
     /// The gate's error when Vibe cannot read the session; `invalidParams` for a bad destination; `internal` when
-    /// the file cannot be written.
+    /// the file cannot be written; `confirmationDeclined` when replacement at a derived destination was declined.
     pub async fn export_session_to(
         &self,
         session_id: &str,
-        destination: &Path,
+        destination: impl Into<SaveDestination>,
     ) -> Result<SessionExportView, CoreError> {
         let (markdown, mut view) = self.build_session_export(session_id).await?;
         view.saved_to =

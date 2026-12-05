@@ -49,6 +49,17 @@
       "default": null,
       "title": "Maxcontextlength"
     },
+    "missingApiKey": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/MissingApiKeyView"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
     "name": {
       "title": "Name",
       "type": "string"

@@ -36,6 +36,12 @@ pub fn text(id: &str) -> Option<&'static str> {
     generated_text(id)
 }
 
+/// Looks up one plain name for a Vibe Work own tool by wire identifier.
+#[must_use]
+pub fn own_tool(id: &str) -> Option<&'static str> {
+    generated_own_tool(id)
+}
+
 /// A Settings route in agent instructions. Segments may contain format placeholders for shared display names.
 /// Static and formatted producers use the same plain separator; UI breadcrumbs keep their own presentation.
 #[macro_export]

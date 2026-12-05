@@ -27,6 +27,7 @@ use vw_platform::sync::LockRecover;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
+use vw_mistral::SpeechError;
 use vw_mistral::audio::{Resampler, pcm16_to_le, seconds_at_16k};
 use vw_mistral::realtime::RealtimeEvent;
 
@@ -361,7 +362,12 @@ async fn run_live(
         Ok(pair) => pair,
         Err(error) => {
             warn!(stream = %id, %error, "live transcription did not connect");
-            let message = error.to_string();
+            let message = match error {
+                vw_keys::SpeechFailure::Speech(SpeechError::ProxyUnreachable) => {
+                    vw_mistral::network::PROXY_UNREACHABLE_SUMMARY.to_owned()
+                }
+                other => other.to_string(),
+            };
             lost(message.clone());
             let _ = done.send(Err(message));
             return;

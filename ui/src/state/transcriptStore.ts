@@ -62,7 +62,7 @@ export interface TranscriptUi {
   native: Readonly<Record<string, "waiting" | "cancelled">>;
   /** The session grants list: the grant being revoked, by session id. */
   grantBusy: Readonly<Record<string, string>>;
-  /** The list's status line ("Revoked. Vibe asks again next time." or the core's message), by session id. */
+  /** The grant list's status message, by session id. */
   grantStatus: Readonly<Record<string, string>>;
   /** The link waiting for confirmation in the link dialog. */
   link: string | null;
@@ -80,7 +80,8 @@ interface SourceItem {
 }
 
 /** The grants list's status after a revoke. */
-const GRANT_REVOKED = "Revoked. Vibe asks again next time.";
+const GRANT_REVOKED =
+  "Revoked. Future actions follow this chat's access mode unless a tool has an Ask or Never rule.";
 
 const ANSWERED_KEY = "vw.answeredCallbacks";
 const DISCLOSURE_KEY = "vw.thinkingDisclosure";

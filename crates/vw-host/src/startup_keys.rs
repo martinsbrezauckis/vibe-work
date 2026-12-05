@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use tracing::{info, warn};
 use vw_core_api::CoreConfig;
-use vw_supervisor::{SecretProvider, SupervisorConfig};
+use vw_supervisor::{ProxyLaunchEnvironment, SecretProvider, SupervisorConfig};
 
 /// Starts the key service when configured and adapts the launch to it (placeholder, overrides).
 pub(super) async fn start_keys(
@@ -31,17 +31,21 @@ pub(super) async fn start_keys(
     {
         Ok(service) => {
             core.network_settings_rejected = service.network_settings_rejected();
-            if let Some(list) = vw_mistral::network::current()
-                .child_no_proxy(&vw_mistral::network::NetworkSettings::from_environment())
-            {
-                supervisor
-                    .extra_env
-                    .push(("NO_PROXY".to_owned(), list.into()));
-            }
             supervisor.extra_env.extend(service.vibe_env());
-            let proxy_env = service.proxy_env();
-            supervisor.proxy_relays = service.agent_proxy_relays(&proxy_env);
-            supervisor.extra_env.extend(proxy_env);
+            if service.child_proxy_waits_for_unlock() {
+                let keys = service.clone();
+                supervisor.deferred_proxy_environment = Some(Arc::new(move || {
+                    let keys = keys.clone();
+                    Box::pin(async move {
+                        keys.wait_for_child_proxy().await;
+                        proxy_launch_environment(&keys)
+                    })
+                }));
+            } else {
+                let proxy = proxy_launch_environment(&service);
+                supervisor.extra_env.extend(proxy.variables);
+                supervisor.proxy_relays = proxy.relay_urls;
+            }
             let before = supervisor.before_launch.take();
             let network_keys = service.clone();
             supervisor.before_launch = Some(Arc::new(move |program| {
@@ -58,5 +62,20 @@ pub(super) async fn start_keys(
             *launch = Err(format!("the key service did not start: {error}"));
             None
         }
+    }
+}
+
+fn proxy_launch_environment(keys: &vw_keys::KeyService) -> ProxyLaunchEnvironment {
+    let proxy = keys.proxy_env();
+    let relay_urls = keys.agent_proxy_relays(&proxy);
+    let variables = vw_mistral::network::current()
+        .child_no_proxy(&vw_mistral::network::NetworkSettings::from_environment())
+        .map(|list| ("NO_PROXY".to_owned(), list.into()))
+        .into_iter()
+        .chain(proxy)
+        .collect();
+    ProxyLaunchEnvironment {
+        variables,
+        relay_urls,
     }
 }

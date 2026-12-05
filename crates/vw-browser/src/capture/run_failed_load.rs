@@ -4,7 +4,7 @@
 //! a page or a server cannot choose the reason.
 
 use serde_json::Value;
-use vw_preview::{ERROR_PAGE_READ, LoadFailure, MAIN_DOCUMENT_UNAVAILABLE, NetworkFailure};
+use vw_preview::{LoadFailure, NetworkFailure};
 
 use crate::driver::{ActError, Browser, failed, refused};
 
@@ -106,18 +106,19 @@ fn fixed_reason(error: &str, url: Option<&str>) -> Option<&'static str> {
     )
 }
 
-/// True for the two answers of a read of a page the engine could not show: its own error page, or no main frame at all.
-/// Both are the app's own whole texts, never page text. Any other answer of a capture is left as it is.
-pub(super) fn page_unreadable(error: &str) -> bool {
-    error.contains(ERROR_PAGE_READ) || error.contains(MAIN_DOCUMENT_UNAVAILABLE)
+/// A failure from the current main document, established by the producer.
+#[derive(Clone, Copy)]
+pub(super) enum Unreadable {
+    MissingMain,
+    ErrorPage,
 }
 
-pub(super) async fn message(browser: &Browser, session_id: &str, error: &str) -> Option<String> {
-    let chrome_error = error.contains(ERROR_PAGE_READ);
-    let missing_main = error.contains(MAIN_DOCUMENT_UNAVAILABLE);
-    if !chrome_error && !missing_main {
-        return None;
-    }
+pub(super) async fn message(
+    browser: &Browser,
+    session_id: &str,
+    kind: Unreadable,
+) -> Option<String> {
+    let chrome_error = matches!(kind, Unreadable::ErrorPage);
     let before = browser.service().load_state(session_id)?;
     let mount = browser.read_mount.as_ref()?;
     let records = tokio::time::timeout(

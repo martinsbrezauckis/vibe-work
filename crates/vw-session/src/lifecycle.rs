@@ -46,6 +46,35 @@ pub struct SessionRow {
     pub local_only: bool,
 }
 
+/// Archive metadata reconciled independently of Vibe's live transcript event sequence.
+#[derive(Clone, Copy)]
+pub(crate) struct ArchiveObservation {
+    value: ArchiveValue,
+    revision: u128,
+}
+
+#[derive(Clone, Copy)]
+enum ArchiveValue {
+    Unarchived,
+    Archived(i64),
+}
+
+impl ArchiveValue {
+    fn read(session: &Value) -> Option<Self> {
+        match session.get("archivedAt")? {
+            Value::Null => Some(Self::Unarchived),
+            value => value.as_i64().map(Self::Archived),
+        }
+    }
+
+    fn json(self) -> Value {
+        match self {
+            Self::Unarchived => Value::Null,
+            Self::Archived(at) => Value::from(at),
+        }
+    }
+}
+
 impl SessionStore {
     /// Adopts the `state` from a request result. The session id comes from the state itself.
     ///
@@ -58,7 +87,8 @@ impl SessionStore {
     /// Projects a native read into the same session view used by the event stream. A read
     /// older than an event already applied keeps the live state and its event watermark.
     #[must_use]
-    pub fn project_read(&self, state: Value) -> Value {
+    pub fn project_read(&self, mut state: Value) -> Value {
+        crate::reducer::strip_history_browser_receipts(&mut state);
         self.with(|inner| {
             let Some(entry) = session_id_of(&state).and_then(|id| inner.sessions.get(id)) else {
                 return state;
@@ -74,6 +104,7 @@ impl SessionStore {
     /// does. The caller must treat a resume that returned a different session id as a new load.
     #[must_use]
     pub fn project_resume(&self, mut state: Value) -> Value {
+        crate::reducer::strip_history_browser_receipts(&mut state);
         self.with(|inner| {
             if let Some(entry) = session_id_of(&state).and_then(|id| inner.sessions.get(id)) {
                 retain_history_prefix(&entry.state, &mut state);
@@ -103,9 +134,37 @@ impl SessionStore {
         self.with(|inner| inner.note_accepted_turn(session_id, turn))
     }
 
+    /// Records a successful archive decision for this exact chat without creating a wire event.
+    pub fn confirm_archive(&self, id: &str, at: Option<i64>, generation: Option<u64>) {
+        self.with(|inner| {
+            if generation.is_some() && inner.generation != generation {
+                return;
+            }
+            let revision = inner.next_archive_revision();
+            let value = at.map_or(ArchiveValue::Unarchived, ArchiveValue::Archived);
+            inner.set_archive(id, ArchiveObservation { value, revision });
+        });
+    }
+
+    /// Applies current archive metadata to a client reply after the producer and store admitted it.
+    pub fn project_archive(&self, state: &mut Value) {
+        self.with(|inner| {
+            if let Some(known) = session_id_of(state).and_then(|id| inner.archives.get(id)) {
+                state["session"]["archivedAt"] = known.value.json();
+            }
+        });
+    }
+
+    /// Orders a listing before a later listing or archive acknowledgement.
+    #[must_use]
+    pub fn begin_archive_listing(&self) -> u128 {
+        self.with(Inner::next_archive_revision)
+    }
+
     /// Drops a session (deleted or closed), e.g. after `session/delete`.
     pub fn remove(&self, session_id: &str) -> Applied {
         self.with(|inner| {
+            inner.archives.remove(session_id);
             let _ = inner.take_pending(session_id);
             let _ = inner.take_pending_runtime(session_id);
             inner.pending_turn_generations.remove(session_id);
@@ -124,7 +183,12 @@ impl SessionStore {
     /// Sessions that now appear lose their local-only flag. Local-only sessions come first
     /// (newest first), then the server rows in the order given.
     #[must_use]
-    pub fn reconcile_listing(&self, items: &[Value]) -> Vec<SessionRow> {
+    pub fn reconcile_listing(
+        &self,
+        items: &[Value],
+        archive_revision: u128,
+        generation: Option<u64>,
+    ) -> Vec<SessionRow> {
         self.with(|inner| {
             let mut rows = Vec::with_capacity(items.len());
             let mut listed = std::collections::BTreeSet::new();
@@ -133,7 +197,8 @@ impl SessionStore {
                     continue;
                 };
                 listed.insert(id.to_owned());
-                let session = match inner.sessions.get_mut(id) {
+                let archive = inner.archive_for_listing(id, item, archive_revision, generation);
+                let mut session = match inner.sessions.get_mut(id) {
                     Some(entry) => {
                         entry.local_only = false;
                         entry
@@ -144,6 +209,9 @@ impl SessionStore {
                     }
                     None => item.clone(),
                 };
+                if let Some(value) = archive {
+                    session["archivedAt"] = value.json();
+                }
                 rows.push(SessionRow {
                     session,
                     local_only: false,
@@ -178,6 +246,63 @@ fn session_id_of(state: &Value) -> Option<&str> {
 }
 
 impl Inner {
+    fn next_archive_revision(&mut self) -> u128 {
+        self.archive_revision += 1;
+        self.archive_revision
+    }
+
+    fn set_archive(&mut self, id: &str, observed: ArchiveObservation) {
+        self.archives.insert(id.to_owned(), observed);
+        if let Some(entry) = self.sessions.get_mut(id) {
+            let value = observed.value.json();
+            let session = &mut entry.state["session"];
+            if session.get("archivedAt") != Some(&value) {
+                session["archivedAt"] = value.clone();
+                let _ = self.emit_all(vec![Change::SessionPatched {
+                    session_id: id.to_owned(),
+                    patch: vec![archive_patch(&value)],
+                }]);
+            }
+        }
+    }
+
+    fn archive_for_listing(
+        &mut self,
+        id: &str,
+        item: &Value,
+        revision: u128,
+        generation: Option<u64>,
+    ) -> Option<ArchiveValue> {
+        let observed = *self.archives.get(id)?;
+        if revision < observed.revision || generation.is_some() && self.generation != generation {
+            return Some(observed.value);
+        }
+        let value = ArchiveValue::read(item).unwrap_or(observed.value);
+        self.set_archive(id, ArchiveObservation { value, revision });
+        Some(value)
+    }
+
+    pub(crate) fn project_archive_changes(&mut self, id: &str, changes: &mut [Change]) {
+        let Some(observed) = self.archives.get(id).copied() else {
+            return;
+        };
+        let Some(entry) = self.sessions.get_mut(id) else {
+            return;
+        };
+        // Channel patches can arrive after a lobby acknowledgement. Neither they nor snapshots
+        // order archive decisions against that reply. Keep the receipt or later listing while
+        // letting the stream's other fields and watermark advance normally.
+        let value = observed.value.json();
+        entry.state["session"]["archivedAt"] = value.clone();
+        for change in changes {
+            if let Change::SessionPatched { patch, .. } = change {
+                for operation in patch.iter_mut().filter(|op| is_archive_patch(op)) {
+                    *operation = archive_patch(&value);
+                }
+            }
+        }
+    }
+
     pub(crate) fn mark_interrupted(&mut self, session_id: &str, turn_ids: &[String]) -> Applied {
         let Some(entry) = self.sessions.get_mut(session_id) else {
             return Applied::default();
@@ -271,10 +396,14 @@ impl Inner {
         self.emit_all(changes)
     }
 
-    pub(crate) fn load(&mut self, state: Value, kind: LoadKind) -> Result<Applied, LoadError> {
+    pub(crate) fn load(&mut self, mut state: Value, kind: LoadKind) -> Result<Applied, LoadError> {
         let sid = session_id_of(&state)
             .ok_or(LoadError::MissingSessionId)?
             .to_owned();
+        if let Some(observed) = self.archives.get(&sid) {
+            state["session"]["archivedAt"] = observed.value.json();
+        }
+        crate::reducer::strip_history_browser_receipts(&mut state);
         let (mut replay, interrupted) = self.adopt(&sid, state, kind);
         let mut out = self.emit_all(vec![Change::Replaced {
             session_id: sid.clone(),
@@ -291,7 +420,8 @@ impl Inner {
         replay.dedup_by_key(|n| n.params.get("eventId").and_then(Value::as_u64));
         for n in replay {
             if let Some(entry) = self.sessions.get_mut(&sid) {
-                let applied = entry.apply_event(n);
+                let mut applied = entry.apply_event(n);
+                self.project_archive_changes(&sid, &mut applied.changes);
                 out.changes.extend(self.emit_all(applied.changes).changes);
                 out.actions.extend(applied.actions);
             }
@@ -389,6 +519,14 @@ impl Inner {
         };
         (replay, interrupted)
     }
+}
+
+fn archive_patch(value: &Value) -> Value {
+    serde_json::json!({"op":"add", "path":"/archivedAt", "value":value})
+}
+
+fn is_archive_patch(operation: &Value) -> bool {
+    operation["path"] == "/archivedAt"
 }
 
 /// A read can be overtaken by a notification while its request is in flight. Keep the
@@ -562,3 +700,7 @@ mod copy_sequence_tests {
         assert_eq!(view.last_event_id, 5);
     }
 }
+
+#[cfg(test)]
+#[path = "lifecycle_archive_tests.rs"]
+mod archive_tests;

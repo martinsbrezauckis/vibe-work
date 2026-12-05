@@ -23,6 +23,9 @@ use serde_json::{Value, json};
 use tracing::warn;
 
 use crate::core::Shared;
+#[path = "queue_promotion.rs"]
+mod promotion;
+pub(crate) use promotion::paused_removal;
 
 /// Successful item ids survive worker completion and empty announcements, until the session is deleted.
 #[derive(Default)]
@@ -33,6 +36,8 @@ struct State {
     running: HashSet<String>,
     generations: HashMap<String, u64>,
     returned: HashMap<String, HashSet<String>>,
+    /// App-acknowledged queue item IDs and their unsettled delivery evidence.
+    accepted_prompts: HashMap<String, promotion::AcceptedQueue>,
     /// True only after an ordered, same-channel read confirmed the abandon pause. Queue
     /// notifications have no correlation with an attempt and cannot confirm or retire it.
     abandoned: HashMap<String, HashMap<u64, bool>>,
@@ -84,6 +89,7 @@ impl Returns {
     pub(crate) fn channel_replaced(&self, session: &str) {
         let mut state = self.0.lock_or_recover();
         Self::bump(&mut state, session);
+        state.accepted_prompts.remove(session);
         // An unfinished call may still route to this replacement. Keep the exclusion
         // until its reply/timeout, then replacement can settle delivery.
         if state
@@ -370,6 +376,7 @@ impl Returns {
         let mut state = self.0.lock_or_recover();
         Self::bump(&mut state, session);
         state.returned.remove(session);
+        state.accepted_prompts.remove(session);
         Self::drop_tickets(&mut state, session, false);
         Self::drop_tickets(&mut state, session, true);
         state.resuming.remove(session);
@@ -461,6 +468,12 @@ pub(crate) async fn settle(shared: &Arc<Shared>, session: &str, resume: bool) {
 /// Takes the messages of a paused queue out of Vibe and hands them back (see the module docs).
 pub(crate) fn observe(shared: &Arc<Shared>, change: &vw_session::Change) {
     if let vw_session::Change::TurnUpserted { session_id, turn } = change {
+        if matches!(
+            turn["status"].as_str(),
+            Some("completed" | "failed" | "interrupted")
+        ) {
+            reconcile_prompt_receipts(shared, session_id);
+        }
         if matches!(turn["status"].as_str(), Some("failed" | "interrupted"))
             && shared.queue_returns.terminal_turn(session_id)
             && let Some(view) = shared.store.view(session_id)
@@ -472,7 +485,18 @@ pub(crate) fn observe(shared: &Arc<Shared>, change: &vw_session::Change) {
         return;
     }
     if let vw_session::Change::QueueReplaced { session_id, queue } = change {
+        reconcile_prompt_receipts(shared, session_id);
         observe_queue(shared, session_id, queue);
+    }
+}
+
+fn reconcile_prompt_receipts(shared: &Shared, id: &str) {
+    if let Some(key) = shared.channels.key_of(id)
+        && shared.queue_returns.had_queued_prompts(id, key)
+        && let Some(view) = shared.store.view(id)
+        && shared.channels.key_of(id) == Some(key)
+    {
+        shared.queue_returns.promotion_pending(id, key, &view.state);
     }
 }
 
@@ -576,6 +600,11 @@ pub(crate) fn return_items(
             .queue_returns
             .finish_generation(&session_id, claim, &returned);
         if !returned.is_empty() {
+            for item in &returned {
+                if let Some(item) = item["id"].as_str() {
+                    shared.queue_returns.settle_prompt(&session_id, key, item);
+                }
+            }
             shared.emit(crate::event::CoreEvent::QueueReturned {
                 session_id,
                 items: returned,

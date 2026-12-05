@@ -50,6 +50,7 @@ mod revisions;
 pub(crate) struct RuleSnapshot {
     pub was_ask: bool,
     pub context: Context,
+    pub keys: Option<Vec<String>>,
     pub revisions: Vec<Revision>,
 }
 

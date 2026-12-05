@@ -97,6 +97,11 @@
       "title": "Enableupdatechecks",
       "type": "boolean"
     },
+    "enableUserHints": {
+      "default": true,
+      "title": "Enableuserhints",
+      "type": "boolean"
+    },
     "experimentalEnableRegistrySkills": {
       "default": false,
       "title": "Experimentalenableregistryskills",

@@ -9,22 +9,40 @@ import { IconButton } from "../../components/IconButton";
 import { createStore, useStore } from "../../state/createStore";
 import { projectInstructionsFor } from "../../state/projectInstructions";
 import type { ProjectInstructions } from "../../state/projectInstructions";
+import { NO_PROJECT_SETTINGS_TO_TRUST, TRUST_PICK_GUIDANCE } from "../../state/sessionActions";
 import { DocEditorView } from "../settings/DocEditor";
 import { OwnSkillsSection } from "../settings/OwnSkillsSection";
 import { useApp } from "../shell/AppContext";
+import { ProjectHooks } from "./ProjectHooks";
 
 const NO_TRUST_GUIDANCE = createStore<string | null>(null);
 
-function Instructions({ controller, folder }: { controller: ProjectInstructions; folder: string }) {
+function Instructions({
+  controller,
+  folder,
+  projectId,
+}: {
+  controller: ProjectInstructions;
+  folder: string;
+  projectId: string;
+}) {
   const { sessions } = useApp();
   const state = useStore(controller.store, (s) => s);
   const trust = state.trust;
+  const trustable = state.trustable;
   const guidance = useStore(sessions?.trustGuidance ?? NO_TRUST_GUIDANCE, (s) => s);
+  const [checkingTrust, setCheckingTrust] = useState(true);
   const [adding, setAdding] = useState(false);
   const [name, setName] = useState("");
   const busy = state.loading || state.view.busy !== "idle";
   useEffect(() => {
-    void controller.refresh();
+    let current = true;
+    void controller.refresh().finally(() => {
+      if (current) setCheckingTrust(false);
+    });
+    return () => {
+      current = false;
+    };
   }, [controller]);
   return (
     <section className="pj-dsec pi-instructions" aria-labelledby="pi-instructions-title">
@@ -68,26 +86,39 @@ function Instructions({ controller, folder }: { controller: ProjectInstructions;
         <div className="key-actions">
           <Button
             data-testid="projects.instructions-trust"
-            disabled={busy}
+            disabled={busy || !trustable}
             onClick={() => {
               void sessions.trust(folder).then(() => controller.refreshTrust());
             }}
           >
             Trust this folder
           </Button>
+          {!trustable && (
+            <p className="key-field-hint" role="note">
+              {NO_PROJECT_SETTINGS_TO_TRUST}
+            </p>
+          )}
           {guidance !== null && (
             <>
               <p role="status">{guidance}</p>
-              <Button
-                data-testid="projects.instructions-choose"
-                onClick={() => void sessions.pickFolder()}
-              >
-                Choose folder…
-              </Button>
+              {guidance === TRUST_PICK_GUIDANCE && (
+                <Button
+                  data-testid="projects.instructions-choose"
+                  onClick={() => void sessions.pickFolder()}
+                >
+                  Choose folder…
+                </Button>
+              )}
             </>
           )}
         </div>
       )}
+      <ProjectHooks
+        projectId={projectId}
+        folder={folder}
+        trust={trust}
+        checkingTrust={checkingTrust}
+      />
       {state.loading && <p role="status">Reading instruction files…</p>}
       {state.name === null && state.view.notice !== null && (
         <p role="status">{state.view.notice}</p>
@@ -217,12 +248,17 @@ function Instructions({ controller, folder }: { controller: ProjectInstructions;
 function Skills({ controller, folder }: { controller: ProjectInstructions; folder: string }) {
   const { sessions } = useApp();
   const trust = useStore(controller.store, (state) => state.trust);
+  const trustable = useStore(controller.store, (state) => state.trustable);
   return (
     <div className="pj-dsec">
       <OwnSkillsSection
         scope="project"
         projectRoot={folder}
         trust={trust}
+        trustable={trustable}
+        onChanged={() => {
+          void controller.refreshTrust();
+        }}
         onTrust={
           sessions === null
             ? undefined
@@ -295,7 +331,12 @@ export function ProjectSettings({
         </div>
       ) : (
         <>
-          <Instructions key={folder} controller={controller} folder={folder ?? ""} />
+          <Instructions
+            key={projectId + ":" + (folder ?? "")}
+            controller={controller}
+            folder={folder ?? ""}
+            projectId={projectId}
+          />
           <Skills key={`skills:${folder ?? ""}`} controller={controller} folder={folder ?? ""} />
         </>
       )}

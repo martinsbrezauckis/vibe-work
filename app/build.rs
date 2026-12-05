@@ -11,9 +11,12 @@ mod release_pin;
 /// The Tauri commands the main window may call. Keep in sync with `src/commands.rs`.
 const BRIDGE_COMMANDS: &[&str] = &[
     "core_execute",
+    "desktop_shellx_cut",
+    "desktop_shellx_cut_connector",
     "desktop_settings",
     "desktop_preferences",
     "desktop_startup_accessibility_notice",
+    "proxy_lookup_notice",
     "desktop_attention",
     "desktop_subscribe",
     "desktop_focus_subscribe",

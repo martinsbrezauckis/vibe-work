@@ -150,6 +150,29 @@ impl DynConfirmer {
         (self.0)(request)
     }
 
+    /// Names the freshly read chat and adds the copy warning when applicable.
+    pub(crate) fn prepare_delete(
+        &self,
+        params: &serde_json::Value,
+        names: &Names,
+        store: &SessionStore,
+        session: &serde_json::Value,
+    ) {
+        let title = (session["id"] == params["sessionId"])
+            .then(|| Names::confirmation_title_from(session))
+            .flatten();
+        let mut summary = delete_summary(params, names, store, title);
+        if session
+            .pointer("/worktree/path")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|path| !path.is_empty())
+        {
+            summary.push_str("\n\n");
+            summary.push_str(vw_vocabulary::texts::DELETE_WORKING_COPY_WARNING);
+        }
+        self.1.set("session/delete", params, summary);
+    }
+
     /// The registry of sentences for exact calls (shared with the core).
     pub(crate) fn texts(&self) -> Arc<DialogTexts> {
         self.1.clone()
@@ -202,8 +225,23 @@ fn decorate(
         // A removal the core did not prepare (a raw `call`): still a specific sentence.
         request.summary = crate::worktrees_remove::describe_raw(&request.params);
     } else if request.method == "session/delete" {
-        let title = request
-            .params
+        request.summary = delete_summary(&request.params, names, store, None);
+    } else if let Some(text) = crate::connector_consent::describe(&request.method, &request.params)
+    {
+        // The gate's generic sentence becomes one that names the server or connector.
+        // Who asked is the request's `requester` field (the dialog shows it first), not this text.
+        request.summary = text;
+    }
+}
+
+fn delete_summary(
+    params: &serde_json::Value,
+    names: &Names,
+    store: &SessionStore,
+    title: Option<String>,
+) -> String {
+    let title = title.unwrap_or_else(|| {
+        params
             .get("sessionId")
             .and_then(serde_json::Value::as_str)
             .map_or_else(
@@ -213,17 +251,12 @@ fn decorate(
                         .to_owned()
                 },
                 |id| names.confirmation_title(store, id),
-            );
-        request.summary = format!(
-            "Delete chat {} and its history permanently (the Vibe CLI loses it too)?",
-            vw_gate::dialog_chat_quote(&title),
-        );
-    } else if let Some(text) = crate::connector_consent::describe(&request.method, &request.params)
-    {
-        // The gate's generic sentence becomes one that names the server or connector.
-        // Who asked is the request's `requester` field (the dialog shows it first), not this text.
-        request.summary = text;
-    }
+            )
+    });
+    format!(
+        "Delete chat {} and its history permanently (the Vibe CLI loses it too)?",
+        vw_gate::dialog_chat_quote(&title),
+    )
 }
 
 fn as_confirmation(outcome: &vw_ask::Outcome) -> Confirmation {
@@ -244,6 +277,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::ProtectedFileDialog::{Overwrite, OverwriteAndRemove, Remove};
 
     /// A native dialog that records the methods it is shown and declines every one.
     #[derive(Clone, Default)]
@@ -341,11 +375,10 @@ mod tests {
         }
     }
 
-    /// The product rule: through the Debug API only vault actions wait for a person. A vault dialog method goes to
-    /// the native dialog (which here declines it); every other confirmation, a Full access escalation included, is
-    /// answered by the core with no dialog; the window's own request for the same Full access still goes to the dialog.
+    /// Person-only requests still reach the native dialog under Debug API attribution.
+    /// Ordinary requests use the established automatic answer, including Full access.
     #[tokio::test]
-    async fn the_debug_api_is_answered_for_itself_except_for_the_vault_dialogs() {
+    async fn the_debug_api_is_answered_for_itself_except_for_person_only_dialogs() {
         let dialog = Dialog::default();
         let confirmer = DynConfirmer::new(
             dialog.clone(),
@@ -356,7 +389,16 @@ mod tests {
                 tokio::sync::broadcast::channel(100).0,
             ),
         );
-        for method in crate::vault_scope::DIALOG_METHODS {
+        let protected_methods =
+            [Overwrite, Remove, OverwriteAndRemove].map(crate::ProtectedFileDialog::method);
+        for method in protected_methods {
+            assert!(vw_gate::classify(method).is_none());
+        }
+        for method in crate::vault_scope::DIALOG_METHODS
+            .iter()
+            .copied()
+            .chain(protected_methods)
+        {
             let answer = confirmer
                 .confirm(&request(Requester::DebugApi, method, json!({})))
                 .await;
@@ -368,7 +410,7 @@ mod tests {
         }
         assert_eq!(
             dialog.shown().len(),
-            crate::vault_scope::DIALOG_METHODS.len()
+            crate::vault_scope::DIALOG_METHODS.len() + protected_methods.len()
         );
 
         let full_access = json!({"sessionId": "s1", "approvalPolicy": "auto-approve"});

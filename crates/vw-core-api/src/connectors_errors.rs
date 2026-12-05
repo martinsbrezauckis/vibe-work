@@ -131,7 +131,7 @@ pub(crate) fn explain(raw: &str, sign_in: &str) -> Option<Reason> {
 }
 
 /// The text and kind to show for a server: Vibe's own `error` (or its discovery error), made readable when it is
-/// recognised; for a server without sign-in that Vibe marks `needs_auth`, the "added without a sign-in" action.
+/// recognised; for a server without sign-in that needs credentials, the "added without a sign-in" action.
 pub(crate) fn for_server(
     raw: Option<&str>,
     status: Option<&str>,
@@ -144,7 +144,9 @@ pub(crate) fn for_server(
     if let Some(found) = raw.and_then(|r| explain(r, sign_in)) {
         return (Some(found.text), Some(found.kind));
     }
-    if sign_in == "none" && status == Some("needs_auth") {
+    // Vibe's discovery can report an auth rejection without including the HTTP status.
+    let auth_rejected = status == Some("unavailable") && raw == Some("authentication was rejected");
+    if sign_in == "none" && (status == Some("needs_auth") || auth_rejected) {
         let found = needs_credentials();
         return (Some(found.text), Some(found.kind));
     }
@@ -157,12 +159,17 @@ const PROBE_LIMIT: Duration = Duration::from_secs(3);
 
 /// Vibe reports a failed direct connection as a bare code (`mcp_transport_failed`), so Vibe Work asks the address
 /// itself once: the cause a person can fix (certificate, nothing there, no answer, or the server wants credentials).
-/// `None` when the address answers without a recognised problem.
+/// `None` when the address answers without a recognised problem or the extra check would send a path or query over HTTP.
 pub(crate) async fn probe_reason(
     settings: &NetworkSettings,
     address: &str,
     sign_in: &str,
 ) -> Option<Reason> {
+    if url::Url::parse(address)
+        .is_ok_and(|url| url.scheme() == "http" && (url.path() != "/" || url.query().is_some()))
+    {
+        return None;
+    }
     let probe = tokio::time::timeout(PROBE_LIMIT, vw_mistral::network::probe(settings, address))
         .await
         .unwrap_or(vw_mistral::network::Probe {
@@ -317,17 +324,41 @@ mod tests {
         assert_eq!(for_server(None, Some("needs_auth"), "oauth"), (None, None));
     }
 
+    #[test]
+    fn vibe_401_discovery_error_needs_credentials_for_no_sign_in() {
+        // Vibe's discovery result when a no-auth HTTP MCP initialize receives 401.
+        let error = "authentication was rejected";
+        let status = Some("unavailable");
+        let expected = needs_credentials();
+        assert_eq!(
+            for_server(Some(error), status, "none"),
+            (Some(expected.text), Some(expected.kind))
+        );
+        for sign_in in ["oauth", "static", "key", "unknown"] {
+            assert_eq!(
+                for_server(Some(error), status, sign_in),
+                (Some(error.to_owned()), None)
+            );
+        }
+        assert_eq!(
+            for_server(Some(error), None, "none"),
+            (Some(error.to_owned()), None)
+        );
+        assert_eq!(for_server(None, status, "none"), (None, None));
+        assert_eq!(for_server(Some(""), status, "none"), (None, None));
+    }
+
     #[tokio::test]
     async fn a_closed_port_is_unreachable_and_an_open_server_answering_401_needs_credentials() {
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = format!("http://{}/mcp", closed.local_addr().unwrap());
+        let address = format!("https://{}/mcp?fixture=1", closed.local_addr().unwrap());
         drop(closed);
         let settings = NetworkSettings::default();
         let reason = probe_reason(&settings, &address, "none").await.unwrap();
         assert_eq!(reason.kind, "unreachable");
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let address = format!("http://{}/", listener.local_addr().unwrap());
         tokio::spawn(async move {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             while let Ok((mut tcp, _)) = listener.accept().await {
@@ -342,5 +373,28 @@ mod tests {
         assert_eq!(reason.kind, "needsCredentials");
         // A sign-in server's 401 is its sign-in flow, not a failure to explain here.
         assert!(probe_reason(&settings, &address, "oauth").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn cleartext_diagnostic_skips_paths_and_queries_before_connecting() {
+        let settings = NetworkSettings::default();
+        let mut observations = Vec::new();
+        for target in ["/mcp", "/mcp/sample-value", "/?fixture=1", "/?"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = format!("http://{}{target}", listener.local_addr().unwrap());
+            let observation = tokio::select! {
+                result = probe_reason(&settings, &address, "none") => (false, result),
+                accepted = listener.accept() => {
+                    accepted.unwrap();
+                    (true, None)
+                }
+            };
+            observations.push((target, observation));
+        }
+        assert_eq!(
+            observations,
+            ["/mcp", "/mcp/sample-value", "/?fixture=1", "/?"]
+                .map(|target| (target, (false, None)))
+        );
     }
 }

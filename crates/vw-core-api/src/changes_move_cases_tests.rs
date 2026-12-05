@@ -531,3 +531,154 @@ async fn a6_a_folder_committed_whole_after_git_init_still_reviews_the_agents_edi
         Some("written by the person before the chat\n")
     );
 }
+
+#[tokio::test]
+async fn large_revert_confirmation_is_bound_to_the_chat_and_consumed_on_failure() {
+    use crate::changes_view::{ChangesResult, RevertPrompt};
+    use crate::error::ErrorCode;
+    use std::io::Write as _;
+
+    let rig = Rig::start("large-confirm", None).await;
+    let root = rig.make("repo");
+    repo(&root, &[("tracked", "before\n")]);
+    for id in ["s1", "s2"] {
+        rig.put(id, &root, false);
+        rig.before_work(id).await;
+    }
+    let path = root.join("output.bin");
+    std::fs::File::create(&path)
+        .unwrap()
+        .set_len(21 << 20)
+        .unwrap();
+    let view = rig.read("s1").await;
+    let second = rig.read("s2").await;
+    let target = json!({"kind": "file", "path": "output.bin", "blob": view.files[0].blob});
+    let prepare = || async {
+        let request = serde_json::from_value(super::move_rig::with_id(
+            json!({"op": "prepareRevert", "sessionId": "s1", "target": target}),
+            &view,
+        ))
+        .unwrap();
+        let ChangesResult::ConfirmDeletes { prompt } =
+            rig.core.changes(crate::Origin::Ui, request).await.unwrap()
+        else {
+            panic!("expected a Revert confirmation");
+        };
+        prompt
+    };
+    let request = |session: &str, view: &ChangesView, prompt: &RevertPrompt| {
+        super::move_rig::with_id(
+            json!({"op": "revert", "sessionId": session, "target": target,
+            "deletePaths": prompt.delete_paths, "confirmationId": prompt.confirmation_id}),
+            view,
+        )
+    };
+
+    let wrong_chat = prepare().await;
+    assert_eq!(
+        rig.act(request("s2", &second, &wrong_chat))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Stale
+    );
+    assert_eq!(
+        rig.act(request("s1", &view, &wrong_chat))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Stale
+    );
+
+    let previous = prepare().await;
+    let stamp = path.metadata().unwrap().modified().unwrap();
+    let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.write_all(&[1]).unwrap();
+    file.set_modified(stamp).unwrap();
+    drop(file);
+    let current = prepare().await;
+    assert_eq!(
+        rig.act(request("s1", &view, &previous))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Stale
+    );
+    assert!(path.exists());
+    rig.act(request("s1", &view, &current)).await.unwrap();
+    assert!(!path.exists());
+    assert_eq!(
+        rig.act(request("s1", &view, &current))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Stale
+    );
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn explorer_large_revert_uses_the_folder_confirmation() {
+    use crate::error::ErrorCode;
+    use crate::{ExplorerRequest as Request, ExplorerResult as Result};
+    use std::io::Write as _;
+
+    let rig = Rig::start("explorer-large-confirm", None).await;
+    let root = rig.make("repo").canonicalize().unwrap();
+    repo(&root, &[("tracked", "before\n")]);
+    rig.core.register_picked_folder(&root).unwrap();
+    let path = root.join("output.bin");
+    std::fs::File::create(&path)
+        .unwrap()
+        .set_len(21 << 20)
+        .unwrap();
+    let folder = root.to_string_lossy().into_owned();
+    let Result::Review { head, view } = rig
+        .core
+        .explore(folder.clone(), Request::Review {})
+        .await
+        .unwrap()
+    else {
+        panic!("expected a folder review");
+    };
+    let prepare = || async {
+        let Result::ConfirmDeletes { prompt } = rig
+            .core
+            .explore(
+                folder.clone(),
+                Request::PrepareRevert {
+                    head: head.clone(),
+                    fingerprint: view.fingerprint.clone(),
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected a folder Revert confirmation");
+        };
+        prompt
+    };
+    let request = |prompt: crate::RevertPrompt| Request::Revert {
+        head: head.clone(),
+        fingerprint: view.fingerprint.clone(),
+        delete_paths: prompt.delete_paths,
+        confirmation_id: Some(prompt.confirmation_id),
+    };
+    let old = prepare().await;
+    let stamp = path.metadata().unwrap().modified().unwrap();
+    let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.write_all(&[1]).unwrap();
+    file.set_modified(stamp).unwrap();
+    drop(file);
+    let error = rig
+        .core
+        .explore(folder.clone(), request(old))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Stale);
+    assert!(path.exists());
+    let fresh = prepare().await;
+    rig.core.explore(folder, request(fresh)).await.unwrap();
+    assert!(!path.exists());
+    rig.finish().await;
+}

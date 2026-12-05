@@ -18,14 +18,6 @@ fn p2_cases() -> Vec<(&'static str, Value)> {
         ),
         ("mcp/add", json!({"url": "https://mcp.example.com/sse"})),
         (
-            "agents/install",
-            json!({"sessionId": "s1", "agentName": "evil"}),
-        ),
-        (
-            "agents/uninstall",
-            json!({"sessionId": "s1", "agentName": "evil"}),
-        ),
-        (
             "connector_catalog/auth/request",
             json!({"sessionId": "s1", "alias": "atlassian"}),
         ),
@@ -38,8 +30,8 @@ fn p2_cases() -> Vec<(&'static str, Value)> {
             json!({"sessionId": "s1", "skillId": "sk-1"}),
         ),
         (
-            "projectLinks/save",
-            json!({"rootPath": "/work/repo", "projectId": "p", "projectName": "n", "expectedGithubRepoUrl": null}),
+            "projectLinks/inspectRoot",
+            json!({"rootPath": "/work/repo"}),
         ),
     ]
 }
@@ -72,8 +64,8 @@ async fn every_p2_method_is_refused_without_a_token() {
         .filter(|(_, c)| *c == Class::Confirmed)
         .map(|(m, _)| m)
         .collect();
-    // 19 since local skills: deleting a local skill is confirmed.
-    assert_eq!(p2.len(), 19, "confirmed methods changed: {p2:?}");
+    // Four former confirmation methods were removed from the server.
+    assert_eq!(p2.len(), 15, "confirmed methods changed: {p2:?}");
     for method in p2 {
         let r = rig.gate.call(method, json!({}), None).await;
         assert!(r.is_err(), "{method}: {r:?}");
@@ -130,14 +122,17 @@ async fn declined_confirmation_issues_no_token() {
 #[tokio::test]
 async fn token_for_other_params_is_refused_and_not_burned() {
     let rig = rig();
-    let good = json!({"sessionId": "s1", "agentName": "helper"});
-    let evil = json!({"sessionId": "s1", "agentName": "evil"});
+    let good = json!({"rootPath": "/work/one"});
+    let evil = json!({"rootPath": "/work/two"});
     let token = rig
         .gate
-        .request_confirmation("agents/install", &good)
+        .request_confirmation("projectLinks/inspectRoot", &good)
         .await
         .unwrap();
-    let r = rig.gate.call("agents/install", evil, Some(&token)).await;
+    let r = rig
+        .gate
+        .call("projectLinks/inspectRoot", evil, Some(&token))
+        .await;
     assert!(
         matches!(
             r,
@@ -150,26 +145,26 @@ async fn token_for_other_params_is_refused_and_not_burned() {
     );
     assert!(rig.transport.frames().is_empty());
     rig.gate
-        .call("agents/install", good, Some(&token))
+        .call("projectLinks/inspectRoot", good, Some(&token))
         .await
         .unwrap();
     assert_eq!(rig.transport.frames().len(), 1);
 }
 
 /// PREDICT: a token issued for one method does not work for another method, even with the same
-/// params (agents/install token must not unlock agents/uninstall).
+/// params (inspectRoot token must not unlock resolveRoot).
 #[tokio::test]
 async fn token_for_other_method_is_refused() {
     let rig = rig();
-    let params = json!({"sessionId": "s1", "agentName": "helper"});
+    let params = json!({"rootPath": "/work/one"});
     let token = rig
         .gate
-        .request_confirmation("agents/install", &params)
+        .request_confirmation("projectLinks/inspectRoot", &params)
         .await
         .unwrap();
     let r = rig
         .gate
-        .call("agents/uninstall", params, Some(&token))
+        .call("projectLinks/resolveRoot", params, Some(&token))
         .await;
     assert!(
         matches!(
@@ -275,15 +270,15 @@ async fn forged_tokens_are_refused() {
 #[tokio::test]
 async fn token_ignores_object_key_order() {
     let rig = rig();
-    let a: Value = serde_json::from_str(r#"{"sessionId":"s1","agentName":"helper"}"#).unwrap();
-    let b: Value = serde_json::from_str(r#"{"agentName":"helper","sessionId":"s1"}"#).unwrap();
+    let a: Value = serde_json::from_str(r#"{"sessionId":"s1","skillId":"helper"}"#).unwrap();
+    let b: Value = serde_json::from_str(r#"{"skillId":"helper","sessionId":"s1"}"#).unwrap();
     let token = rig
         .gate
-        .request_confirmation("agents/install", &a)
+        .request_confirmation("skills/import", &a)
         .await
         .unwrap();
     rig.gate
-        .call("agents/install", b, Some(&token))
+        .call("skills/import", b, Some(&token))
         .await
         .unwrap();
     assert_eq!(rig.transport.frames().len(), 1);
@@ -306,7 +301,7 @@ async fn confirmation_is_only_offered_for_confirmable_calls() {
     }
     let r = rig
         .gate
-        .request_confirmation("agents/install", &json!({"agentName": 5}))
+        .request_confirmation("projectLinks/inspectRoot", &json!({"rootPath": 5}))
         .await;
     assert!(matches!(r, Err(GateError::InvalidParams { .. })), "{r:?}");
     assert!(
@@ -315,14 +310,62 @@ async fn confirmation_is_only_offered_for_confirmable_calls() {
     );
 }
 
+/// Unsupported and unadopted routes never reach the server or offer a native dialog.
+#[tokio::test]
+async fn retired_and_unadopted_methods_refuse_calls_and_confirmation() {
+    let rig = rig();
+    for method in [
+        "agents/install",
+        "agents/uninstall",
+        "hooks/delete",
+        "hooks/list",
+        "hooks/save",
+        "loops/preview",
+        "plugins/local/details",
+        "projectLinks/list",
+        "projectLinks/save",
+        "session/pendingCallback/answer",
+        "session/pendingCallbacks/read",
+        "session/rememberedApprovals/list",
+        "session/rememberedApprovals/revoke",
+        "session/states/subscribe",
+        "session/stored/subscribe",
+        "session/suggestPrompt",
+        "session/turnsInFlight/interrupt",
+        "session/turnsInFlight/read",
+        "session/view",
+        "setup/load-credential",
+        "subscriptions/list",
+        "subscriptions/set",
+    ] {
+        let params = json!({});
+        assert!(
+            matches!(
+                rig.gate.call(method, params.clone(), None).await,
+                Err(GateError::Denied { .. })
+            ),
+            "{method}"
+        );
+        assert!(
+            matches!(
+                rig.gate.request_confirmation(method, &params).await,
+                Err(GateError::Denied { .. })
+            ),
+            "{method}"
+        );
+    }
+    assert!(rig.transport.frames().is_empty());
+    assert!(rig.confirmer.shown().is_empty());
+}
+
 /// PREDICT: the number of live tokens is bounded; the oldest is dropped when the cap is hit.
 #[tokio::test]
 async fn token_count_is_bounded() {
     let rig = rig_with(|c| c.max_tokens = 2);
-    let (method, _) = &p2_cases()[2];
+    let method = "projectLinks/inspectRoot";
     let mut tokens = Vec::new();
     for i in 0..3 {
-        let params = json!({"sessionId": "s1", "agentName": format!("a{i}")});
+        let params = json!({"rootPath": format!("/work/{i}")});
         let t = rig
             .gate
             .request_confirmation(method, &params)

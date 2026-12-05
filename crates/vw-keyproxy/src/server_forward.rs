@@ -593,7 +593,7 @@ pub(super) async fn handle(State(shared): State<Arc<Shared>>, request: Request) 
         body,
         pooled_model: model_post(route, streamed_chat),
         empty_get,
-        via_proxy: vw_mistral::network::current().has_proxy(),
+        via_proxy: vw_mistral::network::current().has_active_proxy(),
         template: route.template,
         session,
         captured_key,
@@ -680,7 +680,7 @@ async fn relay_response(
         status = response.status().as_u16(),
         "model proxy: forwarded"
     );
-    // Only the five rate-limit header names are read (never a body, never other headers). Mistral's limits are per
+    // Only the four rate-limit header names are read (never a body, never other headers). Mistral's limits are per
     // model: a side request's answer (title, classifier, summary) is another model's and keeps the chat's readout.
     if !side && let Some(limits) = RateLimits::from_headers(response.headers(), now_ms()) {
         shared.limits.offer(limits);
