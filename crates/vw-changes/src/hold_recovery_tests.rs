@@ -228,8 +228,11 @@ fn failed_post_open_stat_keeps_and_reports_hold_until_reopen() {
     };
 
     FAIL_NEXT_HANDLE_STAT.set(true);
-    let notes =
-        crate::hold_recovery::recover_notes(&repo, baseline.root_identity(), baseline.dir());
+    let notes = crate::hold_recovery::recover_notes(
+        &baseline.repo().root,
+        baseline.root_identity(),
+        baseline.dir(),
+    );
     assert!(
         !FAIL_NEXT_HANDLE_STAT.get(),
         "handle stat was never reached"
