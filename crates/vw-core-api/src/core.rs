@@ -281,7 +281,9 @@ impl Core {
     /// # Errors
     /// The gate's error when the path is not an existing directory.
     pub fn register_picked_folder(&self, path: &Path) -> Result<(), GateError> {
-        self.shared.gate.register_picked_folder(path)
+        self.shared.gate.register_picked_folder(path)?;
+        self.shared.projects.linked_folders.migrate(&self.shared);
+        Ok(())
     }
 
     /// Points `importSetup` at another home folder (a fixture home in tests): the other agents' setups are read

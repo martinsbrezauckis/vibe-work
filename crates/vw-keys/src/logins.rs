@@ -64,7 +64,7 @@ impl KeyService {
             if !login::from_item(&current).is_some_and(|l| l.own) {
                 return Err(KeyError::NotOwnSecret);
             }
-            vault
+            let changed = vault
                 .update_item(&id, |current| {
                     let mut item = current?;
                     if !login::from_item(&item).is_some_and(|l| l.own) {
@@ -75,6 +75,7 @@ impl KeyService {
                     Some(item)
                 })?
                 .ok_or(KeyError::NoSuchSecret)?;
+            crate::scan_secrets::register_item(changed);
             Ok(())
         })
         .await?
@@ -100,7 +101,7 @@ impl KeyService {
             if !login::from_item(&current).is_some_and(|l| l.own) {
                 return Err(KeyError::NotOwnSecret);
             }
-            vault
+            let changed = vault
                 .update_item(&id, |current| {
                     let mut item = current?;
                     if !login::from_item(&item).is_some_and(|l| l.own) {
@@ -111,7 +112,7 @@ impl KeyService {
                     Some(item)
                 })?
                 .ok_or(KeyError::NoSuchSecret)?;
-            password.register_as(vw_secrets::SecretKind::VaultValue);
+            crate::scan_secrets::register_item(changed);
             Ok(())
         })
         .await?
@@ -258,6 +259,7 @@ impl KeyService {
             ))?;
             vault.upsert_item(&item)?;
             let stored = login::from_item(&item).ok_or(KeyError::Internal)?;
+            password.register_named(vw_secrets::SecretKind::VaultValue, &stored.id);
             Ok(StoredLogin {
                 login: stored,
                 replaced,

@@ -329,3 +329,48 @@ fn an_unattributed_refusal_naming_a_site_reaches_only_that_sites_chat() {
         assert_eq!(entry.request_refusals_on_page().len(), rows, "{chat}");
     }
 }
+
+/// Every open takes a new token, the same address again included: a report about an earlier open cannot match it.
+#[test]
+fn every_open_takes_a_new_token_even_for_the_same_address() {
+    let url = url::Url::parse("https://127.0.0.1:18443/ordinary").unwrap();
+    let mut entry = Entry::new("tokens");
+    entry.begin_open(url.clone());
+    let first = entry.open_token;
+    entry.begin_open(url.clone());
+    assert_ne!(
+        entry.open_token, first,
+        "the same address opened again is another load"
+    );
+    assert_eq!(entry.pending_open.as_ref(), Some(&url));
+}
+
+/// The check of the open token and the failure are one step: a failure confirmed for an earlier open (or for a load
+/// that committed) neither ends the load nor writes its row; the matching one does both, once.
+#[test]
+fn a_failure_confirmed_for_an_earlier_open_is_not_applied_to_a_new_one() {
+    let url = url::Url::parse("https://127.0.0.1:18443/ordinary").unwrap();
+    let mut entry = Entry::new("transition");
+    entry.begin_open(url.clone());
+    entry.set_loading(true);
+    let first = entry.open_token;
+    // The same address is opened again between the check and the failure: the earlier confirmation is stale.
+    entry.begin_open(url);
+    entry.set_loading(true);
+    let mut rows = 0;
+    assert!(!entry.fail_main_load(Some(first), &mut || rows += 1));
+    assert!(entry.loading() && entry.pending_open.is_some());
+    assert_eq!(rows, 0, "no row for a stale confirmation");
+    // A document committed: a sub-resource's refusal can no longer fail the load.
+    let current = entry.open_token;
+    entry.pending_started = true;
+    assert!(!entry.fail_main_load(Some(current), &mut || rows += 1));
+    assert_eq!(rows, 0);
+    entry.pending_started = false;
+    // The matching confirmation applies, once.
+    assert!(entry.fail_main_load(Some(current), &mut || rows += 1));
+    assert!(!entry.loading() && entry.pending_open.is_none());
+    assert!(entry.load_failure.engine_failure_shown());
+    assert!(!entry.fail_main_load(Some(current), &mut || rows += 1));
+    assert_eq!(rows, 1);
+}

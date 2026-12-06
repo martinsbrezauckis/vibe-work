@@ -163,6 +163,15 @@ describe("paused line", () => {
       wording(TEXT.pausedBrowserLine, { place: "Chrome" }),
     );
     expect(pausedLineText(true, "Chrome")).toBe(TEXT.pausedBrowserWaiting);
+    expect(pausedLineText(false, "Chrome", "tab_moved")).toBe(
+      TEXT.pausedBrowserTabMoved,
+    );
+    expect(pausedLineText(true, "Chrome", "tab_moved")).toBe(
+      TEXT.pausedBrowserTabMoved,
+    );
+    expect(pausedLineText(false, "Chrome", "other")).toBe(
+      wording(TEXT.pausedBrowserLine, { place: "Chrome" }),
+    );
   });
 });
 

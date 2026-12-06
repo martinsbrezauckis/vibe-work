@@ -18,8 +18,12 @@ pub fn send(
     deadline: std::time::Instant,
     reply: ClickReply,
 ) {
-    let channel = match super::super::windows_click::target(controller, point)
-        .and_then(|_| DevTools::new(controller))
+    let kind = match input {
+        Keyboard::Text(_) => super::super::InputKind::Text,
+        Keyboard::Key(..) => super::super::InputKind::Key,
+    };
+    let channel = match super::super::windows_click::keyboard_target(controller, point, kind)
+        .and_then(|()| DevTools::new(controller))
     {
         Ok(channel) => channel,
         Err(reason) => {

@@ -95,6 +95,7 @@ pub use engine::{
     CheckDone, EngineError, EngineFuture, GuardCheck, GuardLayer, HistoryStep, LaterCheck, MountId,
     MountSpec, PageEvent, PreviewEngine, PreviewHooks, RequestCheck, Storage,
 };
+mod keyboard_focus;
 pub use engine_pool::{BrowserSaveGuard, EnginePoolSnapshot, MemoryProbe, effective_browser_cap};
 pub use frames::{
     DETACHED_FRAME, ERROR_PAGE_READ, FrameAnswer, MAIN_DOCUMENT_UNAVAILABLE,
@@ -102,6 +103,7 @@ pub use frames::{
     checked_frame_request, detached_aware, main_answer, main_script, validate_frame_point,
 };
 pub use ids::{LABEL_PREFIX, StorageKey, is_preview_label};
+pub use keyboard_focus::KeyboardFocus;
 pub use layout::{DeviceWidth, MIN_SIDE, PARKED_AREA, Placement, Rect, parked, place};
 pub use load_failure::{LoadFailure, NetworkFailure};
 pub use names::{

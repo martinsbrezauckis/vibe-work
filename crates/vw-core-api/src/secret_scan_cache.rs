@@ -112,20 +112,24 @@ pub(crate) fn clean(text: &str) -> String {
 }
 
 /// `text` with every run of at least six characters that also occurs in a vault value withheld: a chat's
-/// auto-title is made from its first message, so it can carry part of a value the whole-value scrub misses. One run
-/// is kept, as it is in the chat's messages: an ordinary word that only begins a value, i.e. the value's own start,
-/// shorter than twelve characters and than half the value, standing as a whole word (no letter or digit touches
-/// it) with more words after it. A run from inside a value, and one that ends the text (a title cut inside the
-/// value, also before trailing punctuation or an ellipsis), is always withheld.
+/// auto-title is made from its first message, so it can carry part of a value the whole-value scrub misses. Every
+/// such run is withheld, also a whole word that only begins a value (a random-looking prefix is part of the value).
 pub(crate) fn withhold_parts(text: &str, values: &[&str]) -> String {
+    replace_parts(text, values, |_| "[secret withheld]".to_owned())
+}
+
+/// The same partial-match policy, retaining the matching value index when a span has one owner.
+pub(crate) fn replace_parts(
+    text: &str,
+    values: &[&str],
+    marker: impl Fn(Option<usize>) -> String,
+) -> String {
     const MIN: usize = 6;
-    const LONG: usize = 12;
     let text: Vec<char> = text.chars().collect();
-    let mut hidden = vec![false; text.len()];
-    for value in values {
+    let mut hidden = vec![None; text.len()];
+    for (index, value) in values.iter().enumerate() {
         let value: Vec<char> = value.chars().collect();
         let mut runs = Vec::new();
-        let mut kept = Vec::new();
         for i in 0..text.len() {
             for j in 0..value.len() {
                 let n = text[i..]
@@ -136,46 +140,36 @@ pub(crate) fn withhold_parts(text: &str, values: &[&str]) -> String {
                 if n < MIN {
                     continue;
                 }
-                if j == 0 && n < LONG && 2 * n < value.len() && whole_word(&text, i, n) {
-                    kept.push(i..i + n);
-                } else {
-                    runs.push(i..i + n);
-                }
+                runs.push(i..i + n);
             }
         }
-        // A fragment lying inside a kept word is part of that word, which stays whole.
         for run in runs {
-            if !kept
-                .iter()
-                .any(|k| k.start <= run.start && run.end <= k.end)
-            {
-                hidden[run].fill(true);
+            for position in &mut hidden[run] {
+                *position = Some(match *position {
+                    Some(previous) if previous != index => usize::MAX,
+                    _ => index,
+                });
             }
         }
     }
     let mut out = String::new();
     let mut i = 0;
     while i < text.len() {
-        if hidden[i] {
-            out.push_str("[secret withheld]");
-            while i < text.len() && hidden[i] {
+        if let Some(first) = hidden[i] {
+            let mut matching = (first != usize::MAX).then_some(first);
+            while let Some(Some(found)) = hidden.get(i) {
+                if *found != first {
+                    matching = None;
+                }
                 i += 1;
             }
+            out.push_str(&marker(matching));
         } else {
             out.push(text[i]);
             i += 1;
         }
     }
     out
-}
-
-/// Whether `text[i..i + n]` stands as a whole word that more words follow: no letter or digit right before or right
-/// after it, and a letter or digit somewhere after it.
-fn whole_word(text: &[char], i: usize, n: usize) -> bool {
-    let after = &text[i + n..];
-    (i == 0 || !text[i - 1].is_alphanumeric())
-        && after.first().is_some_and(|c| !c.is_alphanumeric())
-        && after.iter().any(|c| c.is_alphanumeric())
 }
 
 /// Read only ownership fields with serde; other metadata and legacy message arrays are skipped.

@@ -191,7 +191,7 @@ pub fn value_of(item: &VaultItem, field: Option<&str>) -> Option<SecretString> {
     if value.is_empty() {
         return None;
     }
-    value.register_as(vw_secrets::SecretKind::VaultValue);
+    value.register_named(vw_secrets::SecretKind::VaultValue, &item.id);
     Some(value)
 }
 
@@ -210,7 +210,7 @@ pub fn copy_value_of(item: &VaultItem) -> Option<SecretString> {
         return None;
     }
     let value = SecretString::exact(raw.clone());
-    value.register_as(vw_secrets::SecretKind::VaultValue);
+    value.register_named(vw_secrets::SecretKind::VaultValue, &item.id);
     Some(value)
 }
 

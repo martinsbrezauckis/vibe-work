@@ -45,6 +45,33 @@ fn being_created(dir: &Path) -> bool {
     CREATING.lock_or_recover().contains(dir)
 }
 
+/// Ordinary file-manager metadata that the operating system adds to any folder it shows. Never vault data.
+fn is_system_metadata(name: &str) -> bool {
+    matches!(name, ".DS_Store" | "Thumbs.db" | "desktop.ini") || name.starts_with("._")
+}
+
+/// Whether a profile-less private folder holds anything that may be vault data. Ordinary-file system metadata is
+/// ignored; every other entry (a folder, a link, a temp-looking name, anything) counts as possible vault data.
+/// Nothing is ever deleted or moved here: a name match alone is no proof that a file is the app's.
+fn holds_vault_data(entries: std::fs::ReadDir) -> bool {
+    let mut unknown = false;
+    for entry in entries {
+        let Ok(entry) = entry else { return true };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            unknown = true;
+            continue;
+        };
+        // Only an ordinary file may be metadata; a folder or link with such a name is unknown.
+        let plain_file = entry.file_type().is_ok_and(|kind| kind.is_file());
+        if plain_file && is_system_metadata(name) {
+            continue;
+        }
+        unknown = true;
+    }
+    unknown
+}
+
 fn private_vault_name() -> &'static str {
     vw_vocabulary::label("vaultKinds", "vibeWork")
 }
@@ -134,13 +161,16 @@ impl ManagedVault {
                     return Ok(());
                 }
                 self.relocate_record()
-            } else if record.is_none()
-                && self
-                    .available(shared)?
-                    .iter()
-                    .any(|entry| entry.kind == VaultKind::VibeWork)
-            {
-                self.save(shared, VaultKind::VibeWork)
+            } else if record.is_none() {
+                match self.available(shared) {
+                    Ok(found) if found.iter().any(|e| e.kind == VaultKind::VibeWork) => {
+                        self.save(shared, VaultKind::VibeWork)
+                    }
+                    // Unrecognised files must not stop the key service from starting: it then reports
+                    // UnknownFiles on every vault request, so the person sees the notice, Open folder and Retry.
+                    Ok(_) | Err(VaultError::UnknownFiles) => Ok(()),
+                    Err(error) => Err(error),
+                }
             } else {
                 Ok(())
             }
@@ -335,12 +365,9 @@ impl ManagedVault {
                     // A prior creation may have written encrypted repository data before its profile.
                     // Treat that as damaged, never initialize another keyfile over the same folder.
                     match std::fs::read_dir(&self.private_dir) {
-                        Ok(mut entries) => {
-                            if entries.next().is_some() {
-                                return Err(VaultError::Corrupt(format!(
-                                    "{} folder has data but no profile",
-                                    private_vault_name()
-                                )));
+                        Ok(entries) => {
+                            if holds_vault_data(entries) {
+                                return Err(VaultError::UnknownFiles);
                             }
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -415,7 +442,7 @@ mod creating_tests {
         let shared = VaultLocation::explicit(root.join("shared"));
         assert!(matches!(
             managed.available(&shared),
-            Err(VaultError::Corrupt(_))
+            Err(VaultError::UnknownFiles)
         ));
 
         let creating = Creating::begin(&managed.private_dir).unwrap();
@@ -432,9 +459,99 @@ mod creating_tests {
 
         drop(creating);
         assert!(
-            matches!(managed.available(&shared), Err(VaultError::Corrupt(_))),
+            matches!(managed.available(&shared), Err(VaultError::UnknownFiles)),
             "after the creation ends, leftover data without a profile is damaged again"
         );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    fn managed_in(root: &Path) -> ManagedVault {
+        let data = root.join("app").join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let managed = ManagedVault::new(data).unwrap();
+        std::fs::create_dir_all(&managed.private_dir).unwrap();
+        managed
+    }
+
+    fn fresh_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("vw-vault-{tag}-{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        root
+    }
+
+    #[test]
+    fn ordinary_system_metadata_never_blocks_startup() {
+        let root = fresh_root("meta");
+        let managed = managed_in(&root);
+        for name in [".DS_Store", "Thumbs.db", "desktop.ini", "._profile.json"] {
+            std::fs::write(managed.private_dir.join(name), b"x").unwrap();
+        }
+        let shared = VaultLocation::explicit(root.join("shared"));
+        assert!(managed.available(&shared).is_ok());
+        // The files are not ours and are left alone.
+        assert!(managed.private_dir.join(".DS_Store").is_file());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_temp_looking_file_is_never_deleted_and_blocks() {
+        let root = fresh_root("tmp");
+        let managed = managed_in(&root);
+        let tmp = managed.private_dir.join(".tmp-0123456789abcdef");
+        std::fs::write(&tmp, b"could be the only copy").unwrap();
+        let shared = VaultLocation::explicit(root.join("shared"));
+        assert!(matches!(
+            managed.available(&shared),
+            Err(VaultError::UnknownFiles)
+        ));
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"could be the only copy");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_folder_named_like_metadata_is_unknown() {
+        let root = fresh_root("metadir");
+        let managed = managed_in(&root);
+        std::fs::create_dir_all(managed.private_dir.join(".DS_Store")).unwrap();
+        let shared = VaultLocation::explicit(root.join("shared"));
+        assert!(matches!(
+            managed.available(&shared),
+            Err(VaultError::UnknownFiles)
+        ));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_fresh_folder_with_an_unknown_file_still_prepares() {
+        let root = fresh_root("fresh");
+        let managed = managed_in(&root);
+        std::fs::write(managed.private_dir.join("notes.txt"), b"mine").unwrap();
+        let shared = VaultLocation::explicit(root.join("shared"));
+        assert!(managed.prepare(&shared).is_ok());
+        assert!(!managed.has_record(), "nothing is selected or written");
+        assert!(matches!(
+            managed.available(&shared),
+            Err(VaultError::UnknownFiles)
+        ));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn an_unknown_file_stays_untouched_and_still_blocks() {
+        let root = fresh_root("unknown");
+        let managed = managed_in(&root);
+        let unknown = managed.private_dir.join("notes.txt");
+        let lookalike = managed.private_dir.join(".tmp-notahexname");
+        std::fs::write(&unknown, b"mine").unwrap();
+        std::fs::write(&lookalike, b"mine too").unwrap();
+        std::fs::write(managed.private_dir.join(".DS_Store"), b"x").unwrap();
+        let shared = VaultLocation::explicit(root.join("shared"));
+        assert!(matches!(
+            managed.available(&shared),
+            Err(VaultError::UnknownFiles)
+        ));
+        assert_eq!(std::fs::read(&unknown).unwrap(), b"mine");
+        assert_eq!(std::fs::read(&lookalike).unwrap(), b"mine too");
         std::fs::remove_dir_all(&root).ok();
     }
 }

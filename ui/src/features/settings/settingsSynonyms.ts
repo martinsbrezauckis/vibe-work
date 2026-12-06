@@ -95,6 +95,7 @@ export const SETTING_SYNONYMS: Readonly<Record<string, readonly string[]>> = {
   ],
   "browser-local-network-sites": ["local network access", "localhost access", "private network"],
   "builtin-control-enabled": ["built-in browser", "internal browser", "embedded browser"],
+  "builtin-hidden-input": ["hidden", "background", "minimized", "tray"],
   "builtin-composer": ["show browser in composer", "built-in browser button"],
   "chrome-composer": ["chrome button in composer"],
   "edge-composer": ["edge button in composer"],

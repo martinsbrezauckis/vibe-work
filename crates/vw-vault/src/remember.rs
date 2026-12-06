@@ -146,7 +146,10 @@ pub fn chrome_owner_account(settings: &Path) -> String {
 #[must_use]
 pub fn new_device_secret() -> SecretString {
     let secret = SecretString::new(hex::encode(vault_core::random_bytes::<32>()));
-    secret.register_as(vw_secrets::SecretKind::VaultValue);
+    secret.register_named(
+        vw_secrets::SecretKind::VaultValue,
+        "remembered vault device",
+    );
     secret
 }
 
@@ -325,7 +328,10 @@ impl DeviceSecretStore for OsDeviceStore {
     fn get(&self, account: &str) -> Result<Option<SecretString>, VaultError> {
         let found = self.0.get(account)?;
         if let Some(secret) = &found {
-            secret.register_as(vw_secrets::SecretKind::VaultValue);
+            secret.register_named(
+                vw_secrets::SecretKind::VaultValue,
+                "remembered vault device",
+            );
         }
         Ok(found)
     }
@@ -386,7 +392,10 @@ impl crate::remember_rename::NamedStore for OsNamedStore {
             None => None,
         };
         if let Some(secret) = &found {
-            secret.register_as(vw_secrets::SecretKind::VaultValue);
+            secret.register_named(
+                vw_secrets::SecretKind::VaultValue,
+                "remembered vault device",
+            );
         }
         Ok(found)
     }

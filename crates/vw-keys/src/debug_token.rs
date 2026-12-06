@@ -1,5 +1,5 @@
-//! Debug API bearer storage in an ordinary vault secret. The host/server call this Rust-only API;
-//! chats use the existing secret broker and entry permissions. No token enters settings or events.
+//! Debug API bearer storage in the vault. The host and server use this Rust-only API.
+//! The token enters neither Settings nor events.
 
 use vw_vault::{SecretString, items::VaultResource, project_secret};
 use zeroize::Zeroizing;
@@ -9,12 +9,12 @@ use crate::{
     service::{blocking, now_ms},
 };
 
-/// Stable identity of the app's ordinary, agent-grantable vault item.
+/// Stable identity of the Debug API's outside-tool credential.
 pub const DEBUG_TOKEN_ITEM: &str = "vibe-work-secret-deb06a9100000001";
 
 impl KeyService {
     /// Loads or creates the Debug API token; `rotate` replaces its value while retaining permissions.
-    /// Only the host/server may read this value directly. Agent use goes through `secret_run`.
+    /// The host and server use this value for the authenticated loopback listener.
     ///
     /// # Errors
     /// A locked or missing vault, storage failures, or unavailable OS randomness. Never falls back to a file.

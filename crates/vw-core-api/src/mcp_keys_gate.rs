@@ -127,9 +127,9 @@ impl<V: Vault> crate::consent_gate::Policy for Gate<'_, V> {
             return Err(McpRefusal::AgentAccessLocked);
         }
         let binding = self.vault.record(self.id).await?;
-        // This connection is shared across chats, so even an existing Always grant cannot prove Full access.
+        // An existing Always grant cannot admit the outside-tool credential.
         if binding.secret_id == vw_keys::DEBUG_TOKEN_ITEM {
-            return Err(McpRefusal::DebugTokenRequiresChat);
+            return Err(McpRefusal::DebugTokenOutsideTools);
         }
         if self.vault.never(&binding.secret_id).await? {
             return Err(McpRefusal::NotAllowed);

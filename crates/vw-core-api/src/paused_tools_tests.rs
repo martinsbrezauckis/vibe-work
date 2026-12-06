@@ -130,3 +130,27 @@ fn a_note_never_used_ends_with_its_turn() {
     tools.turn_ended("chat");
     assert_eq!(tools.take_resumed_note("chat", BROWSER), None);
 }
+
+#[tokio::test(start_paused = true)]
+async fn tab_moved_reason_is_exposed_in_view_and_timeout_reply() {
+    let tools = PausedTools::default();
+    assert!(tools.pause("chat", BROWSER, "Chrome"));
+    let plain_json = serde_json::to_value(tools.view("chat")).unwrap();
+    assert!(plain_json["paused"][0].get("reason").is_none());
+
+    assert!(!tools.pause_with_reason("chat", BROWSER, "Edge", None));
+    assert!(tools.pause_with_reason("chat", BROWSER, "Chrome", Some(TAB_MOVED_REASON)));
+    assert!(!tools.pause_with_reason("chat", BROWSER, "Chrome", Some(TAB_MOVED_REASON)));
+    assert_eq!(
+        tools.view("chat").paused[0].reason.as_deref(),
+        Some(TAB_MOVED_REASON)
+    );
+    let (hold, reason) = tools
+        .hold_outcome("chat", BROWSER, DEFAULT_WAIT, None)
+        .await;
+    assert_eq!(hold, Hold::TimedOut);
+    assert_eq!(reason.as_deref(), Some(TAB_MOVED_REASON));
+    assert_eq!(timed_out_reply(reason.as_deref()), TAB_MOVED);
+    assert_eq!(timed_out_reply(Some("other")), TIMED_OUT);
+    assert_eq!(timed_out_reply(None), TIMED_OUT);
+}

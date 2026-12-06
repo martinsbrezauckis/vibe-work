@@ -44,6 +44,8 @@ pub(super) fn view(chrome: &super::ChromeControl) -> Vec<ChromeWorkView> {
     rows
 }
 
+// The end-reason flags are not mutually exclusive: a lowered chat's session can still be reported stopped with a cause.
+#[allow(clippy::struct_excessive_bools)]
 struct Session {
     id: String,
     profile: String,
@@ -54,7 +56,17 @@ struct Session {
     /// Ended because the chat's access mode was lowered (the agent's refusal and the chat notice say so).
     lowered: bool,
     closed_by_agent: bool,
-    firefox_control_lost: bool,
+    /// The helper's typed reason for the ending, kept after the turn ends.
+    end_reason: EndReason,
+}
+/// Typed endings the agent is told about on its next call; any other ending keeps the person attribution.
+#[derive(Default, PartialEq, Eq, Clone, Copy)]
+enum EndReason {
+    #[default]
+    Unknown,
+    FirefoxControlLost,
+    /// The agent closed the chat's last tab itself.
+    LastTabClosed,
 }
 /// Stop intent is independent of the helper's last display state. A poll can predate acknowledgement.
 #[derive(Default, PartialEq, Eq)]
@@ -165,7 +177,7 @@ impl Work {
             stop: Stop::None,
             lowered: false,
             closed_by_agent: false,
-            firefox_control_lost: false,
+            end_reason: EndReason::Unknown,
         });
         while self.0.len() > 128 {
             self.0.pop_front();
@@ -257,6 +269,7 @@ impl Work {
                     row["sessionId"] == session.id
                         && matches!(row["state"].as_str(), Some("stopping" | "stopped"))
                         && !person_stop::helper_fence(row)
+                        && !person_stop::last_tab_closed(row)
                 })?;
                 Some(Stopped {
                     chat: session.row.session_id.clone(),
@@ -271,7 +284,18 @@ impl Work {
     /// The observed reason for this chat's exact ended session survives the interrupted turn.
     pub(super) fn firefox_control_lost(&self, helper: &str, chat: &str) -> bool {
         self.0.iter().any(|session| {
-            session.id == helper && session.row.session_id == chat && session.firefox_control_lost
+            session.id == helper
+                && session.row.session_id == chat
+                && session.end_reason == EndReason::FirefoxControlLost
+        })
+    }
+    /// Whether this chat's exact session ended because its last tab was closed. The reason survives the turn, so the
+    /// agent's next call on that session hears why it ended.
+    pub(super) fn last_tab_closed(&self, helper: &str, chat: &str) -> bool {
+        self.0.iter().any(|session| {
+            session.id == helper
+                && session.row.session_id == chat
+                && session.end_reason == EndReason::LastTabClosed
         })
     }
     /// Every helper session as (helper id, owning chat, shown state), for the agent control frame.
@@ -391,9 +415,15 @@ impl Work {
             }
             if matches!(state, Some("stopping" | "stopped")) {
                 session.stop = Stop::Ended;
-                session.firefox_control_lost |= row.is_some_and(|row| {
-                    person_stop::cause(row, &session.profile) == Cause::FirefoxControlLost
-                });
+                if session.end_reason == EndReason::Unknown
+                    && let Some(row) = row
+                {
+                    if person_stop::cause(row, &session.profile) == Cause::FirefoxControlLost {
+                        session.end_reason = EndReason::FirefoxControlLost;
+                    } else if person_stop::last_tab_closed(row) {
+                        session.end_reason = EndReason::LastTabClosed;
+                    }
+                }
             }
             session.row.state = display_state(state.unwrap_or("disconnected")).into();
         }

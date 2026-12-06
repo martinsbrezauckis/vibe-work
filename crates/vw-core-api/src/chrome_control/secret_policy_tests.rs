@@ -317,7 +317,13 @@ async fn discovery_never_offers_a_card_for_secret_reads() {
         {
             row["approvalRequired"] = json!(true);
         }
-        check::annotate_modes(&core.shared, "s", "chrome_status", &mut status);
+        check::annotate_modes(
+            &core.shared,
+            "s",
+            "chrome_status",
+            &serde_json::Value::Null,
+            &mut status,
+        );
         let rows = status["structuredContent"]["capabilities"]["actions"]
             .as_array()
             .unwrap();

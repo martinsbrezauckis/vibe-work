@@ -83,22 +83,63 @@ fn firefox_connect_still_refuses_a_foreign_or_unreadable_manifest() {
             let s = Scratch::new(&format!("ff-foreign-{macos}-{garbled}"));
             let config = config_for(&s, macos);
             let file = firefox_file(&s, &config);
+            let other = s.root.join("home/another/bin").join(helper_name());
             if garbled {
                 std::fs::create_dir_all(file.parent().unwrap()).unwrap();
                 std::fs::write(&file, b"not json").unwrap();
             } else {
-                leftover(&file, &s.root.join("home/another/bin").join(helper_name()));
+                std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+                std::fs::write(&other, b"another helper").unwrap();
+                leftover(&file, &other);
             }
             let before = std::fs::read(&file).unwrap();
             let error =
                 install_for(&config, &s.state(), &s.vibe_home(), "Mozilla Firefox").unwrap_err();
-            assert_eq!(
-                error, "Firefox is already set up by another Vibe Work",
-                "macos {macos}"
+            let shown = if garbled { &file } else { &other };
+            assert!(
+                error.contains(&shown.display().to_string()),
+                "macos {macos}: {error}"
             );
+            assert!(
+                error.contains("Firefox is connected to another Vibe Work setup"),
+                "macos {macos}: {error}"
+            );
+            assert!(error.ends_with("then retry Connect"), "{error}");
+            assert!(config.setup_notice.take().is_none());
             assert_eq!(std::fs::read(&file).unwrap(), before, "macos {macos}");
             assert!(!s.state().join("bin").join(helper_name()).exists());
             assert!(read_receipt(&config, &s.state()).is_none());
         }
+    }
+}
+
+#[test]
+fn firefox_connect_replaces_a_manifest_whose_helper_program_is_gone_and_says_so_once() {
+    for macos in [false, true] {
+        let s = Scratch::new(&format!("ff-stale-{macos}"));
+        let config = config_for(&s, macos);
+        let gone = s.root.join("home/old-dev/bin").join(helper_name());
+        let helper = s.state().join("bin").join(helper_name());
+        let file = firefox_file(&s, &config);
+        leftover(&file, &gone);
+        install_for(&config, &s.state(), &s.vibe_home(), "Mozilla Firefox")
+            .unwrap_or_else(|e| panic!("macos {macos}: {e}"));
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            manifest_for(&helper, &config, "Mozilla Firefox"),
+            "macos {macos}"
+        );
+        assert_eq!(
+            config.setup_notice.take(),
+            Some(format!(
+                "Connected. An old Firefox connection named a helper program that no longer \
+                 exists ({}); Vibe Work replaced it.",
+                gone.display()
+            )),
+            "macos {macos}"
+        );
+        assert!(config.setup_notice.take().is_none(), "said once");
+        remove(&config, &s.state()).unwrap();
+        assert!(!file.exists(), "macos {macos}");
     }
 }

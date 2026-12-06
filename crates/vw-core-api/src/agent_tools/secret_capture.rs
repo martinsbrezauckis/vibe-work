@@ -55,7 +55,6 @@ pub(super) async fn prepare(
 ) -> Result<Execution, String> {
     crate::agent_access::check_for(shared, vault_save::KIND, owner)?;
     let (name, single_line, spec) = input(args)?;
-    super::secret_run::check_inputs(shared, owner, &spec).await?;
     let permission = super::vault_capture::permission(shared, owner)?;
     let stop = crate::stops::generation(shared, owner);
     let keys = shared
@@ -67,7 +66,8 @@ pub(super) async fn prepare(
         .plan_capture(name.into())
         .await
         .map_err(|e| super::vault_capture::vault_error(shared, &e))?;
-    super::vault_capture::check_scope(shared, owner, &plan)?;
+    super::vault_capture::check_scope(&plan)?;
+    super::secret_run::check_inputs(shared, &spec).await?;
     let choice = if plan.duplicate() || permission != EntryPermission::Allowed {
         let command = super::secret_run::command_text(&spec.program, &spec.args);
         let replace = super::vault_capture::replace_allowed(shared, owner, keys, &plan).await?;

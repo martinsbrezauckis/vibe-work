@@ -102,6 +102,14 @@ impl Core {
         let state = chrome
             .dir()
             .ok_or_else(|| invalid(vw_vocabulary::texts::CHROME_NO_APP_FOLDER))?;
+        // Setup while the card offers Reconnect for an earlier link is the press of it, from the window and from the
+        // Debug API alike (it acts as the person; only secrets are restricted). The offer exists only when this
+        // setup could replace that link, and a press without an offer is nothing.
+        chrome.config.linked_earlier.press(if edge {
+            "Microsoft Edge"
+        } else {
+            "Google Chrome"
+        });
         if installed && edge {
             setup::register_edge(&chrome.config, state).map_err(|reason| invalid(&reason))?;
             let recovered =
@@ -155,7 +163,10 @@ impl Core {
     }
 
     /// The result line says once that Connect replaced a stale browser connection (helper registration).
-    pub(super) fn with_setup_notice(&self, result: CommandResult) -> CommandResult {
+    pub(in crate::chrome_control) fn with_setup_notice(
+        &self,
+        result: CommandResult,
+    ) -> CommandResult {
         let notice = self.shared.chrome_control.config.setup_notice.take();
         match (result, notice) {
             (

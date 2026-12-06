@@ -71,7 +71,7 @@ pub(super) async fn replace_allowed(
     keys: &vw_keys::KeyService,
     plan: &vw_keys::CapturePlan,
 ) -> Result<bool, String> {
-    check_scope(shared, owner, plan)?;
+    check_scope(plan)?;
     let Some(existing) = plan.existing().filter(|s| s.own) else {
         return Ok(false);
     };
@@ -83,14 +83,10 @@ pub(super) async fn replace_allowed(
     Ok(policy.permission != EntryPermission::Never)
 }
 
-/// A capture can replace an existing item; it must not change the Debug bearer in a lower mode either.
-pub(super) fn check_scope(
-    shared: &Shared,
-    owner: &str,
-    plan: &vw_keys::CapturePlan,
-) -> Result<(), String> {
+/// Agent capture cannot replace an outside-tool credential.
+pub(super) fn check_scope(plan: &vw_keys::CapturePlan) -> Result<(), String> {
     if let Some(existing) = plan.existing() {
-        crate::agent_access::check_item(shared, owner, &existing.id)?;
+        crate::agent_access::check_item(&existing.id)?;
     }
     Ok(())
 }

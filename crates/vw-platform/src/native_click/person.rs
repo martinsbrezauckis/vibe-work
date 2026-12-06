@@ -38,6 +38,10 @@ mod linux {
         OWN_INPUT.with(|own| own.set(false));
     }
 
+    pub(in crate::native_click) fn is_own_input() -> bool {
+        OWN_INPUT.with(Cell::get)
+    }
+
     /// Calls `observed` for every press or release (mouse, pen or touch) or key that reaches this webview from the
     /// window system, never for input sent by [`super::super::linux_click`]. While `blocked` answers true, the
     /// person's input that [`super::block::swallow`] names is stopped before `WebKitGTK` sees it (and is not
@@ -49,8 +53,8 @@ mod linux {
         refused: super::block::Refused,
     ) {
         let held = RefCell::new(super::block::Held::default());
-        view.connect_event(move |_, event| {
-            if OWN_INPUT.with(Cell::get) {
+        view.connect_event(move |view, event| {
+            if is_own_input() {
                 return glib::Propagation::Proceed;
             }
             let input = classify(event);
@@ -61,6 +65,9 @@ mod linux {
             if swallowed {
                 super::block::quit_pressed(input);
                 return glib::Propagation::Stop;
+            }
+            if input == super::block::Input::Press {
+                super::super::focus_linux::person_pressed(view);
             }
             match input {
                 super::block::Input::Press | super::block::Input::Key { press: true, .. } => {
@@ -156,9 +163,9 @@ mod linux {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) use linux::own_input;
-#[cfg(target_os = "linux")]
 pub use linux::{holding, recent, watch};
+#[cfg(target_os = "linux")]
+pub(super) use linux::{is_own_input, own_input};
 
 #[cfg(target_os = "macos")]
 mod macos {
@@ -251,6 +258,9 @@ mod macos {
         let Some(window) = event.window(main) else {
             return false;
         };
+        if keyboard && !super::super::focus_macos::before_key(&window) {
+            return true;
+        }
         let mut swallowed = false;
         WATCHED.with(|watched| {
             let mut watched = watched.borrow_mut();
@@ -293,6 +303,27 @@ mod macos {
                 }
             }
         });
+        if !swallowed {
+            if input == Input::Press {
+                super::super::focus_macos::person_pressed(&window, event.locationInWindow());
+            } else if matches!(
+                input,
+                Input::Key {
+                    tab: true,
+                    press: true,
+                    ..
+                }
+            ) {
+                let flags = event.modifierFlags();
+                let backward = flags.contains(objc2_app_kit::NSEventModifierFlags::Shift);
+                let allow_traversal = !flags.intersects(
+                    objc2_app_kit::NSEventModifierFlags::Control
+                        | objc2_app_kit::NSEventModifierFlags::Option
+                        | objc2_app_kit::NSEventModifierFlags::Command,
+                );
+                super::super::focus_macos::person_tabbed(&window, backward, allow_traversal);
+            }
+        }
         swallowed
     }
 
@@ -312,6 +343,7 @@ mod macos {
         // SAFETY: Tauri hands over the live WKWebView on the main thread; only a weak reference is kept.
         let view: Retained<NSView> = unsafe { Retained::retain(webview.cast::<NSView>()) }
             .ok_or("native preview webview is unavailable")?;
+        super::super::focus_macos::watch_preview(&view);
         MONITOR.with(|monitor| {
             if monitor.borrow().is_some() {
                 return Ok(());

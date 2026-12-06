@@ -6,7 +6,7 @@
  */
 import type { Store } from "./createStore";
 import type { KeyUi } from "./keyStore";
-import { VAULT_LOCKED_NOTICE } from "./keyText";
+import { UNKNOWN_VAULT_FILES_NOTICE, VAULT_LOCKED_NOTICE } from "./keyText";
 import { stepOf } from "./keyView";
 import { term } from "../vocabulary";
 
@@ -19,6 +19,8 @@ export interface KeyReadiness {
   status: string;
   action: string;
   destination: "setup" | "account" | "retry";
+  /** Also offer Open folder (shows the vault folder in the file manager). */
+  openFolder?: boolean;
 }
 
 const SETUP: KeyReadiness = {
@@ -77,9 +79,20 @@ const UNREAD: KeyReadiness = {
   destination: "retry",
 };
 
+/** Leftover unknown files block the vault folder: one sentence, Open folder and Retry (nothing is moved or deleted). */
+const UNKNOWN_FILES: KeyReadiness = {
+  kind: "unread",
+  message: UNKNOWN_VAULT_FILES_NOTICE,
+  status: "Mistral key status unavailable",
+  action: "Retry",
+  destination: "retry",
+  openFolder: true,
+};
+
 /** Returns a stable blocking description, or `null` when the key can be used. */
 export function keyReadiness(state: KeyUi): KeyReadiness | null {
-  if (state.availability === "failed") return UNREAD;
+  if (state.availability === "failed")
+    return state.problem?.reason === "unknownVaultFiles" ? UNKNOWN_FILES : UNREAD;
   if (state.availability !== "ready") return null;
   if (state.status?.vaultState === "selectedVaultMissing") return VAULT_MISSING;
   switch (stepOf(state.status).kind) {

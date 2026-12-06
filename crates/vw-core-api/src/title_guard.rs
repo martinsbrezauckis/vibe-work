@@ -27,7 +27,7 @@ use vw_keys::VaultScanSecret;
 
 use crate::core::Shared;
 use crate::event::CoreEvent;
-use crate::secret_scan_cache::withhold_parts;
+use crate::secret_scan_cache::{replace_parts, withhold_parts};
 
 /// The vault values titles are compared with (see the module invariants).
 #[derive(Default)]
@@ -38,16 +38,23 @@ pub(crate) struct TitleGuard {
 impl TitleGuard {
     /// Whether text holds a known vault value by the title-withholding rule.
     pub(crate) fn contains(&self, text: &str) -> bool {
-        self.withheld(text).is_some()
+        self.withheld(text, false).is_some()
     }
     /// `text` with the parts of a vault value withheld, or `None` when nothing is withheld.
-    fn withheld(&self, text: &str) -> Option<String> {
+    fn withheld(&self, text: &str, named: bool) -> Option<String> {
         let values = self.values.read_or_recover();
         if values.is_empty() {
             return None;
         }
         let exposed: Vec<&str> = values.iter().map(|v| v.value.expose()).collect();
-        let out = withhold_parts(text, &exposed);
+        let out = if named {
+            replace_parts(text, &exposed, |matching| match matching {
+                Some(index) => vw_secrets::named_marker(exposed[index]),
+                None => "[secret withheld]".to_owned(),
+            })
+        } else {
+            withhold_parts(text, &exposed)
+        };
         (out != text).then_some(out)
     }
 }
@@ -56,7 +63,15 @@ impl TitleGuard {
 pub(crate) fn withhold_text(shared: &Shared, text: &str) -> String {
     shared
         .titles
-        .withheld(text)
+        .withheld(text, false)
+        .unwrap_or_else(|| text.to_owned())
+}
+
+/// Title or preview with the name of the matching secret, when identifiable.
+pub(crate) fn withhold_title(shared: &Shared, text: &str) -> String {
+    shared
+        .titles
+        .withheld(text, true)
         .unwrap_or_else(|| text.to_owned())
 }
 
@@ -66,7 +81,7 @@ pub(crate) fn withhold_rename(shared: &Shared, method: &str, params: &mut Value)
         return;
     }
     if let Some(Value::String(title)) = params.get_mut("title") {
-        *title = withhold_text(shared, title);
+        *title = withhold_title(shared, title);
     }
 }
 
@@ -90,7 +105,7 @@ fn walk(guard: &TitleGuard, value: &mut Value) {
                 let text = key == "title" || key == "preview" || (patches_text && key == "value");
                 match item {
                     Value::String(found) if text => {
-                        if let Some(withheld) = guard.withheld(found) {
+                        if let Some(withheld) = guard.withheld(found, true) {
                             *found = withheld;
                         }
                     }
@@ -145,6 +160,174 @@ pub(crate) async fn watch(shared: Weak<Shared>, mut events: broadcast::Receiver<
             return;
         };
         refresh(&shared).await;
+    }
+}
+
+/// A secret result for a Debug API client with every text field that shares a qualifying overlap with a vault value
+/// withheld, as titles are. An imported item can carry a value, or a long part of one, as its id or name, and a grant,
+/// a use or a store echoes such text back; the rest of the row stays, so the result is still usable. Every variant and
+/// every field is named, with no `..`, so a field added later fails to compile here until it is guarded or marked as
+/// not text.
+pub(crate) fn withhold_listing(shared: &Shared, result: &mut crate::SecretsResult) {
+    use crate::SecretsResult;
+    let guard = Fields(shared);
+    match result {
+        SecretsResult::List {
+            unlocked: _,
+            agent_access_locked: _,
+            secrets,
+            uses,
+            server_grants,
+            logins,
+            fill_grants,
+            project_note,
+        } => {
+            for secret in secrets {
+                guard.secret(secret);
+            }
+            for used in uses {
+                guard.used(used);
+            }
+            for grant in server_grants {
+                guard.server_grant(grant);
+            }
+            for login in logins {
+                guard.login(login);
+            }
+            for grant in fill_grants {
+                guard.fill_grant(grant);
+            }
+            guard.optional(project_note);
+        }
+        SecretsResult::LoginStored { login, replaced: _ } => guard.login(login),
+        SecretsResult::Stored {
+            secret,
+            replaced: _,
+        } => guard.secret(secret),
+        SecretsResult::Done {} => {}
+    }
+}
+
+/// The text fields of the secret views, one method per view with the whole struct destructured.
+struct Fields<'a>(&'a Shared);
+
+impl Fields<'_> {
+    fn text(&self, text: &mut String) {
+        *text = withhold_text(self.0, text);
+    }
+
+    fn optional(&self, text: &mut Option<String>) {
+        if let Some(text) = text {
+            self.text(text);
+        }
+    }
+
+    fn permissions(&self, rows: &mut [crate::secrets_view::ProjectPermissionView]) {
+        for crate::secrets_view::ProjectPermissionView {
+            project,
+            permission: _,
+        } in rows
+        {
+            self.text(project);
+        }
+    }
+
+    fn secret(&self, secret: &mut crate::secrets_view::ProjectSecretView) {
+        let crate::secrets_view::ProjectSecretView {
+            id,
+            name,
+            marker,
+            kind,
+            fields,
+            own: _,
+            permission: _,
+            default_permission: _,
+            project_permission: _,
+            project_permissions,
+            source_origin,
+            label,
+            updated_ms: _,
+        } = secret;
+        for text in [id, name, kind] {
+            self.text(text);
+        }
+        self.optional(marker);
+        for text in fields {
+            self.text(text);
+        }
+        self.permissions(project_permissions);
+        self.optional(source_origin);
+        self.optional(label);
+    }
+
+    fn login(&self, login: &mut crate::secrets_view::LoginView) {
+        let crate::secrets_view::LoginView {
+            id,
+            name,
+            marker,
+            origin,
+            username,
+            own: _,
+            permission: _,
+            default_permission: _,
+            project_permission: _,
+            project_permissions,
+        } = login;
+        for text in [id, name, origin, username] {
+            self.text(text);
+        }
+        self.optional(marker);
+        self.permissions(project_permissions);
+    }
+
+    fn server_grant(&self, grant: &mut crate::secrets_view::ServerGrantView) {
+        let crate::secrets_view::ServerGrantView {
+            id,
+            server,
+            address,
+            header,
+            secret_name,
+            secret_id,
+            grant: state,
+            uses: _,
+            created_ms: _,
+            last_used_ms: _,
+        } = grant;
+        for text in [id, server, address, header, secret_name, secret_id, state] {
+            self.text(text);
+        }
+    }
+
+    fn fill_grant(&self, grant: &mut crate::secrets_view::FillGrantView) {
+        let crate::secrets_view::FillGrantView {
+            id,
+            login_id,
+            login_name,
+            origin,
+            granted_ms: _,
+            uses: _,
+            last_used_ms: _,
+        } = grant;
+        for text in [id, login_id, login_name, origin] {
+            self.text(text);
+        }
+    }
+
+    fn used(&self, used: &mut crate::secrets_view::SecretUseView) {
+        let crate::secrets_view::SecretUseView {
+            at_ms: _,
+            session,
+            project,
+            program,
+            bindings,
+            decision,
+        } = used;
+        for text in [session, project, program, decision] {
+            self.text(text);
+        }
+        for text in bindings {
+            self.text(text);
+        }
     }
 }
 

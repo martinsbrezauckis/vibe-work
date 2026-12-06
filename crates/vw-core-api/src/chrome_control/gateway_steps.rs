@@ -13,7 +13,18 @@ pub(super) async fn wait_for_browser(
         && !(tool == "chrome_session"
             && matches!(args["action"].as_str(), Some("get" | "cancel" | "stop")));
     if acts {
-        if browser == Browser::Firefox && tool == "chrome_session" && args["action"] == "open" {
+        if browser == Browser::Firefox
+            && tool == "chrome_session"
+            && args["action"] == "open"
+            && matches!(
+                super::super::firefox_commands::addon(shared).state,
+                super::super::AddonState::Connected
+                    | super::super::AddonState::ChromeClosed
+                    | super::super::AddonState::Connecting
+                    | super::super::AddonState::UpdateNeeded
+                    | super::super::AddonState::ChromeMissing
+            )
+        {
             // Stop can end the owned child before the pairing poll refreshes its cache.
             let fresh = shared
                 .chrome_control

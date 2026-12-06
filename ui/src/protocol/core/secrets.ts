@@ -344,6 +344,11 @@ id: string,
  */
 name: string,
 /**
+ * What a Debug API marker calls this entry, such as `vault #1a2b3c4d`: the number to look up when an answer says
+ * a secret was withheld. Stable for the entry across renames and runs.
+ */
+marker?: string,
+/**
  * `developerCredential` or `secret`.
  */
 kind: string,
@@ -447,6 +452,11 @@ id: string,
  * Its name.
  */
 name: string,
+/**
+ * What a Debug API marker calls this entry, such as `vault #1a2b3c4d`: the number to look up when an answer says
+ * a secret was withheld. Stable for the entry across renames and runs.
+ */
+marker?: string,
 /**
  * The site's origin.
  */

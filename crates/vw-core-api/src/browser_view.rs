@@ -36,6 +36,11 @@ pub enum BrowserRequest {
         /// Whether browser tools can use it.
         enabled: bool,
     },
+    /// Let the agent use the built-in browser while Vibe Work's window is hidden (default off).
+    SetHiddenInput {
+        /// Whether hidden-window input is allowed.
+        enabled: bool,
+    },
     /// Share the current built-in document to its chat through the person attachment queue.
     Share {
         /// Exact mounted page key from the Browser pane.

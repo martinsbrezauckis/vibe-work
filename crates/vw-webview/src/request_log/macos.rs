@@ -3,6 +3,7 @@
 use super::{Shared, lock};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
+use std::sync::{Mutex, PoisonError};
 use vw_platform::webview::content_rule_event::ContentRuleAction;
 use vw_platform::webview::request_event::{RequestEvent, RequestStep};
 
@@ -12,6 +13,15 @@ struct Requests {
     retired: VecDeque<u64>,
 }
 impl Requests {
+    /// The page's in-flight requests end here: a late step of one (a redirect of the old page) is ignored, so it
+    /// cannot put a row back after the log restarted.
+    fn retire_all(&mut self) {
+        self.retired.extend(self.ids.keys().copied());
+        while self.retired.len() > 512 {
+            self.retired.pop_front();
+        }
+        self.ids.clear();
+    }
     fn record(&mut self, log: &Shared, event: &RequestEvent) {
         if self.retired.contains(&event.id) {
             return;
@@ -21,11 +31,7 @@ impl Requests {
             && !self.ids.contains_key(&event.id);
         if event.main_document && (event.step == RequestStep::Sent || cached) {
             lock(log).reset();
-            self.retired.extend(self.ids.keys().copied());
-            while self.retired.len() > 512 {
-                self.retired.pop_front();
-            }
-            self.ids.clear();
+            self.retire_all();
         }
         if event.step == RequestStep::Redirected {
             if let Some(id) = self.ids.remove(&event.id) {
@@ -93,6 +99,97 @@ fn own_address_block(
     Some((ip.to_string(), url.port_or_known_default()?))
 }
 
+/// Whether a server named by a certificate refusal (`host:port`) is the server of `url`.
+fn same_server(origin: &str, url: &url::Url) -> bool {
+    url.host_str()
+        .zip(url.port_or_known_default())
+        .is_some_and(|(host, port)| {
+            let host = host.trim_start_matches('[').trim_end_matches(']');
+            format!("{host}:{port}").eq_ignore_ascii_case(origin)
+        })
+}
+
+/// How long a certificate refusal waits for the page's own navigation to commit before it counts as the page's failure.
+#[cfg(target_os = "macos")]
+const CANDIDATE_WAIT: std::time::Duration = std::time::Duration::from_millis(1200);
+
+/// Whether a certificate refusal of server `origin` is the failure of the page's own main navigation: an `https` load
+/// is pending and uncommitted when the refusal arrived and still the same open (the same open token: reopening the
+/// same address is another open) after the wait, and it is a load of that server. A sub-resource of a loaded page
+/// (nothing pending, or the load committed) never is, and a page over plain http is never failed by an https
+/// sub-resource. The navigation generation is not compared: the engine's own start event of the same load moves it
+/// during the wait.
+///
+/// ACCEPTED RESIDUAL (LOW, availability only): the challenge names only host and port, so an https sub-resource of
+/// the OLD page to the same host:port as a NEW https load that stays uncommitted for longer than the wait is
+/// indistinguishable from that load's own refusal. Then the new load is ended as failed (fail-closed: reads and
+/// captures are refused with a fixed reason, never the old page's content); the next open clears it. No sound fix
+/// exists with this challenge API (it carries no request identity).
+fn candidate_confirmed(
+    at_refusal: Option<&(url::Url, u64)>,
+    after_wait: Option<&(url::Url, u64)>,
+    origin: &str,
+) -> bool {
+    matches!((at_refusal, after_wait), (Some(first), Some(later))
+        if first.1 == later.1
+            && first.0 == later.0
+            && first.0.scheme() == "https"
+            && same_server(origin, &first.0))
+}
+
+/// A stable label for the engine's error code, so no engine text (which may name an address) reaches the log.
+fn failure_label(code: i64) -> &'static str {
+    match code {
+        -1003 | -1006 => "site address could not be found",
+        -1001 => "connection timed out",
+        -1204..=-1201 => "untrusted certificate",
+        -1206 | -1205 => "client certificate not accepted",
+        -1200 => "secure connection failed",
+        _ => "network connection failed",
+    }
+}
+
+/// The request row of a main document `WebKit` could not load: the address that failed (and the page's address, for a
+/// redirect that failed on the way) with a fixed label and the engine's stable code, never engine or page text. No
+/// method: the engine did not say which.
+fn failed_document(
+    failure: &vw_platform::webview::navigation_failed_event::NavigationFailure,
+    current: Option<&url::Url>,
+) -> Value {
+    let error = format!(
+        "{} ({} {})",
+        failure_label(failure.code),
+        failure.domain,
+        failure.code
+    );
+    let url = failure
+        .url
+        .clone()
+        .or_else(|| current.map(ToString::to_string))
+        .unwrap_or_default();
+    let mut row = json!({
+        "url": url,
+        "type": "Document",
+        "finished": true,
+        "error": error,
+    });
+    if let Some(current) = current {
+        row["finalUrl"] = json!(current.as_str());
+    }
+    row
+}
+
+/// A confirmed failure of the page's main navigation: the rows of the page before it no longer describe this
+/// document, so the log starts again with the failed document alone, and the page's in-flight requests are retired
+/// (their late steps are ignored). Same lock order as a request step: request state, then the log.
+fn record_failure(requests: &Mutex<Requests>, log: &Shared, row: Value) {
+    let mut requests = requests.lock().unwrap_or_else(PoisonError::into_inner);
+    requests.retire_all();
+    let mut log = lock(log);
+    log.reset();
+    log.start(row);
+}
+
 fn response(event: &RequestEvent) -> Value {
     let mut fields = json!({"fromCache":event.from_cache});
     if event.status > 0 {
@@ -113,10 +210,12 @@ pub(super) fn install(
     label: &str,
     hooks: std::sync::Arc<dyn vw_preview::PreviewHooks>,
 ) -> Result<(), String> {
-    use std::sync::{Arc, Mutex, PoisonError};
+    use std::sync::Arc;
     // A content-rule block never starts a resource load, so the request watch below never sees it; WebKit reports it
     // to the navigation delegate instead (`content_rule_event`).
     let rule_label = label.to_owned();
+    let failure_hooks = hooks.clone();
+    let failure_log = log.clone();
     vw_platform::webview::content_rule_event::watch(
         label,
         Arc::new(move |action| {
@@ -127,11 +226,59 @@ pub(super) fn install(
             }
         }),
     );
-    let requests = Mutex::new(Requests::default());
+    // A main-frame navigation that failed (refused connection, untrusted certificate, lookup, timeout) never reaches the
+    // resource-load watch below, and Tauri's page-load callback never reports its end: the engine's own failure is
+    // recorded here as the main document's request, then the load ends (`main_load_failed`).
+    let failure_label = label.to_owned();
+    let requests = Arc::new(Mutex::new(Requests::default()));
+    let failure_requests = requests.clone();
+    vw_platform::webview::navigation_failed_event::watch(
+        label,
+        Arc::new(move |failure| {
+            let hooks = failure_hooks.clone();
+            let log = failure_log.clone();
+            let label = failure_label.clone();
+            let requests = failure_requests.clone();
+            let Some(origin) = failure.origin.clone() else {
+                // The engine's own report for the active main navigation (the delegate checked its identity). The
+                // row is written by the same step that ends the load, and only if a load is still running.
+                let current = hooks.current_url(&label);
+                let row = failed_document(&failure, current.as_ref());
+                hooks.main_load_failed_for(&label, None, &mut || {
+                    record_failure(&requests, &log, row.clone());
+                });
+                return;
+            };
+            // A certificate refusal names no navigation: a sub-resource of a loaded page gets the same challenge. It
+            // counts only when the page's own https load is pending and uncommitted now and still the same open
+            // after a wait (see `candidate_confirmed`).
+            let Some(first) = hooks.main_load_uncommitted(&label) else {
+                return;
+            };
+            if first.0.scheme() != "https" || !same_server(&origin, &first.0) {
+                return;
+            }
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(CANDIDATE_WAIT).await;
+                let later = hooks.main_load_uncommitted(&label);
+                if candidate_confirmed(Some(&first), later.as_ref(), &origin) {
+                    // Confirmed against the open token and applied in ONE step: a load reopened since (even the same
+                    // address) is not failed, and no row is written for it.
+                    let row = failed_document(&failure, Some(&first.0));
+                    hooks.main_load_failed_for(&label, Some(first.1), &mut || {
+                        record_failure(&requests, &log, row.clone());
+                    });
+                }
+            });
+        }),
+    );
+    let watch_requests = requests.clone();
     let attached = vw_platform::webview::request_watch_mac::attach(
         view,
         Arc::new(move |event| {
-            let mut requests = requests.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut requests = watch_requests
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             requests.record(&log, &event);
         }),
     );
@@ -166,6 +313,169 @@ mod tests {
             response_headers: None,
             error: None,
         }
+    }
+    fn nav(url: &str, token: u64) -> (url::Url, u64) {
+        (url::Url::parse(url).unwrap(), token)
+    }
+    /// A certificate refusal names no navigation: only the page's own pending, uncommitted load can make it a failure.
+    #[test]
+    fn a_certificate_refusal_is_the_pages_only_while_its_own_load_is_uncommitted() {
+        let page = nav("https://127.0.0.1:18443/ordinary", 4);
+        let origin = "127.0.0.1:18443";
+        // The page's own load never committed: the refusal is its failure.
+        assert!(candidate_confirmed(Some(&page), Some(&page), origin));
+        // A sub-resource of a loaded page: nothing pending when it arrived, or the load committed meanwhile.
+        assert!(!candidate_confirmed(None, None, origin));
+        assert!(!candidate_confirmed(Some(&page), None, origin));
+        assert!(!candidate_confirmed(None, Some(&page), origin));
+        // The same address opened or reloaded again during the wait is another open (a new token): not that load.
+        assert!(!candidate_confirmed(
+            Some(&page),
+            Some(&nav("https://127.0.0.1:18443/ordinary", 5)),
+            origin
+        ));
+        // Another navigation took over.
+        assert!(!candidate_confirmed(
+            Some(&page),
+            Some(&nav("https://127.0.0.1:18443/other", 4)),
+            origin
+        ));
+        // Another server's refusal while the page loads.
+        assert!(!candidate_confirmed(
+            Some(&page),
+            Some(&page),
+            "cdn.example:443"
+        ));
+        // A page over plain http is never failed by an https sub-resource of the same host and port.
+        let plain = nav("http://127.0.0.1:18445/page", 2);
+        assert!(!candidate_confirmed(
+            Some(&plain),
+            Some(&plain),
+            "127.0.0.1:18445"
+        ));
+    }
+    #[test]
+    fn a_failed_main_navigation_is_a_finished_document_row_with_a_fixed_label() {
+        use vw_platform::webview::navigation_failed_event::NavigationFailure;
+        let failure = NavigationFailure {
+            domain: "NSURLErrorDomain".into(),
+            code: -1004,
+            description: "Could not connect to http://user:secret@127.0.0.1:8099/new?token=abc"
+                .into(),
+            url: Some("http://127.0.0.1:8099/new".into()),
+            origin: None,
+        };
+        let current = url::Url::parse("http://127.0.0.1:8099/new").unwrap();
+        let log = log();
+        record_failure(
+            &Mutex::new(Requests::default()),
+            &log,
+            failed_document(&failure, Some(&current)),
+        );
+        let rows = lock(&log).snapshot().unwrap();
+        let row = &rows["requests"][0];
+        assert_eq!(row["type"], "Document");
+        assert_eq!(row["finished"], true);
+        assert_eq!(row["url"], "http://127.0.0.1:8099/new");
+        assert_eq!(row["finalUrl"], "http://127.0.0.1:8099/new");
+        // The label is fixed by the code: the engine's own text (which may name an address) never reaches the row.
+        assert_eq!(
+            row["error"],
+            "network connection failed (NSURLErrorDomain -1004)"
+        );
+        assert!(row.get("method").is_none(), "{row}");
+        for (code, label) in [
+            (-1003, "site address could not be found"),
+            (-1006, "site address could not be found"),
+            (-1001, "connection timed out"),
+            (-1202, "untrusted certificate"),
+            (-1201, "untrusted certificate"),
+            (-1205, "client certificate not accepted"),
+            (-1206, "client certificate not accepted"),
+            (-1200, "secure connection failed"),
+            (-1005, "network connection failed"),
+        ] {
+            assert_eq!(failure_label(code), label, "{code}");
+        }
+        // Without the error's own address the page's address names the failed document.
+        let bare = NavigationFailure {
+            url: None,
+            ..failure
+        };
+        assert_eq!(
+            failed_document(&bare, Some(&current))["url"],
+            "http://127.0.0.1:8099/new"
+        );
+    }
+    /// The old page's in-flight request ends with the failure: its late redirect or completion adds no row after the
+    /// failed document.
+    #[test]
+    fn a_late_step_of_the_old_pages_request_cannot_re_add_a_row_after_a_failure() {
+        use vw_platform::webview::navigation_failed_event::NavigationFailure;
+        let log = log();
+        let requests = Mutex::new(Requests::default());
+        {
+            let mut watch = requests.lock().unwrap();
+            let mut page = event(1, RequestStep::Sent);
+            page.main_document = true;
+            watch.record(&log, &page);
+            watch.record(&log, &event(2, RequestStep::Sent));
+        }
+        let failure = NavigationFailure {
+            domain: "NSURLErrorDomain".into(),
+            code: -1004,
+            description: String::new(),
+            url: Some("http://127.0.0.1:8099/b".into()),
+            origin: None,
+        };
+        record_failure(&requests, &log, failed_document(&failure, None));
+        {
+            let mut watch = requests.lock().unwrap();
+            let mut redirect = event(2, RequestStep::Redirected);
+            redirect.url = "https://example.test/late".into();
+            redirect.status = 302;
+            watch.record(&log, &redirect);
+            let mut done = event(1, RequestStep::Completed);
+            done.status = 200;
+            watch.record(&log, &done);
+            assert!(watch.ids.is_empty());
+        }
+        let rows = lock(&log).snapshot().unwrap();
+        let rows = rows["requests"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["type"], "Document");
+    }
+    /// The earlier page's rows do not stay beside a confirmed failure of the next navigation.
+    #[test]
+    fn a_confirmed_failure_leaves_only_the_failed_document_in_the_log() {
+        use vw_platform::webview::navigation_failed_event::NavigationFailure;
+        let log = log();
+        let mut watch = Requests::default();
+        let mut page = event(1, RequestStep::Sent);
+        page.main_document = true;
+        watch.record(&log, &page);
+        watch.record(&log, &event(2, RequestStep::Sent));
+        assert_eq!(
+            lock(&log).snapshot().unwrap()["requests"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        let failure = NavigationFailure {
+            domain: "NSURLErrorDomain".into(),
+            code: -1004,
+            description: String::new(),
+            url: Some("http://127.0.0.1:8099/b".into()),
+            origin: None,
+        };
+        let requests = Mutex::new(Requests::default());
+        record_failure(&requests, &log, failed_document(&failure, None));
+        let rows = lock(&log).snapshot().unwrap();
+        let rows = rows["requests"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["url"], "http://127.0.0.1:8099/b");
+        assert_eq!(rows[0]["type"], "Document");
     }
     #[test]
     fn mac_requests_keep_real_headers_status_errors_and_redirects_in_their_own_view() {

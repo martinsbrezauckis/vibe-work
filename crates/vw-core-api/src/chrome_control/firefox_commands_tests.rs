@@ -623,7 +623,7 @@ async fn session_open_never_enables_firefox() {
 
 #[test]
 fn a_closed_window_is_ready_for_automatic_open_not_a_person_step() {
-    let view = state_view(PairingState::WindowClosed, true, true);
+    let view = state_view(PairingState::WindowClosed, true, true, false);
     assert_eq!(view.label, "Ready");
     assert!(view.instruction.contains("automatically"));
     assert!(view.instruction.contains("session has ended"));
@@ -633,19 +633,19 @@ fn a_closed_window_is_ready_for_automatic_open_not_a_person_step() {
 #[test]
 fn unavailable_package_precedes_switched_off_when_window_is_not_open() {
     assert_eq!(
-        state_view(PairingState::WindowClosed, false, false).state,
+        state_view(PairingState::WindowClosed, false, false, false).state,
         super::super::AddonState::Unavailable
     );
     assert_eq!(
-        state_view(PairingState::NotInstalled, false, false).state,
+        state_view(PairingState::NotInstalled, false, false, false).state,
         super::super::AddonState::Unavailable
     );
     assert_eq!(
-        state_view(PairingState::WindowClosed, false, true).state,
+        state_view(PairingState::WindowClosed, false, true, false).state,
         super::super::AddonState::SwitchedOff
     );
     assert_eq!(
-        state_view(PairingState::WindowOpen, false, false).state,
+        state_view(PairingState::WindowOpen, false, false, false).state,
         super::super::AddonState::SwitchedOff
     );
 }

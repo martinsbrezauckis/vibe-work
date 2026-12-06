@@ -376,3 +376,18 @@ fn reading_a_host_value_changes_nothing() {
     assert_eq!(c.value.as_deref(), Some(r"C:\old\host.json"));
     assert!(!c.deleted && c.marker.is_none());
 }
+
+#[test]
+fn native_host_refuses_a_value_that_differs_beyond_the_drive_letter_case() {
+    let registry = Fake {
+        exists: true,
+        ..Default::default()
+    };
+    registry.contents.borrow_mut().value = Some(r"C:\STATE\host.json".into());
+    assert!(host("HKCU\\fixture", r"C:\state\host.json", false, &registry).is_err());
+    assert!(host("HKCU\\fixture", r"C:\state\host.json", true, &registry).is_err());
+    assert_eq!(
+        registry.contents.borrow().value.as_deref(),
+        Some(r"C:\STATE\host.json")
+    );
+}

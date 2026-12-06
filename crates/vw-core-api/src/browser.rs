@@ -389,6 +389,7 @@ impl Core {
             BrowserRequest::Preferences {}
             | BrowserRequest::SetComposerBrowser { .. }
             | BrowserRequest::SetBuiltinEnabled { .. }
+            | BrowserRequest::SetHiddenInput { .. }
             | BrowserRequest::Accounts {}
             | BrowserRequest::SignIn { .. }
             | BrowserRequest::SignOut { .. }

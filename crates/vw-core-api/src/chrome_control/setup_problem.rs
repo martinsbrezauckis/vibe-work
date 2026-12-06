@@ -20,10 +20,10 @@ enum Problem {
 pub struct SetupProblems(Arc<Mutex<BTreeMap<String, Option<Problem>>>>);
 
 fn path(state: &Path, browser: &str) -> std::path::PathBuf {
-    state.join(if browser == "Microsoft Edge" {
-        "edge-setup-problem.json"
-    } else {
-        "chrome-setup-problem.json"
+    state.join(match browser {
+        "Microsoft Edge" => "edge-setup-problem.json",
+        "Mozilla Firefox" => "firefox-setup-problem.json",
+        _ => "chrome-setup-problem.json",
     })
 }
 
@@ -113,10 +113,10 @@ pub(super) fn finish<T>(
 }
 
 pub(in crate::chrome_control) fn message(browser: &str) -> String {
-    let short = if browser == "Microsoft Edge" {
-        "Edge"
-    } else {
-        "Chrome"
+    let short = match browser {
+        "Microsoft Edge" => "Edge",
+        "Mozilla Firefox" => "Firefox",
+        _ => "Chrome",
     };
     format!(
         "{BLOCKED}. In System Settings > Privacy & Security > Files & Folders > Vibe Work, allow {browser} if listed, then retry Connect {short}."

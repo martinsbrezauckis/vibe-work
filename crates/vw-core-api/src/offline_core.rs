@@ -86,6 +86,18 @@ pub(crate) async fn start_with_confirmer(
         config.chrome_control.windows_registry_root =
             format!(r"HKCU\Software\VibeWorkTests\core-{name}\NativeMessagingHosts");
     }
+    if config.chrome_control.edge_registry_root
+        == crate::ChromeControlConfig::default().edge_registry_root
+    {
+        config.chrome_control.edge_registry_root =
+            format!(r"HKCU\Software\VibeWorkTests\core-{name}\EdgeNativeMessagingHosts");
+    }
+    if config.chrome_control.firefox_registry_root
+        == crate::ChromeControlConfig::default().firefox_registry_root
+    {
+        config.chrome_control.firefox_registry_root =
+            format!(r"HKCU\Software\VibeWorkTests\core-{name}\FirefoxNativeMessagingHosts");
+    }
     // Keep the startup state off every caller's future stack, including the larger Windows configuration.
     Box::pin(crate::Core::start(
         vw_supervisor::SupervisorConfig::new(

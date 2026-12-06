@@ -6,6 +6,7 @@ import { ChromeRemoveDialog } from "./ChromeDialogs";
 import { FirefoxConnection } from "./FirefoxConnection";
 import { BrowserProfiles } from "./BrowserProfiles";
 import { ProfileNamesAccess } from "./ProfileNamesAccess";
+import { WaylandClipboardInstall } from "./WaylandClipboardInstall";
 import { ChromeConnection } from "./ChromeConnection";
 import { chromeAvailable } from "./chromeRows";
 import { ACT_REMOVE_ELLIPSIS } from "../actionLabels";
@@ -82,6 +83,9 @@ export function YourChromeSettings({
       <BrowserProfiles browser={browser} chrome={chrome} />
       {browser === "Chrome" || browser === "Edge" ? (
         <ProfileNamesAccess browser={browser} chrome={chrome} />
+      ) : null}
+      {browser === "Chrome" || browser === "Edge" ? (
+        <WaylandClipboardInstall browser={browser} chrome={chrome} />
       ) : null}
       <BrowserComposerSettings browser={browser} />
       {setUp || browser === "Safari" || firefox ? (

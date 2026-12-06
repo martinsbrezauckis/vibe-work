@@ -526,6 +526,37 @@ impl Folder {
         Ok(())
     }
 
+    /// The regular files the folder holds now (its own and those of `media/`), found on disk through the folder's
+    /// handle: for a capture that was cut off, whose writer is gone. Links and other entries are left out.
+    #[must_use]
+    pub fn scan(&self) -> Vec<Written> {
+        let mut found = Vec::new();
+        for (prefix, dir) in [
+            (String::new(), Some(self.dir.try_clone())),
+            ("media/".to_owned(), self.dir.open_dir("media").ok().map(Ok)),
+        ] {
+            let Some(Ok(dir)) = dir else { continue };
+            let Ok(entries) = dir.entries() else { continue };
+            for entry in entries.flatten() {
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                let Some(leaf) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if kind.is_file() {
+                    let bytes = entry.metadata().map_or(0, |meta| meta.len());
+                    found.push(Written {
+                        name: format!("{prefix}{leaf}"),
+                        bytes,
+                    });
+                }
+            }
+        }
+        found.sort_by(|a, b| a.name.cmp(&b.name));
+        found
+    }
+
     /// Every file written so far.
     #[must_use]
     pub fn written(&self) -> &[Written] {

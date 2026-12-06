@@ -48,6 +48,7 @@ pub(crate) async fn open_command_binding(
     if crate::command_vault_env::approved_command(&binding).is_none() {
         return Err(McpRefusal::NotAllowed);
     }
+    value.register_named(vw_secrets::SecretKind::ConnectorCredential, &binding.server);
     shared.connectors.mcp_keys.count(id);
     Ok((binding, value))
 }

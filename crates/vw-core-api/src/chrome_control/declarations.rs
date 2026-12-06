@@ -25,5 +25,6 @@ pub(crate) fn declarations(config: &ts_rs::Config) -> Vec<String> {
         addon::AddonView::decl(config),
         addon::AddonState::decl(config),
         addon::AddonAction::decl(config),
+        super::WaylandClipboardView::decl(config),
     ]
 }

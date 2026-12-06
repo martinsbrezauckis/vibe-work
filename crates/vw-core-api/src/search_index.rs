@@ -372,6 +372,7 @@ impl Core {
                 return;
             }
         };
+        crate::projects::retry_linked_folders(&self.shared).await;
         {
             let mut inner = self.shared.search.lock();
             let keep: BTreeSet<&String> = listed.keys().collect();

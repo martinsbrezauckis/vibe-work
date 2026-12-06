@@ -44,20 +44,79 @@ pub fn read() -> Vec<Value> {
                 .join("Library/Managed Preferences/com.microsoft.Edge.plist"),
         );
     }
+    read_plists(
+        std::path::Path::new("/usr/bin/plutil"),
+        paths,
+        POLICY_READ_DEADLINE,
+    )
+}
+
+/// Browser setup waits at most this long, in total, for the managed Edge policy. A slow or hung policy source is
+/// treated like a missing one so setup can continue.
+#[cfg(target_os = "macos")]
+const POLICY_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Converts each plist to JSON with `program`, all within one shared deadline. A source that is missing, malformed,
+/// not JSON, or still running at the deadline (the converter is then killed and reaped) is omitted.
+#[cfg(any(target_os = "macos", all(unix, test)))]
+fn read_plists(
+    program: &std::path::Path,
+    paths: Vec<std::path::PathBuf>,
+    deadline: std::time::Duration,
+) -> Vec<Value> {
+    let end = std::time::Instant::now() + deadline;
     paths
         .into_iter()
-        .filter_map(|path| {
-            let out = std::process::Command::new("/usr/bin/plutil")
-                .args(["-convert", "json", "-o", "-"])
-                .arg(path)
-                .output()
-                .ok()?;
-            out.status
-                .success()
-                .then(|| serde_json::from_slice(&out.stdout).ok())
-                .flatten()
-        })
+        .filter_map(|path| plist_json(program, &path, end))
         .collect()
+}
+
+#[cfg(any(target_os = "macos", all(unix, test)))]
+fn plist_json(
+    program: &std::path::Path,
+    path: &std::path::Path,
+    end: std::time::Instant,
+) -> Option<Value> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    // A managed policy plist is small; the cap bounds a converter that never stops writing.
+    const MAX_OUTPUT: u64 = 1024 * 1024;
+    if end <= std::time::Instant::now() {
+        return None;
+    }
+    let mut child = Command::new(program)
+        .args(["-convert", "json", "-o", "-"])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.take(MAX_OUTPUT).read_to_end(&mut bytes).ok()?;
+        Some(bytes)
+    });
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if std::time::Instant::now() < end => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    // After the exit or the kill the pipe closes, so the reader ends.
+    let bytes = reader.join().ok().flatten();
+    status
+        .filter(std::process::ExitStatus::success)
+        .and(bytes)
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
 }
 
 #[cfg(any(windows, test))]
@@ -247,6 +306,69 @@ mod tests {
         assert_eq!(
             read_key(&key),
             json!({"NativeMessagingAllowlist":["host.Vārtiņš ; $`&"]})
+        );
+    }
+
+    #[cfg(unix)]
+    fn converter(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// A managed policy read that never answers must not hold browser setup: both sources end at the one shared
+    /// deadline and nothing is returned for them.
+    #[cfg(unix)]
+    #[test]
+    fn a_slow_policy_converter_ends_at_the_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let slow = converter(dir.path(), "slow", "exec sleep 6");
+        let started = std::time::Instant::now();
+        let read = read_plists(
+            &slow,
+            vec!["/one.plist".into(), "/two.plist".into()],
+            std::time::Duration::from_millis(400),
+        );
+        assert_eq!(read, Vec::<serde_json::Value>::new());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Fast, missing and malformed sources keep their meaning: only a JSON value from a converter that exits
+    /// successfully is a policy; the others are omitted.
+    #[cfg(unix)]
+    #[test]
+    fn missing_and_malformed_policy_sources_are_omitted_and_good_ones_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = converter(
+            dir.path(),
+            "good",
+            "echo '{\"NativeMessagingUserLevelHosts\":false}'",
+        );
+        let garbage = converter(dir.path(), "garbage", "echo 'not json'");
+        let failing = converter(dir.path(), "failing", "echo '{}'; exit 1");
+        let deadline = std::time::Duration::from_secs(5);
+        assert_eq!(
+            read_plists(&good, vec!["/a.plist".into()], deadline),
+            vec![json!({"NativeMessagingUserLevelHosts":false})]
+        );
+        assert_eq!(
+            read_plists(&garbage, vec!["/a.plist".into()], deadline),
+            Vec::<serde_json::Value>::new()
+        );
+        assert_eq!(
+            read_plists(&failing, vec!["/a.plist".into()], deadline),
+            Vec::<serde_json::Value>::new()
+        );
+        let missing = dir.path().join("missing");
+        assert_eq!(
+            read_plists(&missing, vec!["/a.plist".into()], deadline),
+            Vec::<serde_json::Value>::new()
         );
     }
 }

@@ -316,11 +316,11 @@ offerId: string, } | { "op": "openEdgeStore", } | { "op": "offerFirefoxSetup", }
 /**
  * The offer shown to the person.
  */
-offerId: string, } | { "op": "openFirefoxStore", } | { "op": "pairFirefox", } | { "op": "openFirefox", } | { "op": "closeFirefox", } | { "op": "openSafariSetup", } | { "op": "setSafariEnabled",
+offerId: string, } | { "op": "openFirefoxStore", } | { "op": "reconnectFirefox", } | { "op": "pairFirefox", } | { "op": "openFirefox", } | { "op": "closeFirefox", } | { "op": "openSafariSetup", } | { "op": "setSafariEnabled",
 /**
  * Whether the optional Safari connection is enabled.
  */
-enabled: boolean, } | { "op": "removeSafari", } | { "op": "remove", } | { "op": "removeEdge", } | { "op": "recheckProfileNames", } | { "op": "openProfileNameSettings", };
+enabled: boolean, } | { "op": "removeSafari", } | { "op": "remove", } | { "op": "removeEdge", } | { "op": "recheckProfileNames", } | { "op": "openProfileNameSettings", } | { "op": "installWaylandClipboard", };
 
 export type ChromeControlView = {
 /**
@@ -387,6 +387,10 @@ firefoxSharing?: ChromeAddonView,
  * Safari is omitted while its optional module is off.
  */
 safari?: SafariView,
+/**
+ * Linux Wayland session where wl-copy or wl-paste is missing: the Settings line that offers the install.
+ */
+waylandClipboard?: WaylandClipboardView,
 /**
  * Chats whose agent control frame has a colour other than the default (chat id -> palette index 0-7).
  */
@@ -650,4 +654,11 @@ step?: string, };
 
 export type ChromeAddonState = "unavailable" | "notSetUp" | "chromeMissing" | "chromeSandboxed" | "otherBrowser" | "switchedOff" | "inReview" | "otherOwner" | "connecting" | "notPaired" | "otherHelperRunning" | "helperNotRunning" | "ownerCredentialMissing" | "ownerKeyringUnavailable" | "helperSetupRequired" | "accessBlocked" | "turnedOffInChrome" | "restartChrome" | "updateNeeded" | "chromeClosed" | "enableInChrome" | "extensionNotInstalled" | "notConnected" | "connected";
 
-export type ChromeAddonAction = "connect" | "setupAgain" | "remove" | "openPairingPage" | "turnOn";
+export type ChromeAddonAction = "connect" | "setupAgain" | "remove" | "openPairingPage" | "reconnect" | "turnOn";
+
+export type WaylandClipboardView = {
+/**
+ * The text to show in place of the Install button when no known package manager exists; absent when the
+ * button works.
+ */
+command?: string, };

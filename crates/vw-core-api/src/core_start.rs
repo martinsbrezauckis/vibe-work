@@ -712,6 +712,7 @@ impl Core {
             plugin_roots,
         }));
         let _ = slot.set(Arc::downgrade(&shared));
+        crate::projects::load_linked_folders(&shared).await;
         start_tasks(&shared, first, loads_rx, feeds_rx).await;
         Ok(Self { shared })
     }

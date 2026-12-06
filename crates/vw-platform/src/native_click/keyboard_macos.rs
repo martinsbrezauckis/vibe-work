@@ -26,11 +26,106 @@ pub fn send(
     let window = base
         .window()
         .ok_or("The browser window closed. Open the browser pane and try again.")?;
-    super::super::require_front(
-        window.isVisible() && !base.isHiddenOrHasHiddenAncestor(),
+    let shown = window.isVisible() && !base.isHiddenOrHasHiddenAncestor();
+    let kind = match input {
+        Keyboard::Text(_) => super::super::InputKind::Text,
+        Keyboard::Key(..) => super::super::InputKind::Key,
+    };
+    // Only the WINDOW hidden or minimized counts as "Vibe Work is hidden": a hidden pane in a visible window keeps the
+    // not-in-front answer, so the person typing in the composer never has their focus moved into the page.
+    super::super::require_front_for(
+        kind,
+        shown,
+        !window.isVisible() || window.isMiniaturized(),
         NSApplication::sharedApplication(main).isActive() && window.isKeyWindow(),
     )?;
     super::super::macos::refuse_open_menu()?;
+    // Hidden input the person allowed: the window has no pixels to hit-test, so the point checks are skipped and the
+    // input goes to the page's own focused editor through the content responder.
+    if shown {
+        check_point(base, &window, point)?;
+    }
+    // A shown WKWebView accepts insertText on the view itself. Keys still need an AppKit responder;
+    // keep any focus transfer for them synchronous, like the existing hidden-window route.
+    super::super::focus_macos::own_focus(&window, base, || -> Result<(), String> {
+        let restore = (!shown || matches!(input, Keyboard::Key(..))).then(|| RestoreResponder {
+            window: window.clone(),
+            previous: window.firstResponder(),
+        });
+        let responder =
+            if restore.is_some() {
+                window.makeFirstResponder(Some(base));
+                Some(window.firstResponder().ok_or(
+                    "The browser has no keyboard responder. Focus the pane and try again.",
+                )?)
+            } else {
+                None
+            };
+        let target = if let Some(responder) = &responder {
+            responder
+                .downcast_ref::<NSView>()
+                .filter(|target| std::ptr::eq(*target, base) || target.isDescendantOf(base))
+                .ok_or("Keyboard focus left the browser pane. Focus it and try again.")?
+        } else {
+            base
+        };
+        match input {
+            Keyboard::Text(text) => {
+                // SAFETY: respondsToSelector checks the public NSTextInputClient entry on this live content responder.
+                if !target.respondsToSelector(sel!(insertText:replacementRange:)) {
+                    return Err("This browser responder cannot accept native text. Choose an editable field and try again.".into());
+                }
+                let string = NSString::from_str(text);
+                sent.store(true, Ordering::Release);
+                // SAFETY: the selected public NSTextInputClient method takes NSString and NSRange. NSNotFound uses the current selection.
+                unsafe {
+                    let _: () = msg_send![target, insertText: &*string, replacementRange: NSRange::new(isize::MAX.cast_unsigned(), 0)];
+                }
+            }
+            Keyboard::Key(name, bits) => {
+                let (characters, code) = characters(name);
+                let characters = NSString::from_str(&characters);
+                let flags = [
+                    (1, NSEventModifierFlags::Option),
+                    (2, NSEventModifierFlags::Control),
+                    (4, NSEventModifierFlags::Command),
+                    (8, NSEventModifierFlags::Shift),
+                ]
+                .into_iter()
+                .filter(|(bit, _)| bits & bit != 0)
+                .fold(NSEventModifierFlags::empty(), |flags, (_, bit)| flags | bit);
+                let event = |kind| {
+                    NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                    kind, NSPoint::new(0.0, 0.0), flags, NSProcessInfo::processInfo().systemUptime(), window.windowNumber(), None, &characters, &characters, false, code)
+                    .ok_or("AppKit could not create the page key. Try again.")
+                };
+                let down = event(NSEventType::KeyDown)?;
+                let up = event(NSEventType::KeyUp)?;
+                sent.store(true, Ordering::Release);
+                target.keyDown(&down);
+                target.keyUp(&up);
+            }
+        }
+        Ok(())
+    })
+}
+/// Gives the window its first responder back after a synchronous dispatch.
+struct RestoreResponder {
+    window: Retained<objc2_app_kit::NSWindow>,
+    previous: Option<Retained<objc2_app_kit::NSResponder>>,
+}
+impl Drop for RestoreResponder {
+    fn drop(&mut self) {
+        self.window.makeFirstResponder(self.previous.as_deref());
+    }
+}
+
+/// The visible window's checks: geometry inside the view and no other native view over the point.
+fn check_point(
+    base: &NSView,
+    window: &objc2_app_kit::NSWindow,
+    point: (f64, f64),
+) -> Result<(), String> {
     let bounds = base.bounds();
     if !(0.0..1.0).contains(&point.0)
         || !(0.0..1.0).contains(&point.1)
@@ -66,51 +161,6 @@ pub fn send(
             "Another native view covers the browser target. Show the browser pane and try again."
                 .into(),
         );
-    }
-    window.makeFirstResponder(Some(base));
-    let responder = window
-        .firstResponder()
-        .ok_or("The browser has no keyboard responder. Focus the pane and try again.")?;
-    let target = responder
-        .downcast_ref::<NSView>()
-        .filter(|target| std::ptr::eq(*target, base) || target.isDescendantOf(base))
-        .ok_or("Keyboard focus left the browser pane. Focus it and try again.")?;
-    match input {
-        Keyboard::Text(text) => {
-            // SAFETY: respondsToSelector checks the public NSTextInputClient entry on this live content responder.
-            if !target.respondsToSelector(sel!(insertText:replacementRange:)) {
-                return Err("This browser responder cannot accept native text. Choose an editable field and try again.".into());
-            }
-            let string = NSString::from_str(text);
-            sent.store(true, Ordering::Release);
-            // SAFETY: the selected public NSTextInputClient method takes NSString and NSRange. NSNotFound uses the current selection.
-            unsafe {
-                let _: () = msg_send![target, insertText: &*string, replacementRange: NSRange::new(isize::MAX.cast_unsigned(), 0)];
-            }
-        }
-        Keyboard::Key(name, bits) => {
-            let (characters, code) = characters(name);
-            let characters = NSString::from_str(&characters);
-            let flags = [
-                (1, NSEventModifierFlags::Option),
-                (2, NSEventModifierFlags::Control),
-                (4, NSEventModifierFlags::Command),
-                (8, NSEventModifierFlags::Shift),
-            ]
-            .into_iter()
-            .filter(|(bit, _)| bits & bit != 0)
-            .fold(NSEventModifierFlags::empty(), |flags, (_, bit)| flags | bit);
-            let event = |kind| {
-                NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-                kind, NSPoint::new(0.0, 0.0), flags, NSProcessInfo::processInfo().systemUptime(), window.windowNumber(), None, &characters, &characters, false, code)
-                .ok_or("AppKit could not create the page key. Try again.")
-            };
-            let down = event(NSEventType::KeyDown)?;
-            let up = event(NSEventType::KeyUp)?;
-            sent.store(true, Ordering::Release);
-            target.keyDown(&down);
-            target.keyUp(&up);
-        }
     }
     Ok(())
 }

@@ -16,9 +16,12 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use url::Url;
 
-use crate::console::{ConsoleEntry, ConsoleLevel, HOST_RING};
+use crate::console::{ConsoleEntry, HOST_RING};
 use crate::downloads::{DownloadView, MAX_LISTED};
 use crate::layout::{DeviceWidth, Rect};
+
+mod refusals;
+pub(crate) use refusals::RequestRefusal;
 
 /// Refused navigations remembered per preview.
 pub const MAX_REFUSED: usize = 5;
@@ -162,22 +165,6 @@ pub(crate) struct Mount {
     pub(crate) rules_offered: Option<vw_netguard::rules::RulePage>,
 }
 
-/// Host policy evidence for one refused browser request. Page URL paths, query values and bodies are excluded.
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct RequestRefusal {
-    pub(crate) at_ms: u64,
-    pub(crate) origin: Option<String>,
-    pub(crate) target: String,
-    pub(crate) target_class: &'static str,
-    pub(crate) reason: &'static str,
-    pub(crate) message: String,
-    /// `false` when the request did not say which open page sent it: the refusal is listed on every page that could
-    /// have (absent when the page is known).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) sender_known: Option<bool>,
-}
-
 /// One session's preview.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PreviousLoad {
@@ -202,6 +189,9 @@ pub(crate) struct Entry {
     pub(crate) server_status: Option<PreviewServerState>,
     /// The URL requested by `open` until that navigation finishes; older page events cannot complete its wait.
     pub(crate) pending_open: Option<Url>,
+    /// Counts every open of this page (a new address, the same address again, a restored view): the identity of the
+    /// load `pending_open` belongs to. Never reused, so a late report about an earlier open cannot match a later one.
+    pub(crate) open_token: u64,
     /// The page replaced by the last open; its late events remain stale until a fresh navigation.
     pub(crate) pending_previous_url: Option<Url>,
     /// The replaced open had not finished when a newer open was requested.
@@ -295,6 +285,7 @@ impl Entry {
             server_status: None,
             local_document: None,
             pending_open: None,
+            open_token: 0,
             pending_previous_url: None,
             pending_previous_load: PreviousLoad::Finished,
             pending_requested_admitted: None,
@@ -410,6 +401,38 @@ impl Entry {
         false
     }
 
+    /// An open of `url` begins: the page's pending load, under a new open token.
+    pub(crate) fn begin_open(&mut self, url: Url) {
+        self.pending_open = Some(url);
+        self.open_token = self.open_token.wrapping_add(1);
+    }
+
+    /// The engine could not finish the main-frame navigation: ends the pending load, marks the page on screen as not
+    /// the one asked for, and runs `record` (the failure's request row), as ONE step under the caller's lock, only
+    /// when the failure still belongs to the load it was reported for. `token` is the open token the report was
+    /// confirmed for (`None`: the engine named the navigation itself, so any load still running is the one). A load
+    /// that already ended, committed a document, or was replaced by another open (even of the same address) answers
+    /// `false` and changes nothing, `record` not run.
+    pub(crate) fn fail_main_load(&mut self, token: Option<u64>, record: &mut dyn FnMut()) -> bool {
+        if !(self.loading() || self.pending_open.is_some()) {
+            return false;
+        }
+        if let Some(token) = token
+            && (self.pending_open.is_none() || self.pending_started || self.open_token != token)
+        {
+            return false;
+        }
+        record();
+        self.pending_open = None;
+        self.pending_requested_admitted = None;
+        self.pending_admitted_urls.clear();
+        self.pending_started = false;
+        self.set_loading(false);
+        self.load_failure.engine_failed();
+        self.loads.send_modify(|n| *n += 1);
+        true
+    }
+
     /// Whether the page is loading.
     pub(crate) fn loading(&self) -> bool {
         self.loading
@@ -418,121 +441,14 @@ impl Entry {
     /// Sets whether the page is loading and announces it to load waits.
     pub(crate) fn set_loading(&mut self, loading: bool) {
         self.loading = loading;
+        if loading {
+            self.load_failure.engine_failure_cleared();
+        }
         self.announce_load_event();
     }
 
     fn announce_load_event(&mut self) {
         self.load_events.send_modify(|n| *n = n.wrapping_add(1));
-    }
-
-    pub(crate) fn note_refused(&mut self, url: &str, reason: &str) {
-        if Url::parse(url).is_ok_and(|url| crate::policy::embedded_document(&url)) {
-            return;
-        }
-        let url: String = url.chars().take(200).collect();
-        self.refused.push_back(url.clone());
-        self.refusals_seen = self.refusals_seen.saturating_add(1);
-        self.announce_load_event();
-        while self.refused.len() > MAX_REFUSED {
-            self.refused.pop_front();
-        }
-        self.refused_why
-            .push_back((url, reason.chars().take(300).collect()));
-        while self.refused_why.len() > MAX_REFUSED {
-            self.refused_why.pop_front();
-        }
-    }
-
-    /// A host-policy refusal of a page request. Its reason contains no URL path or body; keep it with the
-    /// current page's console so both console.read and an action's console delta report even an opaque fetch.
-    pub(crate) fn note_request_refused(&mut self, host: &str, port: u16, reason: &str) {
-        self.note_request_refused_by(host, port, reason, true);
-    }
-
-    /// [`Self::note_request_refused`]; `sender_known` false: one of several pages could have sent it.
-    pub(crate) fn note_request_refused_by(
-        &mut self,
-        host: &str,
-        port: u16,
-        reason: &str,
-        sender_known: bool,
-    ) {
-        let at_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| {
-                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
-            });
-        let text = format!(
-            "Browser request refused by Vibe Work: {}",
-            reason.chars().take(300).collect::<String>()
-        );
-        let decision = if reason.contains("is blocked from reaching")
-            || reason.contains("blocked by the user")
-        {
-            "blocked by the user"
-        } else if reason.contains("the question was not answered") {
-            "question not answered"
-        } else if reason.starts_with(crate::local_access::UNANSWERED_TEXT) {
-            "sender unknown"
-        } else {
-            "policy"
-        };
-        // Local Network Access names the asking site's origin in its own fixed reason. The top-level
-        // page URL is not reliable when a cross-site frame made the request, so never infer from it.
-        let origin = [
-            " is blocked from reaching",
-            " may not reach this computer or the local network: the question was not answered",
-        ]
-        .iter()
-        .find_map(|suffix| reason.split_once(suffix).map(|(site, _)| site))
-        .and_then(|site| url::Url::parse(site).ok())
-        .map(|url| url.origin().ascii_serialization());
-        let target_class = if reason.contains("own network address on macOS") {
-            "own-address"
-        } else if reason.contains("local network") {
-            "local-network"
-        } else {
-            "policy"
-        };
-        let target = if host.contains(':') {
-            format!("[{host}]:{port}")
-        } else {
-            format!("{host}:{port}")
-        };
-        self.request_refusals_seen = self.request_refusals_seen.saturating_add(1);
-        self.request_refusals.push_back(RequestRefusal {
-            at_ms,
-            origin,
-            target,
-            target_class,
-            reason: decision,
-            message: text.clone(),
-            sender_known: (!sender_known).then_some(false),
-        });
-        while self.request_refusals.len() > MAX_REFUSED {
-            self.request_refusals.pop_front();
-        }
-        self.push_console(vec![ConsoleEntry {
-            level: ConsoleLevel::Error,
-            text,
-            url: String::new(),
-            at_ms,
-        }]);
-    }
-
-    /// Current document's host refusals for network.list, with older documents excluded.
-    pub(crate) fn request_refusals_on_page(&self) -> Vec<RequestRefusal> {
-        let count = usize::try_from(
-            self.request_refusals_seen
-                .saturating_sub(self.request_refusals_page_mark),
-        )
-        .unwrap_or(usize::MAX)
-        .min(self.request_refusals.len());
-        self.request_refusals
-            .iter()
-            .skip(self.request_refusals.len() - count)
-            .cloned()
-            .collect()
     }
 
     /// A new page starts (or the preview closes): the console and the refusals belong to the page before it.

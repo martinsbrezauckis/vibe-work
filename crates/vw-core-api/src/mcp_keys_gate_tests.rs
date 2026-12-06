@@ -164,7 +164,7 @@ async fn the_debug_bearer_is_refused_even_with_a_grant() {
         no_dialog,
     )
     .await;
-    assert_eq!(result, Err(McpRefusal::DebugTokenRequiresChat));
+    assert_eq!(result, Err(McpRefusal::DebugTokenOutsideTools));
     assert_eq!(fake.state().value_reads, 0);
 }
 

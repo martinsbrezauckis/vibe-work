@@ -161,6 +161,15 @@ mod title;
 mod win_guard;
 
 impl PreviewEngine for TauriEngine {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn preserve_keyboard_focus(
+        &self,
+        id: &MountId,
+    ) -> EngineFuture<'_, Option<vw_preview::KeyboardFocus>> {
+        let webview = self.webview(id);
+        Box::pin(async move { crate::keyboard_focus::preserve(webview?).await.map(Some) })
+    }
+
     fn select_menu_open(&self, id: &MountId) -> EngineFuture<'_, bool> {
         let webview = self.webview(id);
         Box::pin(async move {

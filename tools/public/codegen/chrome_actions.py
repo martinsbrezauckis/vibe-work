@@ -1,4 +1,4 @@
-"""Copy the independent action fixture and app overrides from a read-only helper catalog.
+"""Generate the action fixture and app overrides from the helper's schemas/helper-catalog.json.
 
 Called by maintainers with --catalog PATH --write or --check; no helper build or execution.
 """
@@ -12,15 +12,22 @@ GATED = ("clipboard.read", "clipboard.write", "network.intercept", "tabs.emulate
 DESCRIPTIONS = {
     "page.read": "Controls + preview. interactiveOnly:false: text/structure; options:true: options; ref: subtree; summary:true: counts. Cursor pages captured data. chrome_execute saveTo:file exports this read.",
     "page.find": "Find by label, role, text or placeholder with deterministic ranking (five matches by default). summary:true returns captured match counts and coverage without refs; scope:viewport limits matching to the viewport. Tied matches are ambiguous; inspect them before choosing a ref. Continue with the returned cursor for remaining candidates.",
-    "page.click": "Click an observed element in the active tab; POST needs sending permission. Partial observation does not mean input failed: inspect the receipt before retrying.",
+    "page.click": "Click an observed element. Form POST sends under the chat mode without another confirmation. If observation is partial, inspect the receipt before retrying.",
     "page.type": "Type into an observed editable element, excluding passwords, and return its live state plus bounded observations. Input needs the tab active in its window. Partial observation does not mean input failed: inspect the result before retrying.",
     "page.select": "Choose a native select option and return its live value plus bounded observations. Supply exactly one of value (exact option value) or text (visible label). Input needs the tab active in its window; inspect partial observation before retrying input.",
 }
 
 
 def outputs(catalog):
-    """The fixture is verbatim data; only the app's descriptions and effective find default differ."""
+    """Preserve the released helper's schemas and the app's effective action contract."""
+    catalog = copy.deepcopy(catalog)
     rows = {row["id"]: row for row in catalog["actions"]}
+    # The pinned helper still groups alerts with page.interact. The app treats accepting a dialog as
+    # a commit, and its fixture keeps that narrower classification when exercising app permissions.
+    rows["page.dialog.accept"].update(
+        capability="page.commit",
+        description="Accept the observed confirm or beforeunload dialog. A prompt dialog is refused here; page.dialog.prompt answers it.",
+    )
     overrides = []
     for action in (*GATED, *DESCRIPTIONS):
         row = copy.deepcopy(rows[action])
@@ -47,8 +54,10 @@ def outputs(catalog):
         if action == "page.find":
             row["inputSchema"]["properties"]["limit"]["default"] = 5
         if action == "page.read":
-            row["inputSchema"]["properties"]["limit"]["default"] = 8
-            row["inputSchema"]["properties"]["maxBytes"]["default"] = 2000
+            # Match READ_DEFAULT_* in chrome_control/output.rs.
+            row["inputSchema"]["properties"]["limit"]["default"] = 32
+            row["inputSchema"]["properties"]["maxBytes"]["default"] = 10_000
+            row["inputSchema"]["properties"]["maxChars"]["default"] = 10_000
         overrides.append(row)
     fixture = "{\n" + ",\n".join(
         f"  {json.dumps(key)}: " + (
@@ -73,7 +82,7 @@ def main():
             path.write_text(content, encoding="utf-8", newline="\n")
         elif path.read_text(encoding="utf-8") != content:
             raise SystemExit(f"Chrome actions differ: regenerate {path.name} with --write")
-    print("Chrome action fixture and overrides match the helper catalog")
+    print("Chrome action fixture and overrides match the generated app contract")
 
 
 if __name__ == "__main__":

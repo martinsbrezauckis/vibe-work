@@ -33,13 +33,17 @@ impl TauriEngine {
         guard: NativeClickGuard,
     ) -> Result<(), EngineError> {
         let _visibility = self.visibility.lock().await;
-        require_shown(
-            self.shown
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(&id.label)
-                .is_some_and(|shown| shown.visible),
-        )?;
+        let shown = self
+            .shown
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&id.label)
+            .is_some_and(|shown| shown.visible);
+        // A pane that is not shown (window hidden, minimized, in the tray) still admits the inputs the person allowed
+        // hidden input for; the OS adapter then checks its own window and gives its own answer for the rest.
+        if !shown && !vw_platform::native_click::hidden_input_allowed() {
+            require_shown(false)?;
+        }
         let webview = self.webview(&id)?;
         let known = self
             .persons

@@ -92,12 +92,16 @@ fn fixed_reason(error: &str, url: Option<&str>) -> Option<&'static str> {
             || text.contains("name or service not known")
             || text.contains("dns")
             || text.contains("cannot find host")
+            || text.contains("hostname could not be found")
+            || text.contains("nsurlerrordomain -1003)")
+            || text.contains("nsurlerrordomain -1006)")
         {
             NAME_NOT_FOUND
         } else if text.contains("err_timed_out")
             || text.contains("err_connection_timed_out")
             || text.contains("timed out")
             || text.contains("timeout")
+            || text.contains("nsurlerrordomain -1001)")
         {
             TIMED_OUT
         } else {
@@ -144,6 +148,50 @@ pub(super) async fn message(
         return Some(sentence.to_owned());
     }
     Some(if chrome_error { ERROR_PAGE } else { UNREAD }.into())
+}
+
+/// A capture sentence as a read's: a read saves nothing and its retry is `browser_read`.
+fn for_read(sentence: &str) -> String {
+    sentence
+        .replace(" No complete capture was saved.", "")
+        .replace(
+            "Then reload the page and try again.",
+            "Then reload the page and call browser_read again.",
+        )
+}
+
+/// The confirmed reason a read of this page found nothing readable, for the agent; `None` when no engine or guard
+/// reason is confirmed for the current main document (the read keeps its own generic sentence). Same sources and
+/// guards as [`message`]: the guard's typed failure, else the current mount's native request record of the main
+/// document. A policy refusal or a load still running never becomes a read reason here.
+pub(crate) async fn read_reason(browser: &Browser, session_id: &str) -> Option<String> {
+    let service = browser.service();
+    if let Some(LoadFailure::Network(failure)) = service.load_failure(session_id) {
+        let sentence = match failure {
+            NetworkFailure::Proxy => GUARD_PROXY,
+            NetworkFailure::TimedOut => GUARD_TIMEOUT,
+            NetworkFailure::NameNotFound => GUARD_NAME,
+            NetworkFailure::Other => GUARD_NETWORK,
+        };
+        return Some(for_read(sentence));
+    }
+    let before = service.load_state(session_id)?;
+    let mount = service.page_mount(session_id)?;
+    let records = tokio::time::timeout(
+        std::time::Duration::from_millis(800),
+        service.network_records(&mount),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)?;
+    if service.page_mount(session_id).as_ref() != Some(&mount)
+        || service.load_state(session_id) != Some(before.clone())
+        || before.loading
+    {
+        return None;
+    }
+    let reason = recorded_main_failure(&records, before.url.as_deref())?;
+    fixed_reason(reason, before.url.as_deref()).map(for_read)
 }
 
 #[cfg(test)]
@@ -208,6 +256,65 @@ mod tests {
         assert_eq!(
             fixed_reason("net::ERR_CONNECTION_TIMED_OUT", None),
             Some(TIMED_OUT)
+        );
+    }
+
+    /// The rows the macOS engine records for a main document `WebKit` could not load carry its own error text and
+    /// stable code (`vw-webview` `request_log::macos::failed_document`); the localized words are not what decides.
+    #[test]
+    fn a_wkwebview_failed_navigation_row_names_its_reason() {
+        let url = "http://127.0.0.1:8099/new";
+        let row = |error: &str| json!({"requests":[{"url":url,"finalUrl":url,"type":"Document","error":error,"finished":true}]});
+        let sentence = |error: &str| {
+            let records = row(error);
+            fixed_reason(
+                recorded_main_failure(&records, Some(url)).unwrap(),
+                Some(url),
+            )
+        };
+        assert_eq!(
+            sentence("Could not connect to the server. (NSURLErrorDomain -1004)"),
+            Some(NETWORK)
+        );
+        assert_eq!(
+            sentence("The certificate for this server is invalid. (NSURLErrorDomain -1202)"),
+            Some(NETWORK)
+        );
+        assert_eq!(
+            sentence(
+                "A server with the specified hostname could not be found. (NSURLErrorDomain -1003)"
+            ),
+            Some(NAME_NOT_FOUND)
+        );
+        assert_eq!(
+            sentence("Ein Server mit dem angegebenen Hostnamen (NSURLErrorDomain -1003)"),
+            Some(NAME_NOT_FOUND)
+        );
+        assert_eq!(
+            sentence("The request timed out. (NSURLErrorDomain -1001)"),
+            Some(TIMED_OUT)
+        );
+        assert_eq!(
+            sentence("Zeitüberschreitung (NSURLErrorDomain -1001)"),
+            Some(TIMED_OUT)
+        );
+        assert_eq!(sentence("cancelled (NSURLErrorDomain -999)"), None);
+        // The fixed labels the macOS row carries (`request_log::macos::failure_label`).
+        assert_eq!(
+            sentence("site address could not be found (NSURLErrorDomain -1003)"),
+            Some(NAME_NOT_FOUND)
+        );
+        assert_eq!(
+            sentence("connection timed out (NSURLErrorDomain -1001)"),
+            Some(TIMED_OUT)
+        );
+        assert_eq!(
+            sentence("untrusted certificate (NSURLErrorDomain -1202)"),
+            Some(NETWORK)
+        );
+        assert_eq!(
+            sentence("network connection failed (NSURLErrorDomain -1004)"),
+            Some(NETWORK)
         );
     }
 

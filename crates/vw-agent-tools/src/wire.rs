@@ -52,7 +52,7 @@ pub const CALL_TIMEOUT: Duration = Duration::from_secs(50);
 pub const UNKNOWN_OUTCOME: &str = "Outcome unknown:";
 
 /// Explicit failure starts retained verbatim. The reason, not this prefix alone, determines whether work ran.
-pub const NOT_DONE_STARTS: [&str; 2] = ["Not run", "Not done"];
+pub const NOT_DONE_STARTS: [&str; 3] = ["Not run", "Not done", "Not shown"];
 
 /// Explicit starts that say the action ran or may have run: check the current state before repeating it.
 pub const MAY_HAVE_RUN_STARTS: [&str; 4] = [

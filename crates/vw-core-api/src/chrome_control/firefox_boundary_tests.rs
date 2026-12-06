@@ -116,6 +116,53 @@ async fn firefox_focused_typing_broker_failure_uses_the_field_ref_instruction() 
 }
 
 #[tokio::test]
+async fn firefox_reference_refusal_details_carry_no_chrome_advice() {
+    let core = firefox("firefox-reference-details").await;
+    let fault: Value =
+        serde_json::from_str(include_str!("fixtures/focused_type_broker_failure.json")).unwrap();
+    test_support::answering(&core.shared, move |tool, _| {
+        if tool == "chrome_status" {
+            status()
+        } else {
+            output_tests::mcp(fault.clone())
+        }
+    });
+    for (action, args) in [
+        ("page.type", json!({"text":"test"})),
+        ("page.click", json!({"ref":"e1"})),
+    ] {
+        let result = gateway::call(
+            &core.shared,
+            "s",
+            "chrome_execute",
+            json!({"sessionId":"t","action":action,"args":args}),
+        )
+        .await
+        .unwrap();
+        let body = &result["vwMcpResult"]["structuredContent"];
+        let said = body["error"]["message"].as_str().unwrap();
+        assert!(
+            said.contains("Firefox") && said.contains("ead the page"),
+            "{said}"
+        );
+        // The details the agent also receives say the same, not what the helper wrote for Chrome.
+        for key in ["hostError", "error"] {
+            assert_eq!(
+                body["untrustedPageContent"][key]["message"], body["error"]["message"],
+                "{key}"
+            );
+        }
+        let everything = result.to_string();
+        assert!(
+            !everything.contains("update the Vibe Work extension"),
+            "{everything}"
+        );
+        assert!(!everything.contains("page.type.focused"), "{everything}");
+    }
+    core.shutdown().await;
+}
+
+#[tokio::test]
 async fn firefox_focused_typing_page_diagnostic_leaves_the_receipt_completed() {
     let core = firefox("firefox-focused-typing-page-diagnostic").await;
     let fault: Value =
@@ -228,6 +275,11 @@ async fn non_firefox_focused_typing_keeps_existing_extension_update_advice() {
         assert_eq!(body["brokerFailure"], true);
         assert_eq!(body["error"]["code"], "EXTENSION_UPDATE_REQUIRED");
         assert_eq!(body["error"]["message"], expected_host_message);
+        // Chrome control: the helper's own wording stays in the details.
+        assert_eq!(
+            body["untrustedPageContent"]["hostError"]["message"],
+            expected_host_message
+        );
         assert!(!result.to_string().contains("needs a field ref"));
 
         let fallback = json!({"error": fault["error"]});

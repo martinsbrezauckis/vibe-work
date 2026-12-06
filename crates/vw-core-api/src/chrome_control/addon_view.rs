@@ -68,9 +68,9 @@ pub(crate) fn view_for(
             "The Vibe Work extension is in Google's review and cannot be added yet. Tell the user {yourBrowser} works once it is listed.",
         ),
         S::OtherOwner => (
-            "Paired with another Vibe Work",
-            Some(A::OpenPairingPage),
-            "{browser} is paired with another Vibe Work. Ask the user to click Open pairing page and choose Replace paired Vibe Work in {browser}.",
+            "{browser} is still linked to an earlier Vibe Work installation.",
+            Some(A::Reconnect),
+            "{browser} is still linked to an earlier Vibe Work installation. Ask the user to click Reconnect in Settings > Browser.",
         ),
         S::Connecting => (
             "Connecting",

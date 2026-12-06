@@ -53,7 +53,7 @@ impl PairingState {
             Self::Connecting => "Connecting".into(),
             Self::Paired => "Paired".into(),
             Self::OtherOwner => {
-                format!("{browser} is paired with another Vibe Work. Pair again in {browser}.")
+                format!("{browser} is still linked to an earlier Vibe Work installation.")
             }
             Self::Blocked => "Blocked by your organization".into(),
             Self::WindowOpen => "Window open".into(),

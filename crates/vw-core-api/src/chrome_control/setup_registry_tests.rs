@@ -172,3 +172,102 @@ fn connect_replaces_a_key_naming_a_missing_manifest_and_names_a_live_foreign_one
     assert!(String::from_utf8_lossy(&registration(&key).1).contains(&other));
     assert!(config.setup_notice.take().is_none());
 }
+
+/// An earlier installation left the key pointing at another manifest file that names THIS installation's helper
+/// (the helper itself exists again after the app refreshed it). Writes that file the way an old setup would have.
+#[cfg(windows)]
+fn leave_earlier_manifest(
+    s: &Scratch,
+    config: &ChromeControlConfig,
+    key: &str,
+    origin: &str,
+) -> String {
+    let helper = s.state().join("bin").join(helper_name());
+    std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
+    std::fs::write(&helper, b"helper").unwrap();
+    let file = s.root.join(r"earlier\native-host-manifest.json");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(
+        &file,
+        serde_json::to_vec(&serde_json::json!({
+            "name": HOST_NAME, "path": windows_native_path(&helper), "type": "stdio",
+            "allowed_origins": [origin]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let file = file.to_str().unwrap().to_owned();
+    leave_value(key, &file);
+    let _ = config;
+    file
+}
+
+/// Connect alone never replaces such a value: it says the browser is still linked to an earlier installation and
+/// the registry keeps what it had.
+///
+/// PREDICT (before the change): Connect fails with "Browser helper registration belongs to another setup".
+#[cfg(windows)]
+#[test]
+fn connect_alone_names_an_earlier_link_and_keeps_the_value() {
+    let s = Scratch::new("registry-earlier-link");
+    let config = s.config();
+    let key = format!(r"{}\{HOST_NAME}", config.windows_registry_root);
+    let origin = format!("chrome-extension://{}/", config.extension_id);
+    let file = leave_earlier_manifest(&s, &config, &key, &origin);
+    let error = install(&config, &s.state(), &s.vibe_home()).unwrap_err();
+    assert_eq!(
+        error,
+        "Chrome is still linked to an earlier Vibe Work installation."
+    );
+    assert!(String::from_utf8_lossy(&registration(&key).1).contains(&file));
+    assert!(config.setup_notice.take().is_none());
+}
+
+/// The person's Reconnect then replaces exactly that value, once, and says so.
+#[cfg(windows)]
+#[test]
+fn reconnect_replaces_an_earlier_link_and_says_so_once() {
+    let s = Scratch::new("registry-earlier-reconnect");
+    let config = s.config();
+    let key = format!(r"{}\{HOST_NAME}", config.windows_registry_root);
+    let origin = format!("chrome-extension://{}/", config.extension_id);
+    let file = leave_earlier_manifest(&s, &config, &key, &origin);
+    install(&config, &s.state(), &s.vibe_home()).unwrap_err();
+    assert!(config.linked_earlier.offered("Google Chrome"));
+    config.linked_earlier.press("Google Chrome");
+    install(&config, &s.state(), &s.vibe_home()).unwrap();
+    let own = s.state().join("host").join(format!("{HOST_NAME}.json"));
+    assert!(String::from_utf8_lossy(&registration(&key).1).contains(own.to_str().unwrap()));
+    assert!(!config.linked_earlier.offered("Google Chrome"));
+    let notice = config.setup_notice.take().expect("the replacement is said");
+    assert!(notice.contains(&file), "{notice}");
+    assert!(config.setup_notice.take().is_none());
+    remove(&config, &s.state()).unwrap();
+    assert_eq!(registration(&key).0, Some(1));
+}
+
+/// A press does not widen what may be replaced: a manifest that also allows another extension stays, with the
+/// ordinary refusal, and the registry is unchanged.
+#[cfg(windows)]
+#[test]
+fn reconnect_refuses_a_manifest_allowing_another_extension() {
+    let s = Scratch::new("registry-earlier-refused");
+    let config = s.config();
+    let key = format!(r"{}\{HOST_NAME}", config.windows_registry_root);
+    let file = leave_earlier_manifest(
+        &s,
+        &config,
+        &key,
+        "chrome-extension://someoneelseextensionidxxxxxxxxxx/",
+    );
+    config.linked_earlier.press("Google Chrome");
+    let error = install(&config, &s.state(), &s.vibe_home()).unwrap_err();
+    assert!(
+        error.starts_with(&format!(
+            "Chrome is connected to another Vibe Work setup ({file})"
+        )),
+        "{error}"
+    );
+    assert!(String::from_utf8_lossy(&registration(&key).1).contains(&file));
+    assert!(!config.linked_earlier.offered("Google Chrome"));
+}

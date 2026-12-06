@@ -5,6 +5,7 @@
  * send guards react to the same key state without remounting the chat or clearing its draft.
  */
 import { Button } from "../../components/Controls";
+import { toCallError } from "../../protocol/client/types";
 import { keyReadiness, vaultReadiness } from "../../state/keyReadiness";
 import { useKeyUi } from "../setup/useKeys";
 import { useApp } from "./AppContext";
@@ -43,6 +44,24 @@ export function KeyNotice({
         <span className="key-field-hint">{visibleMessage}</span>
       ) : (
         <p>{visibleMessage}</p>
+      )}
+      {state.openFolder === true && (
+        <Button
+          data-testid="shell.key-notice-open-folder"
+          type="button"
+          onClick={() => {
+            // The core names the folder; nothing in it is opened, moved or deleted.
+            void app.core?.client.openVaultFolder().catch((thrown: unknown) => {
+              app.toasts.push({
+                kind: "warn",
+                bellKind: "failure",
+                text: toCallError(thrown).error.message,
+              });
+            });
+          }}
+        >
+          Open folder
+        </Button>
       )}
       <Button
         data-testid="shell.key-notice-go-home"

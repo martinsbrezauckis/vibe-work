@@ -20,6 +20,10 @@ shown: boolean, } | { "op": "setBuiltinEnabled",
 /**
  * Whether browser tools can use it.
  */
+enabled: boolean, } | { "op": "setHiddenInput",
+/**
+ * Whether hidden-window input is allowed.
+ */
 enabled: boolean, } | { "op": "share",
 /**
  * Exact mounted page key from the Browser pane.
@@ -292,7 +296,12 @@ builtinAvailable: boolean,
 /**
  * Browsers shown in the composer. Hiding one does not revoke a pairing or change an access mode.
  */
-shown: Array<ComposerBrowser>, };
+shown: Array<ComposerBrowser>,
+/**
+ * Whether the agent may use the built-in browser while Vibe Work's window is hidden (default off). It turns hidden
+ * input on only where the engine has a route proven in the app (text on Linux; text and keys on Windows).
+ */
+hiddenInput: boolean, };
 
 export type Mode = "off" | "balanced" | "strict";
 

@@ -74,6 +74,7 @@ async fn call_entry(
     }
     if tool == "chrome_status" {
         validate_public_args(&args, browser)?;
+        super::owner::probe_credential(shared).await;
         if let Some(actions) = super::status_actions::requested(&args)? {
             return super::status_actions::call(
                 shared,
@@ -449,7 +450,7 @@ async fn call_prepared(
     if tool == "chrome_status" {
         super::page_plan_catalog::decorate(answer.value_mut(), output_request["action"].as_str());
     }
-    super::check::annotate_modes(shared, session, tool, answer.value_mut());
+    super::check::annotate_modes(shared, session, tool, &output_request, answer.value_mut());
     if let Some(reply) = super::availability::after_call(shared, browser, tool, request, &answer) {
         return Ok(reply);
     }

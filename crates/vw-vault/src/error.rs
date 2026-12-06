@@ -73,6 +73,12 @@ pub enum VaultError {
     /// Stored data failed authentication or does not parse.
     #[error("vault data is damaged: {0}")]
     Corrupt(String),
+    /// The private vault folder has no profile and holds files the app does not recognise (not system
+    /// metadata, not its own temporary file). They may be vault data, so the app never moves or deletes them.
+    #[error(
+        "Vibe Work found files it does not recognise in its vault folder and left them untouched."
+    )]
+    UnknownFiles,
     /// A file operation failed.
     #[error("{context} ({path}): {source}")]
     Io {

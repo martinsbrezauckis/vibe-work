@@ -49,6 +49,7 @@ pub(crate) async fn with_hint<F: std::future::Future>(hint: Option<Hint>, future
 /// The projects part of the core.
 pub(crate) struct ProjectsState {
     pub(crate) store: Arc<ProjectStore>,
+    pub(crate) linked_folders: crate::projects::LinkedMainFolders,
     /// One sweep at a time.
     sweeping: tokio::sync::Mutex<()>,
     /// A complete sweep ran in this run.
@@ -71,6 +72,7 @@ impl ProjectsState {
     pub(crate) fn new(dir: Option<PathBuf>) -> Self {
         Self {
             store: Arc::new(ProjectStore::open(dir)),
+            linked_folders: crate::projects::LinkedMainFolders::default(),
             sweeping: tokio::sync::Mutex::new(()),
             swept: AtomicBool::new(false),
             started: AtomicBool::new(false),
@@ -342,7 +344,7 @@ pub(crate) async fn page_seen(shared: &Shared, items: Vec<Value>) -> Vec<Seen> {
 ///
 /// # Errors
 /// `timeout` / gate errors of a page (nothing was changed by the failed page; earlier pages were only filed).
-pub(crate) async fn sweep(shared: &Shared) -> Result<(), CoreError> {
+pub(crate) async fn sweep(shared: &Arc<Shared>) -> Result<(), CoreError> {
     let _one = shared.projects.sweeping.lock().await;
     retire_work_project(shared).await;
     let mut listed: Vec<Seen> = Vec::new();
@@ -377,6 +379,7 @@ pub(crate) async fn sweep(shared: &Shared) -> Result<(), CoreError> {
             break;
         }
     }
+    crate::projects::retry_linked_folders(shared).await;
     let loaded: BTreeSet<String> = shared
         .store
         .views()

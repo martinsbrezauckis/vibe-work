@@ -3,6 +3,7 @@ import type { ChromeAddonAction, ChromeControlView } from "../../../protocol/cor
 import type { SettingEntry } from "../catalog";
 import {
   ACT_OPEN_PAIRING_PAGE,
+  ACT_RECONNECT,
   ACT_REMOVE_ELLIPSIS,
   ACT_SETUP_AGAIN,
   ACT_TURN_ON,
@@ -52,7 +53,8 @@ export function setupLine(
   if (view.setup.browserIssue === "differentBrowser") return `${fullBrowser} required`;
   if (view.setup.storeReview) return "Extension in review";
   if (view.setup.state === "notSetUp") return "Not connected";
-  if (view.setup.pairingState === "otherOwner") return `Different Vibe Work · pair in ${browser}`;
+  if (view.setup.pairingState === "otherOwner")
+    return `${browser} is still linked to an earlier Vibe Work installation.`;
   if (view.setup.pairingState === "waiting") return `Pair in ${browser}`;
   if (view.setup.pairingState === "connecting") return "Connecting";
   if (view.setup.installState === "restartChrome") return `Restart ${browser}`;
@@ -118,10 +120,11 @@ export function stepAction(view: ChromeControlView | null): ChromeAddonAction | 
 /** The button's words for a step. */
 export function stepLabel(
   action: ChromeAddonAction,
-  browser: "Chrome" | "Edge" | "Safari" = "Chrome",
+  browser: "Chrome" | "Edge" | "Safari" | "Firefox" = "Chrome",
 ): string {
   if (action === "remove") return ACT_REMOVE_ELLIPSIS;
   if (action === "openPairingPage") return ACT_OPEN_PAIRING_PAGE;
+  if (action === "reconnect") return ACT_RECONNECT;
   if (action === "setupAgain") return ACT_SETUP_AGAIN;
   if (action === "turnOn") return ACT_TURN_ON;
   return connectBrowserLabel(browser);

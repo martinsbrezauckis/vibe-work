@@ -183,16 +183,36 @@ def install_builtin_skill_filter():
     from vibe.core.plugins._native import PluginResolver
     from vibe.core.skills.models import SkillScope
 
-    original = PluginResolver._load_skills
+    hidden = "vibe:import"
 
-    @wraps(original)
-    def load_skills(self, plugin):
-        skills = original(self, plugin)
-        if plugin.scope == SkillScope.BUILTIN:
-            skills.pop("vibe:import", None)
+    # Vibe 3.2.1 loads built-in skills through _load_skills_from_roots_for (also reached by
+    # _load_skills and _load_skills_from_roots), so that is the single choke point. Older
+    # runtimes only have _load_skills, which is wrapped instead.
+    method = "_load_skills_from_roots_for"
+    if not hasattr(PluginResolver, method):
+        method = "_load_skills"
+    original = getattr(PluginResolver, method)
+
+    def filtered(skills, scope):
+        # Exact identity only: the built-in scope and this one qualified name.
+        if scope == SkillScope.BUILTIN:
+            skills.pop(hidden, None)
         return skills
 
-    PluginResolver._load_skills = load_skills
+    if method == "_load_skills":
+
+        @wraps(original)
+        def load_skills(self, plugin):
+            return filtered(original(self, plugin), plugin.scope)
+
+        PluginResolver._load_skills = load_skills
+    else:
+
+        @wraps(original)
+        def load_skills_from_roots_for(self, *args, **kwargs):
+            return filtered(original(self, *args, **kwargs), kwargs["scope"])
+
+        PluginResolver._load_skills_from_roots_for = load_skills_from_roots_for
 
 
 def install_agent_worktree_policy():

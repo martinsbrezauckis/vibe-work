@@ -333,6 +333,11 @@ pub struct LoginView {
     pub id: String,
     /// Its name.
     pub name: String,
+    /// What a Debug API marker calls this entry, such as `vault #1a2b3c4d`: the number to look up when an answer says
+    /// a secret was withheld. Stable for the entry across renames and runs.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub marker: Option<String>,
     /// The site's origin.
     pub origin: String,
     /// The user name.
@@ -399,6 +404,7 @@ impl From<EntryPermissionView> for vw_keys::EntryPermission {
 impl From<vw_keys::Login> for LoginView {
     fn from(l: vw_keys::Login) -> Self {
         Self {
+            marker: vw_secrets::numbered_marker(&l.id),
             id: l.id,
             name: l.name,
             origin: l.origin,
@@ -445,6 +451,11 @@ pub struct ProjectSecretView {
     pub id: String,
     /// Its name.
     pub name: String,
+    /// What a Debug API marker calls this entry, such as `vault #1a2b3c4d`: the number to look up when an answer says
+    /// a secret was withheld. Stable for the entry across renames and runs.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub marker: Option<String>,
     /// `developerCredential` or `secret`.
     pub kind: String,
     /// Secret field names (never values).
@@ -473,6 +484,7 @@ pub struct ProjectSecretView {
 impl From<vw_keys::ProjectSecret> for ProjectSecretView {
     fn from(s: vw_keys::ProjectSecret) -> Self {
         Self {
+            marker: vw_secrets::numbered_marker(&s.id),
             id: s.id,
             name: s.name,
             kind: s.kind.to_owned(),

@@ -93,6 +93,10 @@ pub(crate) fn view(shared: &crate::core::Shared) -> ChromeControlView {
         work: super::work::view(chrome),
         paired_profiles: super::profiles::optional_view(shared),
         chat_profiles: super::profile_selection::view(chrome),
+        wayland_clipboard: super::wayland_clipboard::view(
+            &super::wayland_clipboard::Environment::current(),
+        )
+        .map(Box::new),
         frame_colours: Some(super::frames::colours(shared))
             .filter(|colours| !colours.is_empty())
             .map(Box::new),
@@ -108,6 +112,25 @@ pub(crate) fn addon(shared: &crate::core::Shared) -> super::AddonView {
         .unwrap_or_else(|| super::addon::view(super::AddonState::NotConnected, ""))
 }
 
+/// A confirmed earlier-installation link outranks every other state (not set up, still-live pairing): the card says
+/// so and its one Reconnect works (the setup and connect requests both press it).
+fn earlier_link_card(
+    shared: &crate::core::Shared,
+    setup: &setup::ChromeSetupView,
+) -> Option<super::AddonView> {
+    (setup.package
+        && shared
+            .chrome_control
+            .config
+            .linked_earlier
+            .offered("Google Chrome"))
+    .then(|| {
+        let mut view = super::addon::view(super::AddonState::OtherOwner, &setup.pairing);
+        view.extension_version = super::installation::version(shared, Browser::Chrome);
+        view
+    })
+}
+
 /// Your Chrome's one state (`addon`), from the live connection first and Chrome's files last.
 fn addon_view(
     shared: &crate::core::Shared,
@@ -120,6 +143,9 @@ fn addon_view(
         .filter(|addon| addon.state == super::AddonState::AccessBlocked)
     {
         return problem.clone();
+    }
+    if let Some(view) = earlier_link_card(shared, setup) {
+        return view;
     }
     if setup.state == setup::SetupState::RepairRequired {
         let mut view = super::addon::view(super::AddonState::HelperSetupRequired, "");
@@ -159,7 +185,8 @@ fn addon_view(
         enabled: chrome.enabled(),
         connected: pairing == PairingState::Paired,
         store_review: setup.store_review,
-        other_owner: pairing == PairingState::OtherOwner,
+        other_owner: pairing == PairingState::OtherOwner
+            || chrome.config.linked_earlier.offered("Google Chrome"),
         connecting: connecting || pairing == PairingState::Connecting,
         waiting,
         credential_missing: chrome

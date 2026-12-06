@@ -48,7 +48,7 @@ async fn open_pairing_page_asks_the_extension_paired_elsewhere_and_launches_noth
     mismatch(&rig);
     let card = addon(&rig);
     assert_eq!(card.state, AddonState::OtherOwner);
-    assert_eq!(card.action, Some(AddonAction::OpenPairingPage));
+    assert_eq!(card.action, Some(AddonAction::Reconnect));
     rig.connect(Origin::Ui).await;
     settle_long(&rig).await;
     assert_eq!(page_requests(&rig), [json!({"browser":"chrome"})]);

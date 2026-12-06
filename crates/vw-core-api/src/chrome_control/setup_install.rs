@@ -1,6 +1,6 @@
 //! Installs the helper and selected native host. Uses checked setup I/O; macOS browser failures are isolated.
 use super::{
-    ChromeControlConfig, ChromeSetupView, HOST_NAME, Made, Path, RECEIPT, Receipt, edge, firefox,
+    ChromeControlConfig, ChromeSetupView, HOST_NAME, Made, Path, RECEIPT, Receipt, edge,
     helper_name, home_of, manifest_for, manifest_path, packaged_helper, places, prior, problem,
     read_receipt, registration, registration_lock, registry_set, targets, view_for, write_file,
 };
@@ -56,14 +56,6 @@ fn install_inner(
             .filter(|t| t.name == browser)
         {
             replaced = prior::check(config, &target, state)?;
-            if target.name == "Mozilla Firefox" {
-                firefox::require_unregistered(
-                    config,
-                    &target,
-                    &helper,
-                    &manifest_path(state, target.name),
-                )?;
-            }
         }
         write_file(config, &mut made, &helper, &bytes)?;
         #[cfg(unix)]

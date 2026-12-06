@@ -77,7 +77,13 @@ async fn personal_browser_reads_run_without_cards() {
 async fn discovery_names_retained_cards_and_keeps_reads_available_in_accept_edits() {
     let core = core("browser-read-discovery").await;
     let mut status = json!({"structuredContent":{"capabilities":{"actions":[{"action":"history.read"},{"action":"bookmarks.read"},{"action":"page.type"},{"action":"page.commit"},{"action":"raw.execute"},{"action":"tabs.close_user"}]}}});
-    super::check::annotate_modes(&core.shared, "s", "chrome_status", &mut status);
+    super::check::annotate_modes(
+        &core.shared,
+        "s",
+        "chrome_status",
+        &serde_json::Value::Null,
+        &mut status,
+    );
     let rows = status["structuredContent"]["capabilities"]["actions"]
         .as_array()
         .unwrap();

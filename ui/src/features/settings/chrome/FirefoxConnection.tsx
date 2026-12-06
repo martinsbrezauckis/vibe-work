@@ -2,6 +2,7 @@
 import { TEXT, term } from "../../../vocabulary";
 import { Button, SettingsRow } from "../../../components/Controls";
 import { ACT_CONNECTING_ELLIPSIS, ACT_FIREFOX_ADDONS, ACT_FIREFOX_PAIR } from "../actionLabels";
+import { stepLabel } from "./chromeRows";
 import type { ChromeControlState } from "./useChromeControl";
 
 /**
@@ -13,6 +14,9 @@ export function FirefoxConnection({ chrome }: { chrome: ChromeControlState }) {
   if (view === null) return null;
   const busy = chrome.busy !== null;
   const sharing = view.firefoxSharing;
+  const action = view.setup.addon?.action ?? null;
+  const reconnect = action === "reconnect";
+  const connectionAction = action === "reconnect" || action === "setupAgain" ? action : null;
   const waiting = sharing?.state === "notPaired";
   const changed = sharing?.state === "otherOwner";
   const pair = waiting;
@@ -30,6 +34,19 @@ export function FirefoxConnection({ chrome }: { chrome: ChromeControlState }) {
                 : view.setup.pairing}
           </span>
         </span>
+        {view.enabled && connectionAction !== null ? (
+          <Button
+            data-testid="firefox.connect"
+            data-step={connectionAction}
+            variant="primary"
+            disabled={busy || !view.setup.package}
+            onClick={() => {
+              void chrome.connect("reconnect");
+            }}
+          >
+            {stepLabel(connectionAction, "Firefox")}
+          </Button>
+        ) : null}
       </SettingsRow>
       <p className="key-line">Other programs on this computer can also control this Firefox.</p>
       <p className="key-line">
@@ -44,7 +61,7 @@ export function FirefoxConnection({ chrome }: { chrome: ChromeControlState }) {
               {sharing.label}
             </span>
           </span>
-          {!changed ? (
+          {!changed && !reconnect ? (
             <Button
               data-testid="settings.firefox-sharing"
               shape="outlined"
@@ -78,7 +95,8 @@ export function FirefoxConnection({ chrome }: { chrome: ChromeControlState }) {
             </p>
           ) : null}
         </>
-      ) : sharing &&
+      ) : !reconnect &&
+        sharing &&
         ["notSetUp", "extensionNotInstalled", "notConnected"].includes(sharing.state) ? (
         <p className="key-line">Open Firefox. Add the extension if it is missing.</p>
       ) : null}

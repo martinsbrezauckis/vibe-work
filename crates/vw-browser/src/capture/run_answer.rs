@@ -58,6 +58,26 @@ fn outcome(run: &Run, what: What) -> String {
     }
 }
 
+/// What a media step left out, in Vibe Work's own words: items that were listed but not saved (they failed to
+/// download, were not loaded, were refused or too large). `None` when every listed item was saved or none was listed.
+fn media_gap(run: &Run) -> Option<String> {
+    let media = run.summary.get("media")?;
+    let listed = media["listed"].as_u64()?;
+    let saved = media["byStatus"]["saved"].as_u64().unwrap_or(0);
+    if listed == 0 || saved >= listed {
+        return None;
+    }
+    let rel = &run.folder.relative;
+    let how = "media.json gives the status of each item; capture the page again, or ask the user to check their network, to retry the ones that are missing";
+    Some(if saved == 0 {
+        format!("No media file was saved: none of the {listed} listed items could be saved. {how}.")
+    } else {
+        format!(
+            "Only {saved} of the {listed} listed media items were saved into {rel}/media. {how}."
+        )
+    })
+}
+
 /// The compact answer.
 pub(super) fn answer(run: &Run, what: What) -> Value {
     let files: Vec<Value> = run
@@ -97,7 +117,24 @@ pub(super) fn answer(run: &Run, what: What) -> Value {
         out["mediaFiles"] = json!(media_files);
     }
     if run.skipped.is_empty() {
-        out[OUTCOME_KEY] = json!(outcome(run, what));
+        let mut sentence = outcome(run, what);
+        if let Some(gap) = media_gap(run) {
+            if what == What::Media
+                && run.summary["media"]["byStatus"]["saved"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    == 0
+            {
+                sentence = format!(
+                    "looked for the page's media in {}: {gap}",
+                    run.folder.relative
+                );
+            } else {
+                sentence = format!("{sentence}. {gap}");
+                out["status"] = json!("partial");
+            }
+        }
+        out[OUTCOME_KEY] = json!(sentence);
     } else {
         out["skipped"] = json!(run.skipped);
         out["status"] = json!("partial");
@@ -180,6 +217,56 @@ mod tests {
         assert_eq!(reply["path"], run.folder.path.display().to_string());
         assert_eq!(reply["files"][0]["name"], "kept.txt");
         assert_eq!(reply["skipped"].as_array().unwrap().len(), skipped.len());
+        drop(run);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn media_run(listed: u64, by_status: &Value) -> (std::path::PathBuf, Run) {
+        let (root, mut run) = fixture();
+        run.summary.insert(
+            "media".into(),
+            json!({"listed": listed, "byStatus": by_status}),
+        );
+        (root, run)
+    }
+
+    #[test]
+    fn a_media_capture_that_saved_nothing_does_not_say_it_saved_the_media() {
+        let (root, run) = media_run(3, &json!({"failed": 2, "notLoaded": 1}));
+        let sentence = answer(&run, What::Media)[OUTCOME_KEY]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(!sentence.contains("saved the page's media"), "{sentence}");
+        assert!(sentence.contains("No media file was saved"), "{sentence}");
+        assert!(sentence.contains("media.json"), "{sentence}");
+        drop(run);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_media_capture_that_saved_some_says_how_many_and_how_to_continue() {
+        let (root, run) = media_run(4, &json!({"saved": 1, "failed": 3}));
+        let reply = answer(&run, What::Media);
+        let sentence = reply[OUTCOME_KEY].as_str().unwrap();
+        assert!(sentence.starts_with("saved the page's media"), "{sentence}");
+        assert!(sentence.contains("Only 1 of the 4"), "{sentence}");
+        assert_eq!(reply["status"], "partial");
+        drop(run);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_complete_media_capture_keeps_its_plain_sentence() {
+        let (root, run) = media_run(2, &json!({"saved": 2}));
+        let reply = answer(&run, What::Media);
+        assert!(
+            reply[OUTCOME_KEY]
+                .as_str()
+                .unwrap()
+                .starts_with("saved the page's media")
+        );
+        assert!(reply.get("status").is_none());
         drop(run);
         std::fs::remove_dir_all(root).unwrap();
     }

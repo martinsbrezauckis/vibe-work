@@ -53,8 +53,8 @@ mod upstream_error;
 pub use key::{KeyCell, KeyNeed, KeyState};
 pub use limits::{LIMITS_EVERY, RateLimits};
 pub use mcp::{
-    MCP_PREFIX, McpFuture, McpProblem, McpProblems, McpRefusal, McpResolver, McpResolverSlot,
-    McpTarget, debug_token_chat_required,
+    DEBUG_TOKEN_OUTSIDE_TOOLS, MCP_PREFIX, McpFuture, McpProblem, McpProblems, McpRefusal,
+    McpResolver, McpResolverSlot, McpTarget,
 };
 pub use receipt::{consume_receipt, issue_receipt};
 pub use routes::{ALLOWLIST, RouteSpec, Upstream, match_route};

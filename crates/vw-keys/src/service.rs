@@ -258,6 +258,12 @@ impl KeyService {
             .unwrap_or_else(|| self.vault.location().profile_dir.clone())
     }
 
+    /// The app's own private vault folder, for the Open folder action of a refused start.
+    #[must_use]
+    pub fn private_vault_folder(&self) -> Option<PathBuf> {
+        self.vault.private_folder()
+    }
+
     /// The latest per-minute rate-limit snapshot a Mistral answer reported through the proxy
     /// or `None` when none has carried one yet.
     #[must_use]

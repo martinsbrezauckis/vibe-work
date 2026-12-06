@@ -39,6 +39,8 @@ export const connectBrowserLabel = (browser: string): string =>
 export const pairBrowserLabel = (browser: string): string => `Pair ${browser}`;
 /** Button label for reopening a browser pairing page. */
 export const ACT_OPEN_PAIRING_PAGE = "Open pairing page";
+/** Button label for linking a browser to this Vibe Work installation again after a reinstall. */
+export const ACT_RECONNECT = "Reconnect";
 /** Button label for retrying browser extension setup. */
 export const ACT_SETUP_AGAIN = "Set up again";
 /** Button label for enabling a browser extension. */
@@ -138,6 +140,7 @@ function browserControlActions(browser: string): readonly string[] {
     connectBrowserLabel(browser),
     pairBrowserLabel(browser),
     ACT_OPEN_PAIRING_PAGE,
+    ACT_RECONNECT,
     ACT_SETUP_AGAIN,
     ACT_TURN_ON,
     ACT_REMOVE_ELLIPSIS,
@@ -157,6 +160,8 @@ export const SETTING_ROW_ACTIONS: Readonly<Record<string, readonly string[]>> = 
   "firefox-control": [
     ACT_FIREFOX_ADDONS,
     ACT_FIREFOX_PAIR,
+    ACT_RECONNECT,
+    ACT_SETUP_AGAIN,
     TEXT.connectorConnect,
     ACT_CONNECTING_ELLIPSIS,
     ACT_REMOVE_ELLIPSIS,

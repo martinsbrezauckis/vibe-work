@@ -5,6 +5,7 @@
 mod faults;
 mod frame_answers;
 mod frame_load;
+mod frames_with;
 mod pointer;
 mod readiness;
 pub mod screenshot;
@@ -25,7 +26,7 @@ use vw_browser::{Browser, Sessions};
 mod cdp;
 mod pipe;
 pub use cdp::NATIVE_CLICK_WITHOUT_WINDOW;
-use cdp::{CdpRequest, PICKERS, cdp_frames, cdp_worker};
+use cdp::{CdpRequest, cdp_frames, cdp_worker};
 use faults::take_one;
 pub(crate) use pipe::{Pipe, rpc_blocking};
 use vw_preview::{
@@ -106,6 +107,10 @@ pub struct PageEngine {
     pub main_address: Mutex<Option<String>>,
     pub capture_page_url: Mutex<Option<String>>,
     pub capture_main_missing: AtomicBool,
+    /// Observations (`browser_read`) get no main-frame answer, as an engine whose main document failed to load.
+    pub read_main_missing: AtomicBool,
+    /// Observations name the main frame's native address so (a `chrome-error:` page).
+    pub read_page_url: Mutex<Option<String>>,
     pub capture_native_requests: Mutex<Option<Value>>,
     /// Observations name a `data:` frame's native address percent-encoded, as `WebKit` on macOS does.
     pub encoded_data_addresses: AtomicBool,
@@ -198,6 +203,8 @@ impl PageEngine {
             main_address: Mutex::new(None),
             capture_page_url: Mutex::new(None),
             capture_main_missing: AtomicBool::new(false),
+            read_main_missing: AtomicBool::new(false),
+            read_page_url: Mutex::new(None),
             capture_native_requests: Mutex::new(None),
             encoded_data_addresses: AtomicBool::new(false),
             unreadable_children: AtomicBool::new(false),
@@ -713,87 +720,5 @@ pub struct NoFetch;
 impl Fetch for NoFetch {
     fn fetch<'a>(&'a self, _: &'a str, _: &'a str, _: u64) -> FetchFuture<'a> {
         Box::pin(async { Err("unexpected media fetch".into()) })
-    }
-}
-
-impl PageEngine {
-    /// `evaluate_frames`, or with `input` an agent act's own input (CDP: a user gesture with picker interception;
-    /// a picker Chromium reported is passed to the hooks as refused, as the `WebView2` adapter does).
-    fn frames_with(
-        &self,
-        id: &MountId,
-        frame: Option<String>,
-        script: String,
-        input: bool,
-    ) -> EngineFuture<'_, Option<Vec<vw_preview::FrameAnswer>>> {
-        let label = id.label.clone();
-        Box::pin(async move {
-            self.report_frame_navigations(&label).await?;
-            let pickers = PICKERS.load(Ordering::Relaxed);
-            let mut answers = self.frame_answers(frame.clone(), &script, input).await?;
-            if script.contains("fullpageCapture") {
-                if self.capture_main_missing.load(Ordering::Relaxed) {
-                    answers.retain(|answer| !answer.main);
-                } else if let Some(url) = self.capture_page_url.lock().unwrap().clone() {
-                    let value = json!(json!({"url": url}).to_string()).to_string();
-                    for answer in answers.iter_mut().filter(|answer| answer.main) {
-                        answer.value.clone_from(&value);
-                    }
-                }
-            }
-            if input && PICKERS.load(Ordering::Relaxed) > pickers {
-                self.hooks()
-                    .act_refused(&label, vw_preview::ActRefusal::FilePicker);
-            }
-            if script.contains("if (req.clear) state.clear()") {
-                let after_poll = self.after_receipt_poll.lock().unwrap().take();
-                if let Some(script) = after_poll {
-                    self.rpc(json!({"op":"evaluate", "script":script})).await?;
-                }
-                let user_click = self.user_click_after_poll.lock().unwrap().take();
-                if let Some((x, y)) = user_click {
-                    self.rpc(json!({"op":"click", "x":x, "y":y})).await?;
-                }
-            }
-            let request = script
-                .split_once("const REQ = ")
-                .and_then(|(_, req)| serde_json::from_str::<Value>(req.split(";\n").next()?).ok());
-            if request
-                .as_ref()
-                .is_some_and(|req| req["postconditionOnly"] == true)
-            {
-                let after_verify = self.after_verify.lock().unwrap().take();
-                if let Some(script) = after_verify {
-                    self.rpc(json!({"op":"evaluate", "script":script})).await?;
-                }
-            }
-            if request.as_ref().is_some_and(|req| req["action"] == "click")
-                && answers.iter().any(|a| {
-                    serde_json::from_str::<String>(&a.value)
-                        .ok()
-                        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                        .is_some_and(|v| v["status"] == "done")
-                })
-                && let Some(action) = self.on_click.lock().unwrap().take()
-            {
-                action();
-            }
-            if request.as_ref().is_some_and(|req| req["op"] == "pin") {
-                self.capture_pin().await?;
-            }
-            self.observe_faults(frame.is_none(), &script, &mut answers)?;
-            if script.contains("if (req.clear) state.clear()")
-                && self.unreadable_receipt.load(Ordering::Relaxed)
-            {
-                for answer in &mut answers {
-                    answer.url = "file:///private".into(); // A web surface cannot read file frames.
-                }
-            }
-            self.lag_frames(&mut answers);
-            if self.reverse_frames.load(Ordering::Relaxed) {
-                answers.reverse();
-            }
-            Ok(Some(answers))
-        })
     }
 }

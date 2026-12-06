@@ -251,7 +251,9 @@ impl KeyService {
                     "the vault entry changed; try again",
                 ));
             }
-            stored.into_inner().ok_or(KeyError::Internal)
+            let stored = stored.into_inner().ok_or(KeyError::Internal)?;
+            value.register_named(vw_secrets::SecretKind::VaultValue, &stored.secret.id);
+            Ok(stored)
         })
         .await?
     }

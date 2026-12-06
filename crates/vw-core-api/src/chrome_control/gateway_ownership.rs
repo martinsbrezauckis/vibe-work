@@ -84,6 +84,9 @@ fn refusal(
         if work.firefox_control_lost(task, session) {
             return AGENT_FIREFOX_CONTROL_LOST.to_owned();
         }
+        if work.last_tab_closed(task, session) {
+            return Fixed::LastTabClosed.text(browser);
+        }
         work.chat_of(task).map(|chat| {
             (
                 chat == session,
@@ -152,5 +155,33 @@ mod tests {
                     "message":AGENT_FIREFOX_CONTROL_LOST}})
         );
         core.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod last_tab_tests {
+    use super::*;
+
+    /// The final-close receipt ends the session with `LAST_TAB_CLOSED`. The agent's next call on that session must
+    /// hear that its last tab was closed, never that the user pressed Stop.
+    #[tokio::test]
+    async fn a_read_after_the_last_tab_close_says_why_the_session_ended() {
+        for (profile, browser) in [("chrome:p", Browser::Chrome), ("edge:p", Browser::Edge)] {
+            let core =
+                crate::chrome_control::person_stop_tests::fixture("last-tab-refusal", profile)
+                    .await;
+            crate::chrome_control::owner::update_work_for_test(
+                &core.shared,
+                &json!({"structuredContent":{"sessions":[
+                    {"sessionId":"task-a","state":"stopped","suspensionReason":"LAST_TAB_CLOSED"},
+                    {"sessionId":"task-b","state":"active","suspensionReason":null}
+                ]}}),
+            );
+            let words = refusal(&core.shared, "a", "task-a", None, browser);
+            assert!(words.contains("last tab was closed"), "{profile}: {words}");
+            assert!(words.contains("chrome_session"), "{profile}: {words}");
+            assert!(!words.contains("was stopped"), "{profile}: {words}");
+            core.shutdown().await;
+        }
     }
 }

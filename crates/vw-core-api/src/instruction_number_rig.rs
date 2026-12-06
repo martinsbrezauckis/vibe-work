@@ -5,7 +5,7 @@
 //! `release-<method>` exists and `held-<method>` says that one arrived, so a test waits on the event instead of on a
 //! timer. `<method>` is the request name with `/` written as `-`. The call log names each request.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -160,8 +160,18 @@ impl Rig {
     }
 
     pub(super) async fn with_managed_hooks(name: &str, managed_hooks: Option<&str>) -> Self {
+        Self::with_setup(name, managed_hooks, |_| {}).await
+    }
+
+    pub(super) async fn with_setup(
+        name: &str,
+        managed_hooks: Option<&str>,
+        setup: impl FnOnce(&Path),
+    ) -> Self {
         use std::os::unix::fs::PermissionsExt;
-        let root = std::env::temp_dir().join(format!(
+        // Project fixtures must name their real folder even when TMPDIR passes through a symlink.
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let root = temp.join(format!(
             "vw-instruction-number-{name}-{}",
             std::process::id()
         ));
@@ -180,6 +190,7 @@ impl Rig {
                 .extra_env
                 .push(("VW_MANAGED_HOOKS".into(), text.into()));
         }
+        setup(&root);
         let core = Box::pin(Core::start(
             supervisor,
             Arc::new(vw_supervisor::NoSecret),

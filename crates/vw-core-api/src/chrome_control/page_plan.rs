@@ -51,10 +51,12 @@ fn primitive_failure(error: owner::RpcFailure, action: &str) -> String {
             const UNKNOWN_HISTORY: &str = "Not run: this document's page-script or vault-fill history could not be verified after reconnecting. Reload or navigate the tab to a new document before filling or running JavaScript.";
             const STALE_TAB: &str =
                 "Not run: no tab with this ID is available. Use a tabId from tabs.list";
+            const MOVED_OUT: &str = "Not run: the user moved this tab out of this chat's window, so it is no longer available here. Use a tabId from tabs.list";
             const TIMEOUT_HELPER: &str = "The browser has not yet confirmed that the timed-out action stopped; the page may still be busy. Wait a few seconds, then try again in this browser session.";
             const ADVICE: &[&str] = &[
                 UNKNOWN_HISTORY,
                 STALE_TAB,
+                MOVED_OUT,
                 TIMEOUT_HELPER,
                 "Session start must be acknowledged",
                 "Settle the current operation before another admission",
@@ -62,7 +64,7 @@ fn primitive_failure(error: owner::RpcFailure, action: &str) -> String {
             ];
             let known_helper_code = match message.as_str() {
                 UNKNOWN_HISTORY => Some("VAULT_SCRIPT_CONFLICT"),
-                STALE_TAB => Some("UNSUPPORTED_TARGET"),
+                STALE_TAB | MOVED_OUT => Some("UNSUPPORTED_TARGET"),
                 TIMEOUT_HELPER | "Session start must be acknowledged" => Some("CONTROL_SUSPENDED"),
                 "Settle the current operation before another admission" => Some("OPERATION_BUSY"),
                 "Another browser chat still has work on this tab. Use a tab in this chat's window, or wait for that work to finish." => Some("TAB_BUSY"),
@@ -80,7 +82,8 @@ fn primitive_failure(error: owner::RpcFailure, action: &str) -> String {
                 format!("Capture was not run because Vibe Work cannot verify this page's earlier use of secrets. For your own agent tab, reload or navigate it, then capture again. For the user's tab, ask the user to reload or navigate it. ({rejection})")
             } else if code == -32602
                 && ADVICE.contains(&message.as_str())
-                && (message != STALE_TAB || helper_code.as_deref() == Some("UNSUPPORTED_TARGET"))
+                && (![STALE_TAB, MOVED_OUT].contains(&message.as_str())
+                    || helper_code.as_deref() == Some("UNSUPPORTED_TARGET"))
             {
                 let advice = if message == TIMEOUT_HELPER {
                     message.replace("in this session.", "in this browser session.")
@@ -135,6 +138,32 @@ mod primitive_failure_tests {
             assert!(!text.contains("tabs.list"), "{text}");
             assert!(!text.contains("SECRET_SENTINEL"), "{text}");
         }
+    }
+
+    #[test]
+    fn a_tab_the_user_moved_out_of_the_chat_window_keeps_its_explanation() {
+        const MOVED: &str = "Not run: the user moved this tab out of this chat's window, so it is no longer available here. Use a tabId from tabs.list";
+        for action in ["capture.page", "page.read"] {
+            let text = primitive_failure(
+                RpcFailure::Rejected {
+                    code: -32602,
+                    helper_code: Some("UNSUPPORTED_TARGET".into()),
+                    message: MOVED.into(),
+                },
+                action,
+            );
+            assert!(text.contains(MOVED), "{action}: {text}");
+        }
+        // The same words under another helper code are not vetted advice.
+        let text = primitive_failure(
+            RpcFailure::Rejected {
+                code: -32602,
+                helper_code: Some("OTHER".into()),
+                message: MOVED.into(),
+            },
+            "capture.page",
+        );
+        assert!(!text.contains("moved this tab"), "{text}");
     }
 
     #[test]

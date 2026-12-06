@@ -38,6 +38,8 @@ pub(crate) struct Frames {
     confirmed: HashMap<String, Shown>,
     deliveries: HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>,
     seen: HashMap<String, u64>,
+    /// Sessions whose last frame showed a person's tab-move pause (see `desired`).
+    moved: std::collections::HashSet<String>,
     /// Per-chat frame colour index, kept across restarts (`frame_colours`; 0 = the one default colour). Read from
     /// the chats' records folder at first use.
     colours: Option<super::frame_colours::Colours>,
@@ -68,7 +70,13 @@ pub(super) async fn before_execute(shared: &Shared, chat: &str, id: &str) -> Res
         .ok_or(
             "Not run: this browser session is no longer available. Open a new browser session.",
         )?;
-    let state = desired(shared, chat, &state);
+    let moved = shared
+        .chrome_control
+        .frames
+        .lock_or_recover()
+        .moved
+        .contains(id);
+    let state = desired(shared, chat, &state, moved);
     if state == "off" {
         return Ok(());
     }
@@ -115,16 +123,42 @@ pub(super) async fn before_execute(shared: &Shared, chat: &str, id: &str) -> Res
         .into_iter()
         .find(|(session, owner, _)| session == id && shared.channels.canonical(owner) == wanted)
         .map(|(_, _, state)| state);
-    if current.as_deref().map(|state| desired(shared, chat, state)) != Some(next.state) {
+    if current
+        .as_deref()
+        .map(|state| desired(shared, chat, state, moved))
+        != Some(next.state)
+    {
         return Err("Not run: browser access changed while its controls were being shown. Try the action again.".into());
     }
     let mut frames = shared.chrome_control.frames.lock_or_recover();
+    frames.track_moved(id, next.state, tab_moved(shared, chat));
     frames.shown.insert(id.to_owned(), next.clone());
     frames.confirmed.insert(id.to_owned(), next);
     Ok(())
 }
 
+/// True while the chat's browser pause is the person's tab move.
+fn tab_moved(shared: &Shared, chat: &str) -> bool {
+    shared
+        .paused_tools
+        .view(&shared.channels.canonical(chat))
+        .paused
+        .iter()
+        .any(|tool| tool.reason.as_deref() == Some(crate::paused_tools::TAB_MOVED_REASON))
+}
+
 impl Frames {
+    /// Remembers whether the frame sent for `id` shows a tab-move pause.
+    /// The marker stays after Resume (state `working`) until the helper reports the pause ended (`observe_rows`),
+    /// so a retained session keeps sending the acknowledged `working` frame instead of `off`.
+    fn track_moved(&mut self, id: &str, state: &str, tab_moved: bool) {
+        if state == "paused" && tab_moved {
+            self.moved.insert(id.to_owned());
+        } else if state == "off" {
+            self.moved.remove(id);
+        }
+    }
+
     /// The saved colours, read once from `dir` (the app's chat records folder).
     fn colours(&mut self, dir: Option<&std::path::Path>) -> &mut super::frame_colours::Colours {
         self.colours
@@ -197,20 +231,42 @@ fn label(shared: &Shared, chat: &str) -> String {
 }
 
 /// What the frame of one session of `chat` shows now.
-fn desired(shared: &Shared, chat: &str, session_state: &str) -> &'static str {
+///
+/// A session whose frame showed a tab-move pause (`moved`) is never switched straight to `off`: the helper ends that
+/// pause only on a `working` frame that carries the acknowledged sequence, so Resume between turns sends one.
+///
+/// The pause and its acknowledged sequence also survive a turn end (`releasing`, `idle`): an `off` frame would erase the
+/// acknowledgement the helper needs, so such a session keeps showing `paused`, then one `working` frame after Resume
+/// until the helper reports its pause ended.
+fn desired(shared: &Shared, chat: &str, session_state: &str, moved: bool) -> &'static str {
     if !matches!(session_state, "active" | "connecting") {
-        return "off";
-    }
-    if !crate::paused_tools_commands::turn_running(shared, chat) {
+        if matches!(session_state, "releasing" | "idle") {
+            // A move pause that is pending now needs its paused frame even before this session ever showed one
+            // (`moved` is only set after a paused frame went out): a new move at the start of a turn arrives while
+            // the session is still idle, and an `off` frame would leave the helper without its acknowledgement.
+            if shared
+                .paused_tools
+                .is_paused(&shared.channels.canonical(chat), BROWSER)
+                && (moved || tab_moved(shared, chat))
+            {
+                return "paused";
+            }
+            if moved {
+                return "working";
+            }
+        }
         return "off";
     }
     if shared
         .paused_tools
         .is_paused(&shared.channels.canonical(chat), BROWSER)
     {
-        "paused"
-    } else {
+        return "paused";
+    }
+    if moved || crate::paused_tools_commands::turn_running(shared, chat) {
         "working"
+    } else {
+        "off"
     }
 }
 
@@ -228,14 +284,16 @@ pub(crate) fn sync_chat(shared: &Shared, chat: &str) {
         return;
     }
     let label = label(shared, chat);
+    let tab_moved = tab_moved(shared, chat);
     let mut updates = Vec::new();
     {
         let mut frames = shared.chrome_control.frames.lock_or_recover();
         let colour = frames.colour(colours_dir(shared), chat);
         for (id, state) in sessions {
             let ack = frames.seen.get(&id).copied().unwrap_or(0);
+            let moved = frames.moved.contains(&id);
             let next = Shown {
-                state: desired(shared, chat, &state),
+                state: desired(shared, chat, &state, moved),
                 label: label.clone(),
                 colour,
                 ack,
@@ -243,6 +301,7 @@ pub(crate) fn sync_chat(shared: &Shared, chat: &str) {
             // A stopped session never gets a frame again; nothing was shown means nothing to switch off.
             if matches!(state.as_str(), "stopped" | "stopping" | "disconnected") {
                 frames.shown.remove(&id);
+                frames.moved.remove(&id);
                 frames.confirmed.remove(&id);
                 frames.deliveries.remove(&id);
                 if state == "stopped" {
@@ -254,6 +313,7 @@ pub(crate) fn sync_chat(shared: &Shared, chat: &str) {
             if previous == Some(&next) || (previous.is_none() && next.state == "off" && ack == 0) {
                 continue;
             }
+            frames.track_moved(&id, next.state, tab_moved);
             frames.shown.insert(id.clone(), next.clone());
             frames.confirmed.remove(&id);
             updates.push((id, next));
@@ -291,6 +351,7 @@ fn observe_rows(shared: &Shared, rows: &[Value], strict: bool) {
         ) else {
             continue;
         };
+        let reason = row["personPause"]["reason"].as_str();
         // An ended session's row never pauses or resumes anything (its forgotten sequence cannot be replayed).
         if matches!(
             row["state"].as_str(),
@@ -333,6 +394,11 @@ fn observe_rows(shared: &Shared, rows: &[Value], strict: bool) {
         };
         let fresh = {
             let mut frames = shared.chrome_control.frames.lock_or_recover();
+            if settle_moved(shared, &mut frames, id, &chat, (state, seq, reason))
+                && !chats.contains(&chat)
+            {
+                chats.push(chat.clone());
+            }
             let seen = frames.seen.entry(id.to_owned()).or_insert(0);
             let fresh = seq > *seen;
             // A higher acknowledgement differs from what was last sent, so the next sync sends it.
@@ -342,21 +408,7 @@ fn observe_rows(shared: &Shared, rows: &[Value], strict: bool) {
         if !fresh {
             continue;
         }
-        let canonical = shared.channels.canonical(&chat);
-        match state {
-            "paused" if crate::paused_tools_commands::turn_running(shared, &canonical) => {
-                let place = browser.map_or("the browser", |browser| browser.short_name());
-                if shared.paused_tools.pause(&canonical, BROWSER, place) {
-                    crate::browser::pause_for_chat(shared, &canonical);
-                    // The turn may have ended between the check above and the pause.
-                    crate::paused_tools_commands::turn_finished(shared, &canonical);
-                }
-            }
-            "resumed" => {
-                shared.paused_tools.resume(&canonical, None);
-            }
-            _ => {}
-        }
+        apply_person_pause(shared, &chat, browser, state, reason);
         if !chats.contains(&chat) {
             chats.push(chat);
         }
@@ -382,6 +434,68 @@ fn observe_rows(shared: &Shared, rows: &[Value], strict: bool) {
     frames
         .seen
         .retain(|id, _| known.iter().any(|(known, _, _)| known == id));
+    frames
+        .moved
+        .retain(|id| known.iter().any(|(known, _, _)| known == id));
+}
+
+/// Keeps the tab-move marker of session `id` in step with the helper's row; true when the chat's frame needs a resend.
+/// A `resumed` row ends the marker (the acknowledged `working` frame did its job). A `paused` move row for a session
+/// the app already resumed means that frame did not reach the helper or was ignored, so it is sent again.
+fn settle_moved(
+    shared: &Shared,
+    frames: &mut Frames,
+    id: &str,
+    chat: &str,
+    (state, seq, reason): (&str, u64, Option<&str>),
+) -> bool {
+    let current = frames.seen.get(id).copied().unwrap_or(0);
+    if state == "resumed" && seq >= current {
+        return frames.moved.remove(id);
+    }
+    if frames.moved.contains(id)
+        && reason == Some(crate::paused_tools::TAB_MOVED_REASON)
+        && !shared
+            .paused_tools
+            .is_paused(&shared.channels.canonical(chat), BROWSER)
+    {
+        frames.shown.remove(id);
+        frames.confirmed.remove(id);
+        return true;
+    }
+    false
+}
+
+/// Applies one fresh person Pause or Resume to the chat's paused-tool state.
+fn apply_person_pause(
+    shared: &Shared,
+    chat: &str,
+    browser: Option<super::agent_browser::Browser>,
+    state: &str,
+    reason: Option<&str>,
+) {
+    let canonical = shared.channels.canonical(chat);
+    match state {
+        // A person's tab move pauses the helper session whether or not a turn runs; the pause stays until Resume.
+        "paused"
+            if reason == Some(crate::paused_tools::TAB_MOVED_REASON)
+                || crate::paused_tools_commands::turn_running(shared, &canonical) =>
+        {
+            let place = browser.map_or("the browser", |browser| browser.short_name());
+            if shared
+                .paused_tools
+                .pause_with_reason(&canonical, BROWSER, place, reason)
+            {
+                crate::browser::pause_for_chat(shared, &canonical);
+                // The turn may have ended between the check above and the pause.
+                crate::paused_tools_commands::turn_finished(shared, &canonical);
+            }
+        }
+        "resumed" => {
+            shared.paused_tools.resume(&canonical, None);
+        }
+        _ => {}
+    }
 }
 
 /// Forgets a removed chat's frame state.
@@ -398,3 +512,7 @@ pub(crate) fn forget_chat(shared: &Shared, chat: &str) {
 #[cfg(test)]
 #[path = "frames_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "frames_move_tests.rs"]
+mod move_tests;

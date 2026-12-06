@@ -91,6 +91,24 @@ fn only_a_connection_loss_reason_drops_the_person_attribution() {
     }
 }
 
+/// The extension's final-close receipt ends the session with `LAST_TAB_CLOSED`: the agent closed the last tab itself,
+/// so nobody pressed Stop and the turn is not interrupted. The helper's reason stays for the agent's next call.
+#[test]
+fn a_last_tab_close_is_not_a_person_stop_and_leaves_no_warning() {
+    for profile in ["chrome:p", "edge:p"] {
+        let mut work = Work::default();
+        work.open("task", "chat", "active", profile, Some("one"));
+        assert_eq!(
+            work.stopped_unasked(
+                &[json!({"sessionId":"task","state":"stopped","suspensionReason":"LAST_TAB_CLOSED"})],
+                Instant::now(),
+            ),
+            Vec::<super::super::person_stop::Stopped>::new(),
+            "{profile}"
+        );
+    }
+}
+
 /// PREDICT: the helper fences an open the browser never confirmed with `suspensionReason`
 /// `START_UNCONFIRMED`; the agent's open already returned `SESSION_NOT_READY`. That reason was unknown here,
 /// so the stop kept the person attribution: "Stopped in Your Firefox by you" and the turn was interrupted

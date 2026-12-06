@@ -123,6 +123,8 @@ pub enum ChromeControlRequest {
     },
     /// Open the approved Firefox add-on listing.
     OpenFirefoxStore {},
+    /// Reconnect Firefox's native-host registration after an earlier Vibe Work installation or changed authorization.
+    ReconnectFirefox {},
     /// Pair the waiting Firefox sharing add-on after a click in Vibe Work Settings.
     PairFirefox {},
     /// Open or reuse the app-owned Firefox window.
@@ -146,4 +148,7 @@ pub enum ChromeControlRequest {
     RecheckProfileNames {},
     /// macOS: open System Settings where the person allows Vibe Work to read Chrome's or Edge's profile names.
     OpenProfileNameSettings {},
+    /// Linux Wayland: install the wl-clipboard package through the system's package manager and its password prompt.
+    /// Carries no input: the command line is fixed in the core.
+    InstallWaylandClipboard {},
 }

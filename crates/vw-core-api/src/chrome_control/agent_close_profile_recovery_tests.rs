@@ -88,6 +88,8 @@ async fn close_profile_distinct_exact_profile_request_must_not_close_other_bound
 #[tokio::test]
 async fn close_profile_same_exact_profile_still_closes_when_both_exact_ids_exist() {
     let (core, _) = fixture("close-profile-same-exact-profile").await;
+    // The in-memory helper receipts should not compete with elapsed wall time.
+    tokio::time::pause();
     let upper = "chrome:AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA";
     let lower = "chrome:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
     let both = json!({"profiles":[
@@ -114,6 +116,7 @@ async fn close_profile_same_exact_profile_still_closes_when_both_exact_ids_exist
         super::agent_close::remembered(&core.shared, "s", upper),
         Vec::<u64>::new()
     );
+    tokio::time::resume();
     core.shutdown().await;
 }
 
@@ -452,6 +455,7 @@ async fn close_profile_chrome_ask_and_second_chat_isolation() {
 #[tokio::test]
 async fn close_memory_second_close_must_not_claim_older_tabs_closed() {
     let (core, _) = fixture("close-memory-second-close").await;
+    tokio::time::pause();
     two_chats(&core);
     created_in(&core, 7);
     observed_by_owner(&core, &profile_row("chrome:work", "browser-b"));
@@ -482,6 +486,7 @@ async fn close_memory_second_close_must_not_claim_older_tabs_closed() {
     assert!(text.contains(ALL_CLOSED), "{second}");
     assert!(text.contains(REPORTED_EARLIER), "{second}");
     assert!(!text.contains("the person"), "{second}");
+    tokio::time::resume();
     core.shutdown().await;
 }
 
@@ -492,6 +497,7 @@ async fn close_memory_second_close_must_not_claim_older_tabs_closed() {
 )]
 async fn close_memory_unresolvable_warnings_keep_reported_earlier_clause_across_branches() {
     let (core, _) = fixture("close-memory-unresolvable-variants").await;
+    tokio::time::pause();
     two_chats(&core);
     // 1. Reload settled a present window: later live close and disconnected close keep REPORTED_EARLIER.
     created_in(&core, 7);
@@ -680,6 +686,7 @@ async fn close_memory_unresolvable_warnings_keep_reported_earlier_clause_across_
             && after_stop_fail.to_string().contains(REPORTED_EARLIER),
         "{after_stop_fail}"
     );
+    tokio::time::resume();
     core.shutdown().await;
 }
 
@@ -717,6 +724,7 @@ fn safari_agent_windows_warned_marks_respect_caps_seed_and_chat_delete() {
 #[tokio::test]
 async fn close_memory_resolvable_disconnected_window_closed_later_omits_reported_earlier() {
     let (core, _) = fixture("close-memory-resolvable-lost-retry").await;
+    tokio::time::pause();
     two_chats(&core);
     open_session(&core, "s", "old-chrome", "chrome:work", "disconnected");
     created_in(&core, 7);
@@ -740,5 +748,6 @@ async fn close_memory_resolvable_disconnected_window_closed_later_omits_reported
     assert_eq!(closes(&sent_second), vec![json!(9), json!(7)]);
     assert!(second.to_string().contains(ALL_CLOSED), "{second}");
     assert!(!second.to_string().contains(REPORTED_EARLIER), "{second}");
+    tokio::time::resume();
     core.shutdown().await;
 }

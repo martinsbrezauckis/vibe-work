@@ -66,7 +66,7 @@ impl KeyService {
                 resource.updated_ms = now_ms();
                 resource.to_item().ok()
             })?;
-            changed.ok_or(KeyError::NoSuchSecret)?;
+            crate::scan_secrets::register_item(changed.ok_or(KeyError::NoSuchSecret)?);
             Ok(())
         })
         .await?
@@ -98,8 +98,7 @@ impl KeyService {
                 resource.updated_ms = now_ms();
                 resource.to_item().ok()
             })?;
-            changed.ok_or(KeyError::NoSuchSecret)?;
-            value.register_as(vw_secrets::SecretKind::VaultValue);
+            crate::scan_secrets::register_item(changed.ok_or(KeyError::NoSuchSecret)?);
             Ok(())
         })
         .await?
@@ -232,6 +231,7 @@ impl KeyService {
             vault.upsert_item(&resource.to_item()?)?;
             let item = resource.to_item()?;
             let secret = project_secret::agent_visible(&item).ok_or(KeyError::Internal)?;
+            value.register_named(vw_secrets::SecretKind::VaultValue, &secret.id);
             Ok(Stored { secret, replaced })
         })
         .await?

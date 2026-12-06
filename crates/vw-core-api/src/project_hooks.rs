@@ -390,8 +390,9 @@ mod tests {
     #[test]
     fn hook_inventory_legacy_order_keeps_project_namesake_active() {
         let temp = checked(tempfile::tempdir());
-        let home = temp.path().join("home");
-        let project = temp.path().join("project");
+        let root = checked(temp.path().canonicalize());
+        let home = root.join("home");
+        let project = root.join("project");
         checked(std::fs::create_dir(&home));
         checked(std::fs::create_dir_all(project.join(".vibe")));
         let name = Guard::Safety.hook_name();

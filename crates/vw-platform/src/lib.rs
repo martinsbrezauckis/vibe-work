@@ -65,6 +65,7 @@ pub mod interface_addresses;
 #[allow(unsafe_code)]
 pub mod macos_app_location;
 pub use interface_addresses::interface_addresses;
+pub mod hidden_input;
 pub mod keep_awake;
 #[cfg(all(
     any(target_os = "macos", test),

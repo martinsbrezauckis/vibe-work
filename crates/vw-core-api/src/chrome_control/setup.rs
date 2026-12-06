@@ -7,6 +7,23 @@ use serde::{Deserialize, Serialize};
 #[path = "setup_manifest.rs"]
 mod manifest;
 use manifest::{manifest_for, manifest_path, registry_delete, windows_native_path};
+/// Test seams for the card tests (the helpers stay private to setup).
+#[cfg(all(test, windows, feature = "your-edge"))]
+pub(in crate::chrome_control) fn manifest_for_test(
+    helper: &Path,
+    config: &ChromeControlConfig,
+    browser: &str,
+) -> Vec<u8> {
+    manifest_for(helper, config, browser)
+}
+#[cfg(all(test, windows, feature = "your-edge"))]
+pub(in crate::chrome_control) fn manifest_path_for_test(state: &Path, browser: &str) -> PathBuf {
+    manifest_path(state, browser)
+}
+#[cfg(all(test, windows, feature = "your-edge"))]
+pub(in crate::chrome_control) fn windows_native_path_for_test(file: &Path) -> String {
+    windows_native_path(file)
+}
 #[path = "setup_view.rs"]
 mod view_impl;
 pub(crate) use view_impl::view;
@@ -53,6 +70,8 @@ pub struct ChromeControlConfig {
     pub setup_problems: SetupProblems,
     /// The last Connect's one-time line about a stale registration it replaced.
     pub setup_notice: SetupNotice,
+    /// A registration an earlier installation left, waiting for the person's Reconnect.
+    pub linked_earlier: prior::LinkedEarlier,
     #[cfg(test)]
     pub(crate) macos: Option<bool>,
     #[cfg(test)]
@@ -109,6 +128,7 @@ impl Default for ChromeControlConfig {
             browser_detection: vw_platform::browser::Detection::default(),
             setup_problems: SetupProblems::default(),
             setup_notice: SetupNotice::default(),
+            linked_earlier: prior::LinkedEarlier::default(),
             #[cfg(test)]
             macos: None,
             #[cfg(test)]
@@ -316,6 +336,7 @@ pub use problem::SetupProblems;
 #[path = "setup_prior.rs"]
 mod prior;
 pub use prior::SetupNotice;
+pub(super) use prior::{InspectStatus as PriorStatus, inspect_status as inspect_prior_status};
 
 #[path = "setup_files.rs"]
 pub(super) mod files;
@@ -500,6 +521,8 @@ fn registry_set(
     file: &Path,
     stale: Option<&prior::Stale>,
 ) -> Result<super::extension_registry::HostOutcome, String> {
+    // The foreign manifest this replacement was judged on must still be that file, held, right before the commit.
+    stale.map_or(Ok(()), prior::Stale::verify)?;
     super::extension_registry::host_replacing(
         key,
         &windows_native_path(file),

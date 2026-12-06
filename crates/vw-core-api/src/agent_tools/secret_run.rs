@@ -140,12 +140,18 @@ async fn secrets(shared: &Shared) -> Result<Vec<ProjectSecret>, String> {
     })
 }
 
-/// Hide User only entries before name/id resolution, using the current project policy.
-async fn visible_secrets(shared: &Shared, session_id: &str) -> Result<Vec<ProjectSecret>, String> {
-    let entries = secrets(shared).await?;
+/// Agent metadata excludes outside-tool credentials and entries marked User only for this project.
+async fn visible_secrets(
+    shared: &Shared,
+    session_id: &str,
+    entries: Vec<ProjectSecret>,
+) -> Result<Vec<ProjectSecret>, String> {
     let project = permission_project_of(shared, session_id, &folders(shared, session_id)?)?;
     let mut visible = Vec::new();
     for secret in entries {
+        if crate::agent_access::check_item(&secret.id).is_err() {
+            continue;
+        }
         if project
             .policy(keys(shared)?, &secret.id)
             .await
@@ -202,7 +208,7 @@ pub(crate) fn permission_project_of(
 }
 
 async fn list(shared: &Arc<Shared>, session_id: &str) -> Result<Value, String> {
-    let secrets = visible_secrets(shared, session_id).await?;
+    let secrets = visible_secrets(shared, session_id, secrets(shared).await?).await?;
     let project = permission_project_of(shared, session_id, &folders(shared, session_id)?)?;
     let logins: Vec<Value> = visible_logins(shared, &project)
         .await?
@@ -356,9 +362,10 @@ async fn checked_job(
     args: &Value,
     mut spec: RunSpec,
 ) -> Result<(String, Job), String> {
-    let secrets = visible_secrets(shared, session_id).await?;
+    let entries = scope::checked_secrets(shared, &spec).await?;
+    let secrets = visible_secrets(shared, session_id, entries).await?;
     let bound = bind(&spec, &secrets)?;
-    scope::check_bound(shared, session_id, &bound)?;
+    scope::check_bound(&bound)?;
     let folders = folders(shared, session_id)?;
     let cwd =
         crate::guard_refusals::folder(shared, session_id, inside(&folders, spec.cwd.as_deref()))?;

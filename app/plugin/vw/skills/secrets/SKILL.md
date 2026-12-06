@@ -3,15 +3,13 @@ name: secrets
 description: Use secret_list and secret_run for vault keys without exposing values; save a key shown on a web page.
 ---
 
-Vault values never reach the agent. `mcp_vw` tools run inside `run_typescript`:
+Vault values never reach the agent. `mcp_vw` tools run in `run_typescript`:
 
 ```ts
 const { secrets } = await tools.mcp_vw.secret_list({}); // [{ id, name, fields }]: names only
 ```
 
-`secret_run` needs at least one secret mapping in `env` or it refuses.
-Use the user's own program/interpreter, never the selected Vibe installation.
-Scripts without secrets run with shell or process tools.
+`secret_run` needs at least one secret mapping in `env` or it refuses. Use the user's own program/interpreter, never the selected Vibe installation. Scripts without secrets run with shell or process tools.
 
 ```ts
 const result = await tools.mcp_vw.secret_run({
@@ -25,11 +23,13 @@ const result = await tools.mcp_vw.secret_run({
 // another secret_run starts it again.
 ```
 
+`timeoutSeconds` (default 120, max 900) stops the program; `cwd` is a folder in the chat folder; an `env` item's `field` picks a secret field other than the main value. `secret_run_status` waits up to 25 s; a collected result stays for 15 minutes.
+
 1. The vault asks the user when the secret's permission needs it.
-2. Code given inline (`sh -c`, `python -c`, `node -e`) is refused; a script file in the project runs (`program: "sh", args: ["deploy.sh"]`).
+2. Inline code is refused: `sh -c`, `cmd /c`, `powershell -Command`, `python -c`, `node -e`, `perl -e`, and any `awk`, `sed`, `jq` or `find -exec`. Write it into a script file in the project and run that file (`program: "sh", args: ["deploy.sh"]`).
 3. Output that contains a value comes back as `[secret withheld: vaultValue]`.
-4. The user adds secrets in Vibe Work (Settings > Project secrets); one that is missing is not in `secret_list`.
-5. **Saving keys:** A secret can go straight from its source into the vault without entering the chat: use browser_capture_secret with a browser_read ref, or secret_capture_command with a program and arguments, and give the entry a name. For Chrome/Edge, add `target`, this chat's `sessionId` and that read's `tabId`; older helpers refuse until updated. Card number, security code, expiry and PIN cannot be captured. The user can choose **Save to vault** in the toolbar, narrow **Browser options**, or a selection right-click. The key appears in `secret_list`.
-6. **A key for an MCP server:** the user adds the server in Tools and picks the saved key; "Always allow" starts it without a prompt each time. A server brought from another agent asks the user at its first use. The MCP label only helps the user find the key; it changes no permission.
-7. Vibe Work refuses some commands before they run as a safety reminder (deleting your home or a drive, disk tools, shutdown, rules the user added); the refusal names the reason. The user may run it in their terminal.
-8. Settings > Network keeps proxy sign-in in the vault, hidden from the agent. Agent commands receive proxy addresses without the sign-in.
+4. The user adds secrets in Settings > Project secrets; a missing one is not in `secret_list`.
+5. **Saving keys:** A secret can go straight from its source into the vault without entering the chat: use browser_capture_secret with a browser_read ref, or secret_capture_command with a program and arguments, and give the entry a name. For Chrome/Edge, add `target`, this chat's `sessionId` and that read's `tabId`; older helpers refuse until updated. Safari and Firefox refuse: read the page in the built-in browser or ask the user to use Save to vault. `secret_capture_command` stores the program's stdout (stderr is dropped) only if it exits cleanly; `timeoutSeconds` 1-30 (default 20); `format` `exact` or `singleLine`. Accept edits asks first; Full access saves without a card. An existing name always asks. Card number, security code, expiry and PIN cannot be captured. The user can also choose **Save to vault** (toolbar, **Browser options**, right-click). The key appears in `secret_list`.
+6. **A key for an MCP server:** the user adds the server in Tools and picks the saved key; "Always allow" starts it without a prompt. A server brought from another agent asks at its first use. The MCP label changes no permission.
+7. Vibe Work refuses some commands as a safety reminder (deleting your home or a drive, disk tools, shutdown, the user's rules); the refusal names the reason. The user may run it in their terminal.
+8. Settings > Network keeps proxy sign-in in the vault; agent commands get proxy addresses without it.

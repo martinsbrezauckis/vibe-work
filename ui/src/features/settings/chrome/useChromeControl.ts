@@ -34,7 +34,7 @@ export interface ChromeControlState {
   status: ChromeStatus | null;
   readError: string | null;
   /** Runs one request; resolves to its result, or null when it did not go through (the status says why). */
-  connect: () => Promise<void>;
+  connect: (intent?: "reconnect") => Promise<void>;
   run: (request: ChromeControlRequest, key: string) => Promise<CommandResult | null>;
 }
 
@@ -122,102 +122,134 @@ export function useChromeControl(browser: SettingsBrowser = "Chrome"): ChromeCon
     [core, browser],
   );
 
-  const connect = useCallback(async () => {
-    if (core === null || connecting.current) return;
-    connecting.current = true;
-    setBusy("connect");
-    setStatus(null);
-    // The step a failure belongs to, for the kind of its status line.
-    let failure: "connectError" | "enableError" = "connectError";
-    try {
-      const current = core.store.get().chromeControl;
-      if (browser === "Safari") {
-        if (current?.safari?.enabled === false) {
-          failure = "enableError";
-          await core.run({
-            type: "chromeControl",
-            request: { op: "setSafariEnabled", enabled: true },
-          });
-          failure = "connectError";
+  const connect = useCallback(
+    async (intent?: "reconnect") => {
+      if (core === null || connecting.current) return;
+      connecting.current = true;
+      setBusy("connect");
+      setStatus(null);
+      // The step a failure belongs to, for the kind of its status line.
+      let failure: "connectError" | "enableError" = "connectError";
+      try {
+        const current = core.store.get().chromeControl;
+        if (browser === "Safari") {
+          if (current?.safari?.enabled === false) {
+            failure = "enableError";
+            await core.run({
+              type: "chromeControl",
+              request: { op: "setSafariEnabled", enabled: true },
+            });
+            failure = "connectError";
+          }
+          if (current?.safari?.addon.action !== "turnOn") {
+            const opened = await core.run({
+              type: "chromeControl",
+              request: { op: "openSafariSetup" },
+            });
+            if (opened.type === "chromeControl" && opened.hint)
+              setStatus({ kind: "hint", text: opened.hint, alert: false });
+          }
+          return;
         }
-        if (current?.safari?.addon.action !== "turnOn") {
-          const opened = await core.run({
-            type: "chromeControl",
-            request: { op: "openSafariSetup" },
-          });
-          if (opened.type === "chromeControl" && opened.hint)
-            setStatus({ kind: "hint", text: opened.hint, alert: false });
+        if (browser === "Firefox") {
+          const state = current?.firefoxSharing?.state;
+          const registered = current?.firefox?.browsers.includes("Mozilla Firefox") ?? false;
+          let done: CommandResult;
+          if (intent === "reconnect") {
+            if (!registered) {
+              const offer = await core.run({
+                type: "chromeControl",
+                request: { op: "offerFirefoxSetup" },
+              });
+              if (offer.type !== "chromeControl" || offer.offer === null)
+                throw new Error("Firefox setup unavailable");
+              done = await core.run({
+                type: "chromeControl",
+                request: { op: "setupFirefox", offerId: offer.offer.offerId },
+              });
+            } else {
+              done = await core.run({
+                type: "chromeControl",
+                request: { op: "reconnectFirefox" },
+              });
+            }
+          } else if (state === "switchedOff" || current?.firefoxEnabled === false) {
+            failure = "enableError";
+            done = await core.run({
+              type: "chromeControl",
+              request: { op: "setFirefoxEnabled", enabled: true },
+            });
+          } else if (state === "notSetUp" || state === "helperSetupRequired") {
+            const offer = await core.run({
+              type: "chromeControl",
+              request: { op: "offerFirefoxSetup" },
+            });
+            if (offer.type !== "chromeControl" || offer.offer === null)
+              throw new Error("Firefox setup unavailable");
+            done = await core.run({
+              type: "chromeControl",
+              request: { op: "setupFirefox", offerId: offer.offer.offerId },
+            });
+          } else {
+            done = await core.run({ type: "chromeControl", request: { op: "openFirefoxStore" } });
+          }
+          if (done.type === "chromeControl" && done.hint)
+            setStatus({
+              ...(done.hint.startsWith("Connected.") ? {} : { kind: "hint" as const }),
+              text: done.hint,
+              alert: false,
+            });
+          return;
         }
-        return;
-      }
-      if (browser === "Firefox") {
-        const state = current?.firefoxSharing?.state;
-        if (state === "switchedOff") {
-          failure = "enableError";
-          await core.run({
-            type: "chromeControl",
-            request: { op: "setFirefoxEnabled", enabled: true },
-          });
-        } else if (state === "notSetUp" || state === "helperSetupRequired") {
+        const setup = browser === "Edge" ? current?.edge : current?.setup;
+        if (setup?.state === "notSetUp") {
           const offer = await core.run({
             type: "chromeControl",
-            request: { op: "offerFirefoxSetup" },
+            request: { op: browser === "Edge" ? "offerEdgeSetup" : "offerSetup" },
           });
           if (offer.type !== "chromeControl" || offer.offer === null)
-            throw new Error("Firefox setup unavailable");
+            throw new Error(`${browser} setup unavailable`);
+          const done = await core.run({
+            type: "chromeControl",
+            request: {
+              op: browser === "Edge" ? "setupEdge" : "setup",
+              offerId: offer.offer.offerId,
+            },
+          });
+          // Connect replaced an old registration that pointed to a missing file: said once, and kept after pairing.
+          if (done.type === "chromeControl" && done.hint)
+            setStatus({ text: done.hint, alert: false });
+        } else if (
+          setup?.addon?.action === "turnOn" ||
+          (setup?.addon === undefined && setup?.pairingState === "paired")
+        ) {
+          failure = "enableError";
           await core.run({
             type: "chromeControl",
-            request: { op: "setupFirefox", offerId: offer.offer.offerId },
+            request: { op: browser === "Edge" ? "setEdgeEnabled" : "setEnabled", enabled: true },
           });
         } else {
-          await core.run({ type: "chromeControl", request: { op: "openFirefoxStore" } });
-        }
-        return;
-      }
-      const setup = browser === "Edge" ? current?.edge : current?.setup;
-      if (setup?.state === "notSetUp") {
-        const offer = await core.run({
-          type: "chromeControl",
-          request: { op: browser === "Edge" ? "offerEdgeSetup" : "offerSetup" },
-        });
-        if (offer.type !== "chromeControl" || offer.offer === null)
-          throw new Error(`${browser} setup unavailable`);
-        const done = await core.run({
-          type: "chromeControl",
-          request: { op: browser === "Edge" ? "setupEdge" : "setup", offerId: offer.offer.offerId },
-        });
-        // Connect replaced an old registration that pointed to a missing file: said once, and kept after pairing.
-        if (done.type === "chromeControl" && done.hint)
-          setStatus({ text: done.hint, alert: false });
-      } else if (
-        setup?.addon?.action === "turnOn" ||
-        (setup?.addon === undefined && setup?.pairingState === "paired")
-      ) {
-        failure = "enableError";
-        await core.run({
-          type: "chromeControl",
-          request: { op: browser === "Edge" ? "setEdgeEnabled" : "setEnabled", enabled: true },
-        });
-      } else {
-        const asked = await core.run({
-          type: "chromeControl",
-          request: { op: browser === "Edge" ? "openEdgeStore" : "connect" },
-        });
-        // A profile that waits after "Not now" is asked again on its next reconnect; the hint says when.
-        if (asked.type === "chromeControl" && asked.hint)
-          setStatus({
-            ...(asked.hint.startsWith("Connected.") ? {} : { kind: "hint" as const }),
-            text: asked.hint,
-            alert: false,
+          const asked = await core.run({
+            type: "chromeControl",
+            request: { op: browser === "Edge" ? "openEdgeStore" : "connect" },
           });
+          // A profile that waits after "Not now" is asked again on its next reconnect; the hint says when.
+          if (asked.type === "chromeControl" && asked.hint)
+            setStatus({
+              ...(asked.hint.startsWith("Connected.") ? {} : { kind: "hint" as const }),
+              text: asked.hint,
+              alert: false,
+            });
+        }
+      } catch (thrown) {
+        setStatus({ kind: failure, text: toCallError(thrown).error.message, alert: true });
+      } finally {
+        connecting.current = false;
+        setBusy(null);
       }
-    } catch (thrown) {
-      setStatus({ kind: failure, text: toCallError(thrown).error.message, alert: true });
-    } finally {
-      connecting.current = false;
-      setBusy(null);
-    }
-  }, [core, browser]);
+    },
+    [core, browser],
+  );
 
   const setupState = view?.setup.state;
   const pendingRemoval =

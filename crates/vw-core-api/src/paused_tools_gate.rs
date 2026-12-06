@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::core::Shared;
-use crate::paused_tools::{BROWSER, HeldCall, Hold, TIMED_OUT};
+use crate::paused_tools::{BROWSER, HeldCall, Hold, timed_out_reply};
 
 /// The agent's answer when the person pressed Stop while its browser call waited. The transcript shows the person
 /// their own line for it (`pausedBrowserStoppedCall`), so both texts live in the shared vocabulary.
@@ -49,15 +49,15 @@ async fn wait_call(
     call: Option<HeldCall>,
 ) -> Result<(), String> {
     let chat = shared.channels.canonical(chat);
-    match shared
+    let (hold, reason) = shared
         .paused_tools
-        .hold_call(&chat, BROWSER, deadline, call)
-        .await
-    {
+        .hold_outcome(&chat, BROWSER, deadline, call)
+        .await;
+    match hold {
         Hold::NotPaused | Hold::Resumed => Ok(()),
         Hold::Stopped => Err(STOPPED.to_owned()),
         Hold::TurnEnded => Err(TURN_ENDED.to_owned()),
-        Hold::TimedOut => Err(TIMED_OUT.to_owned()),
+        Hold::TimedOut => Err(timed_out_reply(reason.as_deref()).to_owned()),
     }
 }
 

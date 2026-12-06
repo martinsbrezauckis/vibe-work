@@ -56,6 +56,8 @@ fn mark_with_context(result: &mut Value, context: ReceiptContext<'_>) {
     }
     withhold_receipt_values(&mut payload);
     super::session_title_output::strip(&mut payload);
+    let diagnostic = helper_error(&payload, context);
+    firefox_details_follow_the_diagnosis(&mut payload, diagnostic.as_ref(), context);
     let text = payload.to_string();
     let channel = payload["profileId"].as_str().map_or_else(
         || "Browser page".to_owned(),
@@ -68,7 +70,6 @@ fn mark_with_context(result: &mut Value, context: ReceiptContext<'_>) {
     let broker_failure = payload
         .get("hostError")
         .is_some_and(|error| error["code"].is_string() && error["message"].is_string());
-    let diagnostic = helper_error(&payload, context);
     let mut body = json!({
         "untrustedPageContent":payload,
         "promptGuard":vw_browser::observe::guard_json(&verdict),
@@ -97,6 +98,34 @@ fn mark_with_context(result: &mut Value, context: ReceiptContext<'_>) {
         }
     } else {
         result["content"] = json!([{"type":"text","text":rendered}]);
+    }
+}
+
+/// The helper words its extension-update refusals for Chrome ("ask the user to update the Vibe Work extension").
+/// For Firefox the app's own diagnosis replaces them, so the details the agent also receives carry no Chrome advice.
+fn firefox_details_follow_the_diagnosis(
+    payload: &mut Value,
+    diagnostic: Option<&Value>,
+    context: ReceiptContext<'_>,
+) {
+    let profile = context
+        .profile
+        .or_else(|| payload["profileId"].as_str())
+        .unwrap_or_default();
+    if !(profile == "firefox" || profile.starts_with("firefox:")) {
+        return;
+    }
+    let Some(diagnostic) = diagnostic else {
+        return;
+    };
+    let code = payload["hostError"]["code"].clone();
+    if code != "EXTENSION_UPDATE_REQUIRED" || diagnostic["code"] != code {
+        return;
+    }
+    for key in ["hostError", "error"] {
+        if payload[key]["code"] == code {
+            payload[key]["message"] = diagnostic["message"].clone();
+        }
     }
 }
 

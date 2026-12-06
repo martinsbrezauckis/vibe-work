@@ -13,7 +13,7 @@ use tokio::time::Instant;
 
 type Seen = Arc<Mutex<Vec<(String, Value)>>>;
 
-async fn fixture(name: &str) -> (crate::Core, Seen) {
+pub(super) async fn fixture(name: &str) -> (crate::Core, Seen) {
     let core = crate::offline_core::start_with(name, |config, dir| {
         config.chrome_control.package = Some(dir.join("package"));
         // The chats' records folder, where a chat's frame colour is kept.
@@ -53,14 +53,14 @@ async fn fixture(name: &str) -> (crate::Core, Seen) {
     (core, seen)
 }
 
-fn turn(core: &crate::Core, chat: &str, id: &str, running: bool) {
+pub(super) fn turn(core: &crate::Core, chat: &str, id: &str, running: bool) {
     let _ = core.shared.store.load(json!({
         "session":{"id":chat,"status":{"type":if running {"running"} else {"idle"},"activeTurnId":running.then_some(id)}},
         "history":[],"turns":[{"id":id,"status":if running {"in_progress"} else {"completed"}}]
     }), vw_session::LoadKind::New).unwrap();
 }
 
-fn rows(core: &crate::Core, rows: &Value) {
+pub(super) fn rows(core: &crate::Core, rows: &Value) {
     owner::update_work(
         &Arc::downgrade(&core.shared),
         &json!({"structuredContent":{"sessions":rows}}),
@@ -68,7 +68,7 @@ fn rows(core: &crate::Core, rows: &Value) {
     );
 }
 
-async fn frames(seen: &Seen) -> Vec<Value> {
+pub(super) async fn frames(seen: &Seen) -> Vec<Value> {
     // `control` is fire-and-forget: let the fake helper task take the queued calls.
     for _ in 0..20 {
         tokio::task::yield_now().await;

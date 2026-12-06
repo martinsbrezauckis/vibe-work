@@ -122,7 +122,7 @@ impl Browser {
     pub(crate) fn current_seen(&self, session_id: &str) -> Option<Seen> {
         self.sessions
             .seen(session_id)
-            .filter(|seen| self.service.page_mount(session_id).as_ref() == Some(&seen.mount))
+            .filter(|seen| self.is_current_mount(session_id, &seen.mount))
     }
 
     pub(crate) fn ref_mount(&self, session_id: &str) -> Result<MountId, ActError> {
@@ -133,7 +133,7 @@ impl Browser {
         let seen = self.sessions.seen(session_id).ok_or_else(|| {
             refused("there is no observation of this page yet: call browser_read first and use its refs")
         })?;
-        if self.service.page_mount(session_id).as_ref() != Some(&seen.mount) {
+        if !self.is_current_mount(session_id, &seen.mount) {
             return Err(refused(PAGE_CLOSED));
         }
         if seen.loads.is_none_or(|loads| {
@@ -146,6 +146,11 @@ impl Browser {
             ));
         }
         Ok(seen)
+    }
+
+    fn is_current_mount(&self, session_id: &str, mount: &MountId) -> bool {
+        self.read_mount.as_ref().is_none_or(|bound| bound == mount)
+            && self.service.page_mount(session_id).as_ref() == Some(mount)
     }
 
     /// The ref belongs to the current mount's observation and its label cannot instruct the agent.

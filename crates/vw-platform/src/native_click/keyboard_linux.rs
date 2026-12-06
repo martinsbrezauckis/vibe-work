@@ -19,10 +19,30 @@ pub fn send(view: &webkit2gtk::WebView, input: &Keyboard, sent: &AtomicBool) -> 
         .toplevel()
         .and_then(|top| top.downcast::<gtk::Window>().ok())
         .ok_or("Native keyboard has no app window. Open the browser pane and try again.")?;
-    super::super::require_front(
-        widget.is_mapped() && widget.is_visible() && widget.is_child_visible(),
-        top.is_active(),
-    )?;
+    if let Some(refusal) = super::super::iconified_refusal(super::super::linux_iconified(&top)) {
+        return Err(refusal);
+    }
+    let shown = widget.is_mapped() && widget.is_visible() && widget.is_child_visible();
+    let kind = match input {
+        Keyboard::Text(_) => super::super::InputKind::Text,
+        Keyboard::Key(..) => super::super::InputKind::Key,
+    };
+    // The window itself hidden (unmapped), not just this pane: a pane hidden in a visible window is not "Vibe Work is hidden".
+    let window_hidden = !top.is_mapped() || !top.is_visible();
+    super::super::require_front_for(kind, shown, window_hidden, top.is_active())?;
+    if !shown {
+        // Hidden input the person allowed (text only: a synthetic key never reaches an unmapped view). The editor
+        // command goes to the page's own focused editor; the widget needs no focus, no window and no pixels.
+        if let Keyboard::Text(text) = input {
+            sent.store(true, Ordering::Release);
+            view.execute_editing_command_with_argument("InsertText", text);
+        }
+        return Ok(());
+    }
+    let _restore = RestoreFocus {
+        previous: top.focused_widget(),
+        window: &top,
+    };
     widget.grab_focus();
     if !widget.has_focus() {
         return Err(
@@ -77,6 +97,18 @@ pub fn send(view: &webkit2gtk::WebView, input: &Keyboard, sent: &AtomicBool) -> 
     }
     Ok(())
 }
+/// A native send may temporarily take focus, but GTK dispatch finishes on this same stack.
+struct RestoreFocus<'a> {
+    previous: Option<gtk::Widget>,
+    window: &'a gtk::Window,
+}
+
+impl Drop for RestoreFocus<'_> {
+    fn drop(&mut self) {
+        self.window.set_focus(self.previous.as_ref());
+    }
+}
+
 fn key(name: &str) -> gdk::keys::Key {
     if name.chars().count() == 1 {
         return gdk::keys::Key::from_unicode(name.chars().next().unwrap_or(' '));

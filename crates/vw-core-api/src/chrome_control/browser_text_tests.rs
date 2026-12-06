@@ -34,6 +34,9 @@ fn chrome_words(id: Fixed) -> String {
         Fixed::ModeLowered => {
             "Not run: this Chrome browser session ended because this chat's access mode was lowered; its tabs stay open. Open a new one with chrome_session if the new mode allows the work."
         }
+        Fixed::LastTabClosed => {
+            "Not run: this Chrome browser session ended because its last tab was closed; the browser has no tab left from this chat. Open a new one with chrome_session."
+        }
         Fixed::UnknownAction => {
             "Not run: unknown Chrome action. Use chrome_status to find supported actions."
         }
@@ -139,7 +142,9 @@ fn every_fixed_refusal_has_a_next_step_for_each_browser() {
                     "Use chrome_status"
                 }
                 Fixed::SelectionFromUser => "Ask the user",
-                Fixed::OtherChat | Fixed::Stopped | Fixed::ModeLowered => "chrome_session",
+                Fixed::OtherChat | Fixed::Stopped | Fixed::ModeLowered | Fixed::LastTabClosed => {
+                    "chrome_session"
+                }
                 Fixed::LostConnection => "reconnect",
                 Fixed::Unavailable => "Use an available browser",
             };

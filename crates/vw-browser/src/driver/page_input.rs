@@ -61,7 +61,47 @@ impl Browser {
         } else {
             self.page(session_id).await.map_err(refused)?
         };
-        let mut request = self.input_request(session_id, action, consent, by, &page)?;
+        let request = self.input_request(session_id, action, consent, by, &page)?;
+        let scope = if cfg!(any(target_os = "linux", target_os = "macos"))
+            && by == Actor::Agent
+            && request["nativeKeyboard"] == true
+        {
+            let id = mount
+                .clone()
+                .or_else(|| self.service.page_mount(session_id))
+                .ok_or_else(|| refused(PAGE_CLOSED))?;
+            let focus = self
+                .service
+                .preserve_keyboard_focus(&id)
+                .await
+                .map_err(|error| refused(crate::driver::preview_text(&error)))?;
+            let mut bound = self.clone();
+            bound.read_mount = Some(id);
+            Some((bound, focus))
+        } else {
+            None
+        };
+        let (driver, mount) = scope.as_ref().map_or((self, mount.as_ref()), |(bound, _)| {
+            (bound, bound.read_mount.as_ref())
+        });
+        let result = driver
+            .run_element_input(session_id, action, (&page, mount), request, by, native_sent)
+            .await;
+        if let Some((_, Some(focus))) = scope {
+            focus.restore().await;
+        }
+        result
+    }
+
+    async fn run_element_input(
+        &self,
+        session_id: &str,
+        action: &Action,
+        (page, mount): (&str, Option<&vw_preview::MountId>),
+        mut request: Value,
+        by: Actor,
+        native_sent: Arc<crate::act_effect::ActState>,
+    ) -> Result<PageAnswer, ActError> {
         let mut script = scripts::act(&request);
         let allowed = self.dispatch_permission_check(session_id, by);
         self.refuse_select_with_menu_if(session_id, action).await?;
@@ -76,7 +116,7 @@ impl Browser {
                 .run_act(
                     session_id,
                     script.clone(),
-                    mount.as_ref(),
+                    mount,
                     allowed.clone(),
                     // Keyboard preparation focuses its exact frame under the ordinary act restrictions;
                     // the separate native dispatch supplies text/key events and their trusted receipt.
@@ -85,7 +125,7 @@ impl Browser {
                 .await
                 .map_err(page_act_error)?;
             // Bound to the authorized document.
-            self.reading_ref_allowed(session_id, &page, &answer.url, action.reference())
+            self.reading_ref_allowed(session_id, page, &answer.url, action.reference())
                 .map_err(refused)?;
             let transient = crate::answers::transient(&answer) && start.elapsed() < ACT_RETRY;
             if transient || answer.status == "focusPending" {

@@ -271,6 +271,12 @@ pub(super) fn edge_addon(shared: &Shared, setup: &super::setup::ChromeSetupView)
     }
     let chrome = &shared.chrome_control;
     let profiles = super::installation::profiles(shared, Browser::Edge);
+    // A confirmed earlier-installation link outranks every other state, as on Chrome's card.
+    if setup.package && chrome.config.linked_earlier.offered("Microsoft Edge") {
+        let mut view = super::addon::view_for(S::OtherOwner, &setup.pairing, Browser::Edge);
+        view.extension_version = super::installation::version(shared, Browser::Edge);
+        return view;
+    }
     // A failed receipt repair is already diagnosed by setup, as on Chrome's connection path.
     if setup.state == super::setup::SetupState::RepairRequired {
         let mut view = super::addon::view_for(S::HelperSetupRequired, "", Browser::Edge);
@@ -294,7 +300,8 @@ pub(super) fn edge_addon(shared: &Shared, setup: &super::setup::ChromeSetupView)
         enabled: chrome.edge_enabled(),
         connected: setup.pairing_state == PairingState::Paired,
         store_review: setup.store_review,
-        other_owner: setup.pairing_state == PairingState::OtherOwner,
+        other_owner: setup.pairing_state == PairingState::OtherOwner
+            || chrome.config.linked_earlier.offered("Microsoft Edge"),
         connecting: connecting || setup.pairing_state == PairingState::Connecting,
         waiting: waiting || setup.pairing_state == PairingState::Waiting,
         credential_missing: chrome

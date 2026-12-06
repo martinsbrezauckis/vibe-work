@@ -3,15 +3,15 @@
 //! the Debug API controls the whole app as the user, but "you can't get secrets from the
 //! store as values". Every route is open, so instead of trusting each one, every answer is searched for every
 //! value in `vw_secrets` (the Mistral key, vault values, connector credentials, the Debug API and proxy tokens)
-//! before it leaves, and each occurrence is replaced by `[secret withheld: <kind>]`: JSON and text bodies here
+//! before it leaves, and each occurrence is replaced by `[secret withheld: <kind> #<entry number>]` (a fixed name for the app's own credentials): JSON and text bodies here
 //! ([`guard_secrets`], a layer around the whole router, `ui/*` replies from the webview included), SSE events in
 //! `sse.rs` ([`scrub_event`]).
 //!
 //! Depends on: axum, vw-secrets, tracing. Called by: `server` (the layer), `sse` (each event).
 //! Invariants:
 //! - A hit keeps the answer (a session whose agent printed the proxy token stays readable) with every occurrence
-//!   replaced, adds the header `x-vw-secret-withheld: <kinds>` and logs the route and the kinds, never the value.
-//!   The marker has no quotes or backslashes, so a JSON body stays valid JSON.
+//!   replaced, adds the names and kinds to `x-vw-secret-withheld` and logs the route and kinds.
+//!   JSON answers escape marker quotes. SSE carries the marker in each affected event.
 //! - Bodies are buffered up to [`MAX_CHECKED_BYTES`]; a larger body is refused (`500 secretWithheld`, fail
 //!   closed). `Content-Length` is recomputed by the server from the new body.
 //! - Not searched: `image/*` bodies (window and preview screenshots: pixels, not text; the key screens never
@@ -24,17 +24,17 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 use tracing::warn;
-use vw_secrets::SecretKind;
+use vw_secrets::WithheldName;
 
 /// Largest body that is searched; a larger one is refused (no Debug API answer comes close).
 pub const MAX_CHECKED_BYTES: usize = 256 * 1024 * 1024;
-/// The header that says an answer was scrubbed (kinds, comma separated; never values).
+/// The header that lists each withheld entry: a fixed credential name, or a kind and its opaque entry number.
 pub const WITHHELD_HEADER: &str = "x-vw-secret-withheld";
 
-fn kind_list(kinds: &[SecretKind]) -> String {
-    kinds
+fn kind_list(names: &[WithheldName]) -> String {
+    names
         .iter()
-        .map(|k| k.as_str())
+        .map(|name| name.kind().as_str())
         .collect::<Vec<_>>()
         .join(",")
 }
@@ -64,13 +64,22 @@ pub(crate) async fn guard_secrets(request: Request, next: Next) -> Response {
         )
             .into_response();
     };
-    let Some((scrubbed, kinds)) = vw_secrets::scrub(&bytes) else {
+    let mime = content_type.split(';').next().unwrap_or_default().trim();
+    let json = mime == "application/json" || mime.ends_with("+json");
+    let Some((scrubbed, names)) = vw_secrets::scrub_named(&bytes, json) else {
         return Response::from_parts(parts, Body::from(bytes));
     };
-    let list = kind_list(&kinds);
-    warn!(route = %path, kinds = %list, "Debug API answer scrubbed: it held a stored secret value");
+    let list = names
+        .iter()
+        .map(WithheldName::header_item)
+        .collect::<Vec<_>>()
+        .join(", ");
+    warn!(route = %path, kinds = %kind_list(&names), "Debug API answer scrubbed: it held a stored secret value");
     parts.headers.remove(header::CONTENT_LENGTH);
-    if let Ok(value) = HeaderValue::from_str(&list) {
+    // The items are value-free by construction; an item list that a registered value happens to spell is left out.
+    if vw_secrets::find(list.as_bytes()).is_none()
+        && let Ok(value) = HeaderValue::from_str(&list)
+    {
         parts.headers.insert(WITHHELD_HEADER, value);
     }
     Response::from_parts(parts, Body::from(scrubbed))
@@ -78,10 +87,10 @@ pub(crate) async fn guard_secrets(request: Request, next: Next) -> Response {
 
 /// One SSE event's JSON with every stored secret value replaced (module docs); unchanged when none is found.
 pub(crate) fn scrub_event(json: String) -> String {
-    match vw_secrets::scrub(json.as_bytes()) {
+    match vw_secrets::scrub_named(json.as_bytes(), true) {
         None => json,
-        Some((bytes, kinds)) => {
-            warn!(kinds = %kind_list(&kinds), "Debug API event scrubbed: it held a stored secret value");
+        Some((bytes, names)) => {
+            warn!(kinds = %kind_list(&names), "Debug API event scrubbed: it held a stored secret value");
             String::from_utf8(bytes).unwrap_or_else(|_| {
                 json!({"withheld": "the event held a stored secret value"}).to_string()
             })

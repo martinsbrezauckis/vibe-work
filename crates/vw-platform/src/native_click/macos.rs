@@ -83,8 +83,10 @@ fn click_view(
     refuse_open_menu()?;
     let base: &NSView = view;
     let window = base.window().ok_or("native preview has no window")?;
-    super::require_front(
+    super::require_front_for(
+        super::InputKind::Pointer,
         window.isVisible() && !base.isHiddenOrHasHiddenAncestor(),
+        !window.isVisible() || window.isMiniaturized(),
         NSApplication::sharedApplication(main).isActive() && window.isKeyWindow(),
     )?;
     let bounds = base.bounds();

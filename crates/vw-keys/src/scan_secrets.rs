@@ -62,15 +62,17 @@ pub(crate) fn open_and_registered(vault: &vw_vault::Vault) -> Result<(), vw_keyp
 /// cannot be listed registers what it can (nothing) and logs the failure without detail.
 fn register_stored(vault: &vw_vault::Vault) {
     if let Ok(items) = vault.list_items() {
-        for item in items {
-            // Registering is the side effect wanted here; the scan inputs themselves are dropped (zeroized).
-            drop(inputs(item));
-        }
+        items.into_iter().for_each(register_item);
     } else {
         tracing::warn!(
             "could not list the vault to register its values for the Debug API's withholding"
         );
     }
+}
+
+/// Register the stored fields immediately after a rename or write, using the same display names as startup.
+pub(crate) fn register_item(item: VaultItem) {
+    drop(inputs(item));
 }
 
 fn inputs(mut item: VaultItem) -> Vec<VaultScanSecret> {
@@ -79,12 +81,34 @@ fn inputs(mut item: VaultItem) -> Vec<VaultScanSecret> {
     let modified_ms = resource.as_ref().map_or(item.updated_ms, |resource| {
         item.updated_ms.max(resource.updated_ms)
     });
+    let mistral = resource.as_ref().is_some_and(|resource| {
+        resource
+            .public_fields
+            .get("provider")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|provider| provider.eq_ignore_ascii_case("mistral"))
+    });
     let mut add = |field: &str, name: &str, password: bool, value: String| {
         if value.is_empty() {
             return;
         }
         let value = SecretString::exact(value);
-        value.register_as(vw_secrets::SecretKind::VaultValue);
+        let (kind, display_name) = match field {
+            "value" if item.id == crate::debug_token::DEBUG_TOKEN_ITEM => {
+                (vw_secrets::SecretKind::DebugApiToken, name)
+            }
+            "apiKey" | "value" if mistral => (vw_secrets::SecretKind::MistralKey, name),
+            crate::proxy_credentials::FIELD
+                if item.id.starts_with(crate::proxy_credentials::ITEM_PREFIX) =>
+            {
+                (
+                    vw_secrets::SecretKind::VaultValue,
+                    crate::proxy_credentials::SECRET_NAME,
+                )
+            }
+            _ => (vw_secrets::SecretKind::VaultValue, item.id.as_str()),
+        };
+        value.register_named(kind, display_name);
         out.push(VaultScanSecret {
             id: format!("{}:{field}", item.id),
             name: name.to_owned(),
@@ -112,9 +136,12 @@ fn inputs(mut item: VaultItem) -> Vec<VaultScanSecret> {
             );
         }
     }
+    let login = vw_vault::login::from_item(&item);
     add(
         "password",
-        &item.title,
+        login
+            .as_ref()
+            .map_or(item.title.as_str(), |login| login.name.as_str()),
         item.kind == "login",
         std::mem::take(&mut item.password),
     );

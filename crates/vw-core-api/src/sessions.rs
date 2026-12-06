@@ -241,6 +241,7 @@ pub(crate) async fn observe_fenced_from(
             {
                 crate::handoff::handed_off(shared, old, &id).await;
             }
+            crate::projects::retry_linked_folders(shared).await;
             Ok(Some(id))
         }
     }

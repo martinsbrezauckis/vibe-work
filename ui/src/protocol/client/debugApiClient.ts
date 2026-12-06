@@ -163,6 +163,8 @@ export function createDebugApiClient(): CoreClient {
     revealFolder: () => unsupported("showing a folder works in the app, not in browser dev mode"),
     openConfigFile: () =>
       unsupported("opening the config file works in the app, not in browser dev mode"),
+    openVaultFolder: () =>
+      unsupported("showing the vault folder works in the app, not in browser dev mode"),
     openLink: () => unsupported("opening a link works in the app, not in browser dev mode"),
     openMailLink: () =>
       unsupported("opening a mail link works in the app, not in browser dev mode"),

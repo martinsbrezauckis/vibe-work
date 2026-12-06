@@ -322,6 +322,27 @@ mod tests {
         assert_eq!(receipts.proof("s", &entry), None);
     }
 
+    /// Owner: a reopened chat shows no browser result or note beyond what is stored durably, and the window's proof
+    /// is never kept across a restart: a fresh store knows no call, whichever chat or entry is asked.
+    #[tokio::test]
+    async fn a_reopened_call_shows_no_proof_no_note_and_never_another_chats_result() {
+        let fixture = Fixture::new().await;
+        let shared = &fixture.core.shared;
+        let tools = shared.agent_tools.as_ref().unwrap();
+        let entry = browser_entry();
+        record(&tools.browser_receipts, &entry, &Answer::Ok(reply_body()));
+        // After a restart the store starts empty (nothing is persisted).
+        let restarted = Receipts::default();
+        assert_eq!(restarted.proof("s", &entry), None);
+        let mut other = entry.clone();
+        other["sessionId"] = json!("t");
+        assert_eq!(restarted.proof("t", &other), None);
+        let mut state = json!({"history":[entry.clone()]});
+        snapshot(shared, Some("t"), &mut state);
+        assert!(state["history"][0].get(DISPLAY_FIELD).is_none());
+        fixture.finish().await;
+    }
+
     #[tokio::test]
     async fn output_projections_verify_each_queued_patch_and_remove_backend_markers() {
         let fixture = Fixture::new().await;

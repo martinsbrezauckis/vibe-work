@@ -37,17 +37,10 @@ pub(crate) fn check_for(shared: &Shared, kind: &str, session: &str) -> Result<()
     })
 }
 
-/// The Debug bearer carries person authority. Check the current chat, never its earlier consent or mode.
-/// Other entries keep their ordinary vault policy; the host's copy and regeneration do not call this.
-pub(crate) fn check_item(shared: &Shared, session: &str, id: &str) -> Result<(), String> {
-    if id == vw_keys::DEBUG_TOKEN_ITEM
-        && (shared.store.view(session).is_none()
-            || crate::chrome_control::chat_mode(shared, session).as_deref() != Some("auto-approve"))
-    {
-        let full = vw_vocabulary::label("accessModes", "auto-approve");
-        return Err(format!(
-            "Not run: the Debug API token is available only in {full}. Ask the user to switch this chat to {full}, then try again."
-        ));
+/// The Debug API bearer is reserved for tools the person authorizes outside a chat.
+pub(crate) fn check_item(id: &str) -> Result<(), String> {
+    if id == vw_keys::DEBUG_TOKEN_ITEM {
+        return Err(vw_keyproxy::DEBUG_TOKEN_OUTSIDE_TOOLS.to_owned());
     }
     Ok(())
 }

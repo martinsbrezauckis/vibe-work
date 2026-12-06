@@ -201,7 +201,13 @@ async fn extension_actions_are_offered_only_by_a_connected_supporting_profile() 
                 "extensionCapabilities":if supported {json!(ACTIONS)} else {json!([])}}],
             "capabilities":{"actions":ACTIONS.iter().map(|a|json!({"action":a})).collect::<Vec<_>>()}
         }});
-        super::check::annotate_modes(&fixture.core.shared, "s", "chrome_status", &mut reply);
+        super::check::annotate_modes(
+            &fixture.core.shared,
+            "s",
+            "chrome_status",
+            &serde_json::Value::Null,
+            &mut reply,
+        );
         let rows = reply["structuredContent"]["capabilities"]["actions"]
             .as_array()
             .unwrap();

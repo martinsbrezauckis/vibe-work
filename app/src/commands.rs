@@ -406,6 +406,14 @@ pub async fn open_config_file(
     host.get().await.open_config_file()
 }
 
+/// Shows the app's own vault folder in the file manager. It takes no path: the core names the folder.
+/// # Errors
+/// `notFound` (no vault folder), `denied` (non-local path), `internal` (the file manager cannot start).
+#[tauri::command]
+pub async fn open_vault_folder(host: State<'_, HostHandle>) -> Result<(), CoreError> {
+    host.get().await.open_vault_folder()
+}
+
 /// Shows an OS notification for a session; a click comes back as a host event.
 ///
 /// # Errors
@@ -702,6 +710,32 @@ pub struct ProxyLookupNotice {
 #[tauri::command]
 pub fn desktop_subscribe(app: AppHandle, closing: Channel<()>, notifications: bool) {
     crate::tray::subscribe(&app, closing, notifications);
+}
+
+/// A chat that uses the built-in browser, as the window lists it for the tray.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrayChat {
+    id: String,
+    name: String,
+}
+
+/// Lists the chats using the built-in browser for the tray's tooltip and its Pause and Stop items, and connects the
+/// channel that carries the person's picks back to the window (which carries them out with its own controls).
+// Tauri injects AppHandle by value into commands.
+#[allow(clippy::needless_pass_by_value)]
+#[tauri::command]
+pub fn desktop_browser_use(
+    app: AppHandle,
+    chats: Vec<TrayChat>,
+    actions: Channel<crate::tray::BrowserAction>,
+) {
+    let chats = chats
+        .into_iter()
+        .take(8)
+        .map(|chat| (chat.id, chat.name))
+        .collect();
+    crate::tray::set_browser_use(&app, chats, actions);
 }
 
 /// Reports native window activation separately from document/child-view focus.

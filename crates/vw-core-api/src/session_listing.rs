@@ -82,6 +82,7 @@ impl Core {
         let items =
             crate::desktop_chats::hide(self.shared.deletes.save_dir().to_path_buf(), items).await;
         self.shared.names.note_listing(&items);
+        crate::projects::retry_linked_folders(&self.shared).await;
         crate::plan_profile::note_listing(&self.shared, &items);
         // sessions seen for the first time are filed by their folder.
         crate::projects_filing::listed(&self.shared, &items).await;

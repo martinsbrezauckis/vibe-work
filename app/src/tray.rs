@@ -31,6 +31,32 @@ pub(crate) struct TrayState {
     notifications: AtomicBool,
     pending_notice: AtomicBool,
     closing: Mutex<Option<tauri::ipc::Channel<()>>>,
+    /// The chats using the built-in browser now (id, name) and where the window takes the person's tray picks.
+    browser: Mutex<BrowserUse>,
+}
+
+#[derive(Default)]
+struct BrowserUse {
+    chats: Vec<(String, String)>,
+    actions: Option<tauri::ipc::Channel<BrowserAction>>,
+}
+
+/// The tray item id that pauses browser access of every listed chat.
+pub(crate) const BROWSER_PAUSE: &str = "browser-pause";
+/// The prefix of the tray item id that stops one chat (followed by the chat id).
+pub(crate) const BROWSER_STOP: &str = "browser-stop:";
+
+/// A tray pick for a chat using the browser. The window carries it out with its own Pause and Stop, so the tray holds
+/// no authority of its own and only names chats the window listed.
+#[derive(Clone, serde::Serialize)]
+#[serde(
+    tag = "action",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum BrowserAction {
+    Pause { session_id: String },
+    Stop { session_id: String },
 }
 
 /// When the tray icon is created at start.
@@ -130,8 +156,77 @@ pub(crate) fn menu(app: &AppHandle, id: &str) -> Result<(), String> {
             crate::quit_guard::request(app, crate::quit_guard::End::Quit);
             Ok(())
         }
-        _ => Err("unknown tray menu item".to_owned()),
+        BROWSER_PAUSE => {
+            for chat in browser_chats(app) {
+                send_browser(app, BrowserAction::Pause { session_id: chat.0 });
+            }
+            Ok(())
+        }
+        other => match other.strip_prefix(BROWSER_STOP) {
+            Some(session_id) if browser_chats(app).iter().any(|chat| chat.0 == session_id) => {
+                send_browser(
+                    app,
+                    BrowserAction::Stop {
+                        session_id: session_id.to_owned(),
+                    },
+                );
+                Ok(())
+            }
+            // A stale item (the chat stopped using the browser meanwhile) does nothing.
+            Some(_) => Ok(()),
+            None => Err("unknown tray menu item".to_owned()),
+        },
     }
+}
+
+fn browser_chats(app: &AppHandle) -> Vec<(String, String)> {
+    app.state::<TrayState>()
+        .browser
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .chats
+        .clone()
+}
+
+fn send_browser(app: &AppHandle, action: BrowserAction) {
+    let state = app.state::<TrayState>();
+    let browser = state.browser.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(actions) = &browser.actions {
+        let _ = actions.send(action);
+    }
+}
+
+/// The window's list of chats using the built-in browser (every call replaces the last) and its channel for the
+/// person's tray picks. The tooltip and the Pause and Stop items follow the list; without a tray nothing is drawn.
+pub(crate) fn set_browser_use(
+    app: &AppHandle,
+    chats: Vec<(String, String)>,
+    actions: tauri::ipc::Channel<BrowserAction>,
+) {
+    let state = app.state::<TrayState>();
+    {
+        let mut browser = state.browser.lock().unwrap_or_else(PoisonError::into_inner);
+        let changed = browser.chats != chats;
+        browser.actions = Some(actions);
+        if !changed {
+            return;
+        }
+        browser.chats = chats;
+    }
+    if !state.icon.load(Ordering::Acquire) {
+        return;
+    }
+    let app = app.clone();
+    let dispatch = app.clone();
+    if let Err(error) = dispatch.run_on_main_thread(move || render_browser_use(&app)) {
+        tracing::warn!(%error, "tray browser items were not updated");
+    }
+}
+
+/// The tooltip text: the browser line while chats use the browser, else the plain name.
+fn tooltip_of(chats: &[(String, String)]) -> String {
+    let names: Vec<&str> = chats.iter().map(|chat| chat.1.as_str()).collect();
+    vw_host::tray::browser_tooltip(&names).unwrap_or_else(|| "Vibe Work".to_owned())
 }
 
 /// Quits as Quit does (the host shuts down at exit), then starts the app again (after `quit_guard`'s question). The restart mark lets the new process
@@ -165,6 +260,7 @@ pub(crate) fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         notifications: AtomicBool::new(false),
         pending_notice: AtomicBool::new(false),
         closing: Mutex::new(None),
+        browser: Mutex::new(BrowserUse::default()),
     });
     if creation(std::env::consts::OS) == Creation::AtSetup {
         // Claimed now: the main page's load events then create nothing more.
@@ -239,35 +335,64 @@ fn activate(app: &AppHandle) {
     }
 }
 
+/// The Linux menu: Open, the browser items while chats use the browser, Feedback, then Restart and Quit.
 #[cfg(target_os = "linux")]
-fn build(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
-    let normal = tauri::include_image!("icons/tray-linux.png");
-    let marked =
-        vw_host::attention::tray(normal.rgba(), normal.width(), normal.height(), false, true);
+fn linux_actions(
+    app: &AppHandle,
+    chats: &[(String, String)],
+) -> Vec<vw_platform::tray::indicator::OwnedMenuAction> {
     let open = app.clone();
-    let quit = app.clone();
-    let mut actions: Vec<vw_platform::tray::indicator::MenuAction<'_>> = vec![(
-        texts::OPEN_VIBE_WORK,
+    let mut actions: Vec<vw_platform::tray::indicator::OwnedMenuAction> = vec![(
+        texts::OPEN_VIBE_WORK.to_owned(),
         Box::new(move || {
             let _ = reveal_main_window(&open);
         }),
     )];
+    if !chats.is_empty() {
+        let pause = app.clone();
+        actions.push((
+            vw_host::tray::PAUSE_BROWSER.to_owned(),
+            Box::new(move || {
+                let _ = menu(&pause, BROWSER_PAUSE);
+            }),
+        ));
+        for (id, name) in chats {
+            let stop = app.clone();
+            let id = format!("{BROWSER_STOP}{id}");
+            actions.push((
+                vw_host::tray::stop_chat_label(name),
+                Box::new(move || {
+                    let _ = menu(&stop, &id);
+                }),
+            ));
+        }
+    }
     {
         let feedback = app.clone();
         actions.push((
-            crate::feedback_entry::LABEL,
+            crate::feedback_entry::LABEL.to_owned(),
             Box::new(move || crate::feedback_entry::open(&feedback)),
         ));
     }
     let restart = app.clone();
     actions.push((
-        END_ITEMS[0].1,
+        END_ITEMS[0].1.to_owned(),
         Box::new(move || crate::quit_guard::request(&restart, crate::quit_guard::End::Restart)),
     ));
+    let quit = app.clone();
     actions.push((
-        END_ITEMS[1].1,
+        END_ITEMS[1].1.to_owned(),
         Box::new(move || crate::quit_guard::request(&quit, crate::quit_guard::End::Quit)),
     ));
+    actions
+}
+
+#[cfg(target_os = "linux")]
+fn build(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
+    let normal = tauri::include_image!("icons/tray-linux.png");
+    let marked =
+        vw_host::attention::tray(normal.rgba(), normal.width(), normal.height(), false, true);
+    let actions = linux_actions(app, &browser_chats(app));
     vw_platform::tray::indicator::create(
         &crate::startup::data_dir(app)?.join("tray"),
         include_bytes!("../icons/tray-linux.png"),
@@ -277,13 +402,41 @@ fn build(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     .map_err(Into::into)
 }
 
+/// Redraws the tooltip and the browser items from the current list (GTK's main thread).
+#[cfg(target_os = "linux")]
+fn render_browser_use(app: &AppHandle) {
+    let chats = browser_chats(app);
+    vw_platform::tray::indicator::update(&tooltip_of(&chats), linux_actions(app, &chats));
+}
+
+/// The Windows and macOS menu: Open, the browser items while chats use the browser, Feedback, then Restart and Quit.
 #[cfg(not(target_os = "linux"))]
-fn build(app: &AppHandle) -> tauri::Result<()> {
+fn tauri_menu(
+    app: &AppHandle,
+    chats: &[(String, String)],
+) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
     use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
-    use tauri::tray::TrayIconBuilder;
     let open = MenuItem::with_id(app, OPEN, texts::OPEN_VIBE_WORK, true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
     let menu = Menu::with_items(app, &[&open])?;
+    if !chats.is_empty() {
+        menu.append(&MenuItem::with_id(
+            app,
+            BROWSER_PAUSE,
+            vw_host::tray::PAUSE_BROWSER,
+            true,
+            None::<&str>,
+        )?)?;
+        for (id, name) in chats {
+            menu.append(&MenuItem::with_id(
+                app,
+                format!("{BROWSER_STOP}{id}"),
+                vw_host::tray::stop_chat_label(name),
+                true,
+                None::<&str>,
+            )?)?;
+        }
+    }
     menu.append(&MenuItem::with_id(
         app,
         "feedback",
@@ -295,6 +448,29 @@ fn build(app: &AppHandle) -> tauri::Result<()> {
     for (id, label) in END_ITEMS {
         menu.append(&MenuItem::with_id(app, id, label, true, None::<&str>)?)?;
     }
+    Ok(menu)
+}
+
+/// Redraws the tooltip and the browser items from the current list.
+#[cfg(not(target_os = "linux"))]
+fn render_browser_use(app: &AppHandle) {
+    let chats = browser_chats(app);
+    let Some(tray) = app.tray_by_id("main") else {
+        return;
+    };
+    let _ = tray.set_tooltip(Some(tooltip_of(&chats)));
+    match tauri_menu(app, &chats) {
+        Ok(menu) => {
+            let _ = tray.set_menu(Some(menu));
+        }
+        Err(error) => tracing::warn!(%error, "tray menu was not rebuilt"),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn build(app: &AppHandle) -> tauri::Result<()> {
+    use tauri::tray::TrayIconBuilder;
+    let menu = tauri_menu(app, &browser_chats(app))?;
     #[cfg(windows)]
     let icon = tauri::include_image!("icons/tray-windows.ico");
     #[cfg(target_os = "macos")]
@@ -303,7 +479,7 @@ fn build(app: &AppHandle) -> tauri::Result<()> {
     let icon = tauri::include_image!("icons/tray-linux.png");
     let builder = TrayIconBuilder::with_id("main")
         .icon(icon)
-        .tooltip("Vibe Work")
+        .tooltip(tooltip_of(&browser_chats(app)))
         .menu(&menu)
         .icon_as_template(cfg!(target_os = "macos"))
         // Windows and macOS: a left click brings the window back at once (as the Dock and the taskbar do); the menu is on the

@@ -176,15 +176,17 @@ impl PreviewService {
     ) -> Result<(), crate::PreviewError> {
         self.frame_reading_allowed_typed(session_id, accessor, url)?;
         let state = self.inner.lock();
-        let engine = state
-            .entries
-            .get(session_id)
-            .filter(|entry| {
-                entry
-                    .ready_mount()
-                    .is_some_and(|mount| mount.page == accessor)
-            })
-            .and_then(|entry| entry.url.as_ref());
+        let shown = state.entries.get(session_id).filter(|entry| {
+            entry
+                .ready_mount()
+                .is_some_and(|mount| mount.page == accessor)
+        });
+        // The engine could not load the page asked for: what is on screen is the previous page, never this one. The read
+        // answers as it does for the browser's own error page (the engine's reason is added from its request record).
+        if shown.is_some_and(|entry| entry.load_failure.engine_failure_shown()) {
+            return Err(crate::PreviewError::ErrorPageRead);
+        }
+        let engine = shown.and_then(|entry| entry.url.as_ref());
         let reported = url::Url::parse(url).map_err(|_| {
             crate::PreviewError::Layout("the page reported an unreadable address".into())
         })?;

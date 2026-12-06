@@ -270,8 +270,7 @@ impl Browser {
             model.choice_cursor = Some(cursor.clone());
         }
         // Authorization binds to the document that answered: the same mount, a page it may show.
-        self.service
-            .reading_allowed(session_id, &page, &model.url)?;
+        self.read_allowed(session_id, &page, &model.url).await?;
         if self.service.page_mount(session_id).as_ref() != Some(&mount) {
             return Err(PAGE_CLOSED.to_owned());
         }
@@ -288,8 +287,7 @@ impl Browser {
         {
             self.visual_refs(session_id, &mut model).await;
         }
-        self.service
-            .reading_allowed(session_id, &page, &model.url)?;
+        self.read_allowed(session_id, &page, &model.url).await?;
         if self.service.page_mount(session_id).as_ref() != Some(&mount) {
             return Err(PAGE_CLOSED.to_owned());
         }

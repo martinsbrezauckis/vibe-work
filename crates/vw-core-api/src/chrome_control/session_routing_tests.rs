@@ -261,7 +261,7 @@ async fn identity_mismatch_survives_empty_status_polls_for_both_browsers() {
         for (setup, browser) in [(view.setup, "Chrome"), (*view.edge.unwrap(), "Edge")] {
             let addon = setup.addon.unwrap();
             assert_eq!(addon.state, AddonState::OtherOwner, "{browser}: {addon:?}");
-            assert!(addon.instruction.contains(&format!("another Vibe Work. Ask the user to click Open pairing page and choose Replace paired Vibe Work in {browser}")), "{addon:?}");
+            assert!(addon.instruction.contains(&format!("{browser} is still linked to an earlier Vibe Work installation. Ask the user to click Reconnect in Settings > Browser")), "{addon:?}");
             assert_eq!(addon.step, None);
         }
     }

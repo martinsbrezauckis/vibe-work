@@ -23,6 +23,7 @@ import {
   type SendToView,
   type TerminalChunkHandler,
   type TerminalStream,
+  type TrayBrowserAction,
   type UpdateView,
   type UiControlReply,
   type UiControlRequest,
@@ -106,6 +107,11 @@ export function createTauriClient(): CoreClient {
       titleBar: async (dark) => {
         await call<null>("desktop_title_bar", { dark });
       },
+      async browserUse(chats, onAction) {
+        const channel = new Channel<TrayBrowserAction>();
+        channel.onmessage = onAction;
+        await call<null>("desktop_browser_use", { chats, actions: channel });
+      },
       async subscribe(onClose, notifications) {
         const channel = new Channel<null>();
         channel.onmessage = onClose;
@@ -147,6 +153,9 @@ export function createTauriClient(): CoreClient {
     },
     // No argument: the core names the file.
     openConfigFile: () => call<ConfigFileOpened>("open_config_file", {}),
+    async openVaultFolder() {
+      await call<null>("open_vault_folder", {});
+    },
     async openLink(url) {
       await call<null>("open_link", { url });
     },

@@ -326,3 +326,185 @@ async fn a_personal_save_without_apply_still_switches_the_chat_before_its_next_m
     sent_before(&rig.methods("used-open"), "session/stop", "turn/start");
     rig.finish().await;
 }
+
+#[tokio::test]
+async fn linked_main_folder_create_saves_the_real_folder() {
+    let rig = Rig::new("linked-create").await;
+    let real = rig.root.canonicalize().unwrap().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let alias = rig.root.join("alias");
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+
+    let id = project(&rig, &alias).await;
+    assert_instruction_folder(&rig, &id, &real).await;
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn linked_main_folder_set_saves_the_real_folder() {
+    let rig = Rig::new("linked-set").await;
+    let real = rig.root.canonicalize().unwrap().join("real");
+    let id = project(&rig, &real).await;
+    let other = real.join("second");
+    std::fs::create_dir(&other).unwrap();
+    let alias = rig.root.join("alias");
+    std::os::unix::fs::symlink(&other, &alias).unwrap();
+
+    let request = ProjectsRequest::SetFolder {
+        project_id: id.clone(),
+        folder: Some(alias.to_str().unwrap().to_owned()),
+    };
+    rig.core
+        .execute(Origin::DebugApi, Command::Projects { request })
+        .await
+        .unwrap();
+    assert_instruction_folder(&rig, &id, &other).await;
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn linked_main_folder_refuses_a_target_known_only_by_its_alias() {
+    let rig = Rig::new("linked-refused").await;
+    let outside = tempfile::tempdir().unwrap();
+    let alias = rig.root.join("alias");
+    std::os::unix::fs::symlink(outside.path(), &alias).unwrap();
+    rig.core.shared.names.note_listing(&[serde_json::json!({
+        "id": "known-chat",
+        "cwd": alias,
+    })]);
+
+    let request = ProjectsRequest::Create {
+        name: "Outside".to_owned(),
+        main_folder: Some(alias.to_str().unwrap().to_owned()),
+    };
+    let error = rig
+        .core
+        .execute(Origin::Ui, Command::Projects { request })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, crate::ErrorCode::Denied);
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn linked_main_folder_load_only_resolves_admitted_targets() {
+    let outside = tempfile::tempdir().unwrap();
+    let rig = Rig::with_setup("linked-load", None, |root| {
+        let real = root.canonicalize().unwrap().join("allowed");
+        std::fs::create_dir(&real).unwrap();
+        let alias = root.join("alias");
+        let escape = root.join("escape");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &escape).unwrap();
+        let store = vw_projects::ProjectStore::open(Some(root.join("projects")));
+        store
+            .update(|state| {
+                for (name, folder) in [("Direct", real), ("Alias", alias), ("Escape", escape)] {
+                    state.create(name, folder.to_str(), vw_projects::now_ms())?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    })
+    .await;
+
+    let saved = vw_projects::ProjectStore::open(Some(rig.root.join("projects")));
+    let real = rig.root.canonicalize().unwrap().join("allowed");
+    let escape = rig.root.join("escape");
+    let (alias_id, refused_id) = saved.read(|state| {
+        let projects = state.projects();
+        let allowed = projects.iter().find(|p| p.name == "Alias").unwrap();
+        let refused = projects.iter().find(|p| p.name == "Escape").unwrap();
+        assert_eq!(allowed.main_folder.as_deref(), real.to_str());
+        assert_eq!(refused.main_folder.as_deref(), escape.to_str());
+        (allowed.id.clone(), refused.id.clone())
+    });
+    assert_instruction_folder(&rig, &alias_id, &real).await;
+    assert_unavailable_folder(&rig, &refused_id).await;
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn linked_main_folder_migrates_when_the_real_folder_is_picked() {
+    let outside = tempfile::tempdir().unwrap();
+    let real = outside.path().canonicalize().unwrap();
+    let (rig, id) = rig_with_legacy_alias("linked-picked-later", &real).await;
+    assert_unavailable_folder(&rig, &id).await;
+    rig.core.register_picked_folder(&real).unwrap();
+    assert_migrated_folder(&rig, &id, &real).await;
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn linked_main_folder_migrates_when_a_chat_in_the_real_folder_is_known() {
+    let outside = tempfile::tempdir().unwrap();
+    let real = outside.path().canonicalize().unwrap();
+    let (rig, id) = rig_with_legacy_alias("linked-chat-later", &real).await;
+    assert_unavailable_folder(&rig, &id).await;
+    at(&rig, "known-chat", &real);
+    rig.attach("known-chat").await;
+    assert!(rig.core.is_session_folder(real.to_str().unwrap()));
+    assert_migrated_folder(&rig, &id, &real).await;
+    rig.finish().await;
+}
+
+async fn rig_with_legacy_alias(name: &str, real: &Path) -> (Rig, String) {
+    let mut id = String::new();
+    let rig = Rig::with_setup(name, None, |root| {
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(real, &alias)
+            .unwrap_or_else(|error| panic!("link the legacy main folder: {error}"));
+        let store = vw_projects::ProjectStore::open(Some(root.join("projects")));
+        id = store
+            .update(|state| {
+                let project = state.create("Legacy", alias.to_str(), vw_projects::now_ms())?;
+                state.move_sessions(&["known-chat".to_owned()], Some(&project.id), |_| true)?;
+                Ok(project)
+            })
+            .unwrap_or_else(|error| panic!("seed the legacy main folder: {error}"))
+            .0
+            .id;
+    })
+    .await;
+    (rig, id)
+}
+
+async fn assert_unavailable_folder(rig: &Rig, project_id: &str) {
+    let result = run(
+        &rig.core,
+        ProjectInstructionsRequest::List {
+            project_id: project_id.to_owned(),
+        },
+    )
+    .await;
+    let Err(error) = result else {
+        panic!("expected the linked folder to be refused, got {result:?}");
+    };
+    assert_eq!(error.server_code.as_deref(), Some("folderUnavailable"));
+}
+
+async fn assert_migrated_folder(rig: &Rig, project_id: &str, real: &Path) {
+    let saved = vw_projects::ProjectStore::open(Some(rig.root.join("projects")));
+    saved.read(|state| {
+        let Some(project) = state.project(project_id) else {
+            panic!("saved project {project_id} is missing");
+        };
+        assert_eq!(project.main_folder.as_deref(), real.to_str());
+    });
+    assert_instruction_folder(rig, project_id, real).await;
+}
+
+async fn assert_instruction_folder(rig: &Rig, project_id: &str, real: &Path) {
+    let list = run(
+        &rig.core,
+        ProjectInstructionsRequest::List {
+            project_id: project_id.to_owned(),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&list, Ok(ProjectInstructionsResult::List { folder, .. }) if real.to_str() == Some(folder.as_str())),
+        "expected the saved folder {}, got {list:?}",
+        real.display()
+    );
+}

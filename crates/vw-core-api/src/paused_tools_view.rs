@@ -18,6 +18,10 @@ pub struct PausedTool {
     pub since_ms: u64,
     /// True while an agent call of this tool waits for the person.
     pub waiting: bool,
+    /// Why the person paused it (for example `"tab_moved"`), if a specific reason was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub reason: Option<String>,
 }
 
 /// A chat's paused tools (empty when nothing is paused).

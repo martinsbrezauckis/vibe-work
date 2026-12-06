@@ -180,6 +180,45 @@ pub(super) fn handle(hooks: &Hooks, label: &str, event: PageEvent) -> bool {
     }
 }
 
+/// The pending main-frame load of mount `label` that has not committed a document, with its open token
+/// (`PreviewHooks::main_load_uncommitted`).
+pub(super) fn main_load_uncommitted(hooks: &Hooks, label: &str) -> Option<(Url, u64)> {
+    let state = hooks.0.lock();
+    let session = state.session_of(label)?;
+    let entry = state.entries.get(session)?;
+    entry.mount.as_ref().filter(|mount| mount.label == label)?;
+    let pending = entry.pending_open.clone()?;
+    (entry.loading() && !entry.pending_started).then_some((pending, entry.open_token))
+}
+
+/// The engine could not finish the main-frame navigation of mount `label` (`PreviewHooks::main_load_failed_for`):
+/// the load ends here, since no finish event will ever come for it, the page still on screen is marked as not the
+/// requested one (`LoadRecord::engine_failed`), and `record` runs, all one conditional step under the state lock. A
+/// callback for a closed or replaced mount, a load that already ended or was reopened, changes nothing.
+pub(super) fn main_load_failed(
+    hooks: &Hooks,
+    label: &str,
+    token: Option<u64>,
+    record: &mut dyn FnMut(),
+) -> bool {
+    let mut state = hooks.0.lock();
+    let Some(session) = state.session_of(label).map(str::to_owned) else {
+        return false;
+    };
+    let entry = state.entry(&session);
+    if entry
+        .mount
+        .as_ref()
+        .is_none_or(|mount| mount.label != label)
+        || !entry.fail_main_load(token, record)
+    {
+        return false;
+    }
+    drop(state);
+    hooks.0.changed(&session);
+    true
+}
+
 pub(super) fn handle_at_generation(
     hooks: &Hooks,
     label: &str,

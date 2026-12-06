@@ -129,6 +129,34 @@ fn remove_legacy_debug_token(dir: &Path) {
     }
 }
 
+fn ui_routes(ui: &UiBridge, dev_build: bool) -> UiRoutes {
+    let routes = UiRoutes::default();
+    for (name, description) in SHELL_ROUTES
+        .iter()
+        .chain(crate::terminal::TERMINAL_ROUTES)
+        .chain(CHANGES_ROUTES)
+        .chain(PAGES_ROUTES)
+        .chain(crate::files_routes::FILES_ROUTES)
+        .chain(BROWSER_ROUTES)
+    {
+        if let Err(error) = ui.register_route(&routes, name, description) {
+            warn!(%error, route = name, "ui route not registered");
+        }
+    }
+    if let Err(error) = ui.register_request_status_route(&routes) {
+        warn!(%error, "ui request status route not registered");
+    }
+    // The installed window answers through Tauri commands. HTTP clients cannot answer its
+    // requests, including the secret-field check used for screenshots.
+    if vw_debug_api::DEV_BUILD
+        && dev_build
+        && let Err(error) = ui.register_client_routes(&routes)
+    {
+        warn!(%error, "ui client routes not registered");
+    }
+    routes
+}
+
 impl Host {
     /// Starts the core (when Vibe can be started) and the Debug API (when enabled).
     ///
@@ -142,22 +170,7 @@ impl Host {
     async fn start_inner(config: HostConfig) -> Self {
         remove_legacy_debug_token(&config.descriptor_dir);
         let ui = UiBridge::new(config.ui_reply_timeout);
-        let routes = UiRoutes::default();
-        for (name, description) in SHELL_ROUTES
-            .iter()
-            .chain(crate::terminal::TERMINAL_ROUTES)
-            .chain(CHANGES_ROUTES)
-            .chain(PAGES_ROUTES)
-            .chain(crate::files_routes::FILES_ROUTES)
-            .chain(BROWSER_ROUTES)
-        {
-            if let Err(error) = ui.register_route(&routes, name, description) {
-                warn!(%error, route = name, "ui route not registered");
-            }
-        }
-        if let Err(error) = ui.register_client_routes(&routes) {
-            warn!(%error, "ui client routes not registered");
-        }
+        let routes = ui_routes(&ui, config.dev_build);
         let mut launch = config.launch;
         let mut secrets = config.secrets;
         let mut core_config = config.core;
@@ -397,6 +410,21 @@ impl Host {
             };
             CoreError::new(error_code, error.to_string())
         })
+    }
+
+    /// Shows the app's own vault folder in the file manager, without accepting any path. It never opens, moves or
+    /// deletes anything in it.
+    ///
+    /// # Errors
+    /// `notFound` when there is no vault folder, `denied` for a non-local path, `internal` when the file manager
+    /// cannot start.
+    pub fn open_vault_folder(&self) -> Result<(), CoreError> {
+        let Some(core) = &self.core else {
+            return Err(self.unavailable());
+        };
+        let target = core.own_vault_folder()?;
+        reveal_folder(&target)
+            .map_err(|error| CoreError::new(ErrorCode::Internal, error.to_string()))
     }
 
     /// Opens a web link in the system browser after the user confirmed it in the link dialog.

@@ -146,6 +146,8 @@ enum Pass {
         Vec<(String, bool, Observation, Kind, Option<String>)>,
         Vec<Omitted>,
     ),
+    /// The main frame is the browser's own error page (`chrome-error:`): the site did not load.
+    ErrorPage,
     /// The main frame has no native address yet.
     MainUnaddressed,
     /// The main frame's native address names another origin than its document: the frame moved on (a link to
@@ -193,9 +195,22 @@ impl Browser {
                     tokio::time::sleep(ADDRESS_RETRY).await;
                     continue;
                 }
+                Err(error) if error.is_missing_main_document() || error.is_error_page_read() => {
+                    return Err(self.unloaded_page(session, error.to_string()).await);
+                }
                 Err(error) => return Err(error.to_string()),
             };
             match self.frame_observations(session, page, answers, child_last)? {
+                Pass::ErrorPage => {
+                    return Err(self
+                        .unloaded_page(session, vw_preview::ERROR_PAGE_READ.to_owned())
+                        .await);
+                }
+                Pass::Done(frames, _) if !frames.iter().any(|frame| frame.1) => {
+                    return Err(self
+                        .unloaded_page(session, "the main frame changed while it was read".into())
+                        .await);
+                }
                 Pass::Done(mut frames, mut unread) => {
                     frames.sort_by(|left, right| left.2.path.cmp(&right.2.path));
                     let frames = inherit(frames, &mut unread);
@@ -208,6 +223,31 @@ impl Browser {
                 }
             }
         }
+    }
+
+    /// [`PreviewService::reading_allowed`](vw_preview::PreviewService::reading_allowed) for a read's answer. A page the
+    /// engine could not load (the webview still shows the previous one) gets the engine's confirmed reason, as a read
+    /// of the browser's own error page does.
+    pub(crate) async fn read_allowed(
+        &self,
+        session: &str,
+        page: &str,
+        url: &str,
+    ) -> Result<(), String> {
+        match self.service.reading_allowed(session, page, url) {
+            Err(text) if text == vw_preview::ERROR_PAGE_READ => {
+                Err(self.unloaded_page(session, text).await)
+            }
+            other => other,
+        }
+    }
+
+    /// A read whose main document did not load: the engine's confirmed reason when one is recorded for this page,
+    /// else `generic`, the sentence the read gave before.
+    pub(crate) async fn unloaded_page(&self, session: &str, generic: String) -> String {
+        crate::capture::read_reason(self, session)
+            .await
+            .unwrap_or(generic)
     }
 
     /// Checks each frame's answer against its native address. A child that fails a check is left out with its
@@ -232,6 +272,10 @@ impl Browser {
             }
             let main = answer.main;
             // A child's failed check leaves that frame out; the main frame's fails the read.
+            if main && url::Url::parse(&answer.url).is_ok_and(|url| url.scheme() == "chrome-error")
+            {
+                return Ok(Pass::ErrorPage);
+            }
             macro_rules! child {
                 ($reason:expr, $error:expr, $path:expr) => {{
                     if main {

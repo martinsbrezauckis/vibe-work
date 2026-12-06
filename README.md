@@ -14,7 +14,7 @@ An independent open-source project, part of the ShellX family of apps
   <img src="docs/public/images/vibe-work-016-dark.webp" alt="Vibe Work with three projects, a pending one-line edit to approve, and the Changes panel." width="1920">
 </picture>
 
-Version 0.1.23 is built for Vibe 3.2.1 on Python 3.14.8.
+Version 0.1.24 is built for Vibe 3.2.1 on Python 3.14.8.
 Something specific you want Vibe Work to do? Post it in
 [Discussions](https://github.com/martinsbrezauckis/vibe-work/discussions). Changes per version: `CHANGELOG.md`.
 Questions and reports: `CONTRIBUTING.md`.
@@ -74,11 +74,13 @@ Questions and reports: `CONTRIBUTING.md`.
   Full access also allows private browser data and page scripts.
   Vault sign-in works in both modes with its separate vault and site permissions.
   On Windows, macOS and Linux, Settings > Browser blocks ads and trackers
-  (Off, Balanced, Strict).
+  (Off, Balanced, Strict). A switch in Settings > Browser, "Let the agent use the browser while Vibe Work is hidden"
+  (off by default), lets the agent keep working in the built-in browser while the window is hidden or minimized; the
+  tray shows which chats use the browser.
 - **Your Chrome, Your Edge, Your Safari and Your Firefox.** Connect the extension in Settings > Browser > Your Chrome
   or Your Edge (Connect Chrome or Connect Edge), or on macOS in Settings > Browser > Your Safari. The agent works in
   your own Chrome, Microsoft Edge or Safari: each chat in its own window, as far as the chat's access mode allows,
-  with Stop, Pause and Resume in the extension frame. Chrome and Edge use the browser extension 0.1.21 from the Chrome Web Store.
+  with Stop, Pause and Resume in the extension frame. Chrome and Edge use the browser extension 0.1.24 from the Chrome Web Store.
   The Safari extension is built into the app and carries the app version. A chat uses one of these browsers next to the
   built-in one: it locks to it once the agent uses it, and closing its window ends that session. In Firefox the agent works in its own
   window: once Your Firefox is turned on under Settings > Browser, Vibe Work opens it with an empty profile when a chat
@@ -86,6 +88,8 @@ Questions and reports: `CONTRIBUTING.md`.
   Local pages open like in a normal browser. To share from your own
   Firefox (on Linux also Ubuntu's Snap Firefox), choose Connect next to Ask Vibe Work, add the Vibe Work add-on when Firefox asks, and choose Pair Firefox in the same card; then right-click a
   page, link, image or selected text and choose Ask Vibe Work. The agent never reads your own Firefox tabs.
+  On Linux in a Wayland session, copying text in these browsers needs the wl-clipboard tools: the `.deb` installs
+  them, and Settings > Browser offers an Install button where they are missing.
   Manual:
   [docs/public/BROWSER_CONTROL.md](docs/public/BROWSER_CONTROL.md).
 - **Capture from a page.** A page's design system, structure, assets, text, full-page pictures and before/after

@@ -98,3 +98,94 @@ impl TrayPreferences {
         vw_core_api::write_app_settings(&self.path, fields)
     }
 }
+
+/// The longest chat name the tray tooltip and its menu items show, in characters (kept compact).
+pub const TRAY_CHAT_MAX: usize = 24;
+
+/// A chat name as the tray shows it: at most [`TRAY_CHAT_MAX`] characters, ending in an ellipsis when cut. Line
+/// breaks and other control characters become spaces so a name never breaks the tooltip or a menu item.
+#[must_use]
+pub fn short_chat(name: &str) -> String {
+    let flat: String = name
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let flat = flat.trim();
+    if flat.chars().count() <= TRAY_CHAT_MAX {
+        return flat.to_owned();
+    }
+    let kept: String = flat.chars().take(TRAY_CHAT_MAX - 1).collect();
+    format!("{}…", kept.trim_end())
+}
+
+/// The tray tooltip while chats use the built-in browser: `Vibe Work: <chat> uses the browser` for one chat, and
+/// `Vibe Work: <n> chats use the browser` for several. `None` when no chat does (the tooltip is the plain name).
+#[must_use]
+pub fn browser_tooltip(chats: &[&str]) -> Option<String> {
+    match chats {
+        [] => None,
+        [one] => Some(format!("Vibe Work: {} uses the browser", short_chat(one))),
+        many => Some(format!("Vibe Work: {} chats use the browser", many.len())),
+    }
+}
+
+/// The tray menu's item that pauses browser access (every listed chat).
+pub const PAUSE_BROWSER: &str = "Pause browser access";
+
+/// The tray menu's item that stops one chat.
+#[must_use]
+pub fn stop_chat_label(chat: &str) -> String {
+    format!("Stop {}", short_chat(chat))
+}
+
+#[cfg(test)]
+mod browser_use_tests {
+    use super::*;
+
+    #[test]
+    fn a_long_chat_name_is_cut_to_24_characters_with_an_ellipsis() {
+        let name = "Plan the quarterly budget review with finance";
+        let short = short_chat(name);
+        assert_eq!(short.chars().count(), TRAY_CHAT_MAX);
+        assert!(short.ends_with('…'), "{short}");
+        assert_eq!(short_chat("Short name"), "Short name");
+        let exact = "a".repeat(TRAY_CHAT_MAX);
+        assert_eq!(short_chat(&exact), exact);
+    }
+
+    #[test]
+    fn a_name_is_cut_by_characters_never_inside_one() {
+        let name = "é".repeat(40);
+        let short = short_chat(&name);
+        assert_eq!(short.chars().count(), TRAY_CHAT_MAX);
+        assert!(short.is_char_boundary(short.len()));
+    }
+
+    #[test]
+    fn line_breaks_in_a_name_never_reach_the_tooltip_or_menu() {
+        assert_eq!(short_chat("one\ntwo\r\nthree"), "one two  three");
+        assert_eq!(stop_chat_label("a\nb"), "Stop a b");
+    }
+
+    #[test]
+    fn the_tooltip_names_one_chat_and_counts_several() {
+        assert_eq!(browser_tooltip(&[]), None);
+        assert_eq!(
+            browser_tooltip(&["Taxes"]).as_deref(),
+            Some("Vibe Work: Taxes uses the browser")
+        );
+        assert_eq!(
+            browser_tooltip(&["Taxes", "Plan"]).as_deref(),
+            Some("Vibe Work: 2 chats use the browser")
+        );
+        let long = "x".repeat(60);
+        let tip = browser_tooltip(&[long.as_str()]).unwrap();
+        assert!(tip.chars().count() < 60, "{tip}");
+    }
+
+    #[test]
+    fn the_menu_words_are_the_decided_ones() {
+        assert_eq!(PAUSE_BROWSER, "Pause browser access");
+        assert_eq!(stop_chat_label("Taxes"), "Stop Taxes");
+    }
+}

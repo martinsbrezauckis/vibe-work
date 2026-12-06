@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-desktop-browser-use"
+description = "Enables the desktop_browser_use command without any pre-configured scope."
+commands.allow = ["desktop_browser_use"]
+
+[[permission]]
+identifier = "deny-desktop-browser-use"
+description = "Denies the desktop_browser_use command without any pre-configured scope."
+commands.deny = ["desktop_browser_use"]

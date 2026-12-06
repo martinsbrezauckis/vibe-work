@@ -96,6 +96,8 @@ pub enum AddonAction {
     Remove,
     /// Bring the extension's pairing page forward.
     OpenPairingPage,
+    /// Link the browser to this Vibe Work installation again after a reinstall left it linked to the earlier one.
+    Reconnect,
     /// Turn Your Chrome on in Vibe Work.
     TurnOn,
 }

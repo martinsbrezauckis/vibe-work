@@ -54,12 +54,12 @@ fn sign_in_kind(server: &toml::Table) -> &'static str {
 /// Registers every credential-like value of one server entry as a stored secret: header values,
 /// environment values, string values of its `auth` table, and the user info of its address. The Debug API's
 /// response guard then replaces them wherever they would appear (a transcript, a terminal, a Vibe answer).
-fn register_credentials(server: &toml::Table) {
+fn register_credentials(server: &toml::Table, name: &str) {
     let register = |value: &str| {
-        vw_secrets::register(vw_secrets::SecretKind::ConnectorCredential, value);
+        vw_secrets::register_named(vw_secrets::SecretKind::ConnectorCredential, name, value);
         // `Bearer <token>`, `Basic <token>`: the token alone is the secret too (a user message, a log line).
         if let Some((_, last)) = value.trim().rsplit_once(char::is_whitespace) {
-            vw_secrets::register(vw_secrets::SecretKind::ConnectorCredential, last);
+            vw_secrets::register_named(vw_secrets::SecretKind::ConnectorCredential, name, last);
         }
     };
     for key in ["headers", "env", "auth"] {
@@ -121,8 +121,9 @@ pub(crate) fn command_view(
 }
 
 fn server_view(server: &toml::Table) -> Option<ServerView> {
-    register_credentials(server);
-    let name = server.get("name")?.as_str()?.to_owned();
+    let name = server.get("name").and_then(toml::Value::as_str);
+    register_credentials(server, name.unwrap_or("MCP server"));
+    let name = name?.to_owned();
     let transport = server
         .get("transport")
         .and_then(toml::Value::as_str)

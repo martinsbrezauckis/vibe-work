@@ -245,6 +245,7 @@ fn browser_act(request: &BrowserRequest) -> Option<&'static str> {
         BrowserRequest::Preferences {}
         | BrowserRequest::SetComposerBrowser { .. }
         | BrowserRequest::SetBuiltinEnabled { .. }
+        | BrowserRequest::SetHiddenInput { .. }
         | BrowserRequest::Share { .. }
         | BrowserRequest::Tabs { .. }
         | BrowserRequest::OpenTab { .. }

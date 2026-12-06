@@ -20,6 +20,8 @@ pub(crate) enum Fixed {
     Stopped,
     /// This chat's session ended because the chat's access mode was lowered.
     ModeLowered,
+    /// This chat's session ended because its last tab was closed.
+    LastTabClosed,
     /// The action is not in the browser action catalog.
     UnknownAction,
     /// The browser package is not part of this installation.
@@ -29,7 +31,7 @@ pub(crate) enum Fixed {
 impl Fixed {
     /// Every id, for tests that walk the full set.
     #[cfg(test)]
-    pub(super) const ALL: [Fixed; 9] = [
+    pub(super) const ALL: [Fixed; 10] = [
         Fixed::InvalidArguments,
         Fixed::OpenSessionFirst,
         Fixed::SelectionFromUser,
@@ -37,6 +39,7 @@ impl Fixed {
         Fixed::LostConnection,
         Fixed::Stopped,
         Fixed::ModeLowered,
+        Fixed::LastTabClosed,
         Fixed::UnknownAction,
         Fixed::Unavailable,
     ];
@@ -70,6 +73,9 @@ impl Fixed {
             }
             Self::ModeLowered => {
                 "Not run: this {browser} browser session ended because this chat's access mode was lowered; its tabs stay open. Open a new one with chrome_session if the new mode allows the work."
+            }
+            Self::LastTabClosed => {
+                "Not run: this {browser} browser session ended because its last tab was closed; the browser has no tab left from this chat. Open a new one with chrome_session."
             }
             Self::UnknownAction => {
                 "Not run: unknown {browser} action. Use chrome_status to find supported actions."

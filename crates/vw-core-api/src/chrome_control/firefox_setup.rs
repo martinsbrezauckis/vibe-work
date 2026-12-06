@@ -36,6 +36,7 @@ impl Core {
     ) -> Result<CommandResult, CoreError> {
         let chrome = &self.shared.chrome_control;
         let _held = chrome.lifecycle.lock().await;
+        let _ = chrome.config.setup_notice.take();
         self.shared.install_offers.take(
             &offer_id,
             &OfferKey::new(KIND, setup::PLUGIN, "firefox"),
@@ -44,34 +45,45 @@ impl Core {
         let state = chrome
             .dir()
             .ok_or_else(|| invalid(vw_vocabulary::texts::CHROME_NO_APP_FOLDER))?;
+        if !crate::command_origin::debug_api_acts(&self.shared, origin) {
+            chrome.config.linked_earlier.press(NAME);
+        }
         let recovered =
             super::owner::ensure_on_person_connect(&self.shared, origin, Browser::Firefox)
                 .await
                 .map_err(|reason| invalid(&reason))?;
-        setup::install_for(
+        if let Err(reason) = setup::install_for(
             &chrome.config,
             state,
             &self.shared.instructions.own_home,
             NAME,
-        )
-        .map_err(|e| invalid(&e))?;
+        ) {
+            if recovered && let Some(keys) = &self.shared.config.keys {
+                let _ = keys.delete_chrome_owner().await;
+                chrome
+                    .owner
+                    .credential_missing
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            return Err(invalid(&reason));
+        }
         chrome
             .set_browser_enabled(Browser::Firefox, true)
             .map_err(|e| invalid(&e))?;
         super::start_owner_for(&self.shared, Some(NAME)).await;
         super::switches::deliver(&self.shared).await?;
         if super::firefox_sharing::PAGE_SHARING_AVAILABLE {
-            return self
-                .firefox_addons()
-                .map(|result| Self::with_credential_notice(result, recovered));
+            return self.launch_firefox_addons().map(|result| {
+                Self::with_credential_notice(self.with_setup_notice(result), recovered)
+            });
         }
         super::owner::publish(&self.shared);
         Ok(Self::with_credential_notice(
-            CommandResult::ChromeControl {
+            self.with_setup_notice(CommandResult::ChromeControl {
                 view: super::commands::view(&self.shared),
                 offer: None,
                 hint: None,
-            },
+            }),
             recovered,
         ))
     }
@@ -81,13 +93,47 @@ impl Core {
             return Err(invalid(&super::firefox_sharing::page_sharing_unavailable()));
         }
         let config = &self.shared.chrome_control.config;
-        // A set-up Firefox gets its own host registration back first (a manifest the person or a cleanup removed,
-        // or one that changed): the add-on added next must find the helper. Another setup's file stays refused.
+        let _ = config.setup_notice.take();
+        // An ordinary Add-ons click repairs only this setup's own unchanged registration; it never presses
+        // Reconnect or overwrites an earlier link or changed allowed_extensions.
         if let Some(state) = self.shared.chrome_control.dir()
             && setup::registered(config, Some(state), NAME)
         {
             setup::repair_registrations(config, state, Some(NAME)).map_err(|e| invalid(&e))?;
         }
+        self.launch_firefox_addons()
+    }
+
+    pub(super) fn firefox_reconnect(&self, origin: Origin) -> Result<CommandResult, CoreError> {
+        let chrome = &self.shared.chrome_control;
+        let config = &chrome.config;
+        let _ = config.setup_notice.take();
+        let state = chrome
+            .dir()
+            .filter(|dir| setup::registered(config, Some(dir), NAME))
+            .ok_or_else(|| invalid("Connect Firefox first"))?;
+        if crate::command_origin::debug_api_acts(&self.shared, origin) {
+            return Err(invalid(if config.linked_earlier.offered(NAME) {
+                "Firefox is still linked to an earlier Vibe Work installation."
+            } else {
+                "Reconnect Firefox in Settings > Browser."
+            }));
+        }
+        config.linked_earlier.press(NAME);
+        setup::reconnect_registrations(config, state, NAME).map_err(|e| invalid(&e))?;
+        super::owner::publish(&self.shared);
+        Ok(self.with_setup_notice(CommandResult::ChromeControl {
+            view: super::commands::view(&self.shared),
+            offer: None,
+            hint: None,
+        }))
+    }
+
+    fn launch_firefox_addons(&self) -> Result<CommandResult, CoreError> {
+        if !super::firefox_sharing::PAGE_SHARING_AVAILABLE {
+            return Err(invalid(&super::firefox_sharing::page_sharing_unavailable()));
+        }
+        let config = &self.shared.chrome_control.config;
         // A current add-on already in Firefox (on or off) is managed in Add-ons; otherwise the bundled signed file
         // makes Firefox show its own install prompt.
         let sharing = super::firefox_sharing::view(&self.shared);

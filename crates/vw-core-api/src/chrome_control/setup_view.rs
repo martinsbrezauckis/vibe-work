@@ -57,7 +57,7 @@ pub(in crate::chrome_control) fn view_for(
     let blocked = problem::blocked(config, state, browser);
     let repair_failed = blocked
         || package.is_ok()
-            && state.is_some_and(|state| needs_repair(config, state, browser, receipt.is_some()));
+            && state.is_some_and(|state| repair_needed(config, state, browser, receipt.is_some()));
     ChromeSetupView {
         state: match (&receipt, profiles.is_empty()) {
             (Some(_), _) if repair_failed => SetupState::RepairRequired,
@@ -119,6 +119,21 @@ pub(in crate::chrome_control) fn view_for(
         extension_restart: None,
         profile_names_refused: None,
     }
+}
+
+/// The helper setup needs the person's attention. A registry value that points through another manifest file naming
+/// this helper is an earlier installation's link, not a broken setup: it is shown with its one Reconnect instead.
+/// The offer comes from the same read-only check Firefox uses and is recomputed on every read, never remembered.
+fn repair_needed(
+    config: &ChromeControlConfig,
+    state: &Path,
+    browser: &str,
+    receipted: bool,
+) -> bool {
+    let broken = needs_repair(config, state, browser, receipted);
+    let earlier = matches!(browser, "Google Chrome" | "Microsoft Edge")
+        && super::prior::refresh_offer(config, browser, state);
+    broken && !earlier
 }
 
 pub(super) fn needs_repair(

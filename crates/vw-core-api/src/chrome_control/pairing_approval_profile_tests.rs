@@ -240,6 +240,31 @@ async fn bounded<T>(step: &str, future: impl std::future::Future<Output = T>) ->
         .unwrap_or_else(|_| panic!("{step} timed out"))
 }
 
+/// The one pairing request sent after Connect (a fresh id, not the declined first request).
+const NEXT_ID: &str = "33333333-3333-4333-8333-333333333333";
+
+/// Waits for a settled owner after Connect, then returns the call log of the owner that now answers.
+///
+/// Connect restarts the owner. In this test the packaged helper is a dummy file, so the new owner never gets a pipe:
+/// every failed launch clears all open requests (`Owner::clear_connection`, `owner_connection.rs` supervise loop)
+/// and refuses work for a growing backoff. A request sent in that window is dropped on purpose. A real helper that
+/// connects does not clear anything. To get that state without timing luck the restarting owner is stopped (it is
+/// awaited, so no later clear can run) and the answering test owner takes its place, as before Connect.
+async fn owner_ready_after_connect(
+    core: &crate::Core,
+) -> std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>> {
+    let owner = &core.shared.chrome_control.owner;
+    bounded("restarting owner stop", owner.stop()).await;
+    assert!(!owner.is_running(), "the restarting owner must be gone");
+    let calls = owner.answering(|tool, _| match tool {
+        "owner.profileUnpair" => json!({"unpaired":true}),
+        "owner.pairing.approve" => json!({"approved":false}),
+        _ => json!({"applied":true}),
+    });
+    assert!(owner.is_running(), "the answering owner must be ready");
+    calls
+}
+
 type PromptReceiver = mpsc::UnboundedReceiver<(
     vw_gate::ConfirmationRequest,
     tokio::sync::oneshot::Sender<Confirmation>,
@@ -371,9 +396,12 @@ async fn connect_after_not_now_restores_a_deleted_owner_credential() {
             .is_some(),
         "a person-initiated Connect must restore the missing browser credential even after Not now"
     );
-    let next = "33333333-3333-4333-8333-333333333333";
-    let answer = pairing_presented(&core, &mut receive, next, "pairing after Connect").await;
+    let _calls = owner_ready_after_connect(&core).await;
+    // Exactly one request after the owner is ready: it must be presented once, with no second try.
+    let answer = pairing_presented(&core, &mut receive, NEXT_ID, "pairing after Connect").await;
     answer.send(Confirmation::Declined).unwrap();
+    settle().await;
+    assert!(receive.try_recv().is_err(), "one request is presented once");
     bounded("core shutdown", core.shutdown()).await;
     bounded("keys shutdown", keys.shutdown()).await;
 }

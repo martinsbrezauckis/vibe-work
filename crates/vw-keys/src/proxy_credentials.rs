@@ -9,7 +9,9 @@ use vw_vault::items::{ResourceKind, ResourcePermission, VaultResource};
 use vw_vault::{SecretString, Vault};
 
 pub(crate) const PROXIES: [&str; 3] = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"];
-const FIELD: &str = "proxyUrl";
+pub(crate) const ITEM_PREFIX: &str = "vibe-work-proxy-";
+pub(crate) const FIELD: &str = "proxyUrl";
+pub(crate) const SECRET_NAME: &str = "proxy password";
 
 pub(crate) fn protected(settings: &NetworkSettings) -> bool {
     !settings.proxy_credentials.is_empty()
@@ -36,7 +38,7 @@ pub(crate) fn store(
         register(&raw);
         let mut random = [0_u8; 16];
         getrandom::fill(&mut random).map_err(|_| KeyError::Internal)?;
-        let id = format!("vibe-work-proxy-{}", hex::encode(random));
+        let id = format!("{ITEM_PREFIX}{}", hex::encode(random));
         let now = now_ms();
         let item = VaultResource {
             id: id.clone(),
@@ -125,11 +127,15 @@ pub(crate) fn restore(
 
 /// Register the URL and userinfo before a confirmed stored credential can enter diagnostics.
 pub(crate) fn register(raw: &str) {
-    vw_secrets::register(vw_secrets::SecretKind::VaultValue, raw);
+    vw_secrets::register_named(vw_secrets::SecretKind::VaultValue, SECRET_NAME, raw);
     if let Ok(url) = url::Url::parse(raw) {
-        vw_secrets::register(vw_secrets::SecretKind::VaultValue, url.username());
+        vw_secrets::register_named(
+            vw_secrets::SecretKind::VaultValue,
+            SECRET_NAME,
+            url.username(),
+        );
         if let Some(password) = url.password() {
-            vw_secrets::register(vw_secrets::SecretKind::VaultValue, password);
+            vw_secrets::register_named(vw_secrets::SecretKind::VaultValue, SECRET_NAME, password);
         }
     }
 }

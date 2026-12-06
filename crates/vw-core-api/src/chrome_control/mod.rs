@@ -41,6 +41,8 @@ mod commands_view;
 mod connection_notice;
 mod content;
 mod deadline;
+#[cfg(all(test, windows, feature = "your-edge"))]
+mod earlier_link_card_tests;
 #[cfg(test)]
 #[cfg(feature = "your-edge")]
 mod edge_agent_tests;
@@ -145,6 +147,7 @@ mod pairing_removed_setup_tests;
 #[cfg(test)]
 mod pairing_removed_tests;
 pub use pairing::PairingState;
+pub use wayland_clipboard::WaylandClipboardView;
 #[cfg(test)]
 mod admission_order_tests;
 #[cfg(test)]
@@ -211,6 +214,7 @@ mod read_consent_tests;
 mod read_export_tests;
 #[cfg(test)]
 mod read_output_tests;
+mod wayland_clipboard;
 
 #[cfg(test)]
 mod output_secret_tests;

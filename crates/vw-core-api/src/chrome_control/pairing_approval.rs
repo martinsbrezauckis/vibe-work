@@ -95,6 +95,12 @@ impl Approvals {
             .retain(|other| !super::profile_ids::same(other, profile));
     }
 
+    /// Test seam: this identity waits after the person's "Not now".
+    #[cfg(all(test, windows, feature = "your-edge"))]
+    pub(super) fn decline_for_test(&self, profile: &str) {
+        self.declined().insert(profile.to_owned());
+    }
+
     /// The identities of this browser that wait after the person's "Not now".
     pub(super) fn declined_for(&self, browser: Browser) -> Vec<String> {
         self.declined()

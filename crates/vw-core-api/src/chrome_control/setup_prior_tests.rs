@@ -27,7 +27,7 @@ fn manifest(helper: &Path) -> Vec<u8> {
         .unwrap()
 }
 
-fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
+fn read(path: &Path) -> io::Result<Option<Foreign>> {
     read_foreign(path)
 }
 
@@ -42,9 +42,17 @@ fn a_key_naming_a_missing_manifest_is_replaced_and_said_once() {
     let old =
         t.0.join("old-lane/helper-install/native-host-manifest.json");
     let value = old.to_string_lossy().into_owned();
-    let replaced = registry("Google Chrome", KEY, Some(&value), &own, &ours, read)
-        .unwrap()
-        .expect("a missing manifest is stale");
+    let replaced = registry(
+        "Google Chrome",
+        KEY,
+        Some(&value),
+        &own,
+        &ours,
+        read,
+        &Linking::none(),
+    )
+    .unwrap()
+    .expect("a missing manifest is stale");
     assert_eq!(replaced.registry_value.as_deref(), Some(value.as_str()));
     assert_eq!(
         replaced.notice,
@@ -57,9 +65,17 @@ fn a_key_naming_a_missing_manifest_is_replaced_and_said_once() {
     // Edge's key naming this installation's own manifest path while that file is gone: rewritten by the ordinary
     // rule (no exact-value match needed), and still said once.
     let own_value = own.to_string_lossy().into_owned();
-    let replaced = registry("Microsoft Edge", KEY, Some(&own_value), &own, &ours, read)
-        .unwrap()
-        .expect("our own missing manifest is said too");
+    let replaced = registry(
+        "Microsoft Edge",
+        KEY,
+        Some(&own_value),
+        &own,
+        &ours,
+        read,
+        &Linking::none(),
+    )
+    .unwrap()
+    .expect("our own missing manifest is said too");
     assert_eq!(replaced.registry_value, None);
     assert!(
         replaced
@@ -79,25 +95,43 @@ fn a_key_whose_manifest_names_a_missing_helper_is_replaced() {
     let gone_helper = t.0.join("other/bin/chrome-control");
     std::fs::write(&other, manifest(&gone_helper)).unwrap();
     let value = other.to_string_lossy().into_owned();
-    let replaced = registry("Google Chrome", KEY, Some(&value), &own, &ours, read)
-        .unwrap()
-        .expect("a manifest naming a missing helper is stale");
+    let replaced = registry(
+        "Google Chrome",
+        KEY,
+        Some(&value),
+        &own,
+        &ours,
+        read,
+        &Linking::none(),
+    )
+    .unwrap()
+    .expect("a manifest naming a missing helper is stale");
     assert_eq!(replaced.registry_value.as_deref(), Some(value.as_str()));
     assert!(
         replaced.notice.contains(&gone_helper.display().to_string()),
         "{}",
         replaced.notice
     );
-    // A relative helper path is resolved against the manifest's folder.
+    // A relative helper path is resolved against the manifest's folder. The judged file stays held (no writer on
+    // Windows) until the result is dropped, so the next look follows the drop.
+    drop(replaced);
     std::fs::write(
         &other,
         br#"{"name":"com.vibework.chrome_control","path":"bin/chrome-control"}"#,
     )
     .unwrap();
     assert!(
-        registry("Google Chrome", KEY, Some(&value), &own, &ours, read)
-            .unwrap()
-            .is_some()
+        registry(
+            "Google Chrome",
+            KEY,
+            Some(&value),
+            &own,
+            &ours,
+            read,
+            &Linking::none()
+        )
+        .unwrap()
+        .is_some()
     );
 }
 
@@ -113,7 +147,16 @@ fn a_key_naming_another_live_setup_is_refused_with_its_path_and_the_way_out() {
     std::fs::write(&helper, b"helper").unwrap();
     std::fs::write(&other, manifest(&helper)).unwrap();
     let value = other.to_string_lossy().into_owned();
-    let error = registry("Google Chrome", KEY, Some(&value), &own, &ours, read).unwrap_err();
+    let error = registry(
+        "Google Chrome",
+        KEY,
+        Some(&value),
+        &own,
+        &ours,
+        read,
+        &Linking::none(),
+    )
+    .unwrap_err();
     assert_eq!(
         error,
         format!(
@@ -125,7 +168,18 @@ fn a_key_naming_another_live_setup_is_refused_with_its_path_and_the_way_out() {
     assert!(!error.contains("Try Connect again"));
     // An unrecognized manifest of another setup is refused the same way, never replaced.
     std::fs::write(&other, b"not json").unwrap();
-    assert!(registry("Google Chrome", KEY, Some(&value), &own, &ours, read).is_err());
+    assert!(
+        registry(
+            "Google Chrome",
+            KEY,
+            Some(&value),
+            &own,
+            &ours,
+            read,
+            &Linking::none()
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -135,11 +189,27 @@ fn nothing_there_or_this_installations_own_live_key_goes_on_silently() {
     let ours = state.join("bin/chrome-control");
     let own = state.join("host").join(format!("{HOST_NAME}.json"));
     assert_eq!(
-        registry("Google Chrome", KEY, None, &own, &ours, read),
+        registry(
+            "Google Chrome",
+            KEY,
+            None,
+            &own,
+            &ours,
+            read,
+            &Linking::none()
+        ),
         Ok(None)
     );
     assert_eq!(
-        registry("Google Chrome", KEY, Some("  "), &own, &ours, read),
+        registry(
+            "Google Chrome",
+            KEY,
+            Some("  "),
+            &own,
+            &ours,
+            read,
+            &Linking::none()
+        ),
         Ok(None)
     );
     std::fs::create_dir_all(ours.parent().unwrap()).unwrap();
@@ -149,7 +219,15 @@ fn nothing_there_or_this_installations_own_live_key_goes_on_silently() {
     // Forward slashes name the same file to Windows.
     let value = own.to_string_lossy().replace('\\', "/");
     assert_eq!(
-        registry("Microsoft Edge", KEY, Some(&value), &own, &ours, read),
+        registry(
+            "Microsoft Edge",
+            KEY,
+            Some(&value),
+            &own,
+            &ours,
+            read,
+            &Linking::none()
+        ),
         Ok(None)
     );
 }
@@ -203,3 +281,7 @@ fn a_host_folder_manifest_naming_a_missing_helper_is_replaced_a_live_one_named()
     std::fs::write(&ours, b"helper").unwrap();
     assert_eq!(folder("Google Chrome", &file, Some(&own), &ours), Ok(None));
 }
+
+/// Reconnect over an earlier registry link (tests in `setup_prior_linked_tests.rs`).
+#[path = "setup_prior_linked_tests.rs"]
+pub(super) mod linked_earlier;

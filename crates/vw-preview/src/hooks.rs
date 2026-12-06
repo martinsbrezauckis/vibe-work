@@ -362,6 +362,19 @@ impl PreviewHooks for Hooks {
         }
     }
 
+    fn main_load_uncommitted(&self, label: &str) -> Option<(Url, u64)> {
+        page_events::main_load_uncommitted(self, label)
+    }
+
+    fn main_load_failed_for(
+        &self,
+        label: &str,
+        token: Option<u64>,
+        record: &mut dyn FnMut(),
+    ) -> bool {
+        page_events::main_load_failed(self, label, token, record)
+    }
+
     fn current_url(&self, label: &str) -> Option<Url> {
         let state = self.0.lock();
         let session = state.session_of(label)?;

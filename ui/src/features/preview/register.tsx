@@ -17,6 +17,7 @@ import { createCapture } from "./capture";
 import { registerBrowserRoute } from "./browserRoutes";
 import { createPreviews } from "./store";
 import { reportPreviewVisibility } from "./visibility";
+import { startTrayBrowserUse } from "./trayBrowserUse";
 import { registerReloadKeys } from "./reloadKeys";
 
 /** Browser tab body loaded on demand when the tab is rendered. */
@@ -56,6 +57,7 @@ export function registerPreviewTab(app: App): () => void {
   const capture = createCapture(core);
   const removeReloadKeys = registerReloadKeys(app, previews, browser);
   const stopVisibility = reportPreviewVisibility(core, app, browser);
+  const stopTrayUse = startTrayBrowserUse(app, browser);
   const removeBody = app.panelTabs.register("browser", () => (
     <LazyPreviewTab previews={previews} browser={browser} capture={capture} />
   ));
@@ -89,6 +91,7 @@ export function registerPreviewTab(app: App): () => void {
     for (const stop of stopCount) stop();
     stopPreviewRequests();
     stopVisibility();
+    stopTrayUse();
     removeRoute();
     removeBody();
     previews.layout(null);

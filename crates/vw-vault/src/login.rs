@@ -164,7 +164,7 @@ pub fn password_of(item: &VaultItem) -> Option<SecretString> {
         return None;
     }
     let value = SecretString::exact(item.password.clone());
-    value.register_as(vw_secrets::SecretKind::VaultValue);
+    value.register_named(vw_secrets::SecretKind::VaultValue, &item.id);
     Some(value)
 }
 
@@ -177,7 +177,7 @@ pub fn copy_password_of(item: &VaultItem) -> Option<SecretString> {
         return None;
     }
     let value = SecretString::exact(item.password.clone());
-    value.register_as(vw_secrets::SecretKind::VaultValue);
+    value.register_named(vw_secrets::SecretKind::VaultValue, &item.id);
     Some(value)
 }
 

@@ -8,7 +8,15 @@ fn ours(value: Option<&str>, manifest: &str) -> bool {
 }
 
 fn names(value: &str, manifest: &str) -> bool {
-    value.replace('/', "\\").eq_ignore_ascii_case(manifest)
+    // Exact spelling, except the drive letter: in a case-sensitive Windows folder a differently cased name is another
+    // file, but `c:` and `C:` are the same drive. Any other spelling of this file is replaced through the caller's
+    // checked `stale` value instead.
+    let value = value.replace('/', "\\");
+    let (mut v, mut m) = (value.chars(), manifest.chars());
+    match (v.next(), m.next()) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(&b) && v.as_str() == m.as_str(),
+        _ => value == manifest,
+    }
 }
 
 /// The refusal for a key that names another setup's manifest, carries other values or children, or is being removed.

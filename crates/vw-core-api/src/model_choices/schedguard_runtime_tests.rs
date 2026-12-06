@@ -115,10 +115,12 @@ async fn run_case(manual_controls: bool, policy: &str) {
     } else {
         None
     };
+    // Run now and the persisted due time drive the two phases. Keep the next automatic
+    // occurrence outside the observation window even when starting the offline server is slow.
     let created = call(
         &before,
         "loops/create",
-        json!({"sessionId":sid,"interval":"30s","prompt":PROMPT}),
+        json!({"sessionId":sid,"interval":"1h","prompt":PROMPT}),
     )
     .await;
     let loop_id = created["loop"]["id"].as_str().unwrap();

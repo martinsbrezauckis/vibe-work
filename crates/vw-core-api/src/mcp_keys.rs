@@ -172,7 +172,7 @@ fn check_item(id: &str) -> Result<(), CoreError> {
     if id == vw_keys::DEBUG_TOKEN_ITEM {
         return Err(CoreError::new(
             ErrorCode::Denied,
-            vw_keyproxy::debug_token_chat_required(),
+            vw_keyproxy::DEBUG_TOKEN_OUTSIDE_TOOLS,
         ));
     }
     Ok(())

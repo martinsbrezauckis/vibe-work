@@ -1,9 +1,11 @@
-//! Per-tab inspection through the ordinary checked gateway, including Stop and chat lease rechecks.
+//! Grouped inspection through the ordinary checked gateway (one helper call per group of tabs, one answer for each
+//! tab), including Stop and chat lease rechecks.
 use super::{Arc, Shared, Value, json};
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-/// Only split an entirely valid, ordinary multi-tab request; invalid inputs keep the helper's existing refusal.
+/// Only an entirely valid, ordinary multi-tab request is answered tab by tab; invalid inputs keep the helper's existing
+/// refusal.
 pub(super) fn eligible(tool: &str, args: &Value, previous: Option<&str>) -> bool {
     if tool != "chrome_execute" || args["action"] != "tabs.inspect_other" || previous.is_some() {
         return false;
@@ -62,7 +64,107 @@ fn reason_descriptions() -> Value {
     })
 }
 
-/// The same per-tab gateway is used in every connected browser. A global failure stops further dispatch.
+/// The most tabs the helper answers in one call.
+const GROUP: usize = 32;
+
+/// The row of one tab when the helper's one answer for its group failed, or did not say more than that: the answer's own
+/// status, with the kind of reason only the receipt's status and the core's own error choose (see [`reason`]).
+fn answer_item(answer: &Value) -> Value {
+    let body = &answer["vwMcpResult"]["structuredContent"];
+    let mut item = json!({});
+    // A copied adapter diagnostic can select wording, not the receipt's outcome. Only MCP/core errors and the broker's
+    // provenance marker override an explicit receipt status.
+    let core_error = body.get("untrustedPageContent").is_none() && !body["error"].is_null();
+    let status = if answer["vwMcpResult"]["isError"] == true
+        || body["brokerFailure"] == true
+        || core_error
+    {
+        "failed"
+    } else {
+        body["status"].as_str().unwrap_or("failed")
+    };
+    item["status"] = json!(status);
+    if status != "completed" {
+        item["reason"] = json!(reason(status, body));
+    }
+    if let Some(content) = body.get("untrustedPageContent") {
+        item["untrustedPageContent"] = content.clone();
+    } else if let Some(error) = body.get("error") {
+        item["untrustedPageContent"] = json!({"error":error});
+    }
+    if let Some(guard) = body.get("promptGuard") {
+        item["promptGuard"] = guard.clone();
+    }
+    item
+}
+
+/// The rows of one group of tabs from the helper's one answer. A completed answer that lists tabs accounts for every
+/// requested tab: a record (`data.tabs`), a refusal the helper made itself (`refusedTabs`, a field of the helper beside
+/// `data`, like `hostError`: its code may choose the kind), or a failure of the browser for that tab (`data.unavailable`,
+/// inside the browser's own data: only the closed list the core maps itself chooses the kind). Any other answer is the
+/// answer for each tab of the group.
+fn rows(answer: &Value, group: &[Value]) -> Vec<(Value, Value)> {
+    let whole = answer_item(answer);
+    let payload = &whole["untrustedPageContent"];
+    let Some(tabs) = payload["data"]["tabs"]
+        .as_array()
+        .filter(|_| whole["status"] == "completed")
+    else {
+        return group.iter().map(|id| (id.clone(), whole.clone())).collect();
+    };
+    let refused = payload["refusedTabs"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let unavailable = payload["data"]["unavailable"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    group
+        .iter()
+        .map(|id| {
+            let mut item = json!({});
+            if let Some(tab) = tabs.iter().find(|tab| tab["tabId"] == *id) {
+                item["status"] = json!("completed");
+                let mut one_tab = payload.clone();
+                one_tab["data"]["tabs"] = json!([tab]);
+                if let Some(data) = one_tab["data"].as_object_mut() {
+                    data.remove("unavailable");
+                }
+                if let Some(object) = one_tab.as_object_mut() {
+                    object.remove("refusedTabs");
+                }
+                item["untrustedPageContent"] = one_tab;
+                if let Some(guard) = whole.get("promptGuard") {
+                    item["promptGuard"] = guard.clone();
+                }
+            } else if let Some((row, owned)) = refused
+                .iter()
+                .map(|row| (row, true))
+                .chain(unavailable.iter().map(|row| (row, false)))
+                .find(|(row, _)| row["tabId"] == *id)
+            {
+                let code = row["code"].as_str().unwrap_or_default();
+                item["status"] = json!("failed");
+                item["reason"] = json!(if owned {
+                    reason("failed", &json!({"error":{"code":code}}))
+                } else if matches!(code, "TARGET_CLOSED" | "window_closed") {
+                    "TARGET_CLOSED"
+                } else {
+                    "UNAVAILABLE"
+                });
+                item["untrustedPageContent"] =
+                    json!({"error":{"code":row["code"],"message":row["message"]}});
+            } else {
+                item["status"] = json!("failed");
+                item["reason"] = json!("UNAVAILABLE");
+                item["untrustedPageContent"] =
+                    json!({"error":{"message":"The answer did not include this tab."}});
+            }
+            (id.clone(), item)
+        })
+        .collect()
+}
+
+/// One helper call for each group of up to 32 tabs, in every connected browser. A global failure stops further dispatch.
 pub(super) async fn run(
     shared: &Arc<Shared>,
     session: &str,
@@ -79,11 +181,10 @@ pub(super) async fn run(
     let mut partial = false;
     // The agent listener itself times out at 40 s. Reserve time to return all undispatched IDs.
     let cutoff = tokio::time::Instant::now() + Duration::from_secs(35);
-    for id in ids {
-        let mut one = args.clone();
-        one["args"]["tabIds"] = json!([id]);
-        let mut item = json!({});
-        if stopped.is_none() {
+    for group in ids.chunks(GROUP) {
+        let group_rows: Vec<(Value, Value)> = if stopped.is_none() {
+            let mut one = args.clone();
+            one["args"]["tabIds"] = json!(group);
             let remaining = cutoff
                 .saturating_duration_since(tokio::time::Instant::now())
                 .min(super::super::deadline::remaining(Duration::from_secs(35)));
@@ -93,53 +194,29 @@ pub(super) async fn run(
             )
             .await
             {
-                Ok(Ok(answer)) => {
-                    let body = &answer["vwMcpResult"]["structuredContent"];
-                    // A copied adapter diagnostic can select wording, not the receipt's
-                    // outcome. Only MCP/core errors and the broker's provenance marker
-                    // override an explicit receipt status.
-                    let core_error =
-                        body.get("untrustedPageContent").is_none() && !body["error"].is_null();
-                    let status = if answer["vwMcpResult"]["isError"] == true
-                        || body["brokerFailure"] == true
-                        || core_error
-                    {
-                        "failed"
-                    } else {
-                        body["status"].as_str().unwrap_or("failed")
-                    };
-                    item["status"] = json!(status);
-                    if status != "completed" {
-                        partial = true;
-                        item["reason"] = json!(reason(status, body));
-                    }
-                    if let Some(content) = body.get("untrustedPageContent") {
-                        item["untrustedPageContent"] = content.clone();
-                    } else if let Some(error) = body.get("error") {
-                        item["untrustedPageContent"] = json!({"error":error});
-                    }
-                    if let Some(guard) = body.get("promptGuard") {
-                        item["promptGuard"] = guard.clone();
-                    }
-                }
+                Ok(Ok(answer)) => rows(&answer, group),
                 Ok(Err(error)) => {
-                    partial = true;
-                    item = json!({"status":"not_run","reason":"STOPPED"});
                     stopped = Some(error);
+                    let item = json!({"status":"not_run","reason":"STOPPED"});
+                    group.iter().map(|id| (id.clone(), item.clone())).collect()
                 }
                 Err(_) => {
-                    partial = true;
-                    item = json!({"status":"unknown","reason":"UNKNOWN"});
                     stopped = Some(
                         "The inspection reached its time limit; later tabs were not inspected."
                             .to_owned(),
                     );
+                    let item = json!({"status":"unknown","reason":"UNKNOWN"});
+                    group.iter().map(|id| (id.clone(), item.clone())).collect()
                 }
             }
         } else {
-            item = json!({"status":"not_run","reason":"STOPPED"});
+            let item = json!({"status":"not_run","reason":"STOPPED"});
+            group.iter().map(|id| (id.clone(), item.clone())).collect()
+        };
+        for (id, item) in group_rows {
+            partial |= item["status"] != "completed";
+            results.push(json!({"tabId":id,"result":item}));
         }
-        results.push(json!({"tabId":id,"result":item}));
     }
     let mut body = json!({"action":"tabs.inspect_other","status":if partial {"partial"} else {"completed"},"results":results,
         "reasonDescriptions":reason_descriptions(),

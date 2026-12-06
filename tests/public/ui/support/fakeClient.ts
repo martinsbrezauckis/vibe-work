@@ -126,6 +126,7 @@ export interface FakeClient extends CoreClient {
   revealFolder: ReturnType<typeof vi.fn<(path: string) => Promise<void>>>;
   /** The app's own config file, opened by the Open button of a repair notice (default: opened). */
   openConfigFile: ReturnType<typeof vi.fn<() => Promise<"shown">>>;
+  openVaultFolder: ReturnType<typeof vi.fn<() => Promise<void>>>;
   openLink: ReturnType<typeof vi.fn<(url: string) => Promise<void>>>;
   openMailLink: ReturnType<typeof vi.fn<(url: string) => Promise<void>>>;
   cliSharing: ReturnType<
@@ -321,6 +322,7 @@ export function fakeClient(kind: CoreClient["kind"] = "fake"): FakeClient {
     openConfigFile: vi.fn<() => Promise<"shown">>(() =>
       Promise.resolve("shown"),
     ),
+    openVaultFolder: vi.fn<() => Promise<void>>(() => Promise.resolve()),
     openLink: vi.fn<(url: string) => Promise<void>>(() => Promise.resolve()),
     openMailLink: vi.fn<(url: string) => Promise<void>>(() =>
       Promise.resolve(),

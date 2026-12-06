@@ -19,8 +19,9 @@ import { useApp } from "../shell/AppContext";
 import { useCoreState } from "../shell/hooks";
 import { runningTurnId } from "../composer/model/session";
 
-/** What the line says: waiting (a browser call is held) or paused (nothing held yet). Words: the vocabulary file. */
-export function pausedLineText(waiting: boolean, place: string): string {
+/** What the line says: tab moved, waiting (a browser call is held) or paused (nothing held yet). Words: the vocabulary file. */
+export function pausedLineText(waiting: boolean, place: string, reason?: string | null): string {
+  if (reason === "tab_moved") return TEXT.pausedBrowserTabMoved;
   return waiting ? TEXT.pausedBrowserWaiting : wording(TEXT.pausedBrowserLine, { place });
 }
 
@@ -33,7 +34,8 @@ export function PausedLine({ sessionId }: { sessionId: string }): ReactElement |
   const stopRequested = useStore(app.composer.store, (s) => s.stopRequested[sessionId]);
   const stopping = stopRequested !== undefined && (turnId === null || stopRequested === turnId);
   const browser = stopping ? null : paused.browser;
-  const text = browser === null ? null : pausedLineText(browser.waiting, browser.place);
+  const text =
+    browser === null ? null : pausedLineText(browser.waiting, browser.place, browser.reason);
   useEffect(() => {
     if (text !== null) announce(text);
   }, [text]);

@@ -318,6 +318,7 @@ impl McpResolver for Resolver {
             {
                 return Err(McpRefusal::NotAllowed);
             }
+            key.register_named(vw_secrets::SecretKind::ConnectorCredential, &binding.server);
             let value = if binding.bearer {
                 Zeroizing::new(format!("Bearer {}", key.expose()))
             } else {

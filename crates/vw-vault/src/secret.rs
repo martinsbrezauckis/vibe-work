@@ -39,6 +39,11 @@ impl SecretString {
         vw_secrets::register(kind, &self.0);
     }
 
+    /// Registers the stored value with the entry's display name for Debug API markers.
+    pub fn register_named(&self, kind: vw_secrets::SecretKind, name: &str) {
+        vw_secrets::register_named(kind, name, &self.0);
+    }
+
     /// The value. Callers keep the borrow short and never log or format it.
     #[must_use]
     pub fn expose(&self) -> &str {

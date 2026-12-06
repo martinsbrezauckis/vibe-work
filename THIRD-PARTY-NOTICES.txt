@@ -116,7 +116,7 @@ Production dependency notices
 -----------------------------
 
 The npm closure below contains 182 production packages of the user interface. The Cargo rows
-contain 652 unique package/version/licence/source records of the shipped binaries; each lists the
+contain 654 unique package/version/licence/source records of the shipped binaries; each lists the
 supported target graphs that include it. Build-only and test-only dependencies are excluded.
 
 npm production dependency closure
@@ -343,6 +343,7 @@ Cargo normal dependency graphs
 - atomic_refcell@0.1.14 — Apache-2.0 OR MIT; crates.io; linux
 - axum@0.8.9 — MIT; crates.io; linux,macos,windows
 - axum-core@0.5.6 — MIT; crates.io; linux,macos,windows
+- base64@0.21.7 — MIT OR Apache-2.0; crates.io; macos
 - base64@0.22.1 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - base64@0.23.1 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - base64ct@1.8.3 — Apache-2.0 OR MIT; crates.io; linux,macos,windows
@@ -789,6 +790,7 @@ Cargo normal dependency graphs
 - stringprep@0.1.5 — MIT/Apache-2.0; crates.io; linux
 - strsim@0.11.1 — MIT; crates.io; linux,macos,windows
 - subtle@2.6.1 — BSD-3-Clause; crates.io; linux,macos,windows
+- swift-rs@1.0.8 — MIT OR Apache-2.0; crates.io; macos
 - syn@1.0.109 — MIT OR Apache-2.0; crates.io; linux
 - syn@2.0.119 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - syn@3.0.6 — MIT OR Apache-2.0; crates.io; linux,macos,windows

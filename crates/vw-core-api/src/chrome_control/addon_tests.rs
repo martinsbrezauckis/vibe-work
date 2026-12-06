@@ -138,8 +138,8 @@ fn labels_states() {
             },
             Probe::Unknown,
             S::OtherOwner,
-            "Paired with another Vibe Work",
-            Some(A::OpenPairingPage),
+            "Chrome is still linked to an earlier Vibe Work installation.",
+            Some(A::Reconnect),
         ),
         (
             "ticket issued",

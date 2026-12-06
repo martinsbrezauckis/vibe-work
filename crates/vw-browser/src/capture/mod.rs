@@ -31,6 +31,7 @@ pub mod page;
 mod pdf_links;
 mod restore;
 mod run;
+pub(crate) use run::read_reason;
 pub mod shot;
 pub mod single_html;
 pub mod structure;

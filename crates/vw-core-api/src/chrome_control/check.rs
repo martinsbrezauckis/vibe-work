@@ -230,17 +230,27 @@ fn subagent_reason(browser: super::agent_browser::Browser) -> String {
 }
 /// `chrome_status`'s action list: each action says whether this chat's current mode allows it, and if not, the modes
 /// that would. Read at each call, so a mode change shows at once; the call-time [`authorize`] stays the authority.
-pub(super) fn annotate_modes(shared: &Shared, session: &str, tool: &str, result: &mut Value) {
+pub(super) fn annotate_modes(
+    shared: &Shared,
+    session: &str,
+    tool: &str,
+    args: &Value,
+    result: &mut Value,
+) {
     if tool != "chrome_status" {
         return;
     }
     super::profile_agent::names(&shared.chrome_control, result);
-    let selected_profile = shared
-        .chrome_control
-        .chat_profiles
-        .lock_or_recover()
-        .get(session)
-        .cloned();
+    // The profile the agent asked about decides the advertised actions; the chat's own selection is only
+    // the default for a status call that names none (an unselected but connected Safari must still list its actions).
+    let selected_profile = requested_profile(args, result).or_else(|| {
+        shared
+            .chrome_control
+            .chat_profiles
+            .lock_or_recover()
+            .get(session)
+            .cloned()
+    });
     super::capabilities::filter(result, selected_profile.as_deref());
     let tier = mode(shared, session).as_deref().and_then(Tier::from_mode);
     // Older helpers can return delivery events or permission names among executable features.
@@ -309,6 +319,23 @@ pub(super) fn annotate_modes(shared: &Shared, session: &str, tool: &str, result:
         if action == "page.key" && tier.is_none_or(|tier| tier < Tier::AcceptEdits) {
             row["typingKeysNeed"] = json!(Tier::AcceptEdits.required_label());
         }
+    }
+}
+/// The `profileId` of a status request. A bare browser name (`safari`) means that browser's one connected
+/// profile; an id that matches nothing stays as asked, so no other profile's actions are shown for it.
+fn requested_profile(args: &Value, result: &Value) -> Option<String> {
+    let asked = args["profileId"].as_str().filter(|id| !id.is_empty())?;
+    let profiles = result["structuredContent"]["profiles"].as_array()?;
+    let mut named = profiles
+        .iter()
+        .filter_map(|p| p["profileId"].as_str())
+        .filter(|id| {
+            id.split_once(':')
+                .is_some_and(|(browser, _)| browser == asked)
+        });
+    match (named.next(), named.next()) {
+        (Some(only), None) if !asked.contains(':') => Some(only.to_owned()),
+        _ => Some(asked.to_owned()),
     }
 }
 /// A subagent never drives an external browser session, also not through a path that asks the person first
@@ -422,7 +449,13 @@ mod tests {
     async fn chrome_status_does_not_invent_an_unknown_store_state() {
         let fixture = crate::feature_test_core::Fixture::new().await;
         let mut reply = json!({"structuredContent":{"profiles":[]}});
-        annotate_modes(&fixture.core.shared, "s", "chrome_status", &mut reply);
+        annotate_modes(
+            &fixture.core.shared,
+            "s",
+            "chrome_status",
+            &serde_json::Value::Null,
+            &mut reply,
+        );
         fixture.finish().await;
         assert_eq!(
             reply["structuredContent"].get("chromeExtensionStore"),
@@ -563,7 +596,13 @@ mod unsupported_tests {
             "profiles":[{"features":["client.selection","page.dragdrop","page.drag","page.read"]}],
             "capabilities":{"actions":[{"action":"client.selection"},{"action":"page.dragdrop"},{"action":"page.drag"}]}
         }});
-        annotate_modes(&fixture.core.shared, "s", "chrome_status", &mut reply);
+        annotate_modes(
+            &fixture.core.shared,
+            "s",
+            "chrome_status",
+            &serde_json::Value::Null,
+            &mut reply,
+        );
         assert_eq!(
             reply["structuredContent"]["profiles"][0]["features"],
             json!(["page.drag", "page.read"])
@@ -608,6 +647,10 @@ mod unsupported_tests {
         fixture.finish().await;
     }
 }
+
+#[cfg(test)]
+#[path = "status_profile_request_tests.rs"]
+mod status_profile_request_tests;
 
 #[cfg(test)]
 #[path = "check_subagent_tests.rs"]

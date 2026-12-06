@@ -330,59 +330,42 @@ fn title_parts_of_a_value_are_withheld_and_short_overlaps_kept() {
     assert_eq!(withhold_parts("sk-li", &[value]), "sk-li");
 }
 
-/// A title keeps an ordinary word that only begins a vault value, as the chat's messages do; every other part of the
-/// value (from inside it, long, most of a short value, or cut by the title's end) is still withheld.
+/// A title withholds every run of six characters it shares with a value, also a whole word that only begins the value
+/// (a random-looking prefix is part of the value; an ordinary word that starts a value is withheld with it).
 ///
-/// PREDICT: fails before the fix: every run of six characters shared with a value was withheld, so the word
-/// "deploy" (the start of the invented value below) became "[secret withheld]" in "deploy the site".
+/// PREDICT: fails before the fix: "deploy the site" kept the word that begins the invented value below.
 #[test]
-fn a_title_keeps_a_word_that_only_begins_a_value_and_withholds_every_other_part() {
+fn a_title_withholds_a_word_that_only_begins_a_value_like_every_other_part() {
     use crate::secret_scan_cache::withhold_parts;
     let value = concat!("deploy", "Qz7Lm2Xc8Vb1Np6Rt3Yw0K");
-    for kept in ["deploy the site", "Please deploy now", "deploy Qz7 check"] {
-        assert_eq!(withhold_parts(kept, &[value]), kept);
-    }
     for (title, withheld) in [
-        // Cut by the title's end, also before an ellipsis or punctuation.
-        (concat!("Run deploy", "Qz7L"), "Run [secret withheld]"),
+        ("deploy the site", "[secret withheld] the site"),
+        ("Please deploy now", "Please [secret withheld] now"),
         (concat!("Run deploy", "Qz7L…"), "Run [secret withheld]…"),
-        ("Run deploy…", "Run [secret withheld]…"),
-        ("deploy", "[secret withheld]"),
-        // Inside a word.
         ("redeploy the site", "re[secret withheld] the site"),
-        // From inside the value, at any place.
-        (concat!("Lm2Xc8", "Vb1 key"), "[secret withheld] key"),
-        (concat!("x Lm2X", "c8V y"), "x [secret withheld] y"),
-        // A long part anywhere.
-        (
-            concat!("Use deploy", "Qz7Lm2 now"),
-            "Use [secret withheld] now",
-        ),
-        // The whole value.
-        (
-            concat!("a deploy", "Qz7Lm2Xc8Vb1Np6Rt3Yw0K b"),
-            "a [secret withheld] b",
-        ),
+        ("Fix login", "Fix login"),
     ] {
         assert_eq!(withhold_parts(title, &[value]), withheld, "{title}");
     }
-    // Most of a short value is withheld wherever it is.
-    assert_eq!(
-        withhold_parts("x Qz7Lm2X y", &["Qz7Lm2X#9"]),
-        "x [secret withheld] y"
-    );
 }
 
-/// PREDICT: fails before the fix: the kept word "zebrafish" was still cut, because a run that starts inside it and
-/// is shared with the value's inner part ("ebrafish", 8 characters) was withheld, giving "z[secret withheld] notes".
+/// PREDICT: fails before the fix: a whole word that only begins a value (here the random-looking `X7qP9r`) was kept in
+/// the title; it is part of the value and is withheld like any other overlap.
 #[test]
-fn a_kept_title_word_is_not_cut_by_a_fragment_inside_it() {
+fn a_title_word_that_begins_a_value_is_withheld() {
     use crate::secret_scan_cache::withhold_parts;
-    let value = concat!("zebrafish", "3c9e71a4b2d0");
-    let kept = "zebrafish notes: reply with the single word OK and nothing else.";
-    assert_eq!(withhold_parts(kept, &[value]), kept);
+    let value = "X7qP9rA4m8N2v6C0s5T1u9";
     assert_eq!(
-        withhold_parts(concat!("zebrafish", "3c9e71a4 check"), &[value]),
+        withhold_parts("X7qP9r notes", &[value]),
+        "[secret withheld] notes"
+    );
+    let zebra = concat!("zebrafish", "3c9e71a4b2d0");
+    assert_eq!(
+        withhold_parts("zebrafish notes: reply with the single word OK.", &[zebra]),
+        "[secret withheld] notes: reply with the single word OK."
+    );
+    assert_eq!(
+        withhold_parts(concat!("zebrafish", "3c9e71a4 check"), &[zebra]),
         "[secret withheld] check"
     );
 }

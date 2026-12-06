@@ -400,6 +400,13 @@ export const SETTINGS_INDEX: readonly SettingEntry[] = [
     description: "",
     keywords: "browser builtin built-in availability enable disable",
   },
+  {
+    id: "builtin-hidden-input",
+    category: "browser",
+    label: "Let the agent use the browser while Vibe Work is hidden",
+    description: "",
+    keywords: "browser builtin built-in hidden background minimized tray agent input",
+  },
   ...(
     [
       ["builtin", "Vibe Work browser"],

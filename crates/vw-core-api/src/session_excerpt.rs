@@ -87,7 +87,10 @@ impl Core {
         let last_answer = last.iter().rev().find_map(|e| message_text(e, "assistant"));
         let title = shared.names.display_title(&shared.store, session_id);
         Ok(SessionExcerptView {
-            title: bounded(&withhold(&title), MAX_TITLE),
+            title: bounded(
+                &crate::title_guard::withhold_title(shared, &title),
+                MAX_TITLE,
+            ),
             first_user: first_user.map(|text| bounded(&withhold(&text), MAX_MESSAGE)),
             last_answer: last_answer.map(|text| bounded(&withhold(&text), MAX_MESSAGE)),
         })

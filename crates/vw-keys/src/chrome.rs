@@ -25,7 +25,7 @@ fn generate() -> Result<SecretString, KeyError> {
         getrandom::fill(bytes.as_mut()).map_err(|_| KeyError::Internal)?;
         if valid(&bytes) {
             let encoded = SecretString::new(hex::encode(bytes.as_ref()));
-            encoded.register_as(vw_secrets::SecretKind::VaultValue);
+            encoded.register_named(vw_secrets::SecretKind::VaultValue, "Chrome owner key");
             return Ok(encoded);
         }
     }
@@ -56,7 +56,7 @@ impl KeyService {
         blocking(move || {
             let secret = vault.device_store().get(&account)?;
             if let Some(secret) = &secret {
-                secret.register_as(vw_secrets::SecretKind::VaultValue);
+                secret.register_named(vw_secrets::SecretKind::VaultValue, "Chrome owner key");
             }
             Ok(secret)
         })

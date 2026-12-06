@@ -280,3 +280,27 @@ async fn app_preview_page_tools_wait_while_paused_at_the_receipt_and_at_dispatch
     }
     f.finish().await;
 }
+
+#[tokio::test]
+async fn timed_out_wait_returns_tab_moved_text_only_for_tab_moved_reason() {
+    let core = core("pause-gate-tab-moved", true).await;
+    core.shared.paused_tools.pause_with_reason(
+        "a",
+        BROWSER,
+        "Chrome",
+        Some(crate::paused_tools::TAB_MOVED_REASON),
+    );
+    assert_eq!(
+        wait(&core.shared, "a", std::time::Duration::from_millis(20)).await,
+        Err(crate::paused_tools::TAB_MOVED.to_owned())
+    );
+    core.shared.paused_tools.resume("a", None);
+    core.shared
+        .paused_tools
+        .pause_with_reason("a", BROWSER, "Chrome", Some("other_reason"));
+    assert_eq!(
+        wait(&core.shared, "a", std::time::Duration::from_millis(20)).await,
+        Err(crate::paused_tools::TIMED_OUT.to_owned())
+    );
+    core.shutdown().await;
+}

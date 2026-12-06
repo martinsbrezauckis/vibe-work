@@ -728,9 +728,13 @@ impl Core {
             Command::Processes { request } => Ok(CommandResult::Processes {
                 result: self.processes(origin, request).await?,
             }),
-            Command::Secrets { request } => Ok(CommandResult::Secrets {
-                result: crate::secrets::execute(&self.shared, request).await?,
-            }),
+            Command::Secrets { request } => {
+                let mut result = crate::secrets::execute(&self.shared, request).await?;
+                if origin == Origin::DebugApi {
+                    crate::title_guard::withhold_listing(&self.shared, &mut result);
+                }
+                Ok(CommandResult::Secrets { result })
+            }
             Command::Safety { request } => Ok(CommandResult::Safety {
                 result: crate::safety::execute(&self.shared, request)?,
             }),
@@ -763,9 +767,7 @@ impl Core {
                 "the window chooses folders in the native dialog (Choose folder)",
             ));
         }
-        self.shared
-            .gate
-            .register_picked_folder(std::path::Path::new(path))
+        self.register_picked_folder(std::path::Path::new(path))
             .map_err(|error| {
                 CoreError::new(
                     ErrorCode::InvalidParams,

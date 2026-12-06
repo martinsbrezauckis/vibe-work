@@ -62,6 +62,8 @@ async fn read_helper_stderr(
     mut diagnostic: impl FnMut(&str),
 ) -> Option<&'static str> {
     const PREFIXES: [&[u8]; 2] = [b"Firefox BiDi deadline: ", b"Firefox BiDi late reply: "];
+    const FIREFOX_CLEANUP_UNCONFIRMED: &[u8] =
+        b"OWNER_CLOSED: Firefox cleanup was not confirmed within 3 seconds";
     let mut refusal = Vec::with_capacity(4096);
     let mut chunk = [0; 1024];
     let mut line = [0; 600];
@@ -77,9 +79,10 @@ async fn read_helper_stderr(
         for &byte in &chunk[..count] {
             if byte == b'\n' {
                 if !invalid
-                    && PREFIXES
-                        .iter()
-                        .any(|prefix| line[..length].starts_with(prefix))
+                    && (&line[..length] == FIREFOX_CLEANUP_UNCONFIRMED
+                        || PREFIXES
+                            .iter()
+                            .any(|prefix| line[..length].starts_with(prefix)))
                 {
                     if forwarded < 200 {
                         // Every retained byte is printable ASCII, so conversion cannot fail.

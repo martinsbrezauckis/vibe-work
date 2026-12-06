@@ -113,3 +113,16 @@ async fn stderr_caps_diagnostics_but_keeps_draining() {
     assert!(lines[..200].iter().all(|line| line == DEADLINE));
     assert_eq!(lines[200], "further helper diagnostics suppressed");
 }
+
+#[tokio::test]
+async fn stderr_forwards_only_the_fixed_firefox_cleanup_diagnostic() {
+    const CLEANUP: &str = "OWNER_CLOSED: Firefox cleanup was not confirmed within 3 seconds";
+    let input =
+        format!("OWNER_CLOSED: core pipe closed\n{CLEANUP} extra data\n{CLEANUP}\n{CLEANUP}");
+    let mut lines = Vec::new();
+    assert_eq!(
+        read_helper_stderr(input.as_bytes(), |line| lines.push(line.to_owned())).await,
+        None
+    );
+    assert_eq!(lines, [CLEANUP]);
+}

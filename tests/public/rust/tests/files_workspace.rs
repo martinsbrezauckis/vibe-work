@@ -344,9 +344,24 @@ async fn path2_a_folder_chosen_through_a_symbolic_link_opens_and_links_out_of_it
         "the inner link was listed: {inside}"
     );
 
-    // A project keeps the link spelling as its main folder; after a restart (nothing picked) it still lists.
+    // A project made through the link is saved by the folder's REAL path.
+    // After a restart (nothing picked) that saved path lists; the link spelling alone is not admitted; a link out of
+    // the project stays refused.
     let made = run(&rig, json!({"type":"projects","request":{"op":"create","name":"Linked","mainFolder":link.to_string_lossy()}})).await;
     made.unwrap();
+    let real = std::fs::canonicalize(&canonical).unwrap();
+    assert_ne!(real, link, "the link must differ from the real folder");
+    let saved = serde_json::to_value(
+        run(&rig, json!({"type":"projects","request":{"op":"list"}}))
+            .await
+            .unwrap(),
+    )
+    .unwrap()
+    .to_string();
+    assert!(
+        saved.contains(real.to_str().unwrap()) && !saved.contains(link.to_str().unwrap()),
+        "the project must save the real path {real:?}, not the link {link:?}: {saved}"
+    );
     rig.core.shutdown().await;
     let data = repo.data.clone();
     let rig = script_core_with("folder-through-link-again", &[], move |config| {
@@ -354,12 +369,22 @@ async fn path2_a_folder_chosen_through_a_symbolic_link_opens_and_links_out_of_it
         config.projects_dir = Some(projects);
     })
     .await;
-    let listed = run(&rig, explore(&link.to_string_lossy())).await;
+    let listed = run(&rig, explore(&real.to_string_lossy())).await;
     let listed = serde_json::to_value(
-        listed.unwrap_or_else(|e| panic!("project folder after a restart: {e:?}")),
+        listed.unwrap_or_else(|e| panic!("the project's saved real path after a restart: {e:?}")),
     )
     .unwrap();
     assert!(listed.to_string().contains("notes.txt"), "{listed}");
+    let by_link = run(&rig, explore(&link.to_string_lossy())).await;
+    assert!(
+        by_link.is_err(),
+        "the link spelling alone was admitted after a restart: {by_link:?}"
+    );
+    assert!(
+        run(&rig, explore(&real.join("escape").to_string_lossy()))
+            .await
+            .is_err()
+    );
     assert!(
         run(&rig, explore(&link.join("escape").to_string_lossy()))
             .await

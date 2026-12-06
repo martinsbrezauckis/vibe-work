@@ -687,6 +687,22 @@ pub(super) async fn keyring_blocked(shared: &Arc<Shared>) -> Option<&'static str
         .then_some(vw_vocabulary::texts::CHROME_OWNER_STORE_UNAVAILABLE)
 }
 
+/// Refreshes the cached missing-credential fact from the key service. Read-only: it never creates a credential,
+/// and an unreadable key service leaves the last known fact (that case has its own diagnosis).
+pub(super) async fn probe_credential(shared: &Shared) {
+    let Some(keys) = shared.config.keys.as_ref() else {
+        return;
+    };
+    let Ok(secret) = keys.chrome_owner().await else {
+        return;
+    };
+    let missing = secret.is_none();
+    let flag = &shared.chrome_control.owner.credential_missing;
+    if flag.swap(missing, std::sync::atomic::Ordering::SeqCst) != missing {
+        publish(shared);
+    }
+}
+
 /// Creates a missing browser owner only for a person's Connect or Setup command. Callers hold
 /// the browser lifecycle lock; reads, startup and agent window opens must never call this.
 pub(super) async fn ensure_on_person_connect(

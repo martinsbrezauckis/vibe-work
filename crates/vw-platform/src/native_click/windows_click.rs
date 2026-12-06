@@ -40,6 +40,45 @@ pub fn click(
     }
 }
 
+/// Whether the app window itself (the root of the browser's host) is hidden to the tray or minimized. A hidden pane in
+/// a visible window is not.
+///
+/// # Safety
+/// `root` is the live root window of this controller's host, read on its UI thread.
+unsafe fn window_hidden(root: HWND) -> bool {
+    // SAFETY: both calls only read the state of a window handle.
+    root.is_invalid() || unsafe { !IsWindowVisible(root).as_bool() || IsIconic(root).as_bool() }
+}
+
+/// The window check of the keyboard path, which sends through the `DevTools` protocol and needs no pixel under a
+/// point: a hidden or minimized window the person allowed hidden input for (text and keys) needs only its host.
+pub(super) fn keyboard_target(
+    controller: &ICoreWebView2Controller,
+    point: (f64, f64),
+    kind: super::InputKind,
+) -> Result<(), String> {
+    // SAFETY: the live controller comes from Tauri's with_webview on its UI thread.
+    let (shown, window_hidden, front) = unsafe {
+        let mut host = HWND::default();
+        controller
+            .ParentWindow(&raw mut host)
+            .map_err(|e| format!("WebView2 host window: {e}"))?;
+        let root = GetAncestor(host, GA_ROOT);
+        (
+            !host.is_invalid()
+                && IsWindowVisible(host).as_bool()
+                && !root.is_invalid()
+                && !IsIconic(root).as_bool(),
+            window_hidden(root),
+            !root.is_invalid() && root == GetForegroundWindow(),
+        )
+    };
+    if !shown && window_hidden && super::hidden_input_allowed() {
+        return super::require_front_for(kind, shown, window_hidden, front);
+    }
+    target(controller, point).map(|_| ())
+}
+
 pub(super) fn target(
     controller: &ICoreWebView2Controller,
     point: (f64, f64),
@@ -53,11 +92,13 @@ pub(super) fn target(
             .map_err(|e| format!("WebView2 host window: {e}"))?;
         let root = GetAncestor(host, GA_ROOT);
         // Hidden to the tray or the pane not shown: the host is not visible; minimized: the root is iconic.
-        super::require_front(
+        super::require_front_for(
+            super::InputKind::Pointer,
             !host.is_invalid()
                 && IsWindowVisible(host).as_bool()
                 && !root.is_invalid()
                 && !IsIconic(root).as_bool(),
+            window_hidden(root),
             !root.is_invalid() && root == GetForegroundWindow(),
         )?;
         let mut rect = RECT::default();

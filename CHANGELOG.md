@@ -2,6 +2,20 @@
 
 All notable changes to Vibe Work. Versions follow [Semantic Versioning](https://semver.org/); dates are UTC.
 
+## 0.1.24 (2026-12-06)
+
+Built for Vibe 3.2.1 on Python 3.14.8.
+
+- **Browser while hidden**: the agent can keep using the built-in browser while Vibe Work is hidden or minimized. Turn it on in Settings > Browser; the tray shows which chats use it.
+- **Your typing stays yours**: while the agent types in the built-in browser, your keys stay in the chat box (macOS and Linux).
+- **Reconnect**: when a browser is still linked to an earlier Vibe Work installation, Settings > Browser offers one Reconnect button.
+- **Long pages in Firefox**: the agent can now read the rest of a long page instead of stopping partway.
+- **Vault**: system files such as .DS_Store or Thumbs.db no longer stop Vibe Work from starting.
+- **Tools marketplace**: installs use your current Network settings, without a restart.
+- **Linux**: the package installs wl-clipboard for copying on Wayland, and Settings offers Install where it is missing.
+- **macOS**: requires macOS 14 Sonoma or later on Apple silicon.
+- Smaller fixes.
+
 ## 0.1.23 (2026-12-05)
 
 Built for Vibe 3.2.1 on Python 3.14.8.
@@ -9,7 +23,7 @@ Built for Vibe 3.2.1 on Python 3.14.8.
 - **Security update** of the bundled Vibe runtime.
 - Smaller fixes.
 
-## 0.1.22 (2026-12-04)
+## 0.1.22 (2026-12-05)
 
 Built for Vibe 3.2.1 on Python 3.14.8.
 

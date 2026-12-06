@@ -636,3 +636,38 @@ async fn model_requests_cannot_send_direct_while_saved_proxy_is_activating() {
     assert!(old_refused);
     assert_eq!((gap_bytes, after_bytes), (0, 0));
 }
+
+#[tokio::test]
+async fn existing_keys_file_with_unknown_vault_files_still_starts_the_service() {
+    let _serial = LIFETIME_TEST.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("app-data");
+    std::fs::create_dir_all(&data).unwrap();
+    let mut cfg = config(dir.path());
+    cfg.managed_vault = Some(data.clone());
+    // A pre-selection install wrote keys.json; no vault-selection record exists; the private folder holds a file
+    // the app does not recognise. Start must not abort: status answers UnknownFiles and nothing is written.
+    std::fs::write(&cfg.settings_path, b"{}").unwrap();
+    let private = vw_vault::private_location::private_vault_dir(&data).unwrap();
+    let unknown = private.join("local-vault-server/repos/default/keyfile.json");
+    std::fs::create_dir_all(unknown.parent().unwrap()).unwrap();
+    std::fs::write(&unknown, b"existing encrypted repository fixture").unwrap();
+    let keys_file = std::fs::read(&cfg.settings_path).unwrap();
+
+    let service = KeyService::start(cfg).await.unwrap();
+    assert!(matches!(
+        service.status().await,
+        Err(KeyError::Vault(VaultError::UnknownFiles))
+    ));
+    assert_eq!(
+        std::fs::read(&unknown).unwrap(),
+        b"existing encrypted repository fixture"
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("keys.json")).unwrap(),
+        keys_file
+    );
+    assert!(!private.join("profile.json").exists());
+    assert!(!dir.path().join("vault-selection.json").exists());
+    service.shutdown().await;
+}

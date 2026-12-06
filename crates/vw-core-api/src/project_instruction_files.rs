@@ -414,8 +414,9 @@ mod hard_link_tests {
     #[test]
     fn hard_linked_instruction_file_is_not_editable_or_writable() {
         let dir = tempfile::tempdir().unwrap();
-        let project = dir.path().join("project");
-        let outside = dir.path().join("outside.md");
+        let root = dir.path().canonicalize().unwrap();
+        let project = root.join("project");
+        let outside = root.join("outside.md");
         std::fs::create_dir_all(&project).unwrap();
         std::fs::write(&outside, "Outside instructions\n").unwrap();
         std::fs::hard_link(&outside, project.join("AGENTS.md")).unwrap();

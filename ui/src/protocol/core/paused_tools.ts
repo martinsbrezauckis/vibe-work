@@ -21,7 +21,11 @@ sinceMs: number,
 /**
  * True while an agent call of this tool waits for the person.
  */
-waiting: boolean, };
+waiting: boolean,
+/**
+ * Why the person paused it (for example `"tab_moved"`), if a specific reason was given.
+ */
+reason?: string, };
 
 export type PausedToolsView = {
 /**

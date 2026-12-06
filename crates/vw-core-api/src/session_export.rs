@@ -125,11 +125,12 @@ impl Core {
     async fn build_session_export(
         &self,
         session_id: &str,
+        origin: Origin,
     ) -> Result<(String, SessionExportView), CoreError> {
         let state = self.export_state(session_id).await?;
         let (entries, cut) = self.full_history(session_id).await?;
         let title = text_at(&state, "/session/title")
-            .map(|title| crate::title_guard::withhold_text(&self.shared, title));
+            .map(|title| crate::title_guard::withhold_title(&self.shared, title));
         let head = ExportHead {
             title: title.clone(),
             cwd: text_at(&state, "/session/cwd").map(str::to_owned),
@@ -145,8 +146,22 @@ impl Core {
                 "\n*The oldest part of this chat is not in this export (it is longer than Vibe Work reads).*\n",
             );
         }
+        let scrubbed = if origin == Origin::DebugApi {
+            vw_secrets::scrub_named(markdown.as_bytes(), false).map(|(bytes, names)| {
+                let mut kinds = Vec::new();
+                for name in names {
+                    let kind = name.kind();
+                    if !kinds.contains(&kind) {
+                        kinds.push(kind);
+                    }
+                }
+                (bytes, kinds)
+            })
+        } else {
+            vw_secrets::scrub(markdown.as_bytes())
+        };
         let mut secrets_replaced = Vec::new();
-        if let Some((scrubbed, kinds)) = vw_secrets::scrub(markdown.as_bytes()) {
+        if let Some((scrubbed, kinds)) = scrubbed {
             markdown = String::from_utf8_lossy(&scrubbed).into_owned();
             secrets_replaced = kinds.iter().map(|k| k.as_str().to_owned()).collect();
         }
@@ -177,7 +192,7 @@ impl Core {
                 "the window saves an export through the native save dialog",
             ));
         }
-        let (markdown, mut view) = self.build_session_export(session_id).await?;
+        let (markdown, mut view) = self.build_session_export(session_id, origin).await?;
         match destination {
             None => view.markdown = Some(markdown),
             Some(path) => {
@@ -199,7 +214,7 @@ impl Core {
         session_id: &str,
         destination: impl Into<SaveDestination>,
     ) -> Result<SessionExportView, CoreError> {
-        let (markdown, mut view) = self.build_session_export(session_id).await?;
+        let (markdown, mut view) = self.build_session_export(session_id, Origin::Ui).await?;
         view.saved_to =
             Some(crate::save_file::write_whole(markdown.into_bytes(), destination).await?);
         Ok(view)
@@ -209,7 +224,7 @@ impl Core {
     pub async fn export_session_name(&self, session_id: &str) -> String {
         let title = self.export_state(session_id).await.ok().and_then(|state| {
             text_at(&state, "/session/title")
-                .map(|title| crate::title_guard::withhold_text(&self.shared, title))
+                .map(|title| crate::title_guard::withhold_title(&self.shared, title))
         });
         file_name_for(title.as_deref(), session_id)
     }

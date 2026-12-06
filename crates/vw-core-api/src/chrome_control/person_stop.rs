@@ -52,6 +52,12 @@ pub(super) fn connection_ended(row: &Value) -> bool {
     )
 }
 
+/// The helper ends a session with this reason when the agent's own close removed the chat's last tab and the browser
+/// confirmed it (`tabs.final_close.v2`). Nobody pressed Stop and nothing is wrong: the session just ended.
+pub(super) fn last_tab_closed(row: &Value) -> bool {
+    row["state"] == "stopped" && row["suspensionReason"] == "LAST_TAB_CLOSED"
+}
+
 /// The helper's own fence for an open the browser never confirmed (`START_UNCONFIRMED`). The agent's open call
 /// already returned its failure; nobody pressed Stop and the agent's turn continues, so it is not reported.
 pub(super) fn helper_fence(row: &Value) -> bool {

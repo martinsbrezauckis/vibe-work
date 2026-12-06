@@ -206,6 +206,13 @@ impl Vault {
         }
     }
 
+    /// The app's own private vault folder (a path, no secret), or none outside managed mode. Named even when the
+    /// folder cannot start, so the person can be shown where it is.
+    #[must_use]
+    pub fn private_folder(&self) -> Option<std::path::PathBuf> {
+        self.managed.as_ref().map(|m| m.private_dir.clone())
+    }
+
     /// The selected vault's profile folder, or none before choice.
     ///
     /// # Errors
@@ -229,7 +236,13 @@ impl Vault {
         if managed.has_record() {
             return Ok(());
         }
-        let available = managed.available(&self.config.location)?;
+        // Unrecognised files in the private folder must not abort key-service start: nothing is selected or
+        // written, and every vault request answers UnknownFiles so the person sees the notice, Open folder and Retry.
+        let available = match managed.available(&self.config.location) {
+            Ok(available) => available,
+            Err(VaultError::UnknownFiles) => return Ok(()),
+            Err(error) => return Err(error),
+        };
         if available.len() == 1 && available[0].kind != VaultKind::VibeWork {
             managed.save(&self.config.location, available[0].kind)?;
         }

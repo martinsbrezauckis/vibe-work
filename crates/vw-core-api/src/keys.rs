@@ -444,6 +444,7 @@ pub(crate) fn reason(error: &KeyError) -> &'static str {
             VaultError::Remember(_) => "rememberFailed",
             VaultError::Conflict { .. } => "conflict",
             VaultError::Corrupt(_) => "corrupt",
+            VaultError::UnknownFiles => "unknownVaultFiles",
             VaultError::Io { .. } => "io",
             VaultError::SetAsideRefused(why) => match why {
                 vw_vault::SetAsideRefusal::VaultOpen => "vaultOpen",

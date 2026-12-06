@@ -107,6 +107,10 @@ fn focus_required(error: EngineError) -> EngineError {
         Some(vw_platform::native_click::MENU_OPEN) => {
             EngineError::Platform(vw_platform::native_click::MENU_OPEN.to_owned())
         }
+        // Hidden input the person allowed, for an input that has no hidden route: the adapter's own sentence.
+        Some(text) if text.starts_with(vw_platform::native_click::HIDDEN_UNSUPPORTED_PREFIX) => {
+            EngineError::Platform(text.to_owned())
+        }
         _ => error,
     }
 }

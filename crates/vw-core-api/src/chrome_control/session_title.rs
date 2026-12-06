@@ -48,7 +48,7 @@ pub(super) async fn apply(
 
 /// The chat name the browser shows for `session`.
 fn chat_title(shared: &Shared, session: &str) -> String {
-    crate::title_guard::withhold_text(shared, &shared.names.display_title(&shared.store, session))
+    crate::title_guard::withhold_title(shared, &shared.names.display_title(&shared.store, session))
 }
 
 #[cfg(test)]
@@ -285,7 +285,7 @@ mod tests {
             json!({"id":"b", "title":"zebrafish notes"}),
         ]);
         assert_eq!(chat_title(shared, "a"), "[secret withheld] full");
-        assert_eq!(chat_title(shared, "b"), "zebrafish notes");
+        assert_eq!(chat_title(shared, "b"), "[secret withheld] notes");
         f.finish().await;
     }
 }

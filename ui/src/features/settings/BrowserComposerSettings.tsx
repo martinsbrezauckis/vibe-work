@@ -54,6 +54,20 @@ export function BrowserComposerSettings({ browser }: { browser: ComposerBrowser 
           />
         </SettingsRow>
       )}
+      {browser === "Builtin" && (
+        <SettingsRow data-setting="builtin-hidden-input">
+          <span>Let the agent use the browser while Vibe Work is hidden</span>
+          <Switch
+            data-testid="settings.builtin-hidden-input"
+            aria-label="Let the agent use the browser while Vibe Work is hidden"
+            aria-checked={prefs?.hiddenInput ?? false}
+            disabled={busy || view == null || prefs?.builtinAvailable === false}
+            onClick={() => {
+              change({ op: "setHiddenInput", enabled: !(prefs?.hiddenInput ?? false) });
+            }}
+          />
+        </SettingsRow>
+      )}
       <SettingsRow data-setting={`${prefix}-composer`}>
         <span>Show in composer</span>
         <Switch

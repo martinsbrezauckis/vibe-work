@@ -87,6 +87,8 @@ pub mod content_rule_event;
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 pub mod full_screen_mac;
+/// Main-frame navigations the engine could not finish (reported natively on macOS only).
+pub mod navigation_failed_event;
 /// Portable request observations used by native adapters.
 pub mod request_event;
 /// The private, watch-only request delegate for a single webview.

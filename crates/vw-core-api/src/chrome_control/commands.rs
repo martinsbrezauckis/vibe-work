@@ -64,6 +64,10 @@ pub struct ChromeControlView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub safari: Option<super::SafariView>,
+    /// Linux Wayland session where wl-copy or wl-paste is missing: the Settings line that offers the install.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub wayland_clipboard: Option<Box<super::WaylandClipboardView>>,
     /// Chats whose agent control frame has a colour other than the default (chat id -> palette index 0-7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
@@ -133,6 +137,21 @@ impl Core {
         matches!(keys.chrome_owner().await, Ok(None))
     }
 
+    /// Runs the fixed wl-clipboard install, off the async threads (the password prompt waits for the person).
+    async fn install_wayland_clipboard(&self) -> Result<CommandResult, CoreError> {
+        tokio::task::spawn_blocking(|| {
+            super::wayland_clipboard::install(
+                &super::wayland_clipboard::Environment::current(),
+                &super::wayland_clipboard::System::default(),
+            )
+        })
+        .await
+        .map_err(|_| CoreError::new(ErrorCode::Internal, "The install stopped"))?
+        .map_err(|reason| invalid(&reason))?;
+        super::owner::publish(&self.shared);
+        Ok(self.chrome_result(None))
+    }
+
     fn chrome_result(&self, offer: Option<ToolsInstallOffer>) -> CommandResult {
         CommandResult::ChromeControl {
             view: self.chrome_view(),
@@ -188,19 +207,91 @@ impl Core {
         Ok(self.chrome_result(None))
     }
 
+    /// A confirmed earlier-link offer is replaced by this press before a declined profile's ask-again (which returns
+    /// early with only a hint) can answer it. Every refusal the ordinary Connect makes before its registry writer
+    /// (keyring, store review, the refreshed browser diagnosis, Edge's policy, a missing helper) is made first and
+    /// leaves the registration unchanged: the ordinary flow below then reports it. Returns the replacement notice,
+    /// to be carried into the returned result.
+    async fn reconnect_earlier_first(
+        &self,
+        origin: Origin,
+        browser: Browser,
+        name: &str,
+    ) -> Option<String> {
+        let chrome = &self.shared.chrome_control;
+        if !chrome.config.linked_earlier.offered(name) {
+            return None;
+        }
+        let _held = chrome.lifecycle.lock().await;
+        chrome.config.linked_earlier.press(name);
+        if super::owner::keyring_blocked(&self.shared).await.is_some() {
+            return None;
+        }
+        let refused = if browser == Browser::Edge {
+            super::edge_policy::refusal(&chrome.config).is_some()
+        } else {
+            store_review(&self.shared)
+        };
+        if refused {
+            return None;
+        }
+        let state = chrome
+            .dir()
+            .filter(|dir| dir.join("setup.json").is_file())?;
+        setup::packaged_helper(&chrome.config).ok()?;
+        if browser != Browser::Edge {
+            super::browser::refresh(&chrome.config).await;
+            if super::browser::issue(&chrome.config).is_some() {
+                return None;
+            }
+        }
+        super::owner::ensure_on_person_connect(&self.shared, origin, browser)
+            .await
+            .ok()?;
+        super::refresh_helper_held(chrome).await;
+        setup::reconnect_registrations(&chrome.config, state, name).ok()?;
+        chrome.config.setup_notice.take()
+    }
+
+    /// The early repair's replacement line, added to the answer (before the ask-again hint when there is one).
+    fn with_early_notice(result: CommandResult, notice: Option<String>) -> CommandResult {
+        match (result, notice) {
+            (CommandResult::ChromeControl { view, offer, hint }, Some(notice)) => {
+                CommandResult::ChromeControl {
+                    view,
+                    offer,
+                    hint: Some(match hint {
+                        Some(hint) => format!("{notice} {hint}"),
+                        None => notice,
+                    }),
+                }
+            }
+            (result, _) => result,
+        }
+    }
+
     async fn connect_chrome(&self, origin: Origin) -> Result<CommandResult, CoreError> {
-        if self.browser_credential_missing(origin).await {
+        let credential_missing = self.browser_credential_missing(origin).await;
+        let early = self
+            .reconnect_earlier_first(origin, Browser::Chrome, "Google Chrome")
+            .await;
+        if credential_missing {
             self.shared
                 .chrome_control
                 .owner
                 .approvals
                 .forget_removed(Browser::Chrome);
         } else if let Some(asked) = self.ask_again(origin, Browser::Chrome).await {
-            return Ok(asked);
+            return Ok(Self::with_early_notice(asked, early));
         }
         let chrome = &self.shared.chrome_control;
         let _held = chrome.lifecycle.lock().await;
         let _ = chrome.config.setup_notice.take();
+        if let Some(notice) = early {
+            chrome.config.setup_notice.set(notice);
+        }
+        // Connect while the card offers Reconnect is the person's press of it.
+        chrome.config.linked_earlier.press("Google Chrome");
         if let Some(sentence) = super::owner::keyring_blocked(&self.shared).await {
             return Err(invalid(&Browser::Chrome.words(sentence)));
         }
@@ -303,13 +394,21 @@ impl Core {
 
     async fn connect_edge(&self, origin: Origin) -> Result<CommandResult, CoreError> {
         let chrome = &self.shared.chrome_control;
-        if self.browser_credential_missing(origin).await {
+        let credential_missing = self.browser_credential_missing(origin).await;
+        let early = self
+            .reconnect_earlier_first(origin, Browser::Edge, "Microsoft Edge")
+            .await;
+        if credential_missing {
             chrome.owner.approvals.forget_removed(Browser::Edge);
         } else if let Some(asked) = self.ask_again(origin, Browser::Edge).await {
-            return Ok(asked);
+            return Ok(Self::with_early_notice(asked, early));
         }
         let _held = chrome.lifecycle.lock().await;
         let _ = chrome.config.setup_notice.take();
+        if let Some(notice) = early {
+            chrome.config.setup_notice.set(notice);
+        }
+        chrome.config.linked_earlier.press("Microsoft Edge");
         let recovered = super::enroll::connect_edge(&self.shared, origin)
             .await
             .map_err(|reason| invalid(&reason))?;
@@ -330,6 +429,7 @@ impl Core {
             ChromeControlRequest::Read {} => {
                 super::browser::refresh(&chrome.config).await;
                 super::safari_copies::refresh(&self.shared).await;
+                super::owner::probe_credential(&self.shared).await;
                 Ok(self.chrome_result(None))
             }
             ChromeControlRequest::SelectProfile {
@@ -401,6 +501,7 @@ impl Core {
                 self.firefox_setup(origin, offer_id).await
             }
             ChromeControlRequest::OpenFirefoxStore {} => self.firefox_addons(),
+            ChromeControlRequest::ReconnectFirefox {} => self.firefox_reconnect(origin),
             ChromeControlRequest::PairFirefox {} => self.firefox_pair(origin).await,
             ChromeControlRequest::SetFirefoxEnabled { enabled } => {
                 self.browser_enabled(Browser::Firefox, enabled).await
@@ -410,6 +511,9 @@ impl Core {
             ChromeControlRequest::CloseFirefox {} => self.firefox_window(false).await,
             ChromeControlRequest::Remove {} => self.remove_browser(Browser::Chrome).await,
             ChromeControlRequest::RemoveEdge {} => self.remove_browser(Browser::Edge).await,
+            ChromeControlRequest::InstallWaylandClipboard {} => {
+                self.install_wayland_clipboard().await
+            }
             // Recheck and System Settings: `chrome_control` sends them to `profile_names_access` before this match.
             request => self.profile_names_access(&request).await,
         }
@@ -432,6 +536,7 @@ impl Core {
             ChromeControlRequest::OfferFirefoxSetup {}
                 | ChromeControlRequest::SetupFirefox { .. }
                 | ChromeControlRequest::OpenFirefoxStore {}
+                | ChromeControlRequest::ReconnectFirefox {}
                 | ChromeControlRequest::PairFirefox {}
                 | ChromeControlRequest::OpenFirefox {}
                 | ChromeControlRequest::CloseFirefox {}

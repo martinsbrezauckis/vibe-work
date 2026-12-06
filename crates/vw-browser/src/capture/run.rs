@@ -20,12 +20,13 @@ use crate::sessions::{Actor, Outcome};
 mod answer;
 #[path = "run_failed_load.rs"]
 mod failed_load;
+pub(crate) use failed_load::read_reason;
 #[path = "run_record.rs"]
 mod record;
 #[path = "run_steps.rs"]
 mod steps;
 use answer::answer;
-use record::{before_record, save_record};
+use record::{before_record, pretty, save_record};
 
 /// The answer's first key (`Outcome`): Vibe Work's own words.
 pub const OUTCOME_KEY: &str = crate::driver::HEADLINE_KEY;
@@ -102,6 +103,78 @@ fn folder_name_source(title: &str, url: &str, host: &str) -> String {
     }
 }
 
+/// Where an unfinished capture was writing, for the answer when Stop or the time limit cuts it off: the capture
+/// folder (relative to the session folder), the page and the kind. Set once the folder exists.
+struct Cut {
+    relative: String,
+    url: String,
+    captured_at: String,
+    what: &'static str,
+}
+
+/// The answer for a capture that Stop or the time limit cut off: `lead` (the reason), then what remains. Nothing is
+/// deleted. The files found in the capture folder are listed in its `capture.json`, marked `"incomplete": true`
+/// (for a capture that added to an earlier one, that manifest stays as it was). `lead` alone when no folder was made.
+fn interrupted(target: &Target<'_>, cut: &std::sync::Mutex<Option<Cut>>, lead: &str) -> String {
+    let guard = cut
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(cut) = guard.as_ref() else {
+        return lead.to_owned();
+    };
+    let Ok(mut folder) = Folder::reopen(target.session_folder, &cut.relative) else {
+        return format!("{lead} Files already saved stay in {}.", cut.relative);
+    };
+    let files = folder.scan();
+    let count = files.len();
+    let saved = if folder.read("capture.json", SMALL_CAP).is_ok() {
+        false
+    } else {
+        let record = json!({
+            "schema": "vibe-work/capture@1",
+            "incomplete": true,
+            "what": cut.what,
+            "source": {"url": cut.url, "capturedAt": cut.captured_at},
+            "note": "This capture was cut off before it finished. The files below were saved; nothing was deleted.",
+            "files": files,
+        });
+        folder
+            .write("capture.json", &pretty(&record), SMALL_CAP)
+            .is_ok()
+    };
+    let how = match (count, saved) {
+        (0, _) => "No file had been saved yet".to_owned(),
+        (1, _) => "1 file already saved stays".to_owned(),
+        (n, _) => format!("{n} files already saved stay"),
+    };
+    let end = if saved {
+        "capture.json lists them and marks the capture incomplete."
+    } else {
+        "The capture is incomplete."
+    };
+    format!("{lead} {how} in {}. {end}", cut.relative)
+}
+
+impl Cut {
+    /// Remembers the folder a capture is writing into, for [`interrupted`].
+    fn note(
+        cell: &std::sync::Mutex<Option<Self>>,
+        folder: &Folder,
+        url: &str,
+        captured_at: &str,
+        what: &'static str,
+    ) {
+        *cell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Self {
+            relative: folder.relative.clone(),
+            url: url.to_owned(),
+            captured_at: captured_at.to_owned(),
+            what,
+        });
+    }
+}
+
 /// What one capture produced so far.
 struct Run {
     folder: Folder,
@@ -160,19 +233,25 @@ impl Browser {
         let _flight = self.sessions().begin(session_id, by);
         let mut cancel = self.sessions().cancel_signal(session_id);
         cancel.borrow_and_update();
+        let cut: std::sync::Mutex<Option<Cut>> = std::sync::Mutex::new(None);
         let work = async {
-            tokio::time::timeout(CAPTURE_LIMIT, bound.capture_inner(session_id, &request, &target))
-                .await
-                .unwrap_or_else(|_| {
-                    Err(failed(
-                        "the capture took too long and was stopped; files written so far stay in the capture folder",
-                    ))
-                })
+            tokio::time::timeout(
+                CAPTURE_LIMIT,
+                bound.capture_inner(session_id, &request, &target, &cut),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(failed(interrupted(
+                    &target,
+                    &cut,
+                    "the capture took too long and was stopped.",
+                )))
+            })
         };
         let result = if by == Actor::Agent {
             tokio::select! {
                 result = work => result,
-                _ = cancel.changed() => Err(ActError { capture_block: None, protected_values_withheld: None, outcome: Outcome::Stopped, text: STOPPED.to_owned() }),
+                _ = cancel.changed() => Err(ActError { capture_block: None, protected_values_withheld: None, outcome: Outcome::Stopped, text: interrupted(&target, &cut, STOPPED) }),
             }
         } else {
             work.await
@@ -264,11 +343,13 @@ impl Browser {
         make_error(error.text)
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn capture_inner(
         &self,
         session_id: &str,
         request: &Request,
         target: &Target<'_>,
+        cut: &std::sync::Mutex<Option<Cut>>,
     ) -> Result<Value, ActError> {
         #[cfg(feature = "e2e-script")]
         self.before_image().await;
@@ -311,6 +392,7 @@ impl Browser {
             _ => Folder::create(target.session_folder, &name_source, &folder_stamp)
                 .map_err(failed)?,
         };
+        Cut::note(cut, &folder, &head.url, &captured_at, request.what.name());
         let name = safe_name(&head.title, 80)
             .or_else(|| safe_name(&host, 80))
             .unwrap_or_else(|| "Captured page".to_owned());
@@ -396,5 +478,56 @@ impl Browser {
         {
             run.skip("media", &e);
         }
+    }
+}
+
+#[cfg(test)]
+mod cut_tests {
+    use super::*;
+    use crate::capture::{Fetch, FetchFuture};
+
+    struct NoFetch;
+    impl Fetch for NoFetch {
+        fn fetch<'a>(&'a self, _: &'a str, _: &'a str, _: u64) -> FetchFuture<'a> {
+            Box::pin(async { Err("none".to_owned()) })
+        }
+    }
+
+    #[test]
+    fn the_time_limit_answer_names_the_folder_and_how_many_files_remain() {
+        let root = std::env::temp_dir().join(format!("vw-capture-cut-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut folder = Folder::create(&root, "cut", "20261205-120000").unwrap();
+        folder.write("DESIGN.md", b"design", 100).unwrap();
+        folder.write("summary.md", b"structure", 100).unwrap();
+        let cut = std::sync::Mutex::new(Some(Cut {
+            relative: folder.relative.clone(),
+            url: "https://example.test/".into(),
+            captured_at: "test".into(),
+            what: "bundle",
+        }));
+        let target = Target {
+            session_folder: &root,
+            fetch: &NoFetch,
+        };
+        let text = interrupted(&target, &cut, "the capture took too long and was stopped.");
+        assert_eq!(
+            text,
+            format!(
+                "the capture took too long and was stopped. 2 files already saved stay in {}. capture.json lists them and marks the capture incomplete.",
+                folder.relative
+            )
+        );
+        let manifest: Value =
+            serde_json::from_slice(&folder.read("capture.json", SMALL_CAP).unwrap()).unwrap();
+        assert_eq!(manifest["incomplete"], true);
+        assert_eq!(manifest["files"].as_array().unwrap().len(), 2);
+        // Asked again (a second interruption), the manifest is not rewritten and the count includes it.
+        assert!(interrupted(&target, &cut, "x").contains("3 files already saved stay in"));
+        // No folder made yet: the reason alone.
+        let none = std::sync::Mutex::new(None);
+        assert_eq!(interrupted(&target, &none, "x"), "x");
+        drop(folder);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

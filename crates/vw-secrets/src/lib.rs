@@ -38,13 +38,17 @@
 //! - [`scrub`] replaces each occurrence of any form with [`marker`] (plain ASCII without quotes or backslashes, so
 //!   a JSON text stays valid JSON) and reports the kinds it found; the answer stays usable (a session whose agent
 //!   printed the proxy token is still readable) and holds no value.
-//! - The stored forms are wiped from memory when the registry is dropped; the value itself is never logged or
-//!   returned by this crate (only kinds are).
+//! - [`scrub_named`] also reports which entry a marker stands for, as a value-free opaque number ([`entry_marker`]).
+//!   No user-chosen text is ever placed in a marker. Registered values are never returned or logged by this crate. The stored forms are wiped from memory when the registry is dropped.
 
 use std::fmt::Write as _;
 use std::sync::{OnceLock, PoisonError, RwLock};
 
+mod named;
 mod stream;
+pub use named::{
+    WithheldName, entry_marker, is_own_id, named_marker, numbered_marker, scrub_named,
+};
 pub use stream::StreamScrub;
 
 use base64::Engine as _;
@@ -100,6 +104,7 @@ impl SecretKind {
 
 struct Entry {
     kind: SecretKind,
+    name: Option<(SecretKind, String)>,
     /// The value as it is (for de-duplication) and every searched form.
     raw: Zeroizing<Vec<u8>>,
     forms: Vec<Zeroizing<Vec<u8>>>,
@@ -110,14 +115,39 @@ fn registry() -> &'static RwLock<Vec<Entry>> {
     REGISTRY.get_or_init(|| RwLock::new(Vec::new()))
 }
 
-/// Remembers `value` as a stored secret of `kind`. Shorter than [`MIN_LEN`] or already known: no-op. A full
-/// registry refuses it with a warning (module docs); nothing registered before is ever removed.
+/// Remembers `value` as a stored secret of `kind`. Shorter than [`MIN_LEN`]: no-op. A full registry refuses
+/// new values with a warning (module docs); nothing registered before is ever removed.
 pub fn register(kind: SecretKind, value: &str) {
+    register_with_name(kind, None, value);
+}
+
+/// Registers a stored value with the stable key of its entry (a vault item id, a connector's configured name, or
+/// a fixed purpose). The key is never shown: markers carry only [`entry_marker`], a hash of it. Re-registering the
+/// same value keeps one entry. Fixed credential kinds use their fixed name, then connectors, then vault entries.
+pub fn register_named(kind: SecretKind, entry_key: &str, value: &str) {
+    register_with_name(kind, Some(entry_key), value);
+}
+
+fn register_with_name(kind: SecretKind, name: Option<&str>, value: &str) {
     if value.len() < MIN_LEN {
         return;
     }
     let mut entries = registry().write().unwrap_or_else(PoisonError::into_inner);
-    if entries.iter().any(|e| e.raw.as_slice() == value.as_bytes()) {
+    let name = named::fixed_name(kind)
+        .or(name)
+        .filter(|name| !name.trim().is_empty());
+    if let Some(entry) = entries
+        .iter_mut()
+        .find(|e| e.raw.as_slice() == value.as_bytes())
+    {
+        if let Some(name) = name
+            && entry
+                .name
+                .as_ref()
+                .is_none_or(|(known, _)| named::priority(*known) <= named::priority(kind))
+        {
+            entry.name = Some((kind, name.to_owned()));
+        }
         return;
     }
     let limit = if kind.pinned() {
@@ -135,6 +165,7 @@ pub fn register(kind: SecretKind, value: &str) {
     }
     entries.push(Entry {
         kind,
+        name: name.map(|name| (kind, name.to_owned())),
         raw: Zeroizing::new(value.as_bytes().to_vec()),
         forms: forms(value).into_iter().map(Zeroizing::new).collect(),
     });
@@ -144,14 +175,16 @@ pub fn register(kind: SecretKind, value: &str) {
 #[must_use]
 pub fn find(haystack: &[u8]) -> Option<SecretKind> {
     let entries = registry().read().unwrap_or_else(PoisonError::into_inner);
-    entries
-        .iter()
-        .find(|e| {
-            e.forms
-                .iter()
-                .any(|form| memchr::memmem::find(haystack, form).is_some())
-        })
-        .map(|e| e.kind)
+    find_in(&entries, haystack).map(|entry| entry.kind)
+}
+
+fn find_in<'a>(entries: &'a [Entry], haystack: &[u8]) -> Option<&'a Entry> {
+    entries.iter().find(|entry| {
+        entry
+            .forms
+            .iter()
+            .any(|form| memchr::memmem::find(haystack, form).is_some())
+    })
 }
 
 /// True when `haystack` holds `value` in any of its forms ([`forms`], at any length: [`exact_forms`]), whether or
@@ -174,21 +207,33 @@ pub fn marker(kind: SecretKind) -> String {
 #[must_use]
 pub fn scrub(haystack: &[u8]) -> Option<(Vec<u8>, Vec<SecretKind>)> {
     let entries = registry().read().unwrap_or_else(PoisonError::into_inner);
+    scrub_with(&entries, haystack, |entry| (marker(entry.kind), entry.kind))
+}
+
+fn scrub_with<T: PartialEq>(
+    entries: &[Entry],
+    haystack: &[u8],
+    mut replacement: impl FnMut(&Entry) -> (String, T),
+) -> Option<(Vec<u8>, Vec<T>)> {
     let mut current: Option<Vec<u8>> = None;
-    let mut kinds: Vec<SecretKind> = Vec::new();
-    for entry in entries.iter() {
+    let mut found = Vec::new();
+    for entry in entries {
+        let mut marker = None;
         for form in &entry.forms {
             let text = current.as_deref().unwrap_or(haystack);
             if memchr::memmem::find(text, form).is_none() {
                 continue;
             }
-            current = Some(replace(text, form, marker(entry.kind).as_bytes()));
-            if !kinds.contains(&entry.kind) {
-                kinds.push(entry.kind);
-            }
+            let (marker, _) = marker.get_or_insert_with(|| replacement(entry));
+            current = Some(replace(text, form, marker.as_bytes()));
+        }
+        if let Some((_, name)) = marker
+            && !found.contains(&name)
+        {
+            found.push(name);
         }
     }
-    current.map(|bytes| (bytes, kinds))
+    current.map(|bytes| (bytes, found))
 }
 
 /// `text` with every occurrence of `form` replaced by `replacement`.

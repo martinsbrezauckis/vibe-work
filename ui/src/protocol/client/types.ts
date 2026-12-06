@@ -254,6 +254,11 @@ export interface CoreClient {
    */
   openConfigFile(): Promise<ConfigFileOpened>;
   /**
+   * Shows the app's own vault folder in the file manager (the Open folder button of a refused vault start). It takes
+   * no path: the core names the folder, and nothing in it is opened, moved or deleted. Unsupported in browser dev mode.
+   */
+  openVaultFolder(): Promise<void>;
+  /**
    * Opens a web link (http/https only) in the system browser, after the user confirmed it in the
    * link dialog. The host validates the URL again; the main window never navigates.
    * Unsupported in browser dev mode.
@@ -424,4 +429,20 @@ export interface DesktopClient {
   titleBar?: (dark: boolean) => Promise<void>;
   /** Receives actual closes and synchronizes the user's notification preference. */
   subscribe(onClose: () => void, notifications: boolean): Promise<() => void>;
+  /** Lists the chats using the built-in browser while the window is hidden (the tray tooltip and its Pause and Stop
+   * items) and receives the person's tray picks. Every call replaces the previous list. */
+  browserUse?: (
+    chats: readonly TrayBrowserChat[],
+    onAction: (action: TrayBrowserAction) => void,
+  ) => Promise<void>;
 }
+
+/** A chat using the built-in browser, as the tray lists it. */
+export interface TrayBrowserChat {
+  id: string;
+  name: string;
+}
+
+/** The person's tray pick for one listed chat; the window carries it out with its own Pause and Stop. */
+export type TrayBrowserAction =
+  { action: "pause"; sessionId: string } | { action: "stop"; sessionId: string };

@@ -178,7 +178,7 @@ impl PreviewService {
             // A restored view has no document yet, even if its previous mount finished loading.
             // Native setup returns before the first page-load event. A cancelled canary can also report
             // Finished under the target URI, so only that document's Started may arm its completion.
-            entry.pending_open = Some(url.clone());
+            entry.begin_open(url.clone());
             entry.pending_started = false;
             entry.set_loading(true);
             // An explicit LAN host selects its storage class; otherwise the URL selects it.

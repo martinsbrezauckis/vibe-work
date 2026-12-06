@@ -471,12 +471,11 @@ impl UiBridge {
         })
     }
 
-    /// Registers `ui/ui-client/poll` and `ui/ui-client/reply`, the transport a UI running in a
-    /// browser (the dev UI against a real core) uses instead of Tauri commands.
-    ///
-    /// # Errors
-    /// [`RegistryError`] when the names are already taken.
-    pub fn register_client_routes(&self, routes: &UiRoutes) -> Result<(), RegistryError> {
+    /// Registers read-back for slow UI work.
+    pub(crate) fn register_request_status_route(
+        &self,
+        routes: &UiRoutes,
+    ) -> Result<(), RegistryError> {
         let bridge = self.clone();
         routes.register(
             "requests",
@@ -493,7 +492,11 @@ impl UiBridge {
                     bridge.request_status(id)
                 }
             },
-        )?;
+        )
+    }
+
+    /// Registers the development browser UI's transport in place of its Tauri commands.
+    pub(crate) fn register_client_routes(&self, routes: &UiRoutes) -> Result<(), RegistryError> {
         let bridge = self.clone();
         routes.register(
             "ui-client/poll",

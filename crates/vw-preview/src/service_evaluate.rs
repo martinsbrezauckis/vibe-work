@@ -6,6 +6,24 @@ use std::sync::Arc;
 use crate::{EngineError, MountId, PreviewError, PreviewService};
 
 impl PreviewService {
+    /// Saves the current window focus before a keyboard preparation script can focus the page.
+    /// # Errors
+    /// The mount was replaced or the engine could not save focus.
+    pub async fn preserve_keyboard_focus(
+        &self,
+        id: &MountId,
+    ) -> Result<Option<crate::KeyboardFocus>, PreviewError> {
+        if self.page_mount(&id.session_id).as_ref() != Some(id) {
+            return Err(EngineError::NotMounted.into());
+        }
+        Ok(self
+            .bounded(
+                "saving keyboard focus",
+                self.engine.preserve_keyboard_focus(id),
+            )
+            .await?)
+    }
+
     /// Checks whether the mounted preview currently has a native menu open.
     ///
     /// # Errors

@@ -57,7 +57,7 @@ fn a_refusal_keeps_its_recognisable_start_and_is_one_failed_block() {
         (
             "addon_suggest",
             "Not shown: it is already connected. Use the connected browser tools.",
-            "Error: Not shown: it is already connected. Use the connected browser tools.",
+            "Not shown: it is already connected. Use the connected browser tools.",
         ),
         (
             "search",

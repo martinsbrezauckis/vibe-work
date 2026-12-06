@@ -42,11 +42,20 @@ meant to become your main vault shared with your other apps, where no debug acce
 What Vibe Work does: no route offers a stored secret as a value (your Mistral API key, the values in your Vault,
 connector or MCP server credentials, the Debug API's own token); facts about them (a key is set, which vault item
 holds it, the last test result) are readable. Before an answer leaves the app, any known secret value in it (as
-text, JSON-escaped, percent-encoded or base64) is replaced by `[secret withheld: <kind>]`, and the answer carries
-the header `x-vw-secret-withheld: <kinds>`. Screenshots paint key and password fields grey. A value that was
-changed on the way (reversed or hex-dumped in a terminal, for example) is not recognised. Chat titles and previews
-that hold part of a vault value read `[secret withheld]` in every answer once the vault has been unlocked in this
-run.
+text, JSON-escaped, percent-encoded, hex or base64) is replaced by `[secret withheld: vault #1a2b3c4d]`: the kind and a
+stable entry number (a connector credential reads `[secret withheld: connector]`, and an entry whose id is not random, such as an imported item, reads `[secret withheld: vault]` and has no `marker`), or one of Vibe Work's own credential names ("Mistral API key", "Debug API token", "proxy
+password"). The marker never holds a name that a person or an agent chose. The secret listing (`secrets`, `list`) shows
+each entry's number as `marker`, so you can tell which secret leaked and warn the person; the value is never sent.
+The `x-vw-secret-withheld` header lists the same items. The event stream carries the marker in each
+affected event. Main-window screenshots paint key and password fields grey. Text that you or a program put into a
+chat, such as a pasted key or a command that prints one, shows in screenshots as it appears on screen, so an agent
+can see it and tell you that a secret is in the chat; the text answers withhold only a whole known value, not a part
+of one.
+A value that was changed on the way, such as a reversed value or a hex dump with line breaks, escapes this check.
+Each answer and each event is checked on its own: a value that a program deliberately splits across separate outputs is not rejoined.
+After the vault has been unlocked in this run, chat titles and previews carry the same marker when the entry can be
+identified. A match with no clear entry reads `[secret withheld]`. Streamed text patches arrive as `entryChanged` and `sessionChanged` notices, so no value can be rebuilt from
+pieces.
 
 ## Turning it on
 
@@ -66,9 +75,9 @@ The data folder is the app data folder of `app.vibework.desktop`: `~/.local/shar
 Linux, `~/Library/Application Support/app.vibework.desktop` on macOS, `%APPDATA%\app.vibework.desktop` on
 Windows.
 
-The bearer token is an encrypted vault item named **Debug API token**, with the same entry permissions and
-consent as other secrets. Release builds remove the old plaintext `debug-api.token` and its temporary file;
-they never reuse that token. Give outside tools the new token once after upgrading.
+The bearer token is an encrypted vault item named **Debug API token**, reserved for outside tools you authorize.
+Release builds remove the old plaintext `debug-api.token` and its temporary file. Give outside tools the new
+token once after upgrading.
 
 - **For an outside tool:** with the API on and your vault unlocked, use the copy icon beside **Settings >
   Developer > Debug API**, or Copy on the vault item. The icon is absent while the API is off; while the vault is
@@ -77,24 +86,18 @@ they never reuse that token. Give outside tools the new token once after upgradi
   copy the vault value. Paste the token into the tool's credential input. Copy uses the vault's native clipboard and expires after
   30 seconds. **Regenerate token** saves a new token in the vault and immediately refuses the previous token on
   this running API. It also works while the API is off; your tools need the replacement token afterward.
-- **For a chat in Full access:** ask it to use the **Debug API token** vault secret with the ordinary `secret_run` tool. It can
-  discover the port from the descriptor, then run a program or saved script with the token bound to an environment
-  variable. Accept edits refuses this token without a card. In Full access, the usual vault consent applies. Deny / Allow once / Always, per-project entry
-  permissions, User only, Pause agent access and a locked vault behave exactly as for other secrets. The token
-  value is never returned to the model. Switching the chat out of Full access refuses new uses, including a
-  request still waiting for consent. A program that already received the token keeps it; changing the chat mode
-  does not stop that program or revoke its copy. Shared MCP key connections cannot use this item because they
-  have no chat mode. A token you copy into another vault entry is a separate secret with its own permissions.
+- **In a chat**, Vibe Work hides the token from the agent's secret list and refuses to bind it to a command
+  in every access mode.
 
 The token is created only when the selected vault is unlocked and the API starts, or you use its Developer
 settings. With no vault, or after starting the app with the vault locked, an enabled API waits without opening a
 socket; it starts after you create or unlock the vault in the window. Remembered vault unlock at startup also
 allows it to start. Once started, the server keeps the bearer in this app process's memory until it stops.
-Locking the vault afterward leaves already authorized tools working. Copy, regeneration and new secret runs
-still need an unlocked vault. After the API stops or the app quits, a locked vault must be unlocked again before
+Locking the vault afterward leaves already authorized tools working. Copy and regeneration still need an
+unlocked vault. After the API stops or the app quits, a locked vault must be unlocked again before
 another listener can start. Like other known secrets, values also remain in this process's answer-redaction
 registry until the app quits, including after rotation or stopping the API. Copy briefly places the value on
-the operating system clipboard; a granted secret run places it in that child program's environment.
+the operating system clipboard.
 No token value is stored in Settings, the descriptor, Vibe's server environment or its configuration.
 
 Every request, including `/health`, needs `Authorization: Bearer <token>`. Browser-page requests are refused:
@@ -102,7 +105,7 @@ an `Origin` header is refused by default, and browser fetch metadata without one
 header must name the listener: `127.0.0.1` or `localhost`, with this run's port or without one. Requests with
 JSON bodies need `Content-Type: application/json`.
 
-For example, after supplying `TOKEN` to your tool (or binding it through `secret_run`):
+After supplying `TOKEN` to your outside tool, you can check the listener.
 
 ```sh
 cd "$HOME/.local/share/app.vibework.desktop/debug-api" # Linux example; use the folder above on other systems
@@ -229,7 +232,9 @@ names:
 | Event | What happened |
 |---|---|
 | `snapshot` | the full state of one session (replaces your copy) |
-| `change` | an incremental change after the snapshot it follows |
+| `change` | an incremental change after the snapshot it follows: an entry added or replaced, a turn, the queue and the like (whole objects) |
+| `entryChanged` | an entry's text changed (`sessionId`, `entryId`); read the entry with `GET /sessions/{id}`. Streamed patches are not sent, because two harmless pieces of text can rebuild a stored value on your side |
+| `sessionChanged` | the session's own fields changed (`sessionId`); read them with `GET /sessions/{id}` |
 | `lagged` | you fell behind and missed items; fresh snapshots follow |
 | `server` | the Vibe app-server's state changed |
 | `guardRefused` | a guard stopped an action; includes the session, guard kind, safe explanation, optional step id, time and refusal id for the notification history. Protected-folder declines use their own guard kind. |
@@ -388,12 +393,13 @@ curl -s -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:$PORT/screenshot?cro
 | Linux | composed from the window's webviews (the main view, previews, the Project viewer) | captured (the webviews' own snapshots) | not specified | GTK dialogs of the app, drawn offscreen (without the header bar) |
 | macOS | composed from the window's webviews | captured (the webviews' own snapshots) | not specified | not captured (that needs the screen-recording permission, which the app does not ask for) |
 
-**Secret fields are blanked.** Before a main-window PNG leaves, every key or password field on screen is painted
-over with flat grey; during the capture the fields show dots and their Show button is disabled, and when a secret
-field moved or appeared while the window was captured the image is discarded (tried once more, then
-`409 secretMoved`). The header `x-vw-secret-blanked` says how many fields were blanked. When the window's UI cannot
-say where its secret fields are, the screenshot is refused (`503 secretCheckFailed`). Every route that takes a CSS
-selector matches it as if every secret field were empty, so no selector can tell anything about a secret's value.
+**Main-window secret fields are blanked.** Before the PNG leaves, every key or password field on screen is painted
+over with flat grey. During capture, the fields show dots and their Show button is disabled. If a secret field
+moves or appears during capture, Vibe Work discards the image and tries once more. If it happens again, the
+request returns `409 secretMoved`. The header `x-vw-secret-blanked` says how many fields were blanked. When the window's UI cannot
+say where its secret fields are, the screenshot is refused (`503 secretCheckFailed`). On systems that support
+dialog capture, native dialog screenshots are not blanked. Every route that takes a CSS selector matches it as
+if every secret field were empty, so no selector can tell anything about a secret's value.
 
 The secret-field check runs even while another UI action is pending and waits for its final geometry, including
 when painting takes longer than the UI's acknowledgement budget. It waits up to two seconds for a loaded viewport
@@ -420,10 +426,11 @@ otherwise it quits. `show` and `focus` reveal and focus a hidden window. State i
 
 ### `POST /app`
 
-`{"action":"quit"}` explicitly quits Vibe Work and shuts down its sessions, including while its window is
-hidden. Agent processes started with `process_start` keep running until stopped; after their session is deleted,
-they appear under Left running. `{"action":"trayMenu","id":"open"}` and `{"action":"trayMenu","id":"quit"}` invoke the
-same handlers as the native tray menu's Open Vibe Work and Quit Vibe Work items. Unknown ids are refused.
+`{"action":"quit"}` quits Vibe Work immediately and shuts down its sessions, even while an agent is working
+or the main window is hidden. Agent processes started with `process_start` keep running until stopped. After
+their session is deleted, they appear under Left running. `{"action":"trayMenu","id":"open"}` and
+`{"action":"trayMenu","id":"quit"}` invoke the same handlers as the native tray menu's Open Vibe Work and
+Quit Vibe Work items. Unknown ids are refused.
 
 ### `GET /ui`
 
@@ -1236,7 +1243,7 @@ Read the worktree UI. Body: {action: state|folder, path?}: state = the new-chat 
 
 ### `POST /ui/ui-client/poll` and `POST /ui/ui-client/reply`
 
-The transport a UI running in a browser (the developer UI) uses instead of the window's own bridge.
+Development builds only. The browser developer UI uses these routes to receive and answer its window requests.
 
 ## Evidence workflow
 

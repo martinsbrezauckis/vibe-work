@@ -33,7 +33,10 @@ fn vault_key(vault: &Vault) -> Result<Option<SecretString>, KeyError> {
             .ok_or(KeyError::Internal)?
             .clone(),
     );
-    encoded.register_as(vw_secrets::SecretKind::VaultValue);
+    encoded.register_named(
+        vw_secrets::SecretKind::VaultValue,
+        "Network settings authentication (Vibe Work)",
+    );
     Ok(Some(encoded))
 }
 
@@ -103,7 +106,10 @@ pub(crate) fn check_key(vault: &Vault, copy: bool) -> (Option<NetworkMacKey>, bo
                 None
             };
             if let Some(found) = found {
-                found.register_as(vw_secrets::SecretKind::VaultValue);
+                found.register_named(
+                    vw_secrets::SecretKind::VaultValue,
+                    "Network settings authentication (Vibe Work)",
+                );
                 return (decode(&found), false);
             }
             // Only an existing vault can hold a key a Save stored; without one a record was never saved here.
@@ -125,7 +131,10 @@ pub(crate) fn rotate_mac_key(vault: &Vault, copy: bool) -> Result<NetworkMacKey,
     let mut bytes = Zeroizing::new([0_u8; 32]);
     getrandom::fill(bytes.as_mut()).map_err(|_| KeyError::Internal)?;
     let encoded = SecretString::new(base64::prelude::BASE64_STANDARD.encode(bytes.as_ref()));
-    encoded.register_as(vw_secrets::SecretKind::VaultValue);
+    encoded.register_named(
+        vw_secrets::SecretKind::VaultValue,
+        "Network settings authentication (Vibe Work)",
+    );
     let now = now_ms();
     let resource = VaultResource {
         id: ITEM_ID.to_owned(),

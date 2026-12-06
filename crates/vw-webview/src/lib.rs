@@ -19,6 +19,8 @@ mod frames_win;
 mod full_screen;
 mod input_marker;
 mod keyboard_fence;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod keyboard_focus;
 #[cfg(target_os = "linux")]
 mod linux_agent;
 #[cfg(target_os = "linux")]

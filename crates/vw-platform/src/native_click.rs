@@ -17,6 +17,19 @@ mod macos_wheel_plan;
 #[cfg(any(windows, test))]
 mod windows_sequence_plan;
 
+#[cfg(target_os = "linux")]
+mod focus_linux;
+#[cfg(target_os = "linux")]
+pub use focus_linux::{
+    preserve_focus as preserve_linux_focus, restore_focus as restore_linux_focus,
+};
+#[cfg(target_os = "macos")]
+mod focus_macos;
+#[cfg(target_os = "macos")]
+pub use focus_macos::{
+    preserve_focus as preserve_macos_focus, restore_focus as restore_macos_focus,
+};
+
 /// Answer channel for a checked click. Dropping its receiver (Stop or timeout) cancels pending dispatch.
 pub type ClickReply = oneshot::Sender<Result<(), String>>;
 
@@ -45,6 +58,88 @@ pub fn require_front(shown: bool, front: bool) -> Result<(), String> {
     } else {
         Err(NOT_IN_FRONT.to_owned())
     }
+}
+
+/// What a native input is, for the hidden-window route: text and a key go to the page's focused editor, a pointer
+/// input needs the window's pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputKind {
+    /// Unicode text inserted into the focused field.
+    Text,
+    /// One page key.
+    Key,
+    /// A click, a wheel turn or any pointer input.
+    Pointer,
+}
+
+/// The answer for an input that cannot run while the window is hidden, when the person has allowed hidden input.
+/// Nothing was sent. Which inputs can run is [`hidden_route`], proven per OS in the app's own embedded view.
+#[must_use]
+pub fn hidden_unsupported() -> String {
+    let can = if cfg!(any(windows, target_os = "macos")) {
+        "Text and keys can; clicks that need the window cannot"
+    } else {
+        "Text can; keys and clicks that need the window cannot"
+    };
+    format!(
+        "The Vibe Work window is hidden and this action cannot run while it is hidden, so nothing was sent. {can}. Ask the user to show the window."
+    )
+}
+
+/// The sentence prefix every adapter's [`hidden_unsupported`] answer starts with, to recognise it.
+pub const HIDDEN_UNSUPPORTED_PREFIX: &str =
+    "The Vibe Work window is hidden and this action cannot run while it is hidden";
+
+/// Whether the person allowed hidden input ([`crate::hidden_input`]).
+#[must_use]
+pub fn hidden_input_allowed() -> bool {
+    crate::hidden_input::allowed()
+}
+
+/// Whether this OS's embedded engine has a hidden route for `kind`, proven in the app's own view (see the native
+/// fixture): Linux inserts text through `WebKit`'s editor command (a synthetic GDK key never
+/// reaches an unmapped view); Windows sends text and keys through the `DevTools` protocol; macOS sends text and keys to
+/// the content responder. No OS has a hidden pointer route.
+#[must_use]
+pub const fn hidden_route(kind: InputKind) -> bool {
+    match kind {
+        InputKind::Text => cfg!(any(target_os = "linux", windows, target_os = "macos")),
+        InputKind::Key => cfg!(any(windows, target_os = "macos")),
+        InputKind::Pointer => false,
+    }
+}
+
+/// The in-front check of every adapter, with the hidden route. `shown`: the browser view and its window are visible.
+/// `window_hidden`: the app WINDOW itself is hidden, minimized or in the tray. Only then (and only when the person allowed
+/// hidden input) does `kind` run without being in front, when this OS has a route for it. A pane that is hidden inside a
+/// visible window (the person may be typing in the composer) is not "Vibe Work is hidden": it keeps [`NOT_IN_FRONT`]
+/// exactly as with the switch off, as does a shown window behind another one.
+///
+/// # Errors
+/// [`NOT_IN_FRONT`], or [`hidden_unsupported`]'s sentence when the window is hidden, hidden input is allowed and
+/// there is no route for `kind`.
+pub fn require_front_for(
+    kind: InputKind,
+    shown: bool,
+    window_hidden: bool,
+    front: bool,
+) -> Result<(), String> {
+    if !shown && window_hidden && hidden_input_allowed() {
+        return if hidden_route(kind) {
+            Ok(())
+        } else {
+            Err(hidden_unsupported())
+        };
+    }
+    require_front(shown, front)
+}
+
+/// A minimized (iconified) Linux window with hidden input allowed: the hidden route is enabled per engine only after an
+/// in-app proof, and none exists for a minimized window (GNOME on Wayland keeps it mapped and tells the app nothing).
+/// So it gets the hidden answer for every input and nothing is sent. `None` otherwise.
+#[must_use]
+pub fn iconified_refusal(iconified: bool) -> Option<String> {
+    (iconified && hidden_input_allowed()).then(hidden_unsupported)
 }
 
 /// Shared guard: only an actual JavaScript boolean `true` admits native input.
@@ -90,6 +185,14 @@ pub fn map_point(fraction: (f64, f64), size: (f64, f64)) -> Result<(f64, f64), S
         return Err("native preview has invalid click geometry".to_owned());
     }
     Ok((fraction.0 * size.0, fraction.1 * size.1))
+}
+
+/// Whether the toplevel's GDK window reports itself minimized.
+#[cfg(target_os = "linux")]
+fn linux_iconified(top: &gtk::Window) -> bool {
+    use gtk::prelude::WidgetExt;
+    top.window()
+        .is_some_and(|window| window.state().contains(gdk::WindowState::ICONIFIED))
 }
 
 #[cfg(target_os = "linux")]
@@ -147,11 +250,16 @@ mod linux {
             .ok_or("native preview has no app window")?
             .downcast::<gtk::Window>()
             .map_err(|_| "native preview has no app window")?;
-        super::require_front(
+        if let Some(refusal) = super::iconified_refusal(super::linux_iconified(&top)) {
+            return Err(refusal);
+        }
+        super::require_front_for(
+            super::InputKind::Pointer,
             widget.is_mapped()
                 && widget.is_visible()
                 && widget.is_child_visible()
                 && widget.has_window(),
+            !top.is_mapped() || !top.is_visible(),
             top.is_active(),
         )?;
         let window = widget.window().ok_or("native preview has no GDK window")?;
@@ -364,3 +472,82 @@ pub use macos::click_options as macos_click_options;
 mod windows_sequence;
 #[cfg(windows)]
 pub use windows_sequence::click as windows_click_options;
+
+#[cfg(test)]
+mod hidden_route_tests {
+    use super::*;
+    use crate::sync::LockRecover as _;
+    use std::sync::Mutex;
+
+    // Both routing tests exercise the process-wide preference. Keep each switch sequence exclusive.
+    static HIDDEN_SWITCH: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn only_a_hidden_window_admits_what_has_a_route_and_only_when_allowed() {
+        let _switch = HIDDEN_SWITCH.lock_or_recover();
+        crate::hidden_input::set(false);
+        // Off: nothing changes, whatever the input or the window.
+        for kind in [InputKind::Text, InputKind::Key, InputKind::Pointer] {
+            for window_hidden in [false, true] {
+                assert_eq!(
+                    require_front_for(kind, false, window_hidden, false),
+                    Err(NOT_IN_FRONT.to_owned())
+                );
+            }
+            assert_eq!(
+                require_front_for(kind, true, false, false),
+                Err(NOT_IN_FRONT.to_owned())
+            );
+            assert_eq!(require_front_for(kind, true, false, true), Ok(()));
+        }
+        crate::hidden_input::set(true);
+        // On, window hidden: text (every OS) and a key (Windows, macOS) pass, never a pointer input.
+        assert_eq!(
+            require_front_for(InputKind::Text, false, true, false),
+            Ok(())
+        );
+        assert_eq!(
+            require_front_for(InputKind::Key, false, true, false).is_ok(),
+            cfg!(any(windows, target_os = "macos"))
+        );
+        let refused = require_front_for(InputKind::Pointer, false, true, false).unwrap_err();
+        assert!(refused.starts_with(HIDDEN_UNSUPPORTED_PREFIX), "{refused}");
+        // On, but only the PANE is hidden inside a visible window: the old answer for every input, focus untouched.
+        for kind in [InputKind::Text, InputKind::Key, InputKind::Pointer] {
+            assert_eq!(
+                require_front_for(kind, false, false, true),
+                Err(NOT_IN_FRONT.to_owned())
+            );
+            // A shown window behind another one is still "not in front".
+            assert_eq!(
+                require_front_for(kind, true, false, false),
+                Err(NOT_IN_FRONT.to_owned())
+            );
+        }
+        crate::hidden_input::set(false);
+    }
+
+    #[test]
+    fn a_minimized_linux_window_gets_the_hidden_answer_only_when_hidden_input_is_allowed() {
+        let _switch = HIDDEN_SWITCH.lock_or_recover();
+        crate::hidden_input::set(false);
+        assert_eq!(iconified_refusal(true), None);
+        crate::hidden_input::set(true);
+        let refusal = iconified_refusal(true).unwrap();
+        assert!(refusal.starts_with(HIDDEN_UNSUPPORTED_PREFIX), "{refusal}");
+        assert_eq!(iconified_refusal(false), None);
+        crate::hidden_input::set(false);
+    }
+
+    #[test]
+    fn the_hidden_sentence_says_what_can_run_on_this_os() {
+        let text = hidden_unsupported();
+        assert!(text.starts_with(HIDDEN_UNSUPPORTED_PREFIX));
+        assert!(text.contains("nothing was sent"));
+        assert!(text.ends_with("Ask the user to show the window."));
+        assert_eq!(
+            text.contains("Text and keys can; clicks that need the window cannot"),
+            cfg!(any(windows, target_os = "macos"))
+        );
+    }
+}

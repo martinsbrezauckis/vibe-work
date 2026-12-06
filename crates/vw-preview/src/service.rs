@@ -451,7 +451,7 @@ impl PreviewService {
                 crate::state::PreviousLoad::Finished
             };
             entry.title = None;
-            entry.pending_open = Some(request.url.clone());
+            entry.begin_open(request.url.clone());
             entry.pending_requested_admitted = None;
             entry.pending_admitted_urls.clear();
             entry.pending_started = false;

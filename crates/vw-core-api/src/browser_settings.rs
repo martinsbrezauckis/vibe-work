@@ -33,12 +33,17 @@ pub struct BrowserPreferences {
     pub builtin_available: bool,
     /// Browsers shown in the composer. Hiding one does not revoke a pairing or change an access mode.
     pub shown: Vec<ComposerBrowser>,
+    /// Whether the agent may use the built-in browser while Vibe Work's window is hidden (default off). It turns hidden
+    /// input on only where the engine has a route proven in the app (text on Linux; text and keys on Windows).
+    #[serde(default)]
+    pub hidden_input: bool,
 }
 impl Default for BrowserPreferences {
     fn default() -> Self {
         Self {
             builtin_enabled: true,
             builtin_available: false,
+            hidden_input: false,
             shown: vec![
                 ComposerBrowser::Builtin,
                 ComposerBrowser::Chrome,
@@ -73,6 +78,7 @@ impl Settings {
         let off = || BrowserPreferences {
             builtin_enabled: false,
             builtin_available: false,
+            hidden_input: false,
             shown: Vec::new(),
         };
         let current = match path.as_ref().map(std::fs::read) {
@@ -80,6 +86,7 @@ impl Settings {
             Some(Err(error)) if error.kind() != std::io::ErrorKind::NotFound => off(),
             _ => BrowserPreferences::default(),
         };
+        vw_platform::hidden_input::set(current.hidden_input);
         Self {
             path,
             current: Mutex::new(current),
@@ -112,6 +119,7 @@ impl Settings {
                 )
             })?;
         }
+        vw_platform::hidden_input::set(next.hidden_input);
         *current = next;
         Ok(())
     }
@@ -139,6 +147,9 @@ pub(crate) fn run(
         BrowserRequest::SetBuiltinEnabled { enabled } => shared
             .browser_settings
             .update(|prefs| prefs.builtin_enabled = *enabled),
+        BrowserRequest::SetHiddenInput { enabled } => shared
+            .browser_settings
+            .update(|prefs| prefs.hidden_input = *enabled),
         BrowserRequest::Preferences {} => Ok(()),
         _ => return None,
     };
@@ -169,6 +180,23 @@ pub(crate) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hidden_input_is_off_by_default_and_persists_when_allowed() {
+        let path =
+            std::env::temp_dir().join(format!("browser-hidden-input-{}", std::process::id()));
+        let config = CoreConfig {
+            secret_scan_data: Some(path.clone()),
+            ..CoreConfig::default()
+        };
+        let state = Settings::new(&config);
+        assert!(!state.view(true).hidden_input);
+        state.update(|prefs| prefs.hidden_input = true).unwrap();
+        assert!(Settings::new(&config).view(true).hidden_input);
+        state.update(|prefs| prefs.hidden_input = false).unwrap();
+        assert!(!Settings::new(&config).view(true).hidden_input);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
     #[test]
     fn visibility_persists_without_switching_off_availability() {
         let path =

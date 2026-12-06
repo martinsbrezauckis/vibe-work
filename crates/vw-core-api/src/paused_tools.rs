@@ -53,6 +53,19 @@ pub(crate) enum Hold {
 
 /// Agent texts for the outcomes that do not run the call.
 pub(crate) const TIMED_OUT: &str = "Not run: the user is still using the browser (paused). Tell them what you were about to do and wait for their answer.";
+/// The helper's `personPause.reason` value when a person moved a tab across windows.
+pub(crate) const TAB_MOVED_REASON: &str = "tab_moved";
+/// The chat line and held-call reply when a pause happened because a tab moved across windows.
+pub(crate) const TAB_MOVED: &str = vw_vocabulary::texts::PAUSED_BROWSER_TAB_MOVED;
+
+/// What a held browser call returns when its wait deadline expires.
+pub(crate) fn timed_out_reply(reason: Option<&str>) -> &'static str {
+    if reason == Some(TAB_MOVED_REASON) {
+        TAB_MOVED
+    } else {
+        TIMED_OUT
+    }
+}
 /// The note the first browser result after a Resume starts with.
 pub(crate) const RESUMED_NOTE: &str = "The user paused the browser and used it, then resumed. The page may have changed: read it again before acting.";
 /// The note the first Your Chrome / Edge / Firefox result after a Resume starts with: the helper ends the agent's
@@ -98,6 +111,8 @@ struct Pause {
     since_ms: u64,
     /// Where the person paused (shown in the line), e.g. "Chrome" or "the built-in browser".
     place: String,
+    /// Why the person paused (e.g. `"tab_moved"`), when the helper reported a reason.
+    reason: Option<String>,
     waiting: u32,
     /// The waiting calls whose identity is known (the receipt's wait), by waiter token.
     calls: Vec<(u64, HeldCall)>,
@@ -188,13 +203,34 @@ impl PausedTools {
 
     /// The person pauses `tool` in `chat`. Returns false when it was already paused (nothing changes).
     pub(crate) fn pause(&self, chat: &str, tool: &str, place: &str) -> bool {
+        self.pause_with_reason(chat, tool, place, None)
+    }
+
+    /// The person pauses `tool` in `chat` with an optional reason (e.g. `"tab_moved"`). Updates an existing pause
+    /// only when a non-empty reason changes.
+    pub(crate) fn pause_with_reason(
+        &self,
+        chat: &str,
+        tool: &str,
+        place: &str,
+        reason: Option<&str>,
+    ) -> bool {
+        let reason: Option<String> = reason
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty())
+            .map(|reason| reason.chars().take(60).collect());
         let started = {
             let mut state = self.lock();
             state.next += 1;
             let id = state.next;
             let tools = state.paused.entry(chat.to_owned()).or_default();
-            if tools.contains_key(tool) {
-                false
+            if let Some(existing) = tools.get_mut(tool) {
+                if reason.is_some() && existing.reason != reason {
+                    existing.reason = reason;
+                    true
+                } else {
+                    false
+                }
             } else {
                 tools.insert(
                     tool.to_owned(),
@@ -202,6 +238,7 @@ impl PausedTools {
                         id,
                         since_ms: now_ms(),
                         place: place.chars().take(60).collect(),
+                        reason,
                         waiting: 0,
                         calls: Vec::new(),
                     },
@@ -226,7 +263,12 @@ impl PausedTools {
                 return false;
             };
             let names: Vec<String> = tools
-                .keys()
+                .iter()
+                // The helper keeps a person's tab-move pause until Resume, so a turn's end does not end it.
+                .filter(|(_, pause)| {
+                    end != End::TurnEnded || pause.reason.as_deref() != Some(TAB_MOVED_REASON)
+                })
+                .map(|(name, _)| name)
                 .filter(|name| tool.is_none_or(|tool| tool == name.as_str()))
                 .cloned()
                 .collect();
@@ -356,6 +398,7 @@ impl PausedTools {
 
     /// Waits while `tool` is paused in `chat`, at most `deadline`. A Stop or turn end that ends a call whose identity
     /// is known (`call`) records it ([`Self::held_end`]).
+    #[cfg(test)]
     pub(crate) async fn hold_call(
         &self,
         chat: &str,
@@ -363,6 +406,17 @@ impl PausedTools {
         deadline: Duration,
         call: Option<HeldCall>,
     ) -> Hold {
+        self.hold_outcome(chat, tool, deadline, call).await.0
+    }
+
+    /// Waits while `tool` is paused in `chat`, at most `deadline`, returning the pause reason on timeout.
+    pub(crate) async fn hold_outcome(
+        &self,
+        chat: &str,
+        tool: &str,
+        deadline: Duration,
+        call: Option<HeldCall>,
+    ) -> (Hold, Option<String>) {
         let mut changes = self.subscribe();
         let (id, token) = {
             let mut state = self.lock();
@@ -373,7 +427,7 @@ impl PausedTools {
                 .get_mut(chat)
                 .and_then(|tools| tools.get_mut(tool))
             else {
-                return Hold::NotPaused;
+                return (Hold::NotPaused, None);
             };
             pause.waiting += 1;
             let token = call.map(|call| {
@@ -407,20 +461,30 @@ impl PausedTools {
                         .find(|(ended, _)| *ended == id)
                         .map(|(_, end)| *end);
                     // An outcome that left the bounded record is treated as the safe one: not run.
-                    return match end {
+                    let hold = match end {
                         Some(End::Resumed) => Hold::Resumed,
                         Some(End::TurnEnded) => Hold::TurnEnded,
                         Some(End::Stopped) | None => Hold::Stopped,
                     };
+                    return (hold, None);
                 }
             }
             tokio::select! {
                 next = changes.changed() => {
                     if next.is_err() {
-                        return Hold::Stopped;
+                        return (Hold::Stopped, None);
                     }
                 }
-                () = tokio::time::sleep_until(until) => return Hold::TimedOut,
+                () = tokio::time::sleep_until(until) => {
+                    let reason = self
+                        .lock()
+                        .paused
+                        .get(chat)
+                        .and_then(|tools| tools.get(tool))
+                        .filter(|pause| pause.id == id)
+                        .and_then(|pause| pause.reason.clone());
+                    return (Hold::TimedOut, reason);
+                }
             }
         }
     }
@@ -439,6 +503,7 @@ impl PausedTools {
                         place: pause.place.clone(),
                         since_ms: pause.since_ms,
                         waiting: pause.waiting > 0,
+                        reason: pause.reason.clone(),
                     })
                     .collect()
             })

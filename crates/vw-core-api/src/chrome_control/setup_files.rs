@@ -9,6 +9,15 @@ use std::path::{Component, Path};
 #[path = "setup_files_retry.rs"]
 mod retry;
 
+/// One operation on a file a Windows scanner may hold for a moment: waits for it (bounded), like the replacing rename.
+fn busy<T>(op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    retry::busy(cfg!(windows), op, std::thread::sleep)
+}
+
+#[cfg(all(test, windows))]
+#[path = "setup_files_busy_tests.rs"]
+mod busy_tests;
+
 fn refused() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
@@ -28,6 +37,15 @@ fn linked(meta: &Metadata) -> bool {
 }
 
 fn parent(config: &ChromeControlConfig, path: &Path, create: bool) -> io::Result<Dir> {
+    parent_with(config, path, create, true)
+}
+
+fn parent_with(
+    config: &ChromeControlConfig,
+    path: &Path,
+    create: bool,
+    record_access: bool,
+) -> io::Result<Dir> {
     let folder = path.parent().ok_or_else(refused)?;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if config.is_macos()
@@ -35,7 +53,7 @@ fn parent(config: &ChromeControlConfig, path: &Path, create: bool) -> io::Result
             .file_name()
             .is_some_and(|name| name == "NativeMessagingHosts")
     {
-        return native_host_parent(config, folder, create);
+        return native_host_parent(config, folder, create, record_access);
     }
     if !folder.is_absolute() {
         return Err(refused());
@@ -49,7 +67,9 @@ fn parent(config: &ChromeControlConfig, path: &Path, create: bool) -> io::Result
         root.push(parts.next().ok_or_else(refused)?.as_os_str());
     }
     let mut current = root.clone();
-    access(config, Access::ReadDir, &current)?;
+    if record_access {
+        access(config, Access::ReadDir, &current)?;
+    }
     let mut dir = Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
     for part in parts {
         let Component::Normal(name) = part else {
@@ -57,14 +77,18 @@ fn parent(config: &ChromeControlConfig, path: &Path, create: bool) -> io::Result
         };
         current.push(name);
         if create {
-            access(config, Access::CreateDir, &current)?;
+            if record_access {
+                access(config, Access::CreateDir, &current)?;
+            }
             match dir.create_dir(name) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e),
             }
         }
-        access(config, Access::ReadDir, &current)?;
+        if record_access {
+            access(config, Access::ReadDir, &current)?;
+        }
         let meta = dir.symlink_metadata(name)?;
         if linked(&meta) || !meta.is_dir() {
             return Err(refused());
@@ -77,7 +101,82 @@ fn parent(config: &ChromeControlConfig, path: &Path, create: bool) -> io::Result
     Ok(dir)
 }
 
-fn open_at(dir: &Dir, name: &Path) -> io::Result<Option<cap_std::fs::File>> {
+/// The volume and file id of a file, as Windows and Unix give them.
+type Id = vw_platform::final_path::FileIdentity;
+
+fn changed() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "Browser setup file changed while it was in use",
+    )
+}
+
+/// The file one checked operation met first at its name. While the operation waits for a scanner (Windows only),
+/// every later attempt must meet that same file, so the wait never lets another file take its place.
+#[derive(Default)]
+struct FirstMet(Option<Id>);
+
+impl FirstMet {
+    fn meet(&mut self, now: Option<Id>) -> io::Result<()> {
+        match (self.0, now) {
+            (Some(first), Some(now)) if first != now => Err(changed()),
+            (None, Some(now)) => {
+                self.0 = Some(now);
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Identity of the entry at `path`, from an open that asks for no access, so it works while a scanner holds the file.
+/// Windows only: elsewhere nothing waits, so one inspection and one open stay as they were.
+#[cfg(windows)]
+fn entry_id(path: &Path) -> io::Result<Option<Id>> {
+    let entry = vw_platform::final_path::open_metadata_no_follow(path)?;
+    Ok(Some(vw_platform::final_path::identity(&entry)?.0))
+}
+
+#[cfg(not(windows))]
+#[allow(clippy::unnecessary_wraps)]
+fn entry_id(_: &Path) -> io::Result<Option<Id>> {
+    Ok(None)
+}
+
+/// Windows: the folder `path` names is the very folder `dir` pins, so an identity read through the path is the pinned
+/// entry's identity. Elsewhere nothing waits and the open stays as it was.
+#[cfg(windows)]
+fn same_folder(dir: &Dir, path: &Path) -> io::Result<()> {
+    let folder = path.parent().ok_or_else(refused)?;
+    let pinned = vw_platform::final_path::identity(&dir.try_clone()?.into_std_file())?.0;
+    let named = vw_platform::final_path::open_metadata_no_follow(folder)?;
+    if vw_platform::final_path::identity(&named)?.0 == pinned {
+        Ok(())
+    } else {
+        Err(changed())
+    }
+}
+
+#[cfg(not(windows))]
+#[allow(clippy::unnecessary_wraps)]
+fn same_folder(_: &Dir, _: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+fn handle_id(file: &cap_std::fs::File) -> io::Result<Id> {
+    let plain = file.try_clone()?.into_std();
+    Ok(vw_platform::final_path::identity(&plain)?.0)
+}
+
+/// One attempt to inspect the entry `name` (inside `dir`, whose full path is `path`) and open it: the inspection and
+/// the open are one unit. On Windows the opened handle must be the very file inspected, and the file `pin` met on an
+/// earlier attempt of the same operation.
+fn open_once(
+    dir: &Dir,
+    path: &Path,
+    name: &Path,
+    pin: &mut FirstMet,
+) -> io::Result<Option<cap_std::fs::File>> {
     let meta = match dir.symlink_metadata(name) {
         Ok(meta) => meta,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -86,6 +185,14 @@ fn open_at(dir: &Dir, name: &Path) -> io::Result<Option<cap_std::fs::File>> {
     if linked(&meta) || !meta.is_file() {
         return Err(refused());
     }
+    same_folder(dir, path)?;
+    // The pinned folder just showed this entry: if the path no longer shows it, the entry changed, it is not absent.
+    let entry = match entry_id(path) {
+        Ok(entry) => entry,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(changed()),
+        Err(e) => return Err(e),
+    };
+    pin.meet(entry)?;
     let mut options = OpenOptions::new();
     options.read(true).follow(FollowSymlinks::No).nonblock(true);
     let file = dir.open_with(name, &options)?;
@@ -93,11 +200,29 @@ fn open_at(dir: &Dir, name: &Path) -> io::Result<Option<cap_std::fs::File>> {
     if linked(&meta) || !meta.is_file() {
         return Err(refused());
     }
+    if let Some(entry) = entry
+        && handle_id(&file)? != entry
+    {
+        return Err(changed());
+    }
     Ok(Some(file))
 }
 
-fn read_at(dir: &Dir, name: &Path, limit: usize) -> io::Result<Option<Vec<u8>>> {
-    let Some(file) = open_at(dir, name)? else {
+/// [`open_once`], waiting out a scanner's hold: each wait starts the whole inspect-and-open unit again.
+fn open_at(dir: &Dir, path: &Path, name: &Path) -> io::Result<Option<cap_std::fs::File>> {
+    let mut pin = FirstMet::default();
+    busy(|| open_once(dir, path, name, &mut pin))
+}
+
+/// One attempt to read the entry's bytes (at most `limit`); `None` when there is no such file.
+fn read_once(
+    dir: &Dir,
+    path: &Path,
+    name: &Path,
+    limit: usize,
+    pin: &mut FirstMet,
+) -> io::Result<Option<Vec<u8>>> {
+    let Some(file) = open_once(dir, path, name, pin)? else {
         return Ok(None);
     };
     let mut bytes = Vec::new();
@@ -108,9 +233,14 @@ fn read_at(dir: &Dir, name: &Path, limit: usize) -> io::Result<Option<Vec<u8>>> 
     Ok(Some(bytes))
 }
 
+fn read_at(dir: &Dir, path: &Path, name: &Path, limit: usize) -> io::Result<Option<Vec<u8>>> {
+    let mut pin = FirstMet::default();
+    busy(|| read_once(dir, path, name, limit, &mut pin))
+}
+
 pub(super) fn plain_file(config: &ChromeControlConfig, path: &Path) -> io::Result<bool> {
     let dir = parent(config, path, false)?;
-    Ok(open_at(&dir, Path::new(path.file_name().ok_or_else(refused)?))?.is_some())
+    Ok(open_at(&dir, path, Path::new(path.file_name().ok_or_else(refused)?))?.is_some())
 }
 
 /// Compares binary payloads through the checked parent without the registration JSON size limit.
@@ -120,7 +250,8 @@ pub(in crate::chrome_control) fn matches(
     expected: &[u8],
 ) -> io::Result<bool> {
     let dir = parent(config, path, false)?;
-    let Some(mut file) = open_at(&dir, Path::new(path.file_name().ok_or_else(refused)?))? else {
+    let Some(mut file) = open_at(&dir, path, Path::new(path.file_name().ok_or_else(refused)?))?
+    else {
         return Ok(false);
     };
     if file.metadata()?.len() != expected.len() as u64 {
@@ -141,13 +272,30 @@ pub(in crate::chrome_control) fn matches(
 }
 
 pub(super) fn read(config: &ChromeControlConfig, path: &Path) -> io::Result<Option<Vec<u8>>> {
-    let dir = match parent(config, path, false) {
+    read_with(config, path, true)
+}
+
+/// Passive read-only manifest read that still pins ancestors and refuses links without firing test access hooks.
+pub(super) fn read_passive(
+    config: &ChromeControlConfig,
+    path: &Path,
+) -> io::Result<Option<Vec<u8>>> {
+    read_with(config, path, false)
+}
+
+fn read_with(
+    config: &ChromeControlConfig,
+    path: &Path,
+    record_access: bool,
+) -> io::Result<Option<Vec<u8>>> {
+    let dir = match parent_with(config, path, false, record_access) {
         Ok(dir) => dir,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
     read_at(
         &dir,
+        path,
         Path::new(path.file_name().ok_or_else(refused)?),
         1024 * 1024,
     )
@@ -170,16 +318,25 @@ pub(in crate::chrome_control) fn write(
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
+        // Before EVERY attempt: the destination still holds what was inspected, and is still the file first met.
+        let mut pin = FirstMet::default();
         let unchanged = || {
-            if read_at(&dir, name, before.map_or(1024 * 1024, <[u8]>::len))?.as_deref() != before {
+            let limit = before.map_or(1024 * 1024, <[u8]>::len);
+            if read_once(&dir, path, name, limit, &mut pin)?.as_deref() != before {
                 return Err(refused());
             }
             Ok(())
         };
         if before.is_none() {
-            unchanged()?;
-            dir.hard_link(&temp, &dir, name)?;
-            dir.remove_file(&temp)
+            // The temporary name is new every time, so a scanner may still be reading it when it is linked and
+            // again when it is removed: wait for it (bounded) instead of failing a registration that is in place.
+            retry::replace(
+                cfg!(windows),
+                unchanged,
+                || dir.hard_link(&temp, &dir, name),
+                std::thread::sleep,
+            )?;
+            busy(|| dir.remove_file(&temp))
         } else {
             retry::replace(
                 cfg!(windows),
@@ -197,17 +354,45 @@ pub(in crate::chrome_control) fn write(
 
 /// Removes only an unchanged plain file through its checked parent.
 pub(super) fn remove(config: &ChromeControlConfig, path: &Path, expected: &[u8]) -> io::Result<()> {
+    remove_with(config, path, expected, || {})
+}
+
+/// [`remove`], calling `between` after each check and before the unlink it guards: the seam of the race tests.
+fn remove_with(
+    config: &ChromeControlConfig,
+    path: &Path,
+    expected: &[u8],
+    mut between: impl FnMut(),
+) -> io::Result<()> {
     let dir = match parent(config, path, false) {
         Ok(dir) => dir,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
     let name = Path::new(path.file_name().ok_or_else(refused)?);
-    match read_at(&dir, name, expected.len())? {
-        None => Ok(()),
-        Some(bytes) if bytes == expected => dir.remove_file(name),
-        Some(_) => Err(refused()),
-    }
+    // Before EVERY attempt, also after a wait for a scanner: the entry is still the file first met and still holds
+    // the expected bytes. Only then is the name removed. A name that was absent at the check removes nothing, as
+    // before: a file another installation created there since is not judged by this call, so it is not deleted.
+    let mut pin = FirstMet::default();
+    let absent = std::cell::Cell::new(false);
+    retry::replace(
+        cfg!(windows),
+        || match read_once(&dir, path, name, expected.len(), &mut pin)? {
+            Some(bytes) if bytes != expected => Err(refused()),
+            found => {
+                absent.set(found.is_none());
+                Ok(())
+            }
+        },
+        || {
+            between();
+            if absent.get() {
+                return Ok(());
+            }
+            dir.remove_file(name)
+        },
+        std::thread::sleep,
+    )
 }
 
 /// Operations observed by the permission fixture before reaching the operating system.
@@ -265,6 +450,7 @@ fn native_host_parent(
     config: &ChromeControlConfig,
     folder: &Path,
     create: bool,
+    record_access: bool,
 ) -> io::Result<Dir> {
     use rustix::fs::{Mode, OFlags};
     if !folder.is_absolute()
@@ -280,7 +466,9 @@ fn native_host_parent(
     if create {
         mozilla_folder(config, data)?;
     }
-    access(config, Access::Traverse, data)?;
+    if record_access {
+        access(config, Access::Traverse, data)?;
+    }
     let parent = vw_platform::search_directory::open(data).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound
             && let Some(browser) = super::places::browser_of(data)
@@ -293,13 +481,17 @@ fn native_host_parent(
         error
     })?;
     if create {
-        access(config, Access::CreateDir, folder)?;
+        if record_access {
+            access(config, Access::CreateDir, folder)?;
+        }
         match rustix::fs::mkdirat(&parent, "NativeMessagingHosts", Mode::RWXU) {
             Ok(()) | Err(rustix::io::Errno::EXIST) => {}
             Err(error) => return Err(error.into()),
         }
     }
-    access(config, Access::ReadDir, folder)?;
+    if record_access {
+        access(config, Access::ReadDir, folder)?;
+    }
     let host = rustix::fs::openat(
         &parent,
         "NativeMessagingHosts",

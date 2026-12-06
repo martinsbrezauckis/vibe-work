@@ -18,6 +18,10 @@ export function vaultName(kind: string | null): string {
   return vaultTerm(kind).name;
 }
 
+/** The refused-start sentence when the vault folder holds files Vibe Work does not recognise. */
+export const UNKNOWN_VAULT_FILES_NOTICE =
+  "Vibe Work found files it does not recognise in its vault folder and left them untouched.";
+
 /** What each reason word from the core's `keyService` errors means for the user. */
 const REASONS: Readonly<Record<string, string>> = {
   wrongPassphrase: "That password did not open your vault. Check it and try again.",
@@ -43,6 +47,7 @@ const REASONS: Readonly<Record<string, string>> = {
     "This computer still keeps an unlock key for this vault. A new vault would replace it, and it may be your last way into the old one. Nothing was moved.",
   conflict:
     "Another program changed the vault at the same moment, so nothing was saved. Try again.",
+  unknownVaultFiles: UNKNOWN_VAULT_FILES_NOTICE,
   corrupt:
     "The vault file could not be read. It may be damaged; check the vault folder and your backups.",
   selectionMismatch:

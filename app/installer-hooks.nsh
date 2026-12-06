@@ -290,12 +290,40 @@ FunctionEnd
 !macroend
 
 ; Registrations are program integration, removed at every standalone level. Foreign values/children stay.
+; Set to 1 when a browser's native-host default value names something else (a value kept as foreign).
+Var VibeHostPreserved
+
 !macro VIBE_BROWSER_HOST_REMOVE KEY DIRECTORY
+  ; Ownership is the exact expected path, compared case-sensitively (S==): in a case-sensitive folder a path that
+  ; differs by case is another file. Only the drive letter may differ in case (c: and C: are one drive).
+  Push $1
+  Push $2
+  Push $3
   ReadRegStr $0 HKCU "${KEY}" ""
-  ${If} $0 == "$LOCALAPPDATA\VibeWork\ChromeControl\${DIRECTORY}\${VIBE_BROWSER_HOST}.json"
+  StrCpy $1 "$LOCALAPPDATA\VibeWork\ChromeControl\${DIRECTORY}\${VIBE_BROWSER_HOST}.json"
+  StrCpy $3 0
+  ${If} $0 S== $1
+    StrCpy $3 1
+  ${Else}
+    StrCpy $2 $0 "" 1
+    StrCpy $1 $1 "" 1
+    ${If} $2 S== $1
+      StrCpy $2 $0 1
+      StrCpy $1 "$LOCALAPPDATA" 1
+      ${If} $2 == $1
+        StrCpy $3 1
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+  ${If} $3 = 1
     DeleteRegValue HKCU "${KEY}" ""
     DeleteRegKey /ifempty HKCU "${KEY}"
+  ${ElseIf} $0 != ""
+    StrCpy $VibeHostPreserved 1
   ${EndIf}
+  Pop $3
+  Pop $2
+  Pop $1
 !macroend
 
 !macro VIBE_BROWSER_EXTENSION_REMOVE KEY
@@ -312,15 +340,21 @@ FunctionEnd
     Push $0
     Push $1
     ; Chrome/Edge can still hold a native host after the app exits. Only this install's copied executable qualifies.
-    nsExec::ExecToStack `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "$$helper = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'VibeWork\ChromeControl\bin\chrome-control.exe'; Get-CimInstance Win32_Process | Where-Object { $$_.ExecutablePath -eq $$helper } | ForEach-Object { $$p = Get-Process -Id $$_.ProcessId -ErrorAction SilentlyContinue; if ($$p) { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue; [void]$$p.WaitForExit(10000) } }"`
+    nsExec::ExecToStack `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "$$helper = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'VibeWork\ChromeControl\bin\chrome-control.exe'; Get-CimInstance Win32_Process | Where-Object { $$e = $$_.ExecutablePath; $$e -and $$e.Length -eq $$helper.Length -and $$e.Substring(1) -ceq $$helper.Substring(1) -and $$e.Substring(0,1) -eq $$helper.Substring(0,1) } | ForEach-Object { $$p = Get-Process -Id $$_.ProcessId -ErrorAction SilentlyContinue; if ($$p) { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue; [void]$$p.WaitForExit(10000) } }"`
     Pop $0
     Pop $1
+    StrCpy $VibeHostPreserved 0
     !insertmacro VIBE_BROWSER_HOST_REMOVE "Software\Google\Chrome\NativeMessagingHosts\${VIBE_BROWSER_HOST}" "host"
     !insertmacro VIBE_BROWSER_HOST_REMOVE "Software\Microsoft\Edge\NativeMessagingHosts\${VIBE_BROWSER_HOST}" "host"
     !insertmacro VIBE_BROWSER_HOST_REMOVE "Software\Mozilla\NativeMessagingHosts\${VIBE_BROWSER_HOST}" "firefox-host"
     !insertmacro VIBE_BROWSER_EXTENSION_REMOVE "Software\Google\Chrome\Extensions\${VIBE_BROWSER_EXTENSION}"
     !insertmacro VIBE_BROWSER_EXTENSION_REMOVE "Software\Microsoft\Edge\Extensions\${VIBE_BROWSER_EXTENSION}"
-    !insertmacro VIBE_DELETE_DATA_PATH "$LOCALAPPDATA" "VibeWork\ChromeControl"
+    ${If} $VibeHostPreserved = 1
+      ; A native-host value that is not ours was kept: its manifest or helper may sit in this tree, so nothing here is deleted.
+      StrCpy $R9 0
+    ${Else}
+      !insertmacro VIBE_DELETE_DATA_PATH "$LOCALAPPDATA" "VibeWork\ChromeControl"
+    ${EndIf}
     ${If} $R9 <> 1
       DetailPrint "Browser helper removal incomplete."
     ${EndIf}

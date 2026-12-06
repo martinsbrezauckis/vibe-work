@@ -66,6 +66,9 @@ pub(crate) struct LoadRecord {
     candidates: Vec<Navigating>,
     /// The failure behind the committed document, when the guard's own error page is what it shows.
     document: Option<LoadFailure>,
+    /// The engine could not finish the last main-frame navigation (`PreviewHooks::main_load_failed_for`): the webview
+    /// still shows the previous page, not the one asked for. Cleared when another load starts.
+    engine_failed: bool,
 }
 
 impl LoadRecord {
@@ -134,6 +137,21 @@ impl LoadRecord {
             .chain(self.candidates.drain(..))
             .find(|candidate| candidate.is(&host, port))
             .and_then(|candidate| candidate.failure);
+    }
+
+    /// The engine could not finish the main-frame navigation.
+    pub(crate) fn engine_failed(&mut self) {
+        self.engine_failed = true;
+    }
+
+    /// A new load starts: the earlier failure is no longer what the webview's page is about.
+    pub(crate) fn engine_failure_cleared(&mut self) {
+        self.engine_failed = false;
+    }
+
+    /// Whether the page the webview shows is not the one the last navigation asked for, because the engine failed it.
+    pub(crate) fn engine_failure_shown(&self) -> bool {
+        self.engine_failed
     }
 
     /// A pending navigation must not inherit the previous document's failure or save its guard page.

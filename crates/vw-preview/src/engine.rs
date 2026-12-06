@@ -288,6 +288,31 @@ pub trait PreviewHooks: Send + Sync {
     fn content_rule_refused_own_address(&self, label: &str, host: &str, port: u16) {
         let _ = (label, host, port);
     }
+    /// The engine could not finish the main-frame navigation of mount `label` (a refused connection, a certificate it
+    /// does not trust, a lookup or a timeout; reported by `WebKit`'s navigation-failure callbacks on macOS, where the
+    /// load callbacks of the page never arrive). As ONE conditional step: if the failure still belongs to the load it
+    /// was reported for (`token`: the open token from [`Self::main_load_uncommitted`], `None` when the engine named
+    /// the navigation itself), `record` runs (the engine writes its request row there), the load ends (it is no
+    /// longer loading) and the page the webview still shows (the previous one) is no longer read as the one asked
+    /// for; `true`. A load that already ended or committed, or was reopened since (the same address included),
+    /// answers `false` and nothing runs. The reason itself is the engine's request record.
+    fn main_load_failed_for(
+        &self,
+        label: &str,
+        token: Option<u64>,
+        record: &mut dyn FnMut(),
+    ) -> bool {
+        let _ = (label, token, record);
+        false
+    }
+    /// The address and open token (counted on every open of the page, the same address again included) of the
+    /// main-frame load of mount `label` that is pending and has not committed a document yet (`None` once a document committed, or when no load is pending). An engine whose
+    /// failure report cannot name its navigation (a server-trust challenge) uses it to tell the page's own refused
+    /// load from a sub-resource of a loaded page.
+    fn main_load_uncommitted(&self, label: &str) -> Option<(Url, u64)> {
+        let _ = label;
+        None
+    }
     /// May mount `label`'s page send a sub-request (script, image, `fetch`, ...) to `url`? Asked by an engine
     /// before the request is sent. The live mount and URL scheme are checked; an address literal of this computer
     /// or the local network follows Local Network Access (Vibe Work's own ports and a site the person blocked are
@@ -340,6 +365,15 @@ pub trait PreviewHooks: Send + Sync {
 
 /// The native engine.
 pub trait PreviewEngine: Send + Sync {
+    /// Saves native focus across a checked keyboard action. Engines with view-local input have nothing to save.
+    fn preserve_keyboard_focus(
+        &self,
+        id: &MountId,
+    ) -> EngineFuture<'_, Option<crate::KeyboardFocus>> {
+        let _ = id;
+        Box::pin(std::future::ready(Ok(None)))
+    }
+
     /// Whether a native menu is currently tracking input in the mounted preview's window.
     /// Engines without a native popup route return false.
     fn select_menu_open(&self, id: &MountId) -> EngineFuture<'_, bool> {

@@ -6,6 +6,30 @@ use std::path::{Path, PathBuf};
 use crate::{Core, CoreError, ErrorCode};
 
 impl Core {
+    /// The app's own private vault folder, checked as a local existing folder, for the Open folder action of a
+    /// refused vault start. The window names no path: the core names the folder itself.
+    ///
+    /// # Errors
+    /// `notFound` when no vault is connected or the folder does not exist; `denied` for a network or device path.
+    pub fn own_vault_folder(&self) -> Result<PathBuf, CoreError> {
+        let folder = self
+            .shared
+            .config
+            .keys
+            .as_ref()
+            .and_then(|keys| keys.private_vault_folder())
+            .ok_or_else(|| {
+                CoreError::new(ErrorCode::NotFound, "there is no vault folder to show")
+            })?;
+        vw_platform::reveal_target(&folder).map_err(|error| match error {
+            vw_platform::RevealError::NotLocal(_) => CoreError::new(
+                ErrorCode::Denied,
+                "the vault folder is not on this computer",
+            ),
+            _ => CoreError::new(ErrorCode::NotFound, "the vault folder does not exist"),
+        })
+    }
+
     /// The existing, local, canonical folder to reveal, inside a current session or project root.
     /// The caller must pass this returned path to the opener, never the original link spelling.
     ///

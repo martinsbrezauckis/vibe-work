@@ -101,7 +101,7 @@ async fn explicit_edge_requests_report_edges_connection_problem() {
                 .as_str()
                 .unwrap();
             assert!(
-                text.contains("another Vibe Work") && text.contains("Connect Edge"),
+                text.contains("earlier Vibe Work") && text.contains("Connect Edge"),
                 "{profile} {tool}: {text}"
             );
             assert!(!text.contains("Connect Chrome"), "{text}");

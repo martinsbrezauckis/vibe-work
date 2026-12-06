@@ -368,7 +368,7 @@ pub(crate) fn load(dir: &SessionDir) -> Record {
 
 #[cfg(test)]
 mod vanished_tests {
-    use super::{AFTER_LISTING, Record};
+    use super::{AFTER_LISTING, Call, Index, Record};
     use crate::{Baseline, SessionDir};
 
     #[test]
@@ -409,18 +409,38 @@ mod vanished_tests {
         crate::prepare_root(&data).unwrap();
         AFTER_LISTING.with(|hook| {
             *hook.borrow_mut() = Some(Box::new(|root| {
-                let _ = std::fs::remove_file(root.join("a.log"));
+                std::fs::remove_file(root.join("a.log")).unwrap();
             }));
         });
         let dir = SessionDir::open(&data, "s").unwrap();
         let baseline = Baseline::take(crate::discover(&repo).unwrap().unwrap(), dir).unwrap();
         AFTER_LISTING.with(|hook| *hook.borrow_mut() = None);
         let record = super::load(baseline.dir());
-        let present = matches!(&record, Record::Present(start) if start.contains(b"b.log", false));
+        let surviving_blob = Call::new(&repo, Index::User)
+            .args(["hash-object", "--no-filters", "b.log"])
+            .run()
+            .unwrap();
         let _ = std::fs::remove_dir_all(&root);
+        let Record::Present(start) = record else {
+            panic!("one vanished path must not make the record unavailable");
+        };
         assert!(
-            present,
-            "one vanished path must not make the record unavailable"
+            start.contains(b"a.log", false),
+            "the vanished name was listed"
+        );
+        assert!(
+            start.contains(b"b.log", false),
+            "the surviving name was listed"
+        );
+        let surviving_blob = String::from_utf8(surviving_blob).unwrap();
+        assert_eq!(
+            start.blobs,
+            [surviving_blob.trim()],
+            "only the surviving file's content was recorded"
+        );
+        assert!(
+            start.seen.is_empty(),
+            "neither file needed a stat-only record"
         );
     }
 
