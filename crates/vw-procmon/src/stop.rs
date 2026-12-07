@@ -228,6 +228,21 @@ pub fn stop_group(
     signal::stop_group(pgid, leader, config)
 }
 
+/// [`stop_group`] for a leader that is a child subreaper (Linux): descendants that left the group by
+/// `setsid` or a double fork stay below the leader, so they are stopped too, and the outcome reports
+/// `left_group` only for one that could not be stopped. Never use it for a leader that is not a subreaper:
+/// its orphans are re-parented outside its tree, where this scan cannot see them.
+///
+/// # Errors
+/// As [`stop_group`].
+pub fn stop_group_tree(
+    pgid: u32,
+    leader: Option<ProcessRef>,
+    config: &StopConfig,
+) -> Result<GroupStopOutcome, StopError> {
+    signal::stop_group_tree(pgid, leader, config)
+}
+
 /// Synchronous last-resort `SIGKILL` to an app-created Unix process group (for destructors).
 /// Never signals group 0/1 or this process's own group.
 pub fn kill_group_now(pgid: u32) {

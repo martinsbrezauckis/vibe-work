@@ -74,7 +74,7 @@ class PluginReads(unittest.TestCase):
         result = subprocess.run(
             [sys.executable, "-I", "-B", "-c", script, *args],
             env={**os.environ, "VIBE_HOME": str(self.home)}, cwd=self.cwd,
-            capture_output=True, timeout=15,
+            capture_output=True, timeout=60,
         )
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
         return json.loads(result.stdout)

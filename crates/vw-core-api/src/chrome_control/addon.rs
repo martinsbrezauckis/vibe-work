@@ -180,18 +180,30 @@ impl Facts {
     }
 }
 
-/// Live profile IDs and their reported versions, cleared with the helper connection.
+/// How long after the live connection of a browser that is still running ended the card says Connecting. The extension
+/// closes its native connection when the browser or the helper link is slow or restarts, and opens a new one within
+/// seconds (its retry waits 2 s, then 4 s, 8 s ...). Without this, an extension that is not in the browser's profile
+/// folder (an unpacked or side-loaded one) read "not in the browser yet" during that gap.
+pub(super) const RECONNECT_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Live profile IDs and their reported versions, cleared with the helper connection; and, per browser, when its last
+/// live profile went away while the helper kept running.
 #[derive(Default)]
-pub(super) struct ConnectedProfiles(std::sync::Mutex<Vec<(String, Option<String>)>>);
+pub(super) struct ConnectedProfiles {
+    live: std::sync::Mutex<Vec<(String, Option<String>)>>,
+    /// Chrome, Edge: set when a helper report shows the browser's last live profile gone, cleared by a live one.
+    lost: std::sync::Mutex<[Option<std::time::Instant>; 2]>,
+}
 impl ConnectedProfiles {
     pub(super) fn remove_browser(&self, browser: super::agent_browser::Browser) {
-        self.0
+        self.live
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|(profile, _)| !browser.owns_profile(profile));
+        self.forget_loss(browser);
     }
     pub(super) fn observe(&self, data: &serde_json::Value) {
-        let profiles = data["profiles"]
+        let profiles: Vec<(String, Option<String>)> = data["profiles"]
             .as_array()
             .into_iter()
             .flatten()
@@ -203,22 +215,74 @@ impl ConnectedProfiles {
                 ))
             })
             .collect();
-        *self
-            .0
+        let mut live = self
+            .live
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = profiles;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut lost = self
+            .lost
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (slot, browser) in [
+            super::agent_browser::Browser::Chrome,
+            super::agent_browser::Browser::Edge,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if profiles.iter().any(|(id, _)| browser.owns_profile(id)) {
+                lost[slot] = None;
+            } else if live.iter().any(|(id, _)| browser.owns_profile(id)) {
+                lost[slot] = Some(std::time::Instant::now());
+            }
+        }
+        *live = profiles;
     }
+    /// The helper connection itself ended: nothing is live and no browser is said to be reconnecting.
     pub(super) fn clear(&self) {
-        self.0
+        self.live
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
+        *self
+            .lost
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = [None; 2];
     }
     pub(super) fn snapshot(&self) -> Vec<(String, Option<String>)> {
-        self.0
+        self.live
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+    /// The browser had a live profile a moment ago (within [`RECONNECT_WINDOW`]) and has none now.
+    pub(super) fn recently_lost(&self, browser: super::agent_browser::Browser) -> bool {
+        let slot = usize::from(browser == super::agent_browser::Browser::Edge);
+        browser != super::agent_browser::Browser::Safari
+            && browser != super::agent_browser::Browser::Firefox
+            && self
+                .lost
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)[slot]
+                .is_some_and(|at| at.elapsed() < RECONNECT_WINDOW)
+    }
+    /// Test hook: the browser's live connection ended at `at`.
+    #[cfg(test)]
+    pub(super) fn lost_at_for_test(
+        &self,
+        browser: super::agent_browser::Browser,
+        at: std::time::Instant,
+    ) {
+        let slot = usize::from(browser == super::agent_browser::Browser::Edge);
+        self.lost
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)[slot] = Some(at);
+    }
+    fn forget_loss(&self, browser: super::agent_browser::Browser) {
+        let slot = usize::from(browser == super::agent_browser::Browser::Edge);
+        self.lost
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)[slot] = None;
     }
 }
 

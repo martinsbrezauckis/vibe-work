@@ -264,7 +264,8 @@ pub(in crate::chrome_control) enum InspectStatus {
 }
 
 /// A host-folder registration (macOS, Linux): the manifest file itself. `ours` is this installation's helper path.
-#[cfg_attr(not(test), allow(dead_code))]
+/// Test-only wrapper: production code calls `folder_with`.
+#[cfg(test)]
 pub(super) fn folder(
     browser: &str,
     file: &Path,

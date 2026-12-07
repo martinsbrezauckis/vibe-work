@@ -15,6 +15,37 @@ pub fn hidden_tokio(program: impl AsRef<OsStr>) -> tokio::process::Command {
     hidden(program).into()
 }
 
+/// Linux: the child becomes a child subreaper before it runs its program, so every descendant that is
+/// orphaned below it (a double-forked helper) is re-parented to it instead of to init and stays in its process
+/// tree until it dies. The setting is not inherited by the child's own children and survives `exec`.
+/// Returns whether containment applies on this system; macOS and other Unix have no subreaper, Windows uses a
+/// job object instead, so there it returns `false` and the command is left untouched.
+#[allow(
+    unsafe_code,
+    reason = "prctl(PR_SET_CHILD_SUBREAPER) is async-signal-safe and runs in the forked child just before exec"
+)]
+pub fn set_child_subreaper_on_exec(command: &mut tokio::process::Command) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: the closure only calls prctl and builds an OS error; no allocation, locks or parent state.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1_u64, 0_u64, 0_u64, 0_u64) == -1 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+        true
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = command;
+        false
+    }
+}
+
 /// A hidden command whose flags survive process-wrap's suspended job assignment.
 pub fn hidden_wrap(
     program: impl AsRef<OsStr>,

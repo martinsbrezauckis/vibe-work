@@ -34,6 +34,7 @@ import { registerInputRoutes } from "./inputRoutes";
 import { registerWalkthroughRoutes } from "./walkthroughRoutes";
 import { registerInspectRoutes } from "./inspectRoutes";
 import { registerControlRead } from "./controlRead";
+import { isVoiceRead } from "../voice/voiceReadBody";
 import { registerTranscriptRoutes } from "../transcript/transcriptRoutes";
 import { registerComposerRoutes } from "../composer/composerRoutes";
 import { registerDocumentRoutes } from "../composer/documentRoutes";
@@ -241,10 +242,14 @@ export function useShellWiring(): void {
   useEffect(() => registerDocumentRoutes(app), [app]);
   useEffect(
     () =>
-      app.uiControl.register("voice", async (body) => {
-        const { handleVoice } = await import("../voice/voiceRoutes");
-        return handleVoice(app, body);
-      }),
+      app.uiControl.register(
+        "voice",
+        async (body) => {
+          const { handleVoice } = await import("../voice/voiceRoutes");
+          return handleVoice(app, body);
+        },
+        isVoiceRead,
+      ),
     [app],
   );
   useEffect(() => registerVoiceKeys(app), [app]);

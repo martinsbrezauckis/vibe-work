@@ -505,15 +505,33 @@ impl PreviewService {
         let _ = self
             .bounded("console", self.engine.drain_console(&id))
             .await;
-        {
+        let reload = {
             let mut state = self.inner.lock();
             let entry = state.entry(session_id);
             entry.cancel_navigation();
             entry.reset_console();
+            if matches!(step, HistoryStep::Reload | HistoryStep::ReloadBypassCache) {
+                // Tracked like an open (new token) BEFORE the engine starts it: a failure the engine
+                // reports for the reload has a pending load to belong to.
+                entry.begin_reload()
+            } else {
+                None
+            }
+        };
+        let done = self
+            .bounded("history", self.engine.history(&id, step))
+            .await;
+        if done.is_err()
+            && let Some(mark) = reload
+        {
+            // The engine did not take the reload: no pending load (a later certificate challenge for the same
+            // server is not its failure) and the earlier load state, the failed-page guard included, stays.
+            if let Some(entry) = self.inner.lock().entries.get_mut(session_id) {
+                entry.rollback_reload(mark);
+            }
+            self.inner.changed(session_id);
         }
-        self.bounded("history", self.engine.history(&id, step))
-            .await?;
-        Ok(())
+        Ok(done?)
     }
 
     /// Sets the device width: re-places the preview when it is shown, re-parks it at the new width when it is mounted

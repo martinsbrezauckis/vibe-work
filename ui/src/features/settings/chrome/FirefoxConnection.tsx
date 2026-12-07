@@ -1,7 +1,12 @@
 /** Owned Firefox window and optional sharing add-on states. Uses confirmed core facts in Browser Settings. */
 import { TEXT, term } from "../../../vocabulary";
 import { Button, SettingsRow } from "../../../components/Controls";
-import { ACT_CONNECTING_ELLIPSIS, ACT_FIREFOX_ADDONS, ACT_FIREFOX_PAIR } from "../actionLabels";
+import {
+  ACT_CONNECTING_ELLIPSIS,
+  ACT_FIREFOX_ADDONS,
+  ACT_FIREFOX_PAIR,
+  ACT_RECONNECT,
+} from "../actionLabels";
 import { stepLabel } from "./chromeRows";
 import type { ChromeControlState } from "./useChromeControl";
 
@@ -19,7 +24,8 @@ export function FirefoxConnection({ chrome }: { chrome: ChromeControlState }) {
   const connectionAction = action === "reconnect" || action === "setupAgain" ? action : null;
   const waiting = sharing?.state === "notPaired";
   const changed = sharing?.state === "otherOwner";
-  const pair = waiting;
+  // Pair Firefox for a waiting add-on; Reconnect (the same press) when it holds an earlier Vibe Work.
+  const pair = waiting || changed;
   const connecting = sharing?.state === "connecting";
   return (
     <>
@@ -61,7 +67,7 @@ export function FirefoxConnection({ chrome }: { chrome: ChromeControlState }) {
               {sharing.label}
             </span>
           </span>
-          {!changed && !reconnect ? (
+          {!reconnect ? (
             <Button
               data-testid="settings.firefox-sharing"
               shape="outlined"
@@ -75,9 +81,11 @@ export function FirefoxConnection({ chrome }: { chrome: ChromeControlState }) {
                 ? ACT_FIREFOX_ADDONS
                 : connecting
                   ? ACT_CONNECTING_ELLIPSIS
-                  : waiting
-                    ? ACT_FIREFOX_PAIR
-                    : TEXT.connectorConnect}
+                  : changed
+                    ? ACT_RECONNECT
+                    : waiting
+                      ? ACT_FIREFOX_PAIR
+                      : TEXT.connectorConnect}
             </Button>
           ) : null}
         </SettingsRow>
@@ -86,7 +94,7 @@ export function FirefoxConnection({ chrome }: { chrome: ChromeControlState }) {
         <>
           <p className="key-line">
             {changed
-              ? `Firefox is paired with another Vibe Work. To change it, open ${term("workNames", "chromeExtension").name} from the Firefox toolbar and choose Pair with Vibe Work.`
+              ? `Reconnect sends the request to Firefox. If the Vibe Work page does not open, open ${term("workNames", "chromeExtension").name} from the Firefox toolbar and choose Pair with Vibe Work.`
               : "Firefox is ready. Pair it here to connect."}
           </p>
           {waiting && view.setup.fingerprint ? (

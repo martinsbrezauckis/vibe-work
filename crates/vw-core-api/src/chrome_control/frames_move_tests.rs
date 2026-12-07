@@ -452,3 +452,47 @@ async fn second_move_into_an_idle_session_at_the_start_of_the_next_turn_is_ackno
     );
     core.shutdown().await;
 }
+
+/// A tab-move pause survives a turn's end and ends only with Resume or Stop. Deleting the chat did neither: its entry
+/// stayed in `paused_tools` and its view was published again with every later pause change (seen on macOS before
+/// 0.1.25).
+#[tokio::test]
+async fn deleting_a_chat_ends_its_tab_move_pause_and_leaves_other_chats_paused() {
+    let (core, _) = fixture("frame-tab-moved-delete").await;
+    turn(&core, "b", "two", true);
+    core.shared.chrome_control.work.lock().unwrap().open(
+        "task-b",
+        "b",
+        "active",
+        "chrome:p",
+        Some("two"),
+    );
+    core.shared
+        .chrome_control
+        .tasks
+        .lock()
+        .unwrap()
+        .insert("task-b".into(), "b".into());
+    let pause = json!({"state":"paused","seq":1,"reason":"tab_moved"});
+    rows(
+        &core,
+        &json!([
+            {"sessionId":"task-a","state":"active","personPause":pause},
+            {"sessionId":"task-b","state":"active","personPause":pause},
+        ]),
+    );
+    assert!(core.shared.paused_tools.is_paused("a", BROWSER));
+    assert!(core.shared.paused_tools.is_paused("b", BROWSER));
+
+    crate::chrome_control::end_chat(&core.shared, "a", true);
+
+    assert!(!core.shared.paused_tools.is_paused("a", BROWSER));
+    let view = serde_json::to_value(core.shared.paused_tools.view("a")).unwrap();
+    assert_eq!(view["paused"], json!([]), "{view}");
+    assert_eq!(
+        core.shared.paused_tools.chats(),
+        vec!["b".to_owned()],
+        "only the other chat is still published"
+    );
+    core.shutdown().await;
+}

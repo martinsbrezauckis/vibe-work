@@ -21,9 +21,19 @@ pub(super) fn shot_json(full: &shot::FullShot, file: &str) -> Value {
     v
 }
 
+/// Whether the media step ran and the page listed no media at all. The outcome must not say media was saved then:
+/// the media folder is empty and `media.json` has no items.
+fn no_media_listed(run: &Run) -> bool {
+    run.summary
+        .get("media")
+        .and_then(|media| media["listed"].as_u64())
+        == Some(0)
+}
+
 /// The outcome in Vibe Work's own words.
 fn outcome(run: &Run, what: What) -> String {
     let rel = &run.folder.relative;
+    let no_media = no_media_listed(run);
     match what {
         What::Design => format!(
             "captured the page's design system into {rel}: read {rel}/DESIGN.md first (tokens in its front matter); \
@@ -32,10 +42,16 @@ fn outcome(run: &Run, what: What) -> String {
         What::Structure => format!(
             "captured the page's structure into {rel}: summary.md (outline with boxes), elements.json (every element)"
         ),
+        What::Media if no_media => {
+            format!("looked for the page's media in {rel}: the page lists no media")
+        }
         What::Media => {
             format!("saved the page's media into {rel}/media (list with sources: media.json)")
         }
         What::Page => format!("saved the whole page into {rel}"),
+        What::Bundle if no_media => format!(
+            "captured design, structure and the whole page into {rel} (the page lists no media): read DESIGN.md first, then summary.md"
+        ),
         What::Bundle => format!(
             "captured design, structure, media and the whole page into {rel}: read DESIGN.md first, then summary.md"
         ),
@@ -252,6 +268,47 @@ mod tests {
         assert!(sentence.starts_with("saved the page's media"), "{sentence}");
         assert!(sentence.contains("Only 1 of the 4"), "{sentence}");
         assert_eq!(reply["status"], "partial");
+        drop(run);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_media_capture_of_a_page_that_lists_no_media_says_so() {
+        let (root, run) = media_run(0, &json!({}));
+        let reply = answer(&run, What::Media);
+        let sentence = reply[OUTCOME_KEY].as_str().unwrap();
+        assert!(!sentence.contains("saved the page's media"), "{sentence}");
+        assert!(sentence.contains("the page lists no media"), "{sentence}");
+        // Nothing failed: a page without media is a complete capture, not a partial one.
+        assert!(reply.get("status").is_none(), "{reply}");
+        drop(run);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_bundle_capture_of_a_page_that_lists_no_media_does_not_claim_media() {
+        let (root, run) = media_run(0, &json!({}));
+        let reply = answer(&run, What::Bundle);
+        let sentence = reply[OUTCOME_KEY].as_str().unwrap();
+        assert!(!sentence.contains("design, structure, media"), "{sentence}");
+        assert!(sentence.contains("the page lists no media"), "{sentence}");
+        assert!(sentence.contains("read DESIGN.md first"), "{sentence}");
+        assert!(reply.get("status").is_none(), "{reply}");
+        drop(run);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_bundle_capture_that_saved_its_media_keeps_its_plain_sentence() {
+        let (root, run) = media_run(2, &json!({"saved": 2}));
+        let reply = answer(&run, What::Bundle);
+        let sentence = reply[OUTCOME_KEY].as_str().unwrap();
+        assert!(
+            sentence.starts_with("captured design, structure, media and the whole page"),
+            "{sentence}"
+        );
+        assert!(!sentence.contains("lists no media"), "{sentence}");
+        assert!(reply.get("status").is_none(), "{reply}");
         drop(run);
         std::fs::remove_dir_all(root).unwrap();
     }

@@ -71,7 +71,7 @@ export function TabHandoffDialog({
         <Button
           data-testid="preview.tab-handoff-dialog-tb-btn"
           type="button"
-
+          data-dialog-initial-focus="true"
           disabled={busy}
           onClick={onClose}
         >
@@ -81,7 +81,6 @@ export function TabHandoffDialog({
           data-testid="preview.tab-handoff-dialog-btn-primary"
           type="button"
           variant="primary"
-          data-dialog-initial-focus
           disabled={busy}
           onClick={onConfirm}
         >

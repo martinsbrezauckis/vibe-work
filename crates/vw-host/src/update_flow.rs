@@ -121,9 +121,19 @@ pub(crate) struct State {
 /// A check that runs together with every app update check; its result is its own business.
 pub type CompanionCheck = Arc<dyn Fn() -> BoxFuture<()> + Send + Sync>;
 
+/// How often the first automatic check asks whether the route is verified yet.
+pub const ROUTE_POLL: Duration = Duration::from_secs(30);
+/// How long the first automatic check waits for the route before it runs anyway.
+pub const ROUTE_WAIT_LIMIT: Duration = Duration::from_secs(10 * 60);
+
+/// Says whether the network route the update checks need is verified. The automatic check only waits on it;
+/// every check still asks the route itself, so this never lets a check past the route's own gate.
+pub type RouteGate = Arc<dyn Fn() -> bool + Send + Sync>;
+
 pub(crate) struct Inner {
     pub(crate) cfg: UpdateConfig,
     pub(crate) companion: Mutex<Option<CompanionCheck>>,
+    route_gate: Mutex<Option<RouteGate>>,
     check_in_flight: tokio::sync::Mutex<()>,
     pub(crate) backend: Arc<dyn UpdateBackend>,
     pub(crate) hooks: Arc<dyn UpdateHooks>,
@@ -203,6 +213,7 @@ impl UpdateManager {
         Self(Arc::new(Inner {
             cfg,
             companion: Mutex::new(None),
+            route_gate: Mutex::new(None),
             check_in_flight: tokio::sync::Mutex::new(()),
             backend,
             hooks,
@@ -261,11 +272,22 @@ impl UpdateManager {
         *self.0.companion.lock_or_recover() = Some(check);
     }
 
+    /// Attaches the route gate [`UpdateManager::spawn_check`] waits on before its first check.
+    pub fn set_route_gate(&self, gate: RouteGate) {
+        *self.0.route_gate.lock_or_recover() = Some(gate);
+    }
+
     /// Checks after `delay`, then every 24 hours while the application keeps running.
+    ///
+    /// With a route gate attached ([`UpdateManager::set_route_gate`]) the first check waits until the gate says
+    /// the route is verified: it asks every [`ROUTE_POLL`], for at most [`ROUTE_WAIT_LIMIT`] (once per launch; the
+    /// daily checks do not wait). When the limit passes the first check runs anyway, so it meets the route's own gate
+    /// and records its answer like before.
     pub fn spawn_check(&self, runtime: &Handle, delay: Duration) {
         let this = self.clone();
         runtime.spawn(async move {
             tokio::time::sleep(delay).await;
+            this.wait_for_route().await;
             loop {
                 if let Err(error) = this.check().await {
                     tracing::info!(%error, "update check not run");
@@ -273,6 +295,18 @@ impl UpdateManager {
                 tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
             }
         });
+    }
+
+    async fn wait_for_route(&self) {
+        let Some(gate) = self.0.route_gate.lock_or_recover().clone() else {
+            return;
+        };
+        let mut waited = Duration::ZERO;
+        while !gate() && waited < ROUTE_WAIT_LIMIT {
+            tracing::info!("update check: waiting for the network route");
+            tokio::time::sleep(ROUTE_POLL).await;
+            waited += ROUTE_POLL;
+        }
     }
 
     pub(crate) fn acquire(&self) -> Result<(), UpdateError> {

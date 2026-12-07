@@ -17,7 +17,7 @@ mod imp {
     use crate::attribution::{Attribution, Inputs};
     use crate::os;
     use crate::stop::{GroupStopOutcome, Plan, StopConfig, StopError, StopRefusal};
-    use crate::types::{ProcessRef, Snapshot};
+    use crate::types::{ProcessInfo, ProcessRef, Snapshot};
 
     pub(crate) fn send_group(group: u32, signal: Signal) -> Result<(), StopError> {
         let raw = i32::try_from(group).map_err(|_| StopError::Signal {
@@ -68,13 +68,30 @@ mod imp {
     impl Pinned {
         /// `Ok(None)` when the target is gone; a refusal when its pid now belongs to another process.
         fn open(target: ProcessRef) -> Result<Option<Self>, StopError> {
+            Self::open_with(target, false)
+        }
+
+        /// Like [`Self::open`], but a target that cannot be pinned by a pidfd is an error: no signal may be sent
+        /// to it by raw pid, because the pid could be reused between the check and the signal.
+        fn open_pinned(target: ProcessRef) -> Result<Option<Self>, StopError> {
+            Self::open_with(target, true)
+        }
+
+        fn open_with(target: ProcessRef, require_pidfd: bool) -> Result<Option<Self>, StopError> {
             #[cfg(target_os = "linux")]
             let fd = {
                 use rustix::process::{PidfdFlags, pidfd_open};
                 let pid = i32::try_from(target.pid)
                     .ok()
                     .and_then(rustix::process::Pid::from_raw);
-                match pid.map(|p| pidfd_open(p, PidfdFlags::empty())) {
+                let opened = pid.map(|p| {
+                    #[cfg(all(test, target_os = "linux"))]
+                    if pidfd_fail_hook::armed() {
+                        return Err(rustix::io::Errno::MFILE);
+                    }
+                    pidfd_open(p, PidfdFlags::empty())
+                });
+                match opened {
                     Some(Ok(fd)) => Some(fd),
                     Some(Err(rustix::io::Errno::SRCH)) => return Ok(None),
                     // Kernel without pidfd (before 5.3) or another error: fall back to the pid.
@@ -91,6 +108,15 @@ mod imp {
                     None => Ok(None),
                 };
             }
+            #[cfg(target_os = "linux")]
+            if require_pidfd && fd.is_none() {
+                return Err(StopError::Signal {
+                    pid: target.pid,
+                    reason: "pidfd unavailable; not signalled by raw pid".to_owned(),
+                });
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = require_pidfd;
             Ok(Some(Self {
                 target,
                 #[cfg(target_os = "linux")]
@@ -296,12 +322,101 @@ mod imp {
         Ok(GroupStopOutcome { gone, left_group })
     }
 
+    /// Alive processes that descend from the live `leader` by parent chain while sitting outside `pgid`.
+    /// When the leader is a child subreaper this includes helpers that double-forked and `setsid` away.
+    fn escaped_descendants(snapshot: &Snapshot, pgid: u32, leader: ProcessRef) -> Vec<ProcessRef> {
+        snapshot
+            .processes
+            .values()
+            .filter(|p| p.alive && p.pid != leader.pid && p.pgid != Some(pgid))
+            .filter(|p| snapshot.descends_from(p.pid, leader))
+            .filter_map(ProcessInfo::reference)
+            .collect()
+    }
+
+    /// Like [`stop_group`], but first stops every descendant of the still-living `leader` that left the group
+    /// (TERM, then KILL, each pinned by identity), re-scanning while the leader lives so grandchildren that
+    /// the stop re-parents to it are caught too. Only meaningful when the leader is a child subreaper: then an
+    /// orphaned helper stays below it and is seen and stopped here; a helper that is stopped is no longer an
+    /// escape. One that survives the KILL, or a leader that is already gone, still reports `left_group`.
+    pub(crate) fn stop_group_tree(
+        pgid: u32,
+        leader: Option<ProcessRef>,
+        config: &StopConfig,
+    ) -> Result<GroupStopOutcome, StopError> {
+        // Stopping a descendant is best effort: an OS error or a survivor is recorded as an escape and the
+        // group stop below still runs, so a failure here can never skip the stop or turn into a confirmation.
+        let mut unstopped = false;
+        if let Some(leader) = leader {
+            for _ in 0..8 {
+                let snapshot = os::snapshot()?;
+                validate_group(&snapshot, pgid)?;
+                if snapshot
+                    .alive(leader.pid)
+                    .is_none_or(|info| info.start != Some(leader.start))
+                {
+                    break;
+                }
+                let escaped = escaped_descendants(&snapshot, pgid, leader);
+                if escaped.is_empty() {
+                    break;
+                }
+                let mut pinned = Vec::new();
+                for target in &escaped {
+                    // A pidfd is required here: without one the target is left alone and reported.
+                    match Pinned::open_pinned(*target) {
+                        Ok(Some(p)) => {
+                            unstopped |= p.signal(Signal::SIGTERM).is_err();
+                            pinned.push(p);
+                        }
+                        Ok(None) => {}
+                        Err(_) => unstopped = true,
+                    }
+                }
+                if pinned.is_empty() {
+                    if unstopped {
+                        // Nothing could be signalled: waiting or re-scanning cannot change that.
+                        break;
+                    }
+                    continue;
+                }
+                let waiting: Vec<ProcessRef> = pinned.iter().map(|p| p.target).collect();
+                if !wait(&waiting, config.term_grace, config).is_empty() {
+                    for p in &pinned {
+                        unstopped |= p.signal(Signal::SIGKILL).is_err();
+                    }
+                    unstopped |= !wait(&waiting, config.kill_grace, config).is_empty();
+                }
+            }
+        }
+        // Residual window, documented rather than hidden: a process the server forks out of the group after
+        // the last scan above and while it handles TERM is not seen, because the leader is gone by then.
+        stop_group(pgid, leader, config).map(|mut outcome| {
+            outcome.left_group |= unstopped;
+            outcome
+        })
+    }
+
     pub(crate) fn kill_group_now(pgid: u32) {
         if let Ok(raw) = i32::try_from(pgid)
             && raw > 1
             && Pid::from_raw(raw) != nix::unistd::getpgrp()
         {
             let _ = send_group(pgid, Signal::SIGKILL);
+        }
+    }
+
+    /// Test-only: makes `pidfd_open` fail on this thread, to prove that a missing pidfd never falls back to
+    /// signalling by raw pid.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) mod pidfd_fail_hook {
+        use std::cell::Cell;
+        thread_local!(static FAIL: Cell<bool> = const { Cell::new(false) });
+        pub(crate) fn armed() -> bool {
+            FAIL.with(Cell::get)
+        }
+        pub(crate) fn set(on: bool) {
+            FAIL.with(|f| f.set(on));
         }
     }
 
@@ -409,6 +524,14 @@ mod imp {
         })
     }
 
+    pub(crate) fn stop_group_tree(
+        pgid: u32,
+        leader: Option<ProcessRef>,
+        config: &StopConfig,
+    ) -> Result<GroupStopOutcome, StopError> {
+        stop_group(pgid, leader, config)
+    }
+
     pub(crate) fn kill_group_now(_pgid: u32) {}
 }
 
@@ -438,10 +561,20 @@ mod imp {
         })
     }
 
+    pub(crate) fn stop_group_tree(
+        pgid: u32,
+        leader: Option<ProcessRef>,
+        config: &StopConfig,
+    ) -> Result<GroupStopOutcome, StopError> {
+        stop_group(pgid, leader, config)
+    }
+
     pub(crate) fn kill_group_now(_pgid: u32) {}
 }
 
-pub(crate) use imp::{kill_group_now, run, stop_group};
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use imp::pidfd_fail_hook;
+pub(crate) use imp::{kill_group_now, run, stop_group, stop_group_tree};
 
 #[cfg(all(test, unix))]
 #[allow(clippy::unwrap_used, clippy::expect_used)]

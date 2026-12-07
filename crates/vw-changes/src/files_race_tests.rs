@@ -179,20 +179,28 @@ mod windows {
         let root = f.checked_root();
         let (dir, _) = super::super::parent(&root, b"dir/file", false).unwrap();
         let file_target = f.outside.join("file");
-        vw_platform::fs_no_replace::create_link(
-            &dir,
-            std::ffi::OsStr::new("file-link"),
-            &file_target,
-            false,
-        )
-        .unwrap();
-        vw_platform::fs_no_replace::create_link(
-            &dir,
-            std::ffi::OsStr::new("folder-link"),
-            &f.outside,
-            true,
-        )
-        .unwrap();
+        let test = "files::race_tests::windows::absolute_file_and_folder_links_are_created_under_the_open_parent";
+        if !crate::files::link_preflight::test_link_created(
+            vw_platform::fs_no_replace::create_link(
+                &dir,
+                std::ffi::OsStr::new("file-link"),
+                &file_target,
+                false,
+            )
+            .map(|_| ()),
+            test,
+        ) || !crate::files::link_preflight::test_link_created(
+            vw_platform::fs_no_replace::create_link(
+                &dir,
+                std::ffi::OsStr::new("folder-link"),
+                &f.outside,
+                true,
+            )
+            .map(|_| ()),
+            test,
+        ) {
+            return;
+        }
         assert_eq!(
             std::fs::read(f.root.join("dir/file-link")).unwrap(),
             b"outside"
@@ -248,6 +256,14 @@ mod windows {
             || {},
         );
         crate::files::LINK_CLEANUP_FAIL.with(|flag| flag.set(false));
+        if let Err(ref error) = result
+            && crate::files::link_preflight::link_privilege_missing(
+                error,
+                "files::race_tests::windows::failed_link_write_cleanup_names_the_retained_temporary_entry",
+            )
+        {
+            return;
+        }
         let left: Vec<_> = std::fs::read_dir(f.root.join("dir"))
             .unwrap()
             .map(|e| e.unwrap().file_name())

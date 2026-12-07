@@ -2,6 +2,20 @@
 
 All notable changes to Vibe Work. Versions follow [Semantic Versioning](https://semver.org/); dates are UTC.
 
+## 0.1.25 (2026-12-07)
+
+Built for Vibe 3.2.1 on Python 3.14.8.
+
+- **Heavy pages in Edge and Chrome**: the extension gets more time to recover while a large page loads slowly, so a chat keeps its browser connection more often.
+- **Moving tabs in Chrome and Edge**: when a chat's only tab is moved to another window, that chat pauses instead of acting on the moved tab.
+- **Handing a tab to the agent**: the Give control confirmation opens with Cancel focused, so pressing Enter right away does not hand over the tab.
+- **Windows**: Stop no longer treats a helper agent that already finished as still running.
+- **Firefox on macOS and Linux**: when Firefox is still linked to another Vibe Work installation, Settings offers one Reconnect button.
+- **Connectors**: when a connection fails without a clear reason, Vibe Work says when the server cannot be reached. Removing a connector's key says whether its programs stopped, and warns when it cannot confirm that.
+- **Projects**: new chats opened through a folder link join that folder's project.
+- **Updates**: the first automatic update check waits up to 10 minutes for the network to be ready.
+- Smaller fixes.
+
 ## 0.1.24 (2026-12-06)
 
 Built for Vibe 3.2.1 on Python 3.14.8.

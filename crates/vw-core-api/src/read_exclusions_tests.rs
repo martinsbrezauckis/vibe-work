@@ -561,20 +561,29 @@ fn only_the_own_copy_is_exempt_and_a_vault_inside_it_is_still_excluded() {
 }
 
 pub(crate) fn test_link_created(result: std::io::Result<()>, test: &str) -> bool {
+    let mut stderr = std::io::stderr().lock();
     link_created_for_gate(
         result,
         test,
-        std::env::var("VW_REQUIRE_ALL").is_ok_and(|value| value == "1"),
+        std::env::var("VW_REQUIRE_WINDOWS_SYMLINKS").is_ok_and(|value| value == "1"),
+        &mut stderr,
     )
 }
 
-fn link_created_for_gate(result: std::io::Result<()>, test: &str, required: bool) -> bool {
+fn link_created_for_gate(
+    result: std::io::Result<()>,
+    test: &str,
+    required: bool,
+    out: &mut dyn std::io::Write,
+) -> bool {
     match result {
         Ok(()) => true,
         Err(error) if error.raw_os_error() == Some(1314) => {
-            use std::io::Write;
-            // Write directly so libtest's normal output capture cannot hide the skip.
-            writeln!(std::io::stderr(), "NOT RUN {test}: Windows link privilege is missing (ERROR_PRIVILEGE_NOT_HELD, 1314).").unwrap();
+            // Write directly in one call so libtest capture or child stderr cannot split the skip line.
+            let line = format!(
+                "NOT RUN: {test}: Windows link privilege is missing (ERROR_PRIVILEGE_NOT_HELD, 1314) (not a pass)\n"
+            );
+            out.write_all(line.as_bytes()).unwrap();
             assert!(
                 !required,
                 "{test}: Windows link privilege is required; enable Developer Mode or run the native gate with link privilege"
@@ -587,11 +596,19 @@ fn link_created_for_gate(result: std::io::Result<()>, test: &str, required: bool
 
 #[test]
 fn missing_link_privilege_is_reported_as_a_named_skip() {
+    let mut out = Vec::new();
     assert!(!link_created_for_gate(
         Err(std::io::Error::from_raw_os_error(1314)),
         "synthetic missing-privilege case",
-        false
+        false,
+        &mut out,
     ));
+    let reported = String::from_utf8_lossy(&out);
+    assert!(
+        reported.contains("NOT RUN: synthetic missing-privilege case:")
+            && reported.contains("(not a pass)"),
+        "{reported}"
+    );
     assert!(test_link_created(Ok(()), "synthetic permitted case"));
 }
 
@@ -654,20 +671,24 @@ fn protected_junctions_do_not_own_outside_hard_links_but_direct_files_do() {
 #[test]
 fn missing_link_privilege_fails_a_required_gate() {
     let refused = std::panic::catch_unwind(|| {
+        let mut out = Vec::new();
         link_created_for_gate(
             Err(std::io::Error::from_raw_os_error(1314)),
             "synthetic required case",
             true,
+            &mut out,
         )
     });
     assert!(
         refused.is_err(),
         "required link coverage must never become a passing skip"
     );
+    let mut out = Vec::new();
     assert!(link_created_for_gate(
         Ok(()),
         "synthetic permitted gate",
-        true
+        true,
+        &mut out,
     ));
 }
 

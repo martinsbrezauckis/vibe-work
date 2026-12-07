@@ -580,7 +580,7 @@ impl Watch {
 }
 
 #[path = "files/link_preflight.rs"]
-mod link_preflight;
+pub(crate) mod link_preflight;
 
 #[cfg(not(unix))]
 pub(crate) use link_preflight::check_links;

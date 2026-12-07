@@ -15,7 +15,7 @@ const FALLBACK: Readonly<Record<string, string>> = {
   images_replaced: "This model cannot see images.",
 };
 // Core-authored fixed warning wording has no free-text backend prose to truncate, while still staying plain.
-const CORE_CODES: ReadonlySet<string> = new Set(["browser_stopped"]);
+const CORE_CODES: ReadonlySet<string> = new Set(["browser_stopped", "retired_chat_access_changed"]);
 
 function obj(value: JsonValue | undefined): Obj | null {
   return typeof value === "object" && value !== null && !Array.isArray(value) ? value : null;

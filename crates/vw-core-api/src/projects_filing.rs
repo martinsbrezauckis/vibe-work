@@ -11,8 +11,8 @@
 //! - The sweep prunes only after a COMPLETE listing (every page, archived included), and the store drops a member
 //!   only when two sweeps at least `vw_projects::DROP_AFTER_MS` apart missed it; a listing that stops early only files.
 
-use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -147,6 +147,55 @@ fn seen_of(shared: &Shared, item: &Value) -> Option<Seen> {
     })
 }
 
+/// Each of `folders` as the folder a chat is filed by: the real folder it names (`projects::real_folder`, the
+/// spelling a project's main folder is saved in), so a folder opened through a link files in the project of the folder
+/// the link points at. A folder that does not resolve (missing, a dead link, not a folder, no access) and a Temporary
+/// chat's own folder keep their spelling, as before. Resolved on the blocking pool, once per distinct folder: the
+/// listing reaches archived chats, and a stale folder on an unreachable mount must not stall the runtime.
+async fn real_folders(shared: &Shared, folders: Vec<String>) -> HashMap<String, String> {
+    let temporary = shared.temporary.clone();
+    let distinct: BTreeSet<String> = folders.into_iter().collect();
+    tokio::task::spawn_blocking(move || {
+        distinct
+            .into_iter()
+            .map(|raw| {
+                let real = if temporary.is_scratch(Path::new(&raw)) {
+                    None
+                } else {
+                    crate::projects::real_folder(&raw)
+                };
+                let filed = real.unwrap_or_else(|| raw.clone());
+                (raw, filed)
+            })
+            .collect()
+    })
+    .await
+    // A stopped task leaves every folder in its own spelling.
+    .unwrap_or_default()
+}
+
+/// `folder` as `real_folders` resolved it.
+fn filed_as(real: &HashMap<String, String>, folder: String) -> String {
+    real.get(&folder).cloned().unwrap_or(folder)
+}
+
+/// `seen` filed by the real folder of each chat. A chat whose folder is a link to the server working folder is the
+/// app's own helper chat too (`seen_of` only knows the spelling it was given).
+async fn by_real_folder(shared: &Shared, seen: Vec<Seen>) -> Vec<Seen> {
+    let real = real_folders(
+        shared,
+        seen.iter().filter_map(|s| s.folder.clone()).collect(),
+    )
+    .await;
+    seen.into_iter()
+        .filter_map(|mut s| {
+            s.folder = s.folder.map(|f| filed_as(&real, f));
+            let helper = s.folder.as_deref().is_some_and(|f| server_work(shared, f));
+            (!helper).then_some(s)
+        })
+        .collect()
+}
+
 /// The name of the one project every Temporary chat in a folder of its own is filed in: the folders' random names mean
 /// nothing to the person.
 const TEMPORARY_CHATS: &str = "Temporary chats";
@@ -221,6 +270,7 @@ fn gather_scratch(
 /// A listing page: every session seen for the first time is filed by its folder (auto projects at the end).
 pub(crate) async fn listed(shared: &Shared, items: &[Value]) {
     let seen: Vec<Seen> = items.iter().filter_map(|i| seen_of(shared, i)).collect();
+    let seen = by_real_folder(shared, seen).await;
     if seen.is_empty() {
         return;
     }
@@ -244,17 +294,41 @@ pub(crate) async fn loaded(shared: &Shared, params: &Value, state: &Value, new: 
         return;
     };
     let rule = rule_folder(shared, &id, session);
+    let started_in = params
+        .pointer("/agentConfig/cwd")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     // The app's helper chats run in the server working folder: never filed, so no project is made for it.
-    let started_in = params.pointer("/agentConfig/cwd").and_then(Value::as_str);
-    if [rule.as_deref(), started_in]
-        .into_iter()
-        .flatten()
-        .any(|folder| server_work(shared, folder))
-    {
+    let helper = |folders: [&Option<String>; 2]| {
+        folders
+            .into_iter()
+            .flatten()
+            .any(|folder| server_work(shared, folder))
+    };
+    if helper([&rule, &started_in]) {
+        return;
+    }
+    // Both folders file by the real folder, so a chat opened through a link joins the real folder's project.
+    let real = real_folders(
+        shared,
+        [rule.clone(), started_in.clone()]
+            .into_iter()
+            .flatten()
+            .collect(),
+    )
+    .await;
+    let rule = rule.map(|folder| filed_as(&real, folder));
+    let started_in = started_in.map(|folder| filed_as(&real, folder));
+    if helper([&rule, &started_in]) {
         return;
     }
     let now = vw_projects::now_ms();
-    let scratch = scratch_folders(shared, [rule.as_deref(), started_in].into_iter().flatten());
+    let scratch = scratch_folders(
+        shared,
+        [rule.as_deref(), started_in.as_deref()]
+            .into_iter()
+            .flatten(),
+    );
     let temporary = shared.temporary.clone();
     if !new {
         let seen = vec![Seen { id, folder: rule }];
@@ -272,11 +346,7 @@ pub(crate) async fn loaded(shared: &Shared, params: &Value, state: &Value, new: 
         .filter(|s| *s != id)
         .map(str::to_owned);
     // The start's own folder: for a copy this is the user's folder, not the copy Vibe moved into.
-    let folder = params
-        .pointer("/agentConfig/cwd")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .or(rule);
+    let folder = started_in.or(rule);
     file(shared, move |s| {
         usize::from(s.file_new(
             &NewSession {
@@ -337,7 +407,8 @@ pub(crate) async fn page_seen(shared: &Shared, items: Vec<Value>) -> Vec<Seen> {
         crate::title_guard::withhold_in(shared, item);
     }
     shared.names.note_listing(&items);
-    items.iter().filter_map(|i| seen_of(shared, i)).collect()
+    let seen = items.iter().filter_map(|i| seen_of(shared, i)).collect();
+    by_real_folder(shared, seen).await
 }
 
 /// Reads every page of Vibe's session list (archived included) and reconciles; see the module invariants.

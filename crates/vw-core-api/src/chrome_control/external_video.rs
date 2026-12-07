@@ -1,5 +1,11 @@
 //! Firefox and Safari video uses the app encoder with PNGs from the helper's guarded screenshot action.
 //! Each sample checks the original chat, helper session and current mode; no page-supplied pixels enter the encoder.
+//! Depends on: `external_video_flow` (start and stop), `external_video_frame` (one guarded frame),
+//! `external_video_file` (recording filename and save), `super::owner` and `read_consent`, and
+//! `vw_browser::recording` (the app encoder bridge).
+//! Called by: `page_plan.rs` (`supports` and `send` route a Firefox/Safari video action here); `state.rs` owns the
+//! [`Videos`] state and cancels a chat's recording; `private_capture.rs` and `escalation.rs` take its per-session
+//! operation lock.
 use super::external_video_file::{prepare_name, save, valid_filename};
 #[path = "external_video_flow.rs"]
 mod flow;
@@ -34,6 +40,16 @@ const ID_FIELDS: &[&str] = &[
     "recordingId",
 ];
 
+/// Per-session state of Firefox/Safari video recording.
+///
+/// Lock order: whenever both are held, `starting` is locked before `active` (`reserve`, `take_for_stop` and
+/// `reserve_failure_cleanup` all do). Code that needs only `active` (`cancel_chat`, the sampling worker's cleanup)
+/// never takes `starting` while holding it. Do not reverse that order.
+///
+/// `starting` is wider than its name: a session id is in it while a Start is being set up and also while a Stop
+/// (`take_for_stop`) or a failed-capture cleanup (`reserve_failure_cleanup`) is tearing the recording down, so a
+/// new Start cannot overlap the end of the previous recording of the same session. The entry lives exactly as long
+/// as the [`Reservation`] those three calls return.
 #[derive(Default)]
 pub(crate) struct Videos {
     bridge: RwLock<Option<Arc<dyn VideoBridge>>>,
@@ -73,6 +89,7 @@ enum Frame {
     Omitted,
     Protected,
 }
+/// Holds one session id in `Videos::starting` until dropped, which releases the session.
 struct Reservation(Arc<Mutex<HashSet<String>>>, String);
 impl Drop for Reservation {
     fn drop(&mut self) {

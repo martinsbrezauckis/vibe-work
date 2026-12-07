@@ -42,7 +42,11 @@ export function VaultItemActions(props: {
   const [generating, setGenerating] = useState(Boolean(props.replaceFromFinding));
   const generator = useGeneratorOptions();
   const [above, setAbove] = useState(false);
-  const [editorPosition, setEditorPosition] = useState<{ top: number; left: number } | null>(null);
+  const [editorPosition, setEditorPosition] = useState<{
+    top: number;
+    left: number;
+    maxHeight: number;
+  } | null>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const root = useRef<HTMLDivElement>(null);
   const panel = useRef<HTMLElement | null>(null);
@@ -95,11 +99,16 @@ export function VaultItemActions(props: {
       const bottom = footer?.top ?? window.innerHeight;
       const available = bottom - 8;
       const width = popup.getBoundingClientRect().width || Math.min(290, window.innerWidth - 32);
-      const top = Math.max(8, Math.min(bounds.bottom + 2, available - height));
+      // The stylesheet cap assumes a fixed status-bar height; the measured one is authoritative, so
+      // the editor scrolls inside itself instead of running past the window edge.
+      const maxHeight = Math.max(80, available - 8);
+      const top = Math.max(8, Math.min(bounds.bottom + 2, available - Math.min(height, maxHeight)));
       const rowRight = Number.isFinite(bounds.right) ? bounds.right : window.innerWidth - 16;
       const left = Math.max(8, Math.min(rowRight - width, window.innerWidth - width - 8));
       setEditorPosition((current) =>
-        current?.top === top && current.left === left ? current : { top, left },
+        current?.top === top && current.left === left && current.maxHeight === maxHeight
+          ? current
+          : { top, left, maxHeight },
       );
     };
     measure();
@@ -335,7 +344,11 @@ export function VaultItemActions(props: {
           }}
           className="vault-actions-editor key-actions"
           data-placement="viewport"
-          style={{ top: editorPosition?.top, left: editorPosition?.left }}
+          style={{
+            top: editorPosition?.top,
+            left: editorPosition?.left,
+            maxHeight: editorPosition?.maxHeight,
+          }}
           onSubmit={(event) => {
             event.preventDefault();
             if (props.busy || generating) return;

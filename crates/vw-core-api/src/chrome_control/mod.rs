@@ -333,6 +333,13 @@ pub(crate) fn end_chat(shared: &crate::core::Shared, chat: &str, deleted: bool) 
     shared.chrome_control.end_chat(chat, deleted);
     if deleted {
         frames::forget_chat(shared, chat);
+        // A tab-move pause ends only with the person's Resume or Stop, and a deleted chat gets neither: its entry would
+        // stay in `paused_tools`, and every later change of any pause would publish its view again.
+        let canonical = shared.channels.canonical(chat);
+        shared.paused_tools.stop_chat(&canonical);
+        if canonical != chat {
+            shared.paused_tools.stop_chat(chat);
+        }
     }
     if deleted {
         profile_presence::prune(shared);

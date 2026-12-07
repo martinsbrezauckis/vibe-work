@@ -446,3 +446,100 @@ fn failed_initial_placement_with_verified_original_resolves_guard() {
     );
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// Occupies `.vw-revert-aside-<pid>-<n>` for `0..count` with files that are not Vibe Work's
+/// (a person's file, or an aside an earlier stopped run left under a reused process id).
+#[cfg(target_os = "linux")]
+fn occupy_aside_names(repo: &Path, count: u32) {
+    for n in 0..count {
+        let path = repo.join(format!(".vw-revert-aside-{}-{n}", std::process::id()));
+        assert!(std::fs::write(path, format!("not ours {n}")).is_ok());
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn repo_names_starting_with(repo: &Path, prefix: &str) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(repo)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.starts_with(prefix))
+        .collect();
+    names.sort();
+    names
+}
+
+/// A taken aside name must not turn the first placement (the move into the hold) into "no
+/// placement": Revert goes through, leaves no extra hold link and no recovery record, and does
+/// not touch the files at the taken names.
+#[cfg(target_os = "linux")]
+#[test]
+fn revert_with_taken_aside_names_leaves_no_orphan_hold_link() {
+    const OCCUPIED: u32 = 32;
+    let (base, repo, baseline) = fixture("aside-taken");
+    assert!(std::fs::write(repo.join("mod.txt"), b"edited\n").is_ok());
+    occupy_aside_names(&repo, OCCUPIED);
+    let result = revert_file(&baseline, "mod.txt", &[]);
+    assert!(result.is_ok(), "Revert must finish: {result:?}");
+    assert_eq!(std::fs::read(repo.join("mod.txt")).unwrap(), b"old\n");
+    assert_eq!(
+        repo_names_starting_with(&repo, ".vw-revert-hold-"),
+        Vec::<String>::new(),
+        "an unrecorded hold link was left behind"
+    );
+    match std::fs::read_dir(baseline.dir().holds_dir()) {
+        Ok(entries) => assert_eq!(entries.count(), 0, "recovery record left behind"),
+        Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::NotFound),
+    }
+    let asides = repo_names_starting_with(&repo, ".vw-revert-aside-");
+    assert_eq!(asides.len(), OCCUPIED as usize, "{asides:?}");
+    for n in 0..OCCUPIED {
+        let path = repo.join(format!(".vw-revert-aside-{}-{n}", std::process::id()));
+        assert_eq!(
+            std::fs::read(path).unwrap(),
+            format!("not ours {n}").into_bytes()
+        );
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// When the cleanup after the link cannot finish at all, the hold link exists. Revert must keep
+/// the recovery record that names it and report the hold, never retry under a new hold name.
+#[cfg(target_os = "linux")]
+#[test]
+fn revert_with_every_aside_name_taken_keeps_one_recorded_hold() {
+    // More names than any retry bound the cleanup may use.
+    const OCCUPIED: u32 = 256;
+    let (base, repo, baseline) = fixture("aside-all-taken");
+    assert!(std::fs::write(repo.join("mod.txt"), b"edited\n").is_ok());
+    occupy_aside_names(&repo, OCCUPIED);
+    let result = revert_file(&baseline, "mod.txt", &[]);
+    assert!(
+        matches!(result, Err(ChangesError::Refused(ref message)) if message.contains(".vw-revert-hold-")),
+        "the error must name the hold: {result:?}"
+    );
+    let holds = repo_names_starting_with(&repo, ".vw-revert-hold-");
+    assert_eq!(holds.len(), 1, "exactly one hold link expected: {holds:?}");
+    assert_eq!(std::fs::read(repo.join(&holds[0])).unwrap(), b"edited\n");
+    let records: Vec<PathBuf> = std::fs::read_dir(baseline.dir().holds_dir())
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    assert_eq!(
+        records.len(),
+        1,
+        "one recovery record expected: {records:?}"
+    );
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&records[0]).unwrap()).unwrap();
+    assert_eq!(
+        record["holdName"].as_str(),
+        Some(holds[0].as_str()),
+        "the record must describe the hold that exists"
+    );
+    // Nothing of the person's was removed or overwritten.
+    assert_eq!(std::fs::read(repo.join("mod.txt")).unwrap(), b"edited\n");
+    let _ = std::fs::remove_dir_all(&base);
+}

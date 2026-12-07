@@ -1,7 +1,8 @@
 //! Public smoke test: every workspace crate compiles and links into one binary.
 //!
-//! `vw-gate` depends on all the other `vw-*` crates, so reaching their public items from here
-//! proves the dependency graph builds and links. Behavioural tests live in the private test tree.
+//! `vw-gate` depends on the other `vw-*` crates named below (`vw-session` and `vw-supervisor` as
+//! dev-dependencies), so reaching their public items from here proves the dependency graph builds and
+//! links. Behavioural tests live in the private test tree.
 
 #[test]
 fn workspace_crates_link_and_report_a_role() {

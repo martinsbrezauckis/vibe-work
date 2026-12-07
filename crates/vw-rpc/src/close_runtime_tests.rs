@@ -1,4 +1,5 @@
-//! Live close contract against an isolated Vibe 3.1.4 or 3.1.5 multiplex server.
+//! Live close contract against an isolated real Vibe multiplex server. The caller selects the binary with
+//! `VW_CLOSE_SERVER`; no Vibe version is enforced here, so the evidence of a run must record the version it used.
 //! Uses the loopback model fixture selected by `VW_CLOSE_RUNTIME_BRIDGE`.
 //! Ignored by default: run with the three fixture environment variables below.
 

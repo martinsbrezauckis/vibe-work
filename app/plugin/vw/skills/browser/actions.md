@@ -40,7 +40,7 @@ E.g.: page `browser_act({ action: "navigate", url: "https://a.co/" })`; read `br
 
 Native dates take `YYYY-MM-DD`; text datepickers use displayed format. Reads show text, validity and messages.
 
-Native input needs Vibe Work in front; it does not focus itself. If behind another app, minimized or in tray, ask the user to bring it forward, read, then retry.
+Native input needs Vibe Work in front; it does not focus itself. If behind another app, minimized or in tray, ask the user to bring it forward, read, then retry. Exception: with the user's setting "Let the agent use the browser while Vibe Work is hidden" (Settings > Browser), a window that is hidden, minimized or in tray still accepts text entry on every platform and page keys on Windows and macOS. Pointer input (click, move, wheel) never runs hidden, and a window only behind another app still has to be brought forward. A refused action sent nothing.
 
 Text entry, `insert_text` and page keys use trusted native keyboard events and settled read-back. Changed document/focus refuses input; never retry interrupted dispatch. After failure or unknown result, read before acting. Never repeat unresolved native input in the same document, even after reading. Native select popups and date/colour picker keys give no receipt: use `select` or the field's value action. On macOS/Linux use `select` for dropdowns: agent clicks/keys opening the system list refuse first. Only the user can use an open menu; ask them to close it before `select`. Clipboard shortcuts bypass the protected clipboard and refuse; use `clipboard.read`/`clipboard.write` and `insert_text`. Copy/cut/paste remains Full only.
 

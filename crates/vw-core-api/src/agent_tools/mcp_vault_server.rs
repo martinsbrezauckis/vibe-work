@@ -116,6 +116,11 @@ struct SpawnedServer {
     pgid: Option<u32>,
     #[cfg(unix)]
     leader: Option<vw_procmon::ProcessRef>,
+    /// The leader is a child subreaper (Linux): descendants that double-fork or `setsid` away stay below it,
+    /// so the stop can see and stop them. Without it (macOS) an orphaned helper is re-parented to init, out of
+    /// sight, and a group stop alone cannot prove that no key-bearing helper survives.
+    #[cfg(unix)]
+    subreaper: bool,
     #[cfg(windows)]
     job: Option<vw_platform::kill_job::ProcessJob>,
     armed: bool,
@@ -169,6 +174,7 @@ fn spawn_server(
     #[cfg(unix)]
     {
         command.process_group(0);
+        let subreaper = vw_platform::process_command::set_child_subreaper_on_exec(&mut command);
         let child = command
             .spawn()
             .map_err(|_| "The command server could not start".to_owned())?;
@@ -178,6 +184,7 @@ fn spawn_server(
             child,
             pgid,
             leader,
+            subreaper,
             armed: true,
         })
     }
@@ -200,6 +207,18 @@ fn spawn_server(
     }
 }
 
+/// Test-only: makes the orderly stop of one process group fail, to exercise the error path.
+#[cfg(all(test, unix))]
+mod test_hooks {
+    use std::sync::Mutex;
+    pub(super) static FORCED_ERROR_PGID: Mutex<Option<u32>> = Mutex::new(None);
+    pub(super) fn forced_stop_error(pgid: u32) -> bool {
+        FORCED_ERROR_PGID
+            .lock()
+            .is_ok_and(|forced| *forced == Some(pgid))
+    }
+}
+
 async fn reap_child(child: &mut tokio::process::Child) -> bool {
     if let Ok(Some(_)) = child.try_wait() {
         true
@@ -216,15 +235,34 @@ async fn stop_server(mut server: SpawnedServer, run: &CommandKeyRun) {
     {
         let group_outcome = if let Some(pgid) = server.pgid {
             let leader = server.leader;
+            let subreaper = server.subreaper;
             let config = vw_procmon::StopConfig {
                 term_grace: Duration::from_millis(500),
                 kill_grace: Duration::from_secs(2),
                 poll: Duration::from_millis(25),
             };
-            tokio::task::spawn_blocking(move || vw_procmon::stop_group(pgid, leader, &config))
-                .await
-                .map_err(|error| error.to_string())
-                .and_then(|res| res.map_err(|error| error.to_string()))
+            tokio::task::spawn_blocking(move || {
+                #[cfg(all(test, unix))]
+                if test_hooks::forced_stop_error(pgid) {
+                    return Err("forced stop error".to_owned());
+                }
+                if subreaper {
+                    vw_procmon::stop_group_tree(pgid, leader, &config)
+                        .map_err(|error| error.to_string())
+                } else {
+                    // Without a subreaper an orphaned helper is invisible to this scan, so a group stop can
+                    // never prove it stopped: report the receipt as unconfirmed.
+                    vw_procmon::stop_group(pgid, leader, &config)
+                        .map(|mut outcome| {
+                            outcome.left_group = true;
+                            outcome
+                        })
+                        .map_err(|error| error.to_string())
+                }
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|res| res)
         } else {
             Err("missing process group id".to_owned())
         };
@@ -240,6 +278,9 @@ async fn stop_server(mut server: SpawnedServer, run: &CommandKeyRun) {
                 tracing::warn!("command MCP server process group did not empty before timeout");
             }
             Err(error) => {
+                // Only the held child handle was killed (`reap_child`). The leader is reaped, so the numeric
+                // group id no longer has a recorded identity behind it: no group signal is sent (it could hit
+                // an unrelated group), and a safety refusal is never overridden. The receipt stays unconfirmed.
                 tracing::warn!(%error, "command MCP server process group stop failed");
             }
         }
@@ -277,121 +318,8 @@ async fn stop_server(mut server: SpawnedServer, run: &CommandKeyRun) {
 }
 
 #[cfg(all(test, target_os = "linux"))]
-mod stop_receipt_tests {
-    use super::{SpawnedServer, stop_server};
-    use crate::mcp_keys::{CommandKeyRuns, CommandStopOutcome};
-    use sha2::Digest as _;
-    use std::process::Stdio;
-    use std::time::Duration;
-
-    struct HelperGuard(vw_procmon::ProcessRef);
-
-    impl Drop for HelperGuard {
-        fn drop(&mut self) {
-            if vw_procmon::identity(self.0.pid) == Some(self.0) {
-                let _ = std::process::Command::new("kill")
-                    .args(["-KILL", &self.0.pid.to_string()])
-                    .status();
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn live_server_with_reparented_key_helper_does_not_prove_containment() {
-        let run_dir = tempfile::tempdir().unwrap();
-        let marker = run_dir.path().join("helper.pid");
-        let script = "import hashlib,os,time\nchild=os.fork()\nif child==0:\n grandchild=os.fork()\n if grandchild==0:\n  os.setsid()\n  with open(os.environ['HELPER_PID'], 'w') as f: f.write(str(os.getpid())+' '+hashlib.sha256(os.environ['INHERITED_KEY'].encode()).hexdigest())\n  time.sleep(60)\n  os._exit(0)\n os._exit(0)\nos.waitpid(child,0)\ntime.sleep(60)\n";
-        let mut command = tokio::process::Command::new("python3");
-        command
-            .arg("-c")
-            .arg(script)
-            .env("HELPER_PID", &marker)
-            .env("INHERITED_KEY", "fake-key")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0);
-        let child = command.spawn().unwrap();
-        let pgid = child.id().unwrap();
-        let leader = vw_procmon::identity(pgid).unwrap();
-        let (helper_pid, helper_digest) = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let Ok(value) = std::fs::read_to_string(&marker)
-                    && let Some((pid, digest)) = value.split_once(' ')
-                {
-                    break (pid.parse::<u32>().unwrap(), digest.to_owned());
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("helper did not detach");
-        let helper = vw_procmon::identity(helper_pid).unwrap();
-        let _guard = HelperGuard(helper);
-        assert_eq!(
-            helper_digest,
-            format!("{:x}", sha2::Sha256::digest(b"fake-key")),
-            "detached helper did not inherit the key"
-        );
-        let snapshot = vw_procmon::snapshot().unwrap();
-        let helper_info = snapshot.processes.get(&helper_pid).unwrap();
-        assert_ne!(helper_info.ppid, Some(pgid), "helper is not reparented");
-        assert_ne!(helper_info.pgid, Some(pgid), "helper is not detached");
-        assert!(
-            vw_procmon::is_alive(leader),
-            "server must be alive at first scan"
-        );
-
-        let mut runs = CommandKeyRuns::default();
-        let run = runs.track("binding", "secret");
-        run.started();
-        let server = SpawnedServer {
-            child,
-            pgid: Some(pgid),
-            leader: Some(leader),
-            armed: true,
-        };
-        stop_server(server, &run).await;
-        let helper_alive = vw_procmon::is_alive(helper);
-        eprintln!(
-            "GROUP_RECEIPT server_reaped=true helper_reparented=true helper_alive={helper_alive} receipt={:?}",
-            run.recorded_state()
-        );
-        assert!(
-            helper_alive,
-            "the detached helper should survive group stop"
-        );
-        assert_eq!(run.recorded_state(), Some(CommandStopOutcome::GroupEnded));
-    }
-
-    #[tokio::test]
-    async fn missing_group_identity_keeps_stop_unconfirmed() {
-        let child = tokio::process::Command::new("sleep")
-            .arg("60")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let mut runs = CommandKeyRuns::default();
-        let run = runs.track("missing-group", "secret");
-        run.started();
-        stop_server(
-            SpawnedServer {
-                child,
-                pgid: None,
-                leader: None,
-                armed: true,
-            },
-            &run,
-        )
-        .await;
-        assert!(matches!(
-            run.recorded_state(),
-            Some(CommandStopOutcome::Unconfirmed(_))
-        ));
-    }
-}
+#[path = "mcp_vault_server_stop_tests.rs"]
+mod stop_receipt_tests;
 
 async fn answer(write: &mut OwnedWriteHalf, result: Answer) {
     if let Ok(mut line) = serde_json::to_vec(&result) {
@@ -473,12 +401,17 @@ pub(super) async fn serve(
     let mut bridge_fut = std::pin::pin!(bridge(reader, write, stdin, stdout, scrub));
     // Keep the child's stdin/stdout alive until stop_server runs its group scan and stop,
     // so dropping stdin cannot make the server exit and reparent descendants before inspection.
-    tokio::select! {
+    // When the client side ends, `bridge` hands the still-open stdin back instead of closing it:
+    // a server that exits on EOF would otherwise leave an empty group, which cannot be told apart
+    // from one whose escaped helper was reparented. With the leader alive at the scan, an escape
+    // stays visible and a clean stop is exact.
+    let held_stdin = tokio::select! {
         biased;
-        () = run.revoked() => {}
-        () = &mut bridge_fut => {}
-    }
+        () = run.revoked() => None,
+        held = &mut bridge_fut => held,
+    };
     stop_server(server, &run).await;
+    drop(held_stdin);
 }
 
 /// Keep both stream directions in this task, so revocation can end all forwarding before reap.
@@ -488,17 +421,13 @@ async fn bridge(
     stdin: Option<tokio::process::ChildStdin>,
     stdout: Option<tokio::process::ChildStdout>,
     mut scrub: vw_secrets::StreamScrub,
-) {
-    let Some(mut stdin) = stdin else {
-        return;
-    };
-    let Some(mut stdout) = stdout else {
-        return;
-    };
+) -> Option<tokio::process::ChildStdin> {
+    let mut stdin = stdin?;
+    let mut stdout = stdout?;
     answer(&mut write, Answer::Ok(json!({"stream":true}))).await;
     let mut input = Box::pin(async move {
         let _ = tokio::io::copy(&mut reader, &mut stdin).await;
-        let _ = stdin.shutdown().await;
+        stdin
     });
     let mut output = Box::pin(async move {
         let mut buffer = [0_u8; 8192];
@@ -517,9 +446,7 @@ async fn bridge(
         let _ = write.shutdown().await;
     });
     tokio::select! {
-        () = &mut output => {}
-        () = &mut input => {
-            let _ = tokio::time::timeout(Duration::from_secs(3), &mut output).await;
-        }
+        () = &mut output => None,
+        stdin = &mut input => Some(stdin),
     }
 }

@@ -688,32 +688,67 @@ def install_shell_ownership_guard(adapter):
 
     @wraps(interrupt_family)
     async def family(self, reason):
-        turns = {}
+        captured = {}
         by_person = reason == "Stopped by the user"
         if self._host is not None:
             for record in self._host.child_session_records(self.session_id):
                 active = getattr(record.state, "active", None)
                 if active is not None:
                     session = shell_session(self, record.child_session_id)
-                    turns[record.child_session_id] = start_active(
-                        self, session, record.child_session_id, active.turn_id, by_person=by_person,
+                    captured[record.child_session_id] = (
+                        active.turn_id,
+                        start_active(
+                            self, session, record.child_session_id, active.turn_id,
+                            by_person=by_person,
+                        ),
                     )
         token = person_stop.set(by_person)
         try:
-            response = await native_interrupt(interrupt_family(self, reason), turns.values())
+            response = await native_interrupt(
+                interrupt_family(self, reason),
+                [turn for _, turn in captured.values()],
+            )
         finally:
             person_stop.reset(token)
         native_outcomes = {}
         for item in response.results:
-            if (item.session_id in native_outcomes or item.outcome not in ("interrupted", "notRunning")
-                    or (item.outcome == "interrupted" and item.session_id not in turns)):
+            if (item.session_id in native_outcomes
+                    or item.outcome not in ("interrupted", "notRunning")
+                    or (item.outcome == "interrupted" and item.session_id not in captured)):
                 raise unconfirmed(response)
             native_outcomes[item.session_id] = item.outcome
-        if not turns.keys() <= native_outcomes.keys() or any(turn is None for turn in turns.values()):
+        still_active = {}
+        if self._host is not None:
+            still_active = {
+                record.child_session_id: record.state.active
+                for record in self._host.child_session_records(self.session_id)
+                if getattr(record.state, "active", None) is not None
+            }
+        if not still_active.keys() <= captured.keys():
             raise unconfirmed(response)
+        turns = []
+        for child_id, (turn_id, turn) in captured.items():
+            session = shell_session(self, child_id)
+            turn = turn or owned_turn(session, turn_id)
+            runtime = None if session is None else session._runtime
+            active_turn = getattr(still_active.get(child_id), "turn_id", None)
+            live_turns = {
+                None if session is None else session.active_turn_id,
+                None if runtime is None else runtime.inspection.active_turn_id,
+            } - {None}
+            session_active = turn_id in live_turns
+            replaced = (active_turn is not None and active_turn != turn_id) or bool(live_turns - {turn_id})
+            if replaced or (child_id not in native_outcomes and (child_id in still_active or session_active)):
+                raise unconfirmed(response)
+            if turn is None:
+                if (session_active
+                        or (native_outcomes.get(child_id) == "interrupted" and runtime is None)):
+                    raise unconfirmed(response)
+                continue
+            turns.append(turn)
         # Each captured child must prove its owned scope empty. The boolean
         # records whether that scope had an active command, after validation.
-        outcomes = await asyncio.gather(*(ended(turn, response) for turn in turns.values()))
+        outcomes = await asyncio.gather(*(ended(turn, response) for turn in turns))
         if any(outcomes):
             scope = "group" if "group" in outcomes else "tree"
             return receipt(FamilyReceipt, response, scope)

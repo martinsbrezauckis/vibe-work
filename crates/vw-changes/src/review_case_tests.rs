@@ -704,12 +704,17 @@ fn a_case_rename_does_not_overwrite_an_edit_after_renaming_back() {
 }
 
 #[cfg(windows)]
+fn win_link(repo: &Path, case: &str) -> bool {
+    let link = std::os::windows::fs::symlink_file("a.txt", repo.join("z-link"));
+    crate::files::link_preflight::test_link_created(link, &format!("review::case_tests::{case}"))
+}
+
+#[cfg(windows)]
 #[test]
 fn revert_all_with_a_symlink_keeps_an_ordinary_edit_when_refused() {
     let (f, baseline) = Fixture::new(&[("a.txt", "base\n")]);
     std::fs::write(f.repo.join("a.txt"), "edited\n").unwrap();
-    if let Err(error) = std::os::windows::fs::symlink_file("a.txt", f.repo.join("z-link")) {
-        println!("SKIPPED Windows symlink creation: {error}");
+    if !win_link(&f.repo, "revert_all_with_a_symlink") {
         return;
     }
     let diff = crate::refresh(&baseline).unwrap();
@@ -729,8 +734,7 @@ fn revert_all_with_a_symlink_keeps_an_ordinary_edit_when_refused() {
 fn a_single_symlink_is_refused_and_an_ordinary_row_can_still_revert() {
     let (f, baseline) = Fixture::new(&[("a.txt", "base\n")]);
     std::fs::write(f.repo.join("a.txt"), "edited\n").unwrap();
-    if let Err(error) = std::os::windows::fs::symlink_file("a.txt", f.repo.join("z-link")) {
-        println!("SKIPPED Windows symlink creation: {error}");
+    if !win_link(&f.repo, "a_single_symlink_is_refused") {
         return;
     }
     let result = revert_file(&baseline, "z-link", &["z-link"]);
@@ -751,12 +755,9 @@ fn a_deleted_baseline_symlink_is_restored_as_a_link() {
     let created = std::cell::Cell::new(false);
     let (f, baseline) = Fixture::new_with(&[("a.txt", "base\n")], |repo| {
         git(repo, &["config", "core.symlinks", "true"]);
-        match std::os::windows::fs::symlink_file("a.txt", repo.join("z-link")) {
-            Ok(()) => {
-                created.set(true);
-                git(repo, &["add", "z-link"]);
-            }
-            Err(error) => println!("SKIPPED Windows symlink creation: {error}"),
+        if win_link(repo, "a_deleted_baseline_symlink_is_restored_as_a_link") {
+            created.set(true);
+            git(repo, &["add", "z-link"]);
         }
     });
     if !created.get() {

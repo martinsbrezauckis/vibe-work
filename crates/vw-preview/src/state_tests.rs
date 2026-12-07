@@ -374,3 +374,105 @@ fn a_failure_confirmed_for_an_earlier_open_is_not_applied_to_a_new_one() {
     assert!(!entry.fail_main_load(Some(current), &mut || rows += 1));
     assert_eq!(rows, 1);
 }
+
+/// An explicit reload starts a tracked pending open with a new token, like an open of the same address; a page with
+/// no address has nothing to reload.
+#[test]
+fn a_reload_is_a_tracked_open_with_a_new_token() {
+    let url = url::Url::parse("https://127.0.0.1:18443/ordinary").unwrap();
+    let mut entry = Entry::new("reload");
+    assert!(
+        entry.begin_reload().is_none(),
+        "no address, nothing to reload"
+    );
+    entry.url = Some(url.clone());
+    let before = entry.open_token;
+    assert!(entry.begin_reload().is_some());
+    assert_ne!(entry.open_token, before);
+    assert_eq!(entry.pending_open.as_ref(), Some(&url));
+    assert!(entry.loading() && !entry.pending_started);
+    let mut rows = 0;
+    assert!(entry.fail_main_load(Some(entry.open_token), &mut || rows += 1));
+    assert_eq!(rows, 1);
+}
+
+/// After a failed load the webview still shows the previous document: a reload keeps the failed-page guard until a
+/// new main document commits (the commit callbacks start the load through `set_loading`, which clears it).
+#[test]
+fn a_reload_keeps_the_failed_page_guard_until_a_document_commits() {
+    let url = url::Url::parse("https://127.0.0.1:18443/ordinary").unwrap();
+    let mut entry = Entry::new("guard");
+    entry.url = Some(url.clone());
+    entry.begin_open(url);
+    entry.set_loading(true);
+    assert!(entry.fail_main_load(None, &mut || {}));
+    assert!(entry.load_failure.engine_failure_shown());
+    assert!(entry.begin_reload().is_some());
+    assert!(entry.loading());
+    assert!(
+        entry.load_failure.engine_failure_shown(),
+        "the reload has not committed a document"
+    );
+    entry.set_loading(true);
+    assert!(!entry.load_failure.engine_failure_shown());
+}
+
+/// A reload the engine refused to start is taken back to the state before it, with a token that stays new; once the
+/// reload is no longer the pending, uncommitted load nothing is taken back.
+#[test]
+fn a_refused_reload_is_taken_back_only_while_it_is_the_pending_load() {
+    let url = url::Url::parse("https://127.0.0.1:18443/ordinary").unwrap();
+    let mut entry = Entry::new("rollback");
+    entry.url = Some(url.clone());
+    entry.begin_open(url.clone());
+    entry.set_loading(true);
+    assert!(entry.fail_main_load(None, &mut || {}));
+    // Refused: no pending load, not loading, the failure before it still shown.
+    let mark = entry.begin_reload().unwrap();
+    let during = entry.open_token;
+    entry.rollback_reload(mark);
+    assert!(entry.pending_open.is_none() && !entry.loading());
+    assert!(entry.load_failure.engine_failure_shown());
+    assert_ne!(
+        entry.open_token, during,
+        "a confirmation for the refused reload is stale"
+    );
+    // Another open replaced the reload meanwhile: it stays.
+    let mark = entry.begin_reload().unwrap();
+    entry.begin_open(url.clone());
+    let replaced = entry.open_token;
+    entry.rollback_reload(mark);
+    assert!(entry.pending_open.is_some() && entry.loading());
+    assert_eq!(entry.open_token, replaced);
+    // A document committed for the reload meanwhile: it stays.
+    let mark = entry.begin_reload().unwrap();
+    entry.pending_started = true;
+    let started = entry.open_token;
+    entry.rollback_reload(mark);
+    assert!(entry.pending_open.is_some() && entry.pending_started);
+    assert_eq!(entry.open_token, started);
+    // The reload's load already ended in a failure: that end stays, the earlier pending load does not come back.
+    entry.pending_started = false;
+    let mark = entry.begin_reload().unwrap();
+    assert!(entry.fail_main_load(Some(entry.open_token), &mut || {}));
+    entry.rollback_reload(mark);
+    assert!(entry.pending_open.is_none() && !entry.loading());
+    assert!(entry.load_failure.engine_failure_shown());
+}
+
+/// A reload that replaced an open still loading gives that open back when the engine refuses the reload.
+#[test]
+fn a_refused_reload_gives_back_the_open_that_was_loading() {
+    let url = url::Url::parse("https://127.0.0.1:18443/ordinary").unwrap();
+    let mut entry = Entry::new("restore");
+    entry.url = Some(url.clone());
+    entry.begin_open(url.clone());
+    entry.pending_requested_admitted = Some(url.clone());
+    entry.set_loading(true);
+    let mark = entry.begin_reload().unwrap();
+    assert!(entry.pending_requested_admitted.is_none());
+    entry.rollback_reload(mark);
+    assert_eq!(entry.pending_open.as_ref(), Some(&url));
+    assert_eq!(entry.pending_requested_admitted.as_ref(), Some(&url));
+    assert!(entry.loading() && !entry.pending_started);
+}

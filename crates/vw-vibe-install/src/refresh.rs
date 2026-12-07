@@ -12,11 +12,12 @@
 //!   ([`crate::existing::probe`], a throwaway Vibe home) as the pinned version before `installed.json` is switched
 //!   to it (temp file + rename). The running Vibe keeps running; the next start uses the new venv and removes the
 //!   old one ([`crate::layout::Layout::remove_other_venvs`]).
-//! - Failure (offline, a failed step, a probe that does not answer): the new venv is removed and the old runtime is
+//! - Failure (offline, a failed step, a probe that does not answer): the log gets the failure's category, uv's
+//!   numeric HTTP status, uv's exit code and the pinned index's host (parsed fields; uv's text is never logged), the new venv is removed and the old runtime is
 //!   used as before; the next start tries again. The person's Vibe home, config and sessions live outside the
 //!   install folder and are never read or written.
 //!
-//! Depends on: [`crate::run`], [`crate::layout`], [`crate::existing`]. Called by: vw-core-api (`core_start`), tests.
+//! Depends on: [`crate::run`], [`crate::layout`], [`crate::existing`], (the failure's log fields). Called by: vw-core-api (`core_start`), tests.
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -91,7 +92,10 @@ impl VibeInstaller {
                 }
             }
             Err(failure) => {
+                let facts = LogFacts::of(&failure, &job.sources.index_url);
                 warn!(step = %failure.step, kind = ?failure.kind, error = %failure.error,
+                    category = %facts.category, http_status = %facts.http_status(),
+                    exit_code = %facts.exit_code(), index_host = %facts.index_host(),
                     "Vibe runtime refresh failed; the current runtime stays in use");
                 remove_attempt(&job);
                 RuntimeRefresh::Failed {
@@ -165,6 +169,104 @@ pub(crate) async fn answers_as(inner: &Inner, record: &Installed) -> Result<(), 
     }
 }
 
+/// What the log says about why a refresh failed: parsed, bounded fields only. uv's own text is never copied into the
+/// log: it can hold an address path, a header or a credential that no filter can recognise in every form. The words
+/// of the output are only searched; what is logged is a fixed category, a number, and a host the app itself chose.
+#[derive(Debug, PartialEq, Eq)]
+struct LogFacts {
+    /// `network`, `timeout`, `disk`, `resolve`, `build` or `other`.
+    category: &'static str,
+    /// The numeric HTTP status uv states ("HTTP status client error (503 ...)"), when it states one.
+    http_status: Option<u16>,
+    /// The failed uv step's exit code.
+    exit_code: Option<i32>,
+    /// The host of the app's own pinned package index, for the step that installs packages from it. Never a host
+    /// read from uv's text.
+    index_host: Option<String>,
+}
+
+impl LogFacts {
+    fn of(failure: &Failure, index_url: &str) -> Self {
+        let lower = failure.tail.to_ascii_lowercase();
+        let has = |words: &[&str]| words.iter().any(|w| lower.contains(w));
+        let category = match failure.kind {
+            FailKind::Network => "network",
+            FailKind::Timeout => "timeout",
+            FailKind::Disk => "disk",
+            _ if has(&["no space left", "os error 28", "permission denied"]) => "disk",
+            _ if has(&[
+                "no solution found",
+                "unsatisfiable",
+                "hash mismatch",
+                "hashes",
+            ]) =>
+            {
+                "resolve"
+            }
+            _ if has(&["failed to build", "build backend"]) => "build",
+            _ => "other",
+        };
+        // Only the package step talks to the pinned index.
+        let index_host = failure
+            .step
+            .starts_with("Install Vibe")
+            .then(|| url::Url::parse(index_url).ok())
+            .flatten()
+            .and_then(|u| u.host_str().map(str::to_owned));
+        Self {
+            category,
+            http_status: http_status(&failure.tail),
+            exit_code: failure.exit_code,
+            index_host,
+        }
+    }
+
+    fn http_status(&self) -> String {
+        self.http_status
+            .map_or_else(|| "none".to_owned(), |s| s.to_string())
+    }
+
+    fn exit_code(&self) -> String {
+        self.exit_code
+            .map_or_else(|| "none".to_owned(), |c| c.to_string())
+    }
+
+    fn index_host(&self) -> &str {
+        self.index_host.as_deref().unwrap_or("none")
+    }
+}
+
+/// The first three-digit status (100-599) after the words "status" in uv's output, e.g. `HTTP status client error
+/// (401 Unauthorized)`. Only the number is taken.
+fn http_status(output: &str) -> Option<u16> {
+    let lower = output.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(at) = lower[from..].find("status") {
+        let start = from + at + "status".len();
+        let window = &lower.as_bytes()[start..lower.len().min(start + 48)];
+        let mut i = 0;
+        while i < window.len() {
+            if window[i].is_ascii_digit() {
+                let end = window[i..]
+                    .iter()
+                    .position(|b| !b.is_ascii_digit())
+                    .map_or(window.len(), |n| i + n);
+                if end - i == 3 && (i == 0 || !window[i - 1].is_ascii_alphanumeric()) {
+                    let n: u16 = std::str::from_utf8(&window[i..end]).ok()?.parse().ok()?;
+                    if (100..=599).contains(&n) {
+                        return Some(n);
+                    }
+                }
+                i = end;
+            } else {
+                i += 1;
+            }
+        }
+        from = start;
+    }
+    None
+}
+
 /// Removes what a failed refresh left: its venv, its requirements file, the download and cache folders. Never the
 /// running venv (the job's venv is a different folder) and never `installed.json`.
 fn remove_attempt(job: &Job) {
@@ -179,3 +281,7 @@ fn remove_attempt(job: &Job) {
     }
     let _ = std::fs::remove_file(layout.requirements());
 }
+
+#[cfg(test)]
+#[path = "refresh_tests.rs"]
+mod tests;

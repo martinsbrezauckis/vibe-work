@@ -17,6 +17,9 @@ use crate::core::{Core, Shared};
 /// Vibe's transient notice for a server that is configured but not yet running in the session: not a failure.
 pub(crate) const NOT_ACTIVE: &str = "MCP source configuration is not active in this session";
 
+/// Vibe's bare code for a direct connection that failed without an OS error text (it cannot tell the cause).
+pub(crate) const TRANSPORT_FAILED: &str = "mcp_transport_failed";
+
 /// What a probe found at an address, kept for [`PROBE_REUSE`]: a cause, or nothing wrong.
 #[derive(Debug, Clone)]
 pub(crate) struct Probed(pub(crate) Option<Reason>);
@@ -157,20 +160,32 @@ pub(crate) fn for_server(
 pub(crate) const PROBE_REUSE: Duration = Duration::from_secs(30);
 const PROBE_LIMIT: Duration = Duration::from_secs(3);
 
+/// The address to probe: over cleartext HTTP only the origin (host and port, path "/"), never the path, query or
+/// credentials, which may carry a value that must not travel unencrypted; any other address is probed as it is.
+fn probe_target(address: &str) -> String {
+    match url::Url::parse(address) {
+        Ok(mut url) if url.scheme() == "http" => {
+            url.set_path("/");
+            url.set_query(None);
+            url.set_fragment(None);
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            url.to_string()
+        }
+        _ => address.to_owned(),
+    }
+}
+
 /// Vibe reports a failed direct connection as a bare code (`mcp_transport_failed`), so Vibe Work asks the address
 /// itself once: the cause a person can fix (certificate, nothing there, no answer, or the server wants credentials).
-/// `None` when the address answers without a recognised problem or the extra check would send a path or query over HTTP.
+/// `None` when the address answers without a recognised problem.
 pub(crate) async fn probe_reason(
     settings: &NetworkSettings,
     address: &str,
     sign_in: &str,
 ) -> Option<Reason> {
-    if url::Url::parse(address)
-        .is_ok_and(|url| url.scheme() == "http" && (url.path() != "/" || url.query().is_some()))
-    {
-        return None;
-    }
-    let probe = tokio::time::timeout(PROBE_LIMIT, vw_mistral::network::probe(settings, address))
+    let target = probe_target(address);
+    let probe = tokio::time::timeout(PROBE_LIMIT, vw_mistral::network::probe(settings, &target))
         .await
         .unwrap_or(vw_mistral::network::Probe {
             kind: ProbeKind::TimedOut,
@@ -209,6 +224,7 @@ impl Core {
             .filter_map(|s| Some((s.name.clone(), s.address.clone()?, s.sign_in.clone())))
             .collect();
         if wanted.is_empty() {
+            Self::name_bare_transport_failures(servers);
             return;
         }
         let settings = self.server_probe_settings().await;
@@ -239,6 +255,20 @@ impl Core {
                 server.error = Some(reason.text);
                 server.error_kind = Some(reason.kind.to_owned());
             }
+        }
+        Self::name_bare_transport_failures(servers);
+    }
+
+    /// A server still showing only Vibe's bare transport code, with no cause found by the forwarder's record or the
+    /// probe, gets the plain "could not reach" reason instead of the internal token.
+    pub(crate) fn name_bare_transport_failures(servers: &mut [ServerView]) {
+        for server in servers
+            .iter_mut()
+            .filter(|s| s.error_kind.is_none() && s.error.as_deref() == Some(TRANSPORT_FAILED))
+        {
+            let found = unreachable();
+            server.error = Some(found.text);
+            server.error_kind = Some(found.kind.to_owned());
         }
     }
 }
@@ -375,26 +405,81 @@ mod tests {
         assert!(probe_reason(&settings, &address, "oauth").await.is_none());
     }
 
+    #[test]
+    fn cleartext_probe_target_keeps_only_the_origin() {
+        assert_eq!(
+            probe_target("http://user:pw@127.0.0.1:8080/mcp/x?k=v#f"),
+            "http://127.0.0.1:8080/"
+        );
+        assert_eq!(probe_target("http://host/"), "http://host/");
+        assert_eq!(
+            probe_target("https://host:9/mcp?a=1"),
+            "https://host:9/mcp?a=1"
+        );
+    }
+
+    #[test]
+    fn a_bare_transport_code_is_named_unreachable_only_when_nothing_else_found_a_cause() {
+        let view = |error: &str, kind: Option<&str>| ServerView {
+            name: "s".into(),
+            display_name: "s".into(),
+            transport: "http".into(),
+            address: None,
+            sign_in: "none".into(),
+            off: false,
+            status: Some("unavailable".into()),
+            tools: Vec::new(),
+            error: Some(error.to_owned()),
+            error_kind: kind.map(str::to_owned),
+            plugin: None,
+            source: None,
+            configured: true,
+            key: None,
+            command_config: None,
+        };
+        let mut servers = [
+            view(TRANSPORT_FAILED, None),
+            view(TRANSPORT_FAILED, Some("certificate")),
+            view("something else", None),
+        ];
+        Core::name_bare_transport_failures(&mut servers);
+        assert_eq!(servers[0].error_kind.as_deref(), Some("unreachable"));
+        assert_eq!(servers[0].error, Some(unreachable().text));
+        assert_eq!(servers[1].error_kind.as_deref(), Some("certificate"));
+        assert_eq!(servers[2].error_kind, None);
+    }
+
     #[tokio::test]
-    async fn cleartext_diagnostic_skips_paths_and_queries_before_connecting() {
+    async fn cleartext_diagnostic_asks_only_the_origin_never_the_path_or_query() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let settings = NetworkSettings::default();
-        let mut observations = Vec::new();
         for target in ["/mcp", "/mcp/sample-value", "/?fixture=1", "/?"] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = format!("http://{}{target}", listener.local_addr().unwrap());
-            let observation = tokio::select! {
-                result = probe_reason(&settings, &address, "none") => (false, result),
-                accepted = listener.accept() => {
-                    accepted.unwrap();
-                    (true, None)
-                }
-            };
-            observations.push((target, observation));
+            let seen = tokio::spawn(async move {
+                let (mut tcp, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let n = tcp.read(&mut buf).await.unwrap();
+                let _ = tcp
+                    .write_all(b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                    .await;
+                String::from_utf8_lossy(&buf[..n]).into_owned()
+            });
+            let reason = probe_reason(&settings, &address, "none").await.unwrap();
+            assert_eq!(reason.kind, "needsCredentials", "{target}");
+            let request = seen.await.unwrap();
+            assert!(request.starts_with("GET / HTTP/1.1"), "{target}: {request}");
         }
-        assert_eq!(
-            observations,
-            ["/mcp", "/mcp/sample-value", "/?fixture=1", "/?"]
-                .map(|target| (target, (false, None)))
-        );
+    }
+
+    #[tokio::test]
+    async fn a_closed_port_behind_an_http_path_is_unreachable() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/mcp", closed.local_addr().unwrap());
+        drop(closed);
+        let reason = probe_reason(&NetworkSettings::default(), &address, "none")
+            .await
+            .unwrap();
+        assert_eq!(reason.kind, "unreachable");
     }
 }

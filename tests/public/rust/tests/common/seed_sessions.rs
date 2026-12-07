@@ -49,12 +49,22 @@ async fn quiet(core: &Core, sid: &str, minimum_turns: usize) -> Result<(), Strin
             let state = snapshot.state;
             // startTurn can answer before its events reach the store. An earlier idle turn cannot satisfy this
             // wait: closing now would cancel the newly submitted turn and silently lose its assistant message.
-            let ended = state["turns"].as_array().is_some_and(|turns| {
-                turns.len() >= minimum_turns
-                    && turns.last().is_some_and(|t| t["status"] == "completed")
-            });
-            if state["session"]["status"]["type"] == "idle" && ended {
-                return Ok(());
+            let last = state["turns"]
+                .as_array()
+                .filter(|turns| turns.len() >= minimum_turns)
+                .and_then(|turns| turns.last());
+            if state["session"]["status"]["type"] == "idle"
+                && let Some(turn) = last
+            {
+                if turn["status"] == "completed" {
+                    return Ok(());
+                }
+                if matches!(turn["status"].as_str(), Some("failed" | "cancelled")) {
+                    return Err(format!(
+                        "seed: {sid} ended with status {}: {}",
+                        turn["status"], turn["error"]
+                    ));
+                }
             }
         }
         if Instant::now() > end {

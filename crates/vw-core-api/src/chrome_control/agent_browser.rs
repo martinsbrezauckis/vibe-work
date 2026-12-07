@@ -25,6 +25,26 @@ impl Browser {
         };
         paired.load(std::sync::atomic::Ordering::SeqCst)
     }
+    /// A paired browser that is running and had a live connection a moment ago (see `RECONNECT_WINDOW`), while the
+    /// helper itself kept running, is reconnecting by itself: the extension opens a new native connection within seconds.
+    /// The card then says Connecting wherever the extension lives (an unpacked or side-loaded one is not in the profile's
+    /// Extensions folder, which made the card say "not in {browser} yet"). Only Chrome and Edge have such a connection.
+    pub(super) fn reconnecting(self, shared: &Shared, connected: bool) -> bool {
+        let chrome = &shared.chrome_control;
+        let edge = self == Self::Edge;
+        (edge || self == Self::Chrome)
+            && !connected
+            && self.was_paired(shared)
+            && self.enabled(shared)
+            && !chrome.owner.tools.lock_or_recover().is_empty()
+            && chrome.owner.connected_profiles.recently_lost(self)
+            && super::browser::judged_by_process(&chrome.config, edge)
+            && if edge {
+                super::browser::edge_running(&chrome.config)
+            } else {
+                super::browser::running(&chrome.config)
+            }
+    }
     /// Remembered pairing may reconnect silently unless a fresh enrollment requires the person.
     pub(crate) fn reconnectable(self, shared: &Shared) -> bool {
         let owner = &shared.chrome_control.owner;
@@ -302,7 +322,9 @@ pub(super) fn edge_addon(shared: &Shared, setup: &super::setup::ChromeSetupView)
         store_review: setup.store_review,
         other_owner: setup.pairing_state == PairingState::OtherOwner
             || chrome.config.linked_earlier.offered("Microsoft Edge"),
-        connecting: connecting || setup.pairing_state == PairingState::Connecting,
+        connecting: connecting
+            || setup.pairing_state == PairingState::Connecting
+            || Browser::Edge.reconnecting(shared, setup.pairing_state == PairingState::Paired),
         waiting: waiting || setup.pairing_state == PairingState::Waiting,
         credential_missing: chrome
             .owner

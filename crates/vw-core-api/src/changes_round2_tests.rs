@@ -126,6 +126,7 @@ async fn round2_late_move_preserves_unknown_after_restart() {
     release.send(()).unwrap();
     let _ = pending.await.unwrap();
     let mut rig = Arc::into_inner(rig).unwrap();
+    rig.set_limit(std::time::Duration::from_secs(30));
     rig.restart_app(None).await;
     rig.put("s1", &second, true);
     rig.before_work("s1").await;

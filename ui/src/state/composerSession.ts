@@ -97,6 +97,12 @@ export function createSessionControls(deps: {
     },
   });
   const compactionRuns = new Map<string, symbol>();
+  // Counts the model writes per chat. A runtime read that began before a write (or while it was in flight) may carry the
+  // model from before it; such an answer must not replace what the person picked.
+  const modelWrites = new Map<string, number>();
+  const noteModelWrite = (sessionId: string) => {
+    modelWrites.set(sessionId, (modelWrites.get(sessionId) ?? 0) + 1);
+  };
   const historyOf = (sessionId: string) =>
     arr(core.store.get().sessions[sessionId]?.state?.["history"]);
 
@@ -128,7 +134,10 @@ export function createSessionControls(deps: {
     async loadRuntime(sessionId: string): Promise<boolean> {
       if (owned(sessionId)) return false;
       try {
-        keepRuntime(sessionId, await call("runtime/read", { sessionId }));
+        const writes = modelWrites.get(sessionId);
+        const result = await call("runtime/read", { sessionId });
+        // A pick started or finished meanwhile: its own reply holds the newer runtime, so this answer is dropped.
+        if (modelWrites.get(sessionId) === writes) keepRuntime(sessionId, result);
         return true;
       } catch {
         return false;
@@ -205,6 +214,7 @@ export function createSessionControls(deps: {
       reasoningEffort?: string,
     ): Promise<boolean> {
       composer.setMenu(null);
+      noteModelWrite(sessionId);
       try {
         const selected = selectedModel(core.store.get().sessions[sessionId]?.runtime, modelAlias);
         const pending = deps.initialization.pending.get(sessionId);
@@ -218,6 +228,7 @@ export function createSessionControls(deps: {
         });
         if (reply.type !== "reply") return false;
         requireModelWriteAccepted(reply.result);
+        noteModelWrite(sessionId);
         keepRuntime(sessionId, reply.result);
         if (runtimeIn(reply.result) === undefined)
           if (!(await controls.loadRuntime(sessionId))) return false;

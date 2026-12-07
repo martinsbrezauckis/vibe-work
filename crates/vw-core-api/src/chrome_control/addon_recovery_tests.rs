@@ -426,3 +426,84 @@ fn another_running_helper_card_says_what_to_do_in_person_words() {
         "{saved}"
     );
 }
+
+/// The reconnect window behind the "reconnecting automatically" card, driven through the `lost_at_for_test` hook so it
+/// needs neither a running browser nor a wait: a connection that ended within `RECONNECT_WINDOW` reads as lost a moment
+/// ago, one that ended longer ago does not, and the loss belongs to one browser. This builds without `your-edge`.
+#[test]
+fn a_lost_connection_reads_as_recent_only_within_the_reconnect_window() {
+    use super::super::agent_browser::Browser;
+    use std::time::{Duration, Instant};
+    let ago = |age: Duration| {
+        Instant::now()
+            .checked_sub(age)
+            .expect("the monotonic clock is older than the reconnect window")
+    };
+    for (browser, other) in [
+        (Browser::Chrome, Browser::Edge),
+        (Browser::Edge, Browser::Chrome),
+    ] {
+        let profiles = ConnectedProfiles::default();
+        assert!(
+            !profiles.recently_lost(browser),
+            "{browser:?}: no connection ended yet"
+        );
+        profiles.lost_at_for_test(browser, ago(Duration::from_secs(1)));
+        assert!(
+            profiles.recently_lost(browser),
+            "{browser:?}: lost a second ago"
+        );
+        assert!(
+            !profiles.recently_lost(other),
+            "{other:?}: the loss belongs to {browser:?}"
+        );
+        profiles.lost_at_for_test(browser, ago(RECONNECT_WINDOW / 2));
+        assert!(
+            profiles.recently_lost(browser),
+            "{browser:?}: halfway through the window"
+        );
+        profiles.lost_at_for_test(browser, ago(RECONNECT_WINDOW + Duration::from_secs(1)));
+        assert!(
+            !profiles.recently_lost(browser),
+            "{browser:?}: a connection that never came back is described by its files again"
+        );
+    }
+}
+
+/// A loss ends when the browser has a live profile again, when the helper link itself ends, and when the browser's
+/// pairing is removed; Safari and Firefox keep no such connection, so they never read as reconnecting.
+#[test]
+fn a_recent_loss_ends_with_a_live_profile_the_helper_link_or_a_removed_browser() {
+    use super::super::agent_browser::Browser;
+    let live = serde_json::json!({"profiles": [
+        {"profileId": "chrome:p", "connected": true},
+        {"profileId": "edge:p", "connected": true},
+    ]});
+    let chrome_only =
+        serde_json::json!({"profiles": [{"profileId": "chrome:p", "connected": true}]});
+    let none = serde_json::json!({"profiles": []});
+    let profiles = ConnectedProfiles::default();
+    profiles.observe(&live);
+    assert!(!profiles.recently_lost(Browser::Chrome) && !profiles.recently_lost(Browser::Edge));
+    // Both live profiles went from the helper's report while the helper kept running.
+    profiles.observe(&none);
+    assert!(profiles.recently_lost(Browser::Chrome) && profiles.recently_lost(Browser::Edge));
+    // Chrome came back; Edge is still within its window.
+    profiles.observe(&chrome_only);
+    assert!(
+        !profiles.recently_lost(Browser::Chrome),
+        "a live profile ends the loss"
+    );
+    assert!(profiles.recently_lost(Browser::Edge));
+    // The person removed Edge's pairing: only Edge's loss is forgotten.
+    profiles.observe(&none);
+    assert!(profiles.recently_lost(Browser::Chrome));
+    profiles.remove_browser(Browser::Edge);
+    assert!(profiles.recently_lost(Browser::Chrome) && !profiles.recently_lost(Browser::Edge));
+    // No other browser reads as reconnecting because Chrome's loss is recent.
+    assert!(!profiles.recently_lost(Browser::Safari) && !profiles.recently_lost(Browser::Firefox));
+    // The helper link ended: nothing is live and nothing is reconnecting.
+    profiles.clear();
+    assert!(!profiles.recently_lost(Browser::Chrome) && !profiles.recently_lost(Browser::Edge));
+    assert_eq!(profiles.snapshot(), Vec::new());
+}

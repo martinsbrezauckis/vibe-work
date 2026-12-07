@@ -166,6 +166,9 @@ pub fn start<R: Runtime>(
         Arc::new(AppHooks { app: app.clone() }),
     );
     attach_vibe_check(app, &manager);
+    // The automatic check waits for the route's verification (a slow guest takes longer than `CHECK_DELAY`); the
+    // check itself still asks `update_route_ready`, so nothing passes the gate.
+    manager.set_route_gate(Arc::new(vw_mistral::network::update_route_ready));
     if !dev_build {
         manager.spawn_check(&tauri::async_runtime::handle().inner().clone(), CHECK_DELAY);
         #[cfg(windows)]

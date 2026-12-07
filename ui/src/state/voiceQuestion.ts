@@ -272,6 +272,3 @@ export function createVoiceQuestion(deps: {
     },
   };
 }
-
-/** The question voice answer controller. */
-export type VoiceQuestion = ReturnType<typeof createVoiceQuestion>;

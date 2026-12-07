@@ -321,3 +321,95 @@ pub(super) fn place_created_link(
         }
     })
 }
+
+/// Returns `true` when the fixture link was created, or prints a visible `NOT RUN` skip on Windows
+/// `ERROR_PRIVILEGE_NOT_HELD` (1314) unless `VW_REQUIRE_WINDOWS_SYMLINKS=1` enforces privilege.
+#[cfg(all(test, windows))]
+pub(crate) fn test_link_created(result: std::io::Result<()>, test: &str) -> bool {
+    let mut stderr = std::io::stderr().lock();
+    link_created_for_gate(
+        result,
+        test,
+        std::env::var("VW_REQUIRE_WINDOWS_SYMLINKS").is_ok_and(|value| value == "1"),
+        &mut stderr,
+    )
+}
+
+/// Reports `true` when `error` is an `ERROR_PRIVILEGE_NOT_HELD` (1314) link-creation failure and emits
+/// a visible `NOT RUN` skip (unless `VW_REQUIRE_WINDOWS_SYMLINKS=1`).
+#[cfg(all(test, windows))]
+pub(crate) fn link_privilege_missing(error: &ChangesError, test: &str) -> bool {
+    if let ChangesError::Io { source, .. } = error
+        && source.raw_os_error() == Some(1314)
+    {
+        return !test_link_created(Err(std::io::Error::from_raw_os_error(1314)), test);
+    }
+    false
+}
+
+#[cfg(test)]
+fn link_created_for_gate(
+    result: std::io::Result<()>,
+    test: &str,
+    required: bool,
+    out: &mut dyn std::io::Write,
+) -> bool {
+    match result {
+        Ok(()) => true,
+        Err(error) if error.raw_os_error() == Some(1314) => {
+            let line = format!(
+                "NOT RUN: {test}: Windows link privilege is missing (ERROR_PRIVILEGE_NOT_HELD, 1314) (not a pass)\n"
+            );
+            out.write_all(line.as_bytes()).unwrap();
+            assert!(
+                !required,
+                "{test}: Windows link privilege is required; enable Developer Mode or run with link privilege"
+            );
+            false
+        }
+        Err(error) => panic!("{test}: link fixture failed: {error}"),
+    }
+}
+
+#[cfg(test)]
+mod link_preflight_tests {
+    use super::link_created_for_gate;
+
+    #[test]
+    fn missing_link_privilege_reports_not_run_and_fails_when_required() {
+        let mut out = Vec::new();
+        assert!(!link_created_for_gate(
+            Err(std::io::Error::from_raw_os_error(1314)),
+            "synthetic link case",
+            false,
+            &mut out,
+        ));
+        let text = String::from_utf8_lossy(&out);
+        assert!(
+            text.contains("NOT RUN: synthetic link case:") && text.contains("(not a pass)"),
+            "{text}"
+        );
+        let required = std::panic::catch_unwind(|| {
+            let mut out = Vec::new();
+            link_created_for_gate(
+                Err(std::io::Error::from_raw_os_error(1314)),
+                "synthetic required case",
+                true,
+                &mut out,
+            )
+        });
+        assert!(required.is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "link fixture failed")]
+    fn non_privilege_link_errors_fail() {
+        let mut out = Vec::new();
+        link_created_for_gate(
+            Err(std::io::Error::from_raw_os_error(5)),
+            "synthetic other error",
+            false,
+            &mut out,
+        );
+    }
+}

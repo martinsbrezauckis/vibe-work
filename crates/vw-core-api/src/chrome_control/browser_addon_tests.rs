@@ -48,6 +48,117 @@ async fn missing_extension_uses_the_same_step_for_chrome_and_edge() {
     core.shutdown().await;
 }
 
+/// The extension closes its native connection and opens a new one within seconds. For an extension that is not
+/// in the profile folder (unpacked or side-loaded) the card fell through to "not in Edge yet / Connect Edge" during that gap,
+/// and the agent was told the extension is missing while it was installed and connected a moment earlier. A running browser
+/// whose live connection just ended is reconnecting; only after the window passes does the card describe the folder again.
+#[tokio::test]
+async fn a_browser_whose_connection_just_ended_reads_reconnecting_not_extension_missing() {
+    use std::time::{Duration, Instant};
+    for browser in [Browser::Edge, Browser::Chrome] {
+        let core = super::edge_agent_tests::fixture_with(
+            &format!("browser-reconnect-gap-{browser:?}"),
+            json!([]),
+            |config| config.browser_running = Some(true),
+        )
+        .await;
+        let chrome = &core.shared.chrome_control;
+        chrome
+            .owner
+            .tools
+            .lock()
+            .unwrap()
+            .push(json!({"name":"chrome_status"}));
+        chrome
+            .paired_once
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        chrome
+            .edge_paired_once
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        chrome.owner.pairing.lock().unwrap().0 = PairingState::Disconnected;
+        chrome.owner.edge_pairing.lock().unwrap().0 = PairingState::Disconnected;
+        let profile = if browser == Browser::Edge {
+            "edge:p"
+        } else {
+            "chrome:p"
+        };
+        let state = |core: &crate::Core| {
+            let view = commands::view(&core.shared);
+            if browser == Browser::Edge {
+                view.edge.unwrap().addon.unwrap()
+            } else {
+                view.setup.addon.unwrap()
+            }
+        };
+        // Never connected in this run: the folder facts decide, as before.
+        assert_eq!(
+            state(&core).state,
+            AddonState::ExtensionNotInstalled,
+            "{browser:?}"
+        );
+        // Connected, then gone from the helper's report.
+        chrome.owner.connected_profiles.observe(&json!({"profiles":[{"profileId":profile,"connected":true,"extensionVersion":"0.1.24"}]}));
+        chrome
+            .owner
+            .connected_profiles
+            .observe(&json!({"profiles":[{"profileId":profile,"connected":false}]}));
+        let card = state(&core);
+        assert_eq!(card.state, AddonState::Connecting, "{browser:?} {card:?}");
+        assert!(
+            card.instruction.contains("reconnecting automatically"),
+            "{card:?}"
+        );
+        assert!(!card.instruction.contains("not in"), "{card:?}");
+        // The agent is told to retry in a few seconds, never that the extension is missing.
+        let refusal = super::availability::refusal(&core.shared, browser, false).unwrap();
+        let answer = &refusal["vwMcpResult"]["structuredContent"];
+        assert_eq!(
+            answer["error"]["code"], "EXTENSION_UNRESPONSIVE",
+            "{refusal}"
+        );
+        assert_eq!(answer["retryable"], true);
+        assert_eq!(answer["addon"]["stateCode"], "connecting");
+        // A live connection ends the gap; a helper that went away is not a reconnecting browser.
+        chrome
+            .owner
+            .connected_profiles
+            .observe(&json!({"profiles":[{"profileId":profile,"connected":true}]}));
+        chrome
+            .owner
+            .connected_profiles
+            .observe(&json!({"profiles":[]}));
+        assert_eq!(state(&core).state, AddonState::Connecting);
+        chrome.owner.connected_profiles.clear();
+        assert_eq!(
+            state(&core).state,
+            AddonState::ExtensionNotInstalled,
+            "{browser:?}: the helper link itself ended"
+        );
+        // The window is bounded: a browser that never comes back is described by its files again.
+        chrome
+            .owner
+            .connected_profiles
+            .observe(&json!({"profiles":[{"profileId":profile,"connected":true}]}));
+        chrome
+            .owner
+            .connected_profiles
+            .observe(&json!({"profiles":[]}));
+        let long_ago = Instant::now()
+            .checked_sub(super::addon::RECONNECT_WINDOW + Duration::from_secs(1))
+            .expect("the monotonic clock is older than the reconnect window");
+        chrome
+            .owner
+            .connected_profiles
+            .lost_at_for_test(browser, long_ago);
+        assert_eq!(
+            state(&core).state,
+            AddonState::ExtensionNotInstalled,
+            "{browser:?}: after the window"
+        );
+        core.shutdown().await;
+    }
+}
+
 #[tokio::test]
 async fn broken_helper_keeps_the_reinstall_reason_for_both_browsers() {
     use vw_vocabulary::texts::{CHROME_PACKAGE_CHANGED, CHROME_PACKAGE_MISSING};

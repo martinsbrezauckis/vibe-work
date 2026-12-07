@@ -628,10 +628,15 @@ async fn explorer_large_revert_uses_the_folder_confirmation() {
     repo(&root, &[("tracked", "before\n")]);
     rig.core.register_picked_folder(&root).unwrap();
     let path = root.join("output.bin");
-    std::fs::File::create(&path)
-        .unwrap()
-        .set_len(21 << 20)
+    let output = std::fs::File::create(&path).unwrap();
+    output.set_len(21 << 20).unwrap();
+    // Revert keeps a new file whose modified time is more than two seconds older than the review start (it
+    // may not be the chat's). A review on a loaded machine can take that long, so the file's age must not
+    // depend on the wall clock: a modified time ahead of now is never older than the review.
+    output
+        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(600))
         .unwrap();
+    drop(output);
     let folder = root.to_string_lossy().into_owned();
     let Result::Review { head, view } = rig
         .core
@@ -656,6 +661,13 @@ async fn explorer_large_revert_uses_the_folder_confirmation() {
         else {
             panic!("expected a folder Revert confirmation");
         };
+        // An empty list means Revert kept the file as older than the review, which would turn the stale
+        // check below into a bare `unwrap_err` on `Ok(Done)`.
+        assert!(
+            prompt.delete_paths.iter().any(|path| path == "output.bin"),
+            "the large file must be offered for deletion: {:?}",
+            prompt.delete_paths
+        );
         prompt
     };
     let request = |prompt: crate::RevertPrompt| Request::Revert {

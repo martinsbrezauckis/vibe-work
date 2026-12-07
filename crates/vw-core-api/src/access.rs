@@ -19,6 +19,10 @@
 //!   `<sessions_dir>/access.json` (user-only, written whole on every change), so a session reopened after
 //!   the app restarted gets the mode the user chose for it. The app's data folder protects this setting.
 //!   Saved Ask, Plan and Smart values resolve to Accept edits before restoration.
+//! - A chat whose saved value was a retired mode (`ask`, `plan`, `vw-plan`, `smart-approve`) is remembered
+//!   with that value in `<sessions_dir>/retired-mode-notice.json` until its one-time explanation has been
+//!   shown (`take_retired_notice`); the migration above rewrites the value, so this file is the only trace
+//!   of the old mode. The line is shown once, never twice.
 //! - Full access (`auto-approve`) the user confirmed for a session is put back on reopen without a new
 //!   dialog (`restore.rs`, trusted token for that exact switch). A custom profile name is never selected
 //!   by the core: it selects [`FALLBACK_PROFILE`] (Accept edits) instead and the user is told.
@@ -39,6 +43,10 @@ use tracing::{info, warn};
 pub(crate) const FALLBACK_PROFILE: &str = "accept-edits";
 /// The record's file name inside `sessions_dir`.
 const FILE: &str = "access.json";
+/// Chats saved in a retired mode whose one-time explanation has not been shown yet.
+const RETIRED_NOTICE_FILE: &str = "retired-mode-notice.json";
+/// The retired values whose chats get the one-time line (all map to Accept edits).
+const NOTICE_MODES: [&str; 4] = ["ask", "vw-plan", "plan", "smart-approve"];
 
 /// Sets the policy of a resume, keeping the actual agent identity and other configuration keys.
 pub(crate) fn set_resume_profile(params: &mut Value, profile: &str) {
@@ -77,6 +85,9 @@ pub(crate) struct Access {
     agents: Mutex<HashMap<String, String>>,
     restores: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     file: Option<PathBuf>,
+    /// Chats saved in a retired mode (id -> the old value) that still wait for the one-time access
+    /// explanation (mirrored to `retired-mode-notice.json` next to `file`).
+    retired_notice: Mutex<BTreeMap<String, String>>,
     /// Whether the default profile for new sessions, as this core last wrote it, runs every tool without
     /// asking (memory only: unknown after a restart, which counts as not Full access).
     default_full: AtomicBool,
@@ -131,11 +142,21 @@ impl Access {
             .and_then(|f| std::fs::read(f).ok())
             .and_then(|bytes| serde_json::from_slice::<HashMap<String, String>>(&bytes).ok())
             .unwrap_or_default();
+        let mut retired_notice: BTreeMap<String, String> = file
+            .as_ref()
+            .and_then(|f| std::fs::read(f.with_file_name(RETIRED_NOTICE_FILE)).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
         let mut migrated = false;
-        for name in agents.values_mut() {
+        let mut noticed = false;
+        for (id, name) in &mut agents {
             if let Some(current) = vw_gate::saved_policy(name)
                 && name != current
             {
+                if NOTICE_MODES.contains(&name.as_str()) && !retired_notice.contains_key(id) {
+                    retired_notice.insert(id.clone(), name.clone());
+                    noticed = true;
+                }
                 current.clone_into(name);
                 migrated = true;
             }
@@ -144,8 +165,13 @@ impl Access {
             agents: Mutex::new(agents),
             restores: Mutex::new(HashMap::new()),
             file,
+            retired_notice: Mutex::new(retired_notice),
             default_full: AtomicBool::new(false),
         };
+        // The notice record is written before the rewritten value, so a crash between the two keeps it.
+        if noticed {
+            access.write_retired_notice(&access.retired_notice.lock_or_recover());
+        }
         if migrated {
             access.write(&access.agents.lock_or_recover());
             info!("retired chat access modes migrated to Accept edits");
@@ -161,6 +187,40 @@ impl Access {
             agents.insert(session_id.to_owned(), current.to_owned());
             self.write(&agents);
         }
+    }
+
+    /// Writes the chats still waiting for their retired-mode explanation (called with the set's lock held).
+    fn write_retired_notice(&self, waiting: &BTreeMap<String, String>) {
+        let Some(file) = self
+            .file
+            .as_ref()
+            .map(|f| f.with_file_name(RETIRED_NOTICE_FILE))
+        else {
+            return;
+        };
+        let Ok(bytes) = serde_json::to_vec(waiting) else {
+            return;
+        };
+        if let Some(dir) = file.parent()
+            && let Err(error) = vw_platform::ensure_private_dir(dir)
+        {
+            warn!(%error, "retired mode notice record: folder not created");
+            return;
+        }
+        if let Err(error) = vw_platform::replace_private(&file, &bytes) {
+            warn!(%error, "retired mode notice record: not written");
+        }
+    }
+
+    /// The retired mode a chat was saved in, once: the caller shows the explanation now, and the chat
+    /// never reports it again (also after a restart).
+    pub(crate) fn take_retired_notice(&self, session_id: &str) -> Option<String> {
+        let mut waiting = self.retired_notice.lock_or_recover();
+        let taken = waiting.remove(session_id);
+        if taken.is_some() {
+            self.write_retired_notice(&waiting);
+        }
+        taken
     }
 
     /// Writes the whole record (sorted, so the file is stable). Called with the lock held, so two
@@ -249,6 +309,8 @@ impl Access {
         if agents.remove(session_id).is_some() {
             self.write(&agents);
         }
+        drop(agents);
+        self.take_retired_notice(session_id);
     }
 
     /// Whether the default profile for new sessions, as last written through this core, runs every tool

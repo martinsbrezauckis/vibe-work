@@ -3,7 +3,7 @@
 //!
 //! Depends on: vw-platform (`NotificationRequest`). Called by: [`crate::Host::notify`].
 //! Invariants:
-//! - The decision to notify (level, focus, open session) is the UI's (`ui/src/state/notify.ts`);
+//! - The decision to notify (level, focus, open session) is the UI's (`ui/src/state/notifyStore.ts`);
 //!   this module only refuses abuse: text is clipped, control characters are dropped, an id that is
 //!   not plain text is refused, and more than [`BURST`] notifications within [`WINDOW`] are dropped.
 

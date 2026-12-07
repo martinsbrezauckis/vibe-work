@@ -128,14 +128,19 @@ pub fn verify_entry_matches(
 
 /// Checks the held entry and places it at an unoccupied destination.
 ///
-/// Placement on Windows uses the verified handle. On Linux and macOS, the source check
-/// is best effort against a concurrent directory writer. A name-based rename or source
-/// cleanup can affect a different entry if the name changes before the final call. On Linux,
-/// source cleanup leaves the verified link at `to` after successful handle-based linking.
+/// Placement on Windows uses the verified handle. On Linux and macOS, the final by-name call
+/// resolves the name again, so afterwards the moved or removed entry is compared with the checked
+/// one by device and inode number; a different entry is put back (no-replace) and the call
+/// refuses or leaves it in place. That is an identity check, not a content recheck: an in-place
+/// write to the same inode during the call is not detected. A deliberate hostile race between
+/// those steps is an accepted limit. On Linux, source cleanup leaves the verified link at `to`
+/// after successful handle-based linking.
 ///
 /// # Errors
-/// Returns `AlreadyExists` if `to` exists, `InvalidData` on a detected identity or metadata
-/// mismatch, or the underlying I/O error.
+/// Returns `AlreadyExists` only if `to` exists and nothing was placed. `InvalidData` reports a
+/// detected identity or metadata mismatch, otherwise the underlying I/O error is returned. On
+/// Linux, an error after the link to `to` was made (the file is already there) is never
+/// `AlreadyExists`: callers keep their record of the placement.
 pub fn place_verified(
     dir: &cap_std::fs::Dir,
     handle: Option<&File>,

@@ -1,5 +1,5 @@
-//! The Tauri commands the main window may call: the whole bridge between the webview and the
-//! core. Each one only forwards to [`vw_host::Host`]; no behaviour lives here.
+//! The Tauri commands the main window may call: the whole bridge between the webview and the core. Most only forward
+//! to [`vw_host::Host`]; the native pickers, the update stream and the `desktop_*` commands also run Tauri-side logic.
 //!
 //! Capability: `capabilities/main.json` grants exactly these commands to the `main` window
 //! (`build.rs` lists them). Called by: the UI (`ui/src/protocol/client/tauriClient.ts`).

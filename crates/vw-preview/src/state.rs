@@ -172,6 +172,18 @@ pub(crate) enum PreviousLoad {
     Unfinished,
 }
 
+/// What an explicit reload replaced ([`Entry::begin_reload`]), kept so a reload the engine refuses to start can be
+/// taken back ([`Entry::rollback_reload`]).
+pub(crate) struct ReloadMark {
+    /// The open token the reload took.
+    token: u64,
+    pending_open: Option<Url>,
+    pending_requested_admitted: Option<Url>,
+    pending_admitted_urls: Vec<Url>,
+    pending_started: bool,
+    loading: bool,
+}
+
 pub(crate) struct Entry {
     pub(crate) local_document: Option<Url>,
     pub(crate) agent_navigation: usize,
@@ -405,6 +417,52 @@ impl Entry {
     pub(crate) fn begin_open(&mut self, url: Url) {
         self.pending_open = Some(url);
         self.open_token = self.open_token.wrapping_add(1);
+    }
+
+    /// An explicit reload of the page on screen is a load of that same address: a tracked pending open with a new
+    /// token, exactly as [`Self::begin_open`] makes it for an open, so a failure the engine reports for the reload
+    /// (a certificate it does not trust) can be attributed to it. Nothing to reload (no address): `None`.
+    ///
+    /// The failed-page guard (`LoadRecord::engine_failure_shown`) is NOT cleared here: after a failed load the
+    /// webview still shows the previous document, and that stays unreadable until a new main document commits
+    /// (`set_loading` in the commit callbacks clears it) or the load fails again. The answer is what the reload
+    /// replaced, for [`Self::rollback_reload`] when the engine refuses to start it.
+    pub(crate) fn begin_reload(&mut self) -> Option<ReloadMark> {
+        let url = self.url.clone()?;
+        let mut mark = ReloadMark {
+            token: 0,
+            pending_open: self.pending_open.clone(),
+            pending_requested_admitted: self.pending_requested_admitted.clone(),
+            pending_admitted_urls: self.pending_admitted_urls.clone(),
+            pending_started: self.pending_started,
+            loading: self.loading,
+        };
+        self.begin_open(url);
+        mark.token = self.open_token;
+        self.pending_requested_admitted = None;
+        self.pending_admitted_urls.clear();
+        self.pending_started = false;
+        self.loading = true;
+        self.announce_load_event();
+        Some(mark)
+    }
+
+    /// The engine refused to start the reload that made `mark`: it is no pending load (a later certificate challenge
+    /// for the same server must not be attributed to it), and the load state before it comes back, the failed-page
+    /// guard included (it was never cleared). Changes nothing once the reload is no longer the pending, uncommitted
+    /// load: another open replaced it, a document committed for it, or its load already ended. The token moves on
+    /// again, so a candidate confirmed against the refused reload stays stale.
+    pub(crate) fn rollback_reload(&mut self, mark: ReloadMark) {
+        if self.open_token != mark.token || self.pending_open.is_none() || self.pending_started {
+            return;
+        }
+        self.open_token = self.open_token.wrapping_add(1);
+        self.pending_open = mark.pending_open;
+        self.pending_requested_admitted = mark.pending_requested_admitted;
+        self.pending_admitted_urls = mark.pending_admitted_urls;
+        self.pending_started = mark.pending_started;
+        self.loading = mark.loading;
+        self.announce_load_event();
     }
 
     /// The engine could not finish the main-frame navigation: ends the pending load, marks the page on screen as not

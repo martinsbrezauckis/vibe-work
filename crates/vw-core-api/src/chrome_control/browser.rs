@@ -78,7 +78,20 @@ pub(super) fn running(config: &ChromeControlConfig) -> bool {
 pub(super) fn edge_running(config: &ChromeControlConfig) -> bool {
     running_for(config, Browser::Edge)
 }
+/// The card may judge a browser by its process: no launcher stands in for it (tests and development inject one, and
+/// then the card never claims the browser is running). A test that states the process itself opts in.
+pub(super) fn judged_by_process(config: &ChromeControlConfig, edge: bool) -> bool {
+    #[cfg(test)]
+    if config.browser_running.is_some() {
+        return true;
+    }
+    !injected(config, if edge { Browser::Edge } else { Browser::Chrome })
+}
 fn running_for(config: &ChromeControlConfig, browser: Browser) -> bool {
+    #[cfg(test)]
+    if let Some(running) = config.browser_running {
+        return running;
+    }
     snapshot(config, browser).is_none_or(|facts| facts.process != ProcessState::Stopped)
 }
 pub(super) fn open(config: &ChromeControlConfig, url: &str) -> Result<(), String> {

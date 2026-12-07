@@ -2,8 +2,9 @@
  * The notification controller: keeps the level setting, watches the core model for changes that
  * call for an OS notification (`osNotify.ts`), asks the host to show them, and records what it
  * asked for (the `notifications` UI-control route reads that record in tests).
- * Depends on: createStore, coreModel, osNotify, protocol/client types, persist. Called by: main.tsx
- * (creates and starts it), the Settings page (level, status), shellUiControl (route).
+ * Depends on: createStore, coreModel, osNotify, protocol/client types, persist. Called by: features/shell/createApp.ts
+ * (creates it), features/sessions/useSessionWiring.ts (starts its watch), the Settings page (level, status),
+ * features/sessions/sessionRoutes.ts (the `notifications` route).
  * Invariants:
  * - Only the host can show an OS notification; this module never touches a browser Notification.
  * - A host failure (no notification service, rate cap) is kept as `error` for the settings row:

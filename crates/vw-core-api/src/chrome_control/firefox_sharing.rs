@@ -171,14 +171,8 @@ pub(super) fn view(shared: &Shared) -> AddonView {
         view.instruction = "The Firefox extension is ready. Ask the user to select Pair Firefox in the Firefox card in Vibe Work Settings > Browser.".into();
         view.action = None;
     }
-    if state == AddonState::OtherOwner {
-        view.label = "Identity changed".into();
-        view.instruction = format!(
-            "Firefox is paired with another Vibe Work. Ask the user to {}",
-            change_in_extension()
-        );
-        view.action = None;
-    }
+    // The add-on holds an earlier Vibe Work's identity: the card carries Chrome's label and its one Reconnect
+    // button (`firefox_pair` asks the add-on to open its own page; only the person's click there replaces it).
     if matches!(
         state,
         AddonState::NotSetUp | AddonState::ExtensionNotInstalled | AddonState::NotConnected
@@ -210,7 +204,27 @@ impl Core {
         }
         let state = view(&self.shared).state;
         if state == AddonState::OtherOwner {
-            return Err(super::commands::invalid(&change_in_extension_sentence()));
+            // The person pressed Reconnect: the helper asks only a connected add-on that reported the changed
+            // identity to open its own page. Nothing is replaced here; the person's click in the add-on does that.
+            let asked = self
+                .shared
+                .chrome_control
+                .owner
+                .rpc(
+                    super::enroll::OPEN_PAIRING_PAGE,
+                    json!({"browser":"firefox"}),
+                )
+                .await
+                .and_then(|answer| answer["asked"].as_u64())
+                .unwrap_or(0);
+            if asked == 0 {
+                return Err(super::commands::invalid(&change_in_extension_sentence()));
+            }
+            return Ok(CommandResult::ChromeControl {
+                view: super::commands::view(&self.shared),
+                offer: None,
+                hint: None,
+            });
         }
         if state != AddonState::NotPaired {
             return Err(super::commands::invalid(
@@ -349,13 +363,17 @@ mod tests {
             })
         ));
         assert_eq!(view(shared).state, AddonState::OtherOwner);
+        // Chrome's card for the same state: its label and its one Reconnect button.
+        let card = view(shared);
         assert_eq!(
-            view(shared).instruction,
-            format!(
-                "Firefox is paired with another Vibe Work. Ask the user to open {} from the Firefox toolbar and choose Pair with Vibe Work to change it.",
-                vw_vocabulary::label("workNames", "chromeExtension")
-            )
+            card.action,
+            Some(super::super::addon::AddonAction::Reconnect)
         );
+        assert_eq!(
+            card.label,
+            "Firefox is still linked to an earlier Vibe Work installation."
+        );
+        assert!(card.instruction.contains("click Reconnect"), "{card:?}");
         let error = fixture
             .core
             .firefox_pair(crate::Origin::Ui)
@@ -364,6 +382,79 @@ mod tests {
         assert!(error.to_string().contains("Pair with Vibe Work"), "{error}");
         assert!(!observe(shared, &serde_json::json!({"profiles":[]})));
         assert_eq!(view(shared).state, AddonState::OtherOwner);
+        fixture.finish().await;
+    }
+    fn changed_identity() -> serde_json::Value {
+        serde_json::json!({
+            "profileId":"firefox:12345678-1234-1234-1234-123456789012",
+            "error":{"code":"OWNER_IDENTITY_MISMATCH"}
+        })
+    }
+    /// PREDICT (before Reconnect for this state): the card had no button and the press was refused with the
+    /// "change it in the extension" sentence, so the person was sent to instructions.
+    #[tokio::test]
+    async fn reconnect_asks_the_add_on_paired_elsewhere_to_open_its_page_and_replaces_nothing() {
+        let fixture = crate::feature_test_core::Fixture::new().await;
+        let shared = &fixture.core.shared;
+        let calls = shared
+            .chrome_control
+            .owner
+            .answering(|_, _| serde_json::json!({"asked":1}));
+        assert!(observe(shared, &changed_identity()));
+        // No press, no request: showing the state changes nothing.
+        assert_eq!(view(shared).state, AddonState::OtherOwner);
+        assert!(calls.lock().unwrap().is_empty());
+        fixture
+            .core
+            .firefox_pair(crate::Origin::Ui)
+            .await
+            .expect("the person pressed Reconnect");
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [(
+                "owner.pairingPage.open".to_owned(),
+                serde_json::json!({"browser":"firefox"})
+            )]
+        );
+        // The add-on still holds the other identity until the person's click in it.
+        assert_eq!(view(shared).state, AddonState::OtherOwner);
+        fixture.finish().await;
+    }
+    #[tokio::test]
+    async fn reconnect_without_a_connected_add_on_keeps_the_extension_step_and_asks_once() {
+        let fixture = crate::feature_test_core::Fixture::new().await;
+        let shared = &fixture.core.shared;
+        let calls = shared
+            .chrome_control
+            .owner
+            .answering(|_, _| serde_json::json!({"none":"no_connection"}));
+        assert!(observe(shared, &changed_identity()));
+        let error = fixture
+            .core
+            .firefox_pair(crate::Origin::Ui)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Pair with Vibe Work"), "{error}");
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(view(shared).state, AddonState::OtherOwner);
+        fixture.finish().await;
+    }
+    #[tokio::test]
+    async fn a_debug_api_cannot_press_reconnect_for_firefox() {
+        let fixture = crate::feature_test_core::Fixture::new().await;
+        let shared = &fixture.core.shared;
+        let calls = shared
+            .chrome_control
+            .owner
+            .answering(|_, _| serde_json::json!({"asked":1}));
+        assert!(observe(shared, &changed_identity()));
+        let error = fixture
+            .core
+            .firefox_pair(crate::Origin::DebugApi)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Settings window"), "{error}");
+        assert!(calls.lock().unwrap().is_empty());
         fixture.finish().await;
     }
     #[tokio::test]

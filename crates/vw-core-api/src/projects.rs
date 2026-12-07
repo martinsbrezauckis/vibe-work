@@ -97,7 +97,7 @@ fn check_folder(shared: &Shared, folder: &str) -> Result<(), CoreError> {
 }
 
 /// A direct directory spelling the project store can keep without altering it.
-fn real_folder(folder: &str) -> Option<String> {
+pub(crate) fn real_folder(folder: &str) -> Option<String> {
     let path = Path::new(folder);
     if !path.is_absolute() {
         return None;

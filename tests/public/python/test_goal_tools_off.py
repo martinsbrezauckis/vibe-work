@@ -1,6 +1,7 @@
-"""Check Vibe 3.1.5's real agent tool roster under Vibe Work's child environment.
+"""Check the pinned Vibe's real agent tool roster under Vibe Work's child environment.
 
-Depends on the pinned Vibe installation. Run by the vw-supervisor env test
+Depends on the pinned Vibe installation (the version in tools/public/codegen/vibe.pin;
+the caller supplies its Python). Run by the vw-supervisor env test
 pinned_vibe_offers_no_goal_tools_with_the_child_environment, which passes the
 VIBE_DISABLED_TOOLS value the supervisor sets for every Vibe child.
 """

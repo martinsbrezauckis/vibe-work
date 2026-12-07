@@ -255,3 +255,192 @@ async fn the_sweep_files_no_chat_made_in_vibe_desktop() {
     let ids: Vec<&str> = seen.iter().map(|s| s.id.as_str()).collect();
     assert_eq!(ids, vec![OURS], "only the chat Vibe Work can open is filed");
 }
+
+/// A project folder with a link to it, made under one real temporary folder (the canonical spelling, so the test
+/// reads the same on a system whose temp folder is itself behind a link).
+#[cfg(unix)]
+struct LinkedFolder {
+    _root: tempfile::TempDir,
+    real: String,
+    link: String,
+}
+
+#[cfg(unix)]
+fn linked_folder() -> LinkedFolder {
+    let root = tempfile::tempdir().unwrap();
+    let base = vw_platform::canonical_plain(root.path()).unwrap();
+    let real = base.join("linkproj");
+    std::fs::create_dir(&real).unwrap();
+    let link = base.join("alias");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    LinkedFolder {
+        real: real.to_string_lossy().into_owned(),
+        link: link.to_string_lossy().into_owned(),
+        _root: root,
+    }
+}
+
+/// Files chats through the real folder and its link, in the given order, by a start, a listing and a resume.
+#[cfg(unix)]
+async fn link_and_real_file_in_one_project(name: &str, link_first: bool) {
+    let core = crate::offline_core::start(name).await;
+    let shared = &core.shared;
+    let fixture = linked_folder();
+    let (first, second) = if link_first {
+        (&fixture.link, &fixture.real)
+    } else {
+        (&fixture.real, &fixture.link)
+    };
+    super::loaded(
+        shared,
+        &json!({"agentConfig": {"cwd": first}}),
+        &json!({"session": {"id": "first", "cwd": first}}),
+        true,
+    )
+    .await;
+    super::loaded(
+        shared,
+        &json!({"agentConfig": {"cwd": second}}),
+        &json!({"session": {"id": "second", "cwd": second}}),
+        true,
+    )
+    .await;
+    super::listed(
+        shared,
+        &[
+            json!({"id": "listed", "cwd": fixture.link}),
+            json!({"id": "listed-real", "cwd": fixture.real}),
+        ],
+    )
+    .await;
+    super::loaded(
+        shared,
+        &json!({}),
+        &json!({"session": {"id": "resumed", "cwd": format!("{}/", fixture.link)}}),
+        false,
+    )
+    .await;
+    let all = projects(shared);
+    assert_eq!(
+        all,
+        vec![(Some(fixture.real.clone()), true, 5)],
+        "one project for the folder, its link opened first or second: {all:?}"
+    );
+    core.shutdown().await;
+}
+
+/// PREDICT (red before the change): a folder opened through a link is listed twice. The chat that started in the real
+/// folder makes a project named after it; the chat that started through the link makes a second project, named from
+/// the link's spelling, though both chats work in one folder. After it both chats are filed in one project, whichever
+/// came first and whether the start, a resume or a listing filed them, and its main folder is the real folder.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_folder_opened_through_a_link_files_in_the_real_folders_project() {
+    link_and_real_file_in_one_project("filing-link-real-first", false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_folder_opened_through_a_link_first_files_in_the_real_folders_project() {
+    link_and_real_file_in_one_project("filing-link-link-first", true).await;
+}
+
+/// The reconcile sweep reads a page the same way: a chat whose folder is a link to a project's folder is filed with it.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_sweep_files_a_chat_in_a_linked_folder_with_the_real_folders_chats() {
+    let core = crate::offline_core::start("filing-link-sweep").await;
+    let shared = &core.shared;
+    let fixture = linked_folder();
+    let seen = super::page_seen(
+        shared,
+        vec![
+            json!({"id": "by-link", "cwd": fixture.link}),
+            json!({"id": "by-real", "cwd": fixture.real}),
+        ],
+    )
+    .await;
+    let folders: Vec<_> = seen.iter().map(|s| s.folder.clone()).collect();
+    assert_eq!(
+        folders,
+        vec![Some(fixture.real.clone()), Some(fixture.real.clone())],
+        "both chats are filed by the real folder"
+    );
+    core.shutdown().await;
+}
+
+/// A folder that does not resolve keeps today's behaviour: it files by its own spelling. A missing folder, a link
+/// that points nowhere and a path that is a file (not a folder) each make their own project, and the link to a
+/// real folder does not pull them in.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_folder_that_does_not_resolve_is_filed_by_its_own_spelling() {
+    let core = crate::offline_core::start("filing-link-unresolved").await;
+    let shared = &core.shared;
+    let fixture = linked_folder();
+    let base = std::path::Path::new(&fixture.real).parent().unwrap();
+    let missing = base.join("missing").to_string_lossy().into_owned();
+    let dead = base.join("dead");
+    std::os::unix::fs::symlink(base.join("nowhere"), &dead).unwrap();
+    let dead = dead.to_string_lossy().into_owned();
+    let file = base.join("plain-file");
+    std::fs::write(&file, b"not a folder").unwrap();
+    let file = file.to_string_lossy().into_owned();
+    for (n, folder) in [&missing, &dead, &file].into_iter().enumerate() {
+        super::loaded(
+            shared,
+            &json!({"agentConfig": {"cwd": folder}}),
+            &json!({"session": {"id": format!("start-{n}"), "cwd": folder}}),
+            true,
+        )
+        .await;
+        super::listed(
+            shared,
+            &[json!({"id": format!("listed-{n}"), "cwd": format!("{folder}/")})],
+        )
+        .await;
+    }
+    let mut all = projects(shared);
+    all.sort();
+    let mut want = vec![
+        (Some(missing), true, 2),
+        (Some(dead), true, 2),
+        (Some(file), true, 2),
+    ];
+    want.sort();
+    assert_eq!(all, want, "each unresolved spelling is its own project");
+    core.shutdown().await;
+}
+
+/// The app's helper chats are still never filed when they run behind a link to the server working folder (the check
+/// that keeps them out reads the folder a chat is filed by, so it must read the real folder too).
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_to_the_server_work_folder_is_still_no_project() {
+    let core = crate::offline_core::start("filing-link-work").await;
+    let shared = &core.shared;
+    let fixture = linked_folder();
+    let work = shared.supervisor.work_dir().clone();
+    let work_link = std::path::Path::new(&fixture.real)
+        .parent()
+        .unwrap()
+        .join("work-link");
+    std::fs::create_dir_all(&work).unwrap();
+    std::os::unix::fs::symlink(&work, &work_link).unwrap();
+    let work_link = work_link.to_string_lossy().into_owned();
+    super::listed(shared, &[json!({"id": "helper-listed", "cwd": work_link})]).await;
+    super::loaded(
+        shared,
+        &json!({"agentConfig": {"cwd": work_link}}),
+        &json!({"session": {"id": "helper-started", "cwd": work_link}}),
+        true,
+    )
+    .await;
+    let all = projects(shared);
+    assert_eq!(
+        all,
+        Vec::new(),
+        "no project for the working folder: {all:?}"
+    );
+    core.shutdown().await;
+}

@@ -20,6 +20,11 @@ pub(super) fn prepare_name(shared: &Shared, chat: &str, request: &Value) -> Resu
     }
     Ok(name)
 }
+/// Whether `name` is a safe recording filename. The rules apply on every OS, not only Windows, so a saved recording
+/// keeps a name that stays valid when its folder is opened on Windows: none of `/ \ : < > " | ? *`, no control
+/// character, no trailing dot or space, and no Windows device name (`CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`,
+/// or `COM`/`LPT` followed by 1-9 or a superscript 1, 2 or 3), with or without an extension. Do not make these checks
+/// platform-specific.
 pub(super) fn valid_filename(name: &str) -> bool {
     if name.len() > 255
         || name.is_empty()

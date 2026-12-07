@@ -1,5 +1,5 @@
 /**
- * Settings › About: name, version (from the core's `status`), the author with a contact address, the source link, the
+ * Settings › About: name, version (from the build, shown without waiting for the core), the author with a contact address, the source link, the
  * project page on theshellx.com (Vibe Work is one of the ShellX family; the name stays Vibe Work), the
  * independence line and licence, and where data is kept (Settings rows, this computer's default folder only) with
  * Mistral's policy link.
@@ -17,7 +17,7 @@ import { ACT_SEND_FEEDBACK } from "./actionLabels";
 import { BrandMark } from "../../components/BrandMark";
 import { Icon } from "../../components/Icon";
 import { useApp } from "../shell/AppContext";
-import { useCoreState } from "../shell/hooks";
+import { BUILD_APP_VERSION } from "../../state/buildVersion";
 import { detectMac } from "../../state/shortcuts";
 import {
   ABOUT_AUTHOR,
@@ -51,7 +51,6 @@ function defaultDataFolder(): string {
 export function AboutSettings(): ReactElement {
   const { core } = useApp();
   const [contactFallback, setContactFallback] = useState(false);
-  const appVersion = useCoreState((s) => s.appVersion);
   return (
     <section data-testid="about" aria-labelledby="about-title">
       <h3 id="about-title">About</h3>
@@ -61,7 +60,7 @@ export function AboutSettings(): ReactElement {
           <span>
             Vibe Work
             <span className="d" data-testid="about-version">
-              {appVersion === null ? "Version unknown" : `Version ${appVersion}`}
+              {`Version ${BUILD_APP_VERSION}`}
             </span>
             <span className="d">
               Independent project, not affiliated with Mistral AI. Open source under the MIT

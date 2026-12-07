@@ -238,6 +238,8 @@ pub(crate) struct Failure {
     pub(crate) kind: FailKind,
     pub(crate) error: String,
     pub(crate) tail: String,
+    /// The failed uv step's exit code (`None`: no step failed, or it ended without one).
+    pub(crate) exit_code: Option<i32>,
 }
 
 /// The install, from the download to the start. Publishes progress; ends in `installed` or `failed`.
@@ -441,6 +443,7 @@ pub(crate) fn fail(step: &str, kind: FailKind, error: String, tail: String) -> F
         kind,
         error,
         tail,
+        exit_code: None,
     }
 }
 
@@ -592,17 +595,24 @@ async fn run_uv_steps(
         })
         .await;
         result.map_err(|error| {
+            let exit_code = match error {
+                StepError::Failed(code) => code,
+                _ => None,
+            };
             let kind = match error {
                 StepError::Timeout(_) => FailKind::Timeout,
                 StepError::Cancelled => FailKind::Cancelled,
                 StepError::Failed(_) | StepError::Spawn(_) => network_or_step(&tail.text()),
             };
-            fail(
-                &step.name,
-                kind,
-                format!("{} did not finish: {error}", step.name),
-                tail.text(),
-            )
+            Failure {
+                exit_code,
+                ..fail(
+                    &step.name,
+                    kind,
+                    format!("{} did not finish: {error}", step.name),
+                    tail.text(),
+                )
+            }
         })?;
     }
     Ok(())

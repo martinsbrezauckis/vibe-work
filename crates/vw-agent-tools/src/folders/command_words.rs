@@ -63,7 +63,47 @@ pub(super) fn check(
     }
     let part = shell_path_part(word, dir).or((index == 0).then_some(word.as_str()))?;
     let part = mentions::native(if part.is_empty() { "." } else { part }, native_windows);
-    layout.check(Path::new(&*part), dir, access, permits)
+    let refusal = layout.check(Path::new(&*part), dir, access, permits)?;
+    Some(git_bash_cmd_switch_hint(words, index).unwrap_or(refusal))
+}
+
+/// Agent-facing refusal for `cmd /c ...` written in Git Bash: MSYS turns the bare switch `/c` into the drive root
+/// `C:/`, the guard still refuses that drive, and the app-data text would hide the real cause. `None` for any other
+/// word, so every other refusal keeps its own text. Only used where the word was already refused.
+fn git_bash_cmd_switch_hint(words: &[String], index: usize) -> Option<String> {
+    if !cfg!(windows) || index == 0 {
+        return None;
+    }
+    let executable = words.first()?.rsplit(['/', '\\']).next()?;
+    if !(executable.eq_ignore_ascii_case("cmd") || executable.eq_ignore_ascii_case("cmd.exe")) {
+        return None;
+    }
+    // MSYS converts every bare switch in the run (`cmd /d /c dir` -> `cmd D:/ C:/ dir`): name them all.
+    let run: Vec<&String> = words[1..]
+        .iter()
+        .take_while(|word| crate::msys_paths::is_bare_switch(word))
+        .collect();
+    if index > run.len() {
+        return None;
+    }
+    let written = run
+        .iter()
+        .map(|word| word.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let converted = run
+        .iter()
+        .map(|word| format!("{}:/", word[1..].to_ascii_uppercase()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let fixed = run
+        .iter()
+        .map(|word| format!("//{}", word[1..].to_ascii_lowercase()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(format!(
+        "Not run: Git Bash turned `cmd {written}` into `cmd {converted}`. Write `cmd {fixed} <command>` or run the command without cmd."
+    ))
 }
 
 // cmd's leading options belong to cmd; the command after /c or /k has its own arguments.
@@ -161,7 +201,9 @@ fn quoted(text: &str) -> Option<(&str, &str)> {
 #[cfg(test)]
 mod tests {
     use super::super::{Access, Layout, check_command};
-    use super::{inline_code_word, literal_python_write_path, native_command};
+    use super::{
+        git_bash_cmd_switch_hint, inline_code_word, literal_python_write_path, native_command,
+    };
     use std::path::Path;
 
     #[test]
@@ -341,6 +383,54 @@ mod tests {
             literal_python_write_path("open('C:\\home\\x', 'w').write('x')"),
             None
         );
+    }
+
+    #[test]
+    fn git_bash_cmd_switch_hint_names_cause_and_fix_only_for_cmd_switches() {
+        let words =
+            |text: &str| -> Vec<String> { text.split_whitespace().map(str::to_owned).collect() };
+        let hint = |text: &str, index: usize| git_bash_cmd_switch_hint(&words(text), index);
+        if cfg!(windows) {
+            for (text, index, want) in [
+                (
+                    "cmd /c dir",
+                    1,
+                    "`cmd /c` into `cmd C:/`. Write `cmd //c <command>`",
+                ),
+                (
+                    "CMD.EXE /C dir",
+                    1,
+                    "`cmd /C` into `cmd C:/`. Write `cmd //c <command>`",
+                ),
+                (
+                    "cmd /k dir",
+                    1,
+                    "`cmd /k` into `cmd K:/`. Write `cmd //k <command>`",
+                ),
+                (
+                    "cmd /d /c dir",
+                    2,
+                    "`cmd /d /c` into `cmd D:/ C:/`. Write `cmd //d //c <command>`",
+                ),
+                (
+                    "cmd /d /c dir",
+                    1,
+                    "`cmd /d /c` into `cmd D:/ C:/`. Write `cmd //d //c <command>`",
+                ),
+            ] {
+                let text = hint(text, index).unwrap_or_default();
+                assert!(text.contains(want), "{text}");
+            }
+        }
+        for (text, index) in [
+            ("cmd //c dir", 1),
+            ("cmd dir", 1),
+            ("cmd /c dir", 0),
+            ("rm /c", 1),
+            ("cmd /c C:/x", 2),
+        ] {
+            assert_eq!(hint(text, index), None, "{text}");
+        }
     }
 
     #[test]

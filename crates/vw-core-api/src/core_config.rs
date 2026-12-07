@@ -45,9 +45,6 @@ pub struct CoreConfig {
     /// Longest wait for an implicit attach before a person's action, a plugin reopen, or a detached read
     /// after server restart. Default 60 s. A failed attach is marked stuck until the person retries.
     pub reopen_timeout: Duration,
-    /// Retained for configuration compatibility. Server restarts now read detached chats and never
-    /// resume their in-flight turns, so this former automatic-recovery bound is unused.
-    pub inflight_reopen_timeout: Duration,
     /// Longest wait for one `retryReopen` attempt. Default 60 s.
     pub retry_reopen_timeout: Duration,
     /// How often the foreign-holder poll reads the viewed sessions no channel of ours holds
@@ -177,7 +174,6 @@ impl Default for CoreConfig {
             trusted_ui_shell: true,
             channel_idle_close: Duration::from_secs(300),
             reopen_timeout: Duration::from_secs(60),
-            inflight_reopen_timeout: Duration::from_secs(150),
             retry_reopen_timeout: Duration::from_secs(60),
             holder_poll: crate::session_holder::POLL,
             keys: None,

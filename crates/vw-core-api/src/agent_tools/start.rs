@@ -218,11 +218,12 @@ pub(crate) fn process_start(
             "note": "started, waiting for the port; call processes_list for readiness before starting another process; stop it with process_stop",
         }));
     }
+    let deadline = Instant::now() + tools.config.start_wait;
     let sessions = crate::processes::contexts(&shared.store);
     if let Err(error) = shared.procmon.refresh_ledger(&sessions) {
         tracing::warn!(%error, "ledger refresh after process_start failed");
     }
-    Ok(wait_for_it(shared, tools, process, &started, &log, port))
+    Ok(wait_for_it(shared, process, &started, &log, port, deadline))
 }
 
 /// The same command already running for the session in the same folder (the model can start a
@@ -332,17 +333,19 @@ fn exited_early(
 
 fn wait_for_it(
     shared: &Shared,
-    tools: &AgentTools,
     process: ProcessRef,
     started: &vw_agent_tools::spawn::Started,
     log: &std::path::Path,
     port: u16,
+    deadline: Instant,
 ) -> Value {
-    let deadline = Instant::now() + tools.config.start_wait;
     let mut listeners = Vec::new();
     let mut urls: Vec<String>;
     loop {
-        std::thread::sleep(Duration::from_millis(150));
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !remaining.is_zero() {
+            std::thread::sleep(remaining.min(Duration::from_millis(150)));
+        }
         let exited = started.exited();
         if let Ok(snapshot) = shared.procmon.scan() {
             listeners = tree_listeners(&snapshot, process);

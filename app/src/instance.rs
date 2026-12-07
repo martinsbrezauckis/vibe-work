@@ -2,6 +2,10 @@
 //! The host owns the OS lock and focus endpoint; this module only shows and focuses the main window.
 //! A launch with `--attach` / `--attach-text -` ("Send to Vibe Work", `vw_host::hand_over`) hands its files or text
 //! to the running app, or keeps them in this app's [`HandOverInbox`] when it becomes the owner.
+//! Depends on: `vw_host::instance` and `vw_host::hand_over` (lock, focus endpoint, restart marker, hand-over),
+//! `crate::startup` (the data folder), `crate::tray` (reveals the main window), `crate::send_to` (macOS services
+//! provider, fed from the same inbox) and the Tauri dialog plugin (the refusal message).
+//! Called by: `lib.rs` (`context`, before the Tauri builder runs) and `setup.rs` (`admit`, during app setup).
 
 use std::sync::Arc;
 

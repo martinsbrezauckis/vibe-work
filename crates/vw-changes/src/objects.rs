@@ -135,18 +135,36 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     pub(crate) static TEST_STREAM_COLLISION_ID: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
+    /// How many `hash-object --stdin-paths` calls `hash_files` made on this thread.
+    static TEST_HASH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Stores the files at `paths` (absolute, regular files) as blobs, byte for byte (`--no-filters`), and
-/// returns their ids in order. Paths containing a newline are hashed one by one from bytes.
+/// returns their ids in order. Paths containing a newline are hashed one by one from bytes. The rest go to
+/// git in batches of [`HASH_BATCH`] paths, one call per batch.
 pub(crate) fn hash_files(
     repo: &Repo,
     index: &Path,
     paths: &[std::path::PathBuf],
 ) -> Result<Vec<String>, ChangesError> {
+    hash_files_batched(repo, index, paths, HASH_BATCH)
+}
+
+/// Paths per `hash-object --stdin-paths` call. Every call keeps the default time limit of `git::DEFAULT_TIMEOUT`
+/// (30 s); one call for a project of about 30,000 files took 23-24 s warm on Windows and sometimes passed
+/// 30 s on a cold first scan, so a batch of this size stays far below it.
+const HASH_BATCH: usize = 2000;
+
+/// [`hash_files`] with `batch_size` paths per git call (at least one). The ids come back in the order of
+/// `paths` whatever the batch size is.
+fn hash_files_batched(
+    repo: &Repo,
+    index: &Path,
+    paths: &[std::path::PathBuf],
+    batch_size: usize,
+) -> Result<Vec<String>, ChangesError> {
     let mut ids = vec![String::new(); paths.len()];
-    let mut batch = Vec::new();
-    let mut batch_at = Vec::new();
+    let mut listed = Vec::new();
     for (i, path) in paths.iter().enumerate() {
         // Absolute paths as raw bytes: they never start with `"` (which `--stdin-paths` would unquote), and
         // a name with a line break (which would split the list) is read and stored from bytes instead.
@@ -156,25 +174,30 @@ pub(crate) fn hash_files(
                 .map_err(|e| ChangesError::io("read", path, e))?;
             ids[i] = hash_bytes(repo, index, &bytes)?;
         } else {
-            batch.extend_from_slice(&raw);
-            batch.push(b'\n');
-            batch_at.push(i);
+            listed.push((i, raw));
         }
     }
-    if !batch_at.is_empty() {
+    for batch in listed.chunks(batch_size.max(1)) {
+        let mut list = Vec::new();
+        for (_, raw) in batch {
+            list.extend_from_slice(raw);
+            list.push(b'\n');
+        }
+        #[cfg(test)]
+        TEST_HASH_CALLS.with(|calls| calls.set(calls.get() + 1));
         let out = Call::new(&repo.root, Index::Ours(index))
             .args(["hash-object", "-w", "--no-filters", "--stdin-paths"])
-            .stdin(&batch)
+            .stdin(&list)
             .run()?;
         let text = String::from_utf8_lossy(&out);
         let found: Vec<&str> = text.lines().collect();
-        if found.len() != batch_at.len() {
+        if found.len() != batch.len() {
             return Err(ChangesError::Parse(
                 "hash-object printed the wrong number of ids".into(),
             ));
         }
-        for (slot, id) in batch_at.into_iter().zip(found) {
-            id.trim().clone_into(&mut ids[slot]);
+        for ((slot, _), id) in batch.iter().zip(found) {
+            id.trim().clone_into(&mut ids[*slot]);
         }
     }
     #[cfg(test)]
@@ -323,4 +346,96 @@ pub(crate) fn parse_batch(out: &[u8]) -> Result<Vec<(String, Vec<u8>)>, ChangesE
         at = stop + 1;
     }
     Ok(items)
+}
+
+#[cfg(test)]
+mod hash_batch_tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::{TEST_HASH_CALLS, hash_files, hash_files_batched};
+    use crate::repo::Repo;
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    fn git(repo: &Path, args: &[&str]) {
+        assert!(
+            vw_platform::process_command::hidden("git")
+                .arg("-C")
+                .arg(repo)
+                .args(args)
+                .status()
+                .is_ok_and(|status| status.success())
+        );
+    }
+
+    fn calls() -> usize {
+        TEST_HASH_CALLS.with(std::cell::Cell::get)
+    }
+
+    /// Eight files, seven distinct contents (the seventh repeats the first), one name with a line break in the
+    /// middle on Unix (hashed from bytes, outside the git list), so a mis-ordered or shifted id cannot match.
+    #[test]
+    fn hash_files_in_batches_keeps_order_and_calls_git_once_per_batch() {
+        let base = std::env::temp_dir().join(format!(
+            "vw-hash-batch-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let root = base.join("repo");
+        assert!(std::fs::create_dir_all(&root).is_ok());
+        // Every git call needs the app data folder's private hooks folder.
+        assert!(crate::prepare_root(&base.join("data")).is_ok());
+        git(&root, &["init", "-q"]);
+        let repo = Repo {
+            root: root.clone(),
+            git_dir: root.join(".git"),
+            scope: String::new(),
+            object_format: "sha1".into(),
+            tracked_only: false,
+        };
+        let index = root.join(".git/index");
+        let mut paths: Vec<PathBuf> = Vec::new();
+        for n in 0..8 {
+            // Windows cannot name a file with a line break.
+            let name = if n == 3 && cfg!(unix) {
+                "line\nbreak.txt".to_owned()
+            } else {
+                format!("f{n}.txt")
+            };
+            let path = root.join(name);
+            let body = if n == 6 { 0 } else { n };
+            assert!(std::fs::write(&path, format!("body {body}\n")).is_ok());
+            paths.push(path);
+        }
+        // Three paths per call: seven git paths (eight on Windows) make three calls.
+        let before = calls();
+        let batched = hash_files_batched(&repo, &index, &paths, 3);
+        let batched_calls = calls() - before;
+        let before = calls();
+        let single = hash_files_batched(&repo, &index, &paths, usize::MAX);
+        let single_calls = calls() - before;
+        let default = hash_files(&repo, &index, &paths);
+        let failed = [&batched, &single, &default]
+            .iter()
+            .filter_map(|result| result.as_ref().err().map(ToString::to_string))
+            .collect::<Vec<_>>();
+        let batched = batched.unwrap_or_default();
+        let single = single.unwrap_or_default();
+        assert!(std::fs::remove_dir_all(&base).is_ok());
+        assert!(failed.is_empty(), "hash_files failed: {failed:?}");
+        assert_eq!(batched.len(), paths.len());
+        assert_eq!(batched, single, "batched ids differ from the one-call ids");
+        assert_eq!(batched.get(6), batched.first(), "same bytes, same id");
+        assert_eq!(
+            batched
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            7,
+            "seven distinct contents"
+        );
+        assert_eq!(single_calls, 1, "one batch holds all paths");
+        assert_eq!(batched_calls, 3, "three git paths per call");
+    }
 }

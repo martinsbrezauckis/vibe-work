@@ -74,6 +74,9 @@ pub struct ChromeControlConfig {
     pub linked_earlier: prior::LinkedEarlier,
     #[cfg(test)]
     pub(crate) macos: Option<bool>,
+    /// Tests state whether the browser process is running instead of probing the machine.
+    #[cfg(test)]
+    pub(super) browser_running: Option<bool>,
     #[cfg(test)]
     pub(super) file_access: Option<files::AccessCheck>,
     /// The trusted native package shipped with Vibe Work (`bin/chrome-control`, `.exe` on Windows).
@@ -131,6 +134,8 @@ impl Default for ChromeControlConfig {
             linked_earlier: prior::LinkedEarlier::default(),
             #[cfg(test)]
             macos: None,
+            #[cfg(test)]
+            browser_running: None,
             #[cfg(test)]
             file_access: None,
             package: None,

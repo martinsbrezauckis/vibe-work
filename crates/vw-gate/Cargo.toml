@@ -18,10 +18,8 @@ proxy-transports = ["vw-mistral/proxy-transports"]
 [dependencies]
 vw-ask = { workspace = true }
 vw-vocabulary = { workspace = true }
-vw-session = { workspace = true }
 vw-rpc = { workspace = true }
 vw-protocol = { workspace = true }
-vw-supervisor = { workspace = true }
 vw-platform = { workspace = true }
 vw-mistral = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
@@ -37,3 +35,8 @@ url = { workspace = true }
 tracing = { workspace = true }
 # CSPRNG for confirmation tokens and client message ids (getrandom 0.3.4 is already in Cargo.lock).
 getrandom = { workspace = true }
+
+[dev-dependencies]
+# Only tests/smoke.rs reaches these two crates (the link check); the gate's own code does not use them.
+vw-session = { workspace = true }
+vw-supervisor = { workspace = true }

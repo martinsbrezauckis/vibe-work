@@ -276,7 +276,8 @@ fn hold_and_open(
         match moved {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                // No placement occurred at this name. Try another name.
+                // `place_verified` reports AlreadyExists only when nothing was placed (on Linux it
+                // never does once its link step succeeded). Try another name.
                 finish_journal(journal)?;
                 continue;
             }

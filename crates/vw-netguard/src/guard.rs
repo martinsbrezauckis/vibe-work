@@ -47,9 +47,9 @@ use crate::resolve::Resolve;
 pub const CANARY_SUFFIX: &str = ".vw-guard.invalid";
 /// The path of loopback canary requests (`http://127.0.0.1:<listener port>/__vw_guard/<token>`).
 pub const LOOPBACK_CANARY_PATH: &str = "/__vw_guard/";
-/// Connections served at once.
+/// Bound on connections served at once over all listeners: one beyond it gets 503, so tasks and sockets stay bounded.
 pub const MAX_CONNECTIONS: usize = 512;
-/// Refusals remembered.
+/// Bound on the refusal log: the oldest refusal is dropped beyond it, so a page that keeps probing cannot grow it.
 pub const LOG_CAP: usize = 200;
 /// Canary tokens kept until collected (bounded).
 pub const SEEN_CAP: usize = 256;

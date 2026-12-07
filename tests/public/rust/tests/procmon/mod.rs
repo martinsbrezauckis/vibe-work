@@ -37,15 +37,13 @@ impl Drop for Scratch {
 
 /// See [`Scratch`].
 pub fn scratch(name: &str) -> Scratch {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // Under the shared real-Vibe test root: the Linux test sandbox binds only that root, so a session folder in
     // the system temp folder would be invisible to Vibe there (the sandbox exposes only its fixture tree).
-    let dir = vw_public_tests::test_paths::root()
-        .join("vw-procmon-tests")
-        .join(format!("{name}-{}-{nanos}", std::process::id()));
+    // Keep the leaf short so nested Vibe session paths stay below the Windows 260-char path limit.
+    let dir =
+        vw_public_tests::test_paths::root().join(format!("{name}-{}-{seq}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let canonical = dir.canonicalize().unwrap();
     // Windows: canonicalize adds the `\\?\` verbatim prefix, which a child's working directory must not carry.

@@ -68,6 +68,133 @@ impl EntryStat {
     pub(super) fn nlink(self) -> u64 {
         self.nlink
     }
+
+    /// True when both snapshots name the same inode on the same device.
+    fn same_file(self, other: Self) -> bool {
+        self.dev == other.dev && self.ino == other.ino
+    }
+}
+
+/// Moves the entry the caller checked, then compares the device and inode number of the moved
+/// entry with the checked one. That is an identity check only, not a content or metadata
+/// recheck: an in-place write to the same inode between the caller's earlier metadata check and
+/// this move is not detected here (accepted syscall-race limit, see `place_verified`).
+/// The rename resolves `from` at the call, so another program may have put a different file
+/// there since the check. Such a file is moved back (no-replace, so nothing is overwritten) and
+/// the move is refused. A deliberate hostile race between the identity check and the move back
+/// stays an accepted limit.
+fn rename_checked(dir: &Dir, from: &OsStr, to: &OsStr, expected: &EntryStat) -> io::Result<()> {
+    rename(dir, from, to)?;
+    if stat_entry(dir, to).is_ok_and(|moved| moved.same_file(*expected)) {
+        return Ok(());
+    }
+    let _ = rename(dir, to, from);
+    Err(mismatch_error("entry changed before placement"))
+}
+
+/// How many aside names `move_aside` tries before it gives up.
+#[cfg(target_os = "linux")]
+const ASIDE_TRIES: u32 = 64;
+
+/// Moves `from` to the first free `.vw-revert-aside-<pid>-<n>` name and returns that name. The
+/// rename is no-replace, so a file already at a name (a person's file, or an aside an earlier
+/// stopped run left under a reused process id) is never touched; the next name is tried.
+#[cfg(target_os = "linux")]
+fn move_aside(dir: &Dir, from: &OsStr) -> io::Result<String> {
+    for attempt in 0..ASIDE_TRIES {
+        let aside = format!(".vw-revert-aside-{}-{attempt}", std::process::id());
+        match rename(dir, from, OsStr::new(&aside)) {
+            Ok(()) => return Ok(aside),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::other(
+        "no free aside name to clean up the source",
+    ))
+}
+
+/// Removes the source name left after a successful link. The name is first moved aside, so only
+/// the entry that was checked is removed: the moved entry must have the checked device and inode
+/// number (an identity check only, not a content or metadata recheck). A different file found
+/// there is put back untouched.
+#[cfg(target_os = "linux")]
+fn unlink_checked(dir: &Dir, from: &OsStr, expected: &EntryStat) -> io::Result<UnlinkOutcome> {
+    let aside = move_aside(dir, from)?;
+    let aside = OsStr::new(&aside);
+    if stat_entry(dir, aside).is_ok_and(|moved| moved.same_file(*expected)) {
+        unlinkat(dir, aside, AtFlags::empty()).map_err(io::Error::from)?;
+        return Ok(UnlinkOutcome::Removed);
+    }
+    let _ = rename(dir, aside, from);
+    Ok(UnlinkOutcome::OtherFileKept)
+}
+
+/// The steps after a successful `linkat`: the checked file is already at the destination, so a
+/// failure here is a partial placement and never "nothing was placed". `AlreadyExists` is the
+/// error callers read as "no placement, try another name" (they drop their record and retry), so
+/// it is turned into another kind; every other kind is kept as it is.
+#[cfg(target_os = "linux")]
+fn finish_link_placement(
+    dir: &Dir,
+    file: &File,
+    expected: &EntryStat,
+    from: &OsStr,
+) -> io::Result<()> {
+    clean_source_after_link(dir, file, expected, from).map_err(|error| {
+        if error.kind() == io::ErrorKind::AlreadyExists {
+            io::Error::other(format!(
+                "placed, but the source was not cleaned up: {error}"
+            ))
+        } else {
+            error
+        }
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn clean_source_after_link(
+    dir: &Dir,
+    file: &File,
+    expected: &EntryStat,
+    from: &OsStr,
+) -> io::Result<()> {
+    let after = stat_entry(dir, from)
+        .map_err(|e| mismatch_error(&format!("held entry missing after link: {e}")))?;
+    if !expected.matches_after_link(after) {
+        return Err(mismatch_error("held entry changed before cleanup"));
+    }
+    #[cfg(test)]
+    BEFORE_FINAL_UNLINK.with(|h| h.borrow_mut().take().map(|f| f()));
+    // The checked file is already linked at the destination. If another file now has the source
+    // name it is left in place and the placement stands.
+    if matches!(
+        unlink_checked(dir, from, expected)?,
+        UnlinkOutcome::OtherFileKept
+    ) {
+        return Ok(());
+    }
+    let post = stat_handle(file)?;
+    if post.nlink() != expected.nlink() {
+        return Err(mismatch_error("held entry swapped during unlink"));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+enum UnlinkOutcome {
+    Removed,
+    OtherFileKept,
+}
+
+// Seams for tests: run right before the final by-name call of `place_verified`.
+#[cfg(test)]
+pub(super) type FinalHook = std::cell::RefCell<Option<Box<dyn FnOnce()>>>;
+#[cfg(test)]
+thread_local! {
+    pub(super) static BEFORE_FINAL_RENAME: FinalHook = const { std::cell::RefCell::new(None) };
+    #[cfg(target_os = "linux")]
+    pub(super) static BEFORE_FINAL_UNLINK: FinalHook = const { std::cell::RefCell::new(None) };
 }
 
 pub(super) fn rename(dir: &Dir, from: &OsStr, to: &OsStr) -> io::Result<()> {
@@ -113,10 +240,14 @@ pub(super) fn verify_entry_matches(
     Ok(())
 }
 
-/// Best-effort placement against concurrent changes in the opened directory. If Linux
-/// links through the verified handle, source cleanup leaves that link at the destination.
-/// Cleanup and the fallback rename resolve the source name at the final
-/// call, so a change after the last check can affect a different entry.
+/// Placement against concurrent changes in the opened directory. On Linux the verified handle
+/// is linked at the destination, then the source name is moved aside and removed only if the
+/// moved entry has the checked device and inode number (another file is put back). Once the link
+/// exists, no later failure is reported as `AlreadyExists`, which means "nothing was placed".
+/// Without a link route the source is renamed and the moved entry is compared the same way
+/// afterwards; another file is moved back and the call fails. These are identity checks, not
+/// content rechecks: an in-place write to the same inode during the call is not detected. A
+/// deliberate hostile race between these steps is an accepted limit.
 pub(super) fn place_verified(
     dir: &Dir,
     handle: Option<&File>,
@@ -129,26 +260,16 @@ pub(super) fn place_verified(
     if let Some(file) = handle {
         let fd_path = format!("/proc/self/fd/{}", file.as_raw_fd());
         match linkat(CWD, &fd_path, dir, to, AtFlags::SYMLINK_FOLLOW) {
-            Ok(()) => {
-                let after = stat_entry(dir, from)
-                    .map_err(|e| mismatch_error(&format!("held entry missing after link: {e}")))?;
-                if !expected.matches_after_link(after) {
-                    return Err(mismatch_error("held entry changed before cleanup"));
-                }
-                unlinkat(dir, from, AtFlags::empty()).map_err(io::Error::from)?;
-                let post = stat_handle(file)?;
-                if post.nlink() != expected.nlink() {
-                    return Err(mismatch_error("held entry swapped during unlink"));
-                }
-                return Ok(());
-            }
+            Ok(()) => return finish_link_placement(dir, file, expected, from),
             Err(Errno::EXIST) => return Err(io::Error::from(Errno::EXIST)),
             Err(err) if is_linkat_fallback_errno(err) => {}
             Err(err) => return Err(io::Error::from(err)),
         }
         verify_entry_matches(dir, Some(file), expected, from)?;
     }
-    rename(dir, from, to)
+    #[cfg(test)]
+    BEFORE_FINAL_RENAME.with(|h| h.borrow_mut().take().map(|f| f()));
+    rename_checked(dir, from, to, expected)
 }
 
 /// Best-effort identity checking against a concurrent directory writer. The final unlink
@@ -183,3 +304,7 @@ fn is_linkat_fallback_errno(err: Errno) -> bool {
         || err == Errno::OPNOTSUPP
         || err == Errno::NOENT
 }
+
+#[cfg(test)]
+#[path = "fs_no_replace_unix_tests.rs"]
+mod tests;

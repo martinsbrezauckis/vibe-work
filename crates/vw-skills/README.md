@@ -1,8 +1,9 @@
 # Skills manager core
 
-This crate depends on serde and typed errors. A future app adapter supplies its
-transport and session id; the crate sends Vibe requests and projects returned
-data without reading skills directories or owning a process.
+This crate depends on serde and typed errors. The app adapter, `Transport` in
+`crates/vw-core-api/src/skills.rs`, supplies its transport and session id (it
+forwards each request through the core's gate); the crate sends Vibe requests and
+projects returned data without reading skills directories or owning a process.
 
 `SkillsClient<T>` exposes the thirteen `skills/*` methods from Vibe 3.0.0.
 `SkillsTransport::request` returns the unwrapped JSON-RPC result, or
@@ -70,7 +71,7 @@ vibe_pin=$(cat tools/public/codegen/vibe.pin)
 "${VIBE_PYTHON:-data/vibe-$vibe_pin/venv/bin/python}" crates/vw-skills/tools/generate.py --check
 ```
 
-The generator checks that the interpreter has **mistral-vibe 3.1.4** installed. Fixture requests/results are model-written examples, not captured user
+The generator checks that the interpreter has the **mistral-vibe** version named in `tools/public/codegen/vibe.pin` installed. Fixture requests/results are model-written examples, not captured user
 sessions. The schema fixtures preserve upstream JSON Schema for contract tests;
 JSON fixtures use valid JSON without comment headers.
 

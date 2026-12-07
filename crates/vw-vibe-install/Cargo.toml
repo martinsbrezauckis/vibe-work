@@ -51,3 +51,7 @@ ts-rs = { workspace = true, optional = true, features = ["serde-json-impl", "no-
 minisign-verify = { workspace = true }
 base64 = { workspace = true }
 semver = { workspace = true }
+
+[dev-dependencies]
+# The refresh tests read what the failure writes to the log (same crate and features as the app's log setup).
+tracing-subscriber = { workspace = true, features = ["fmt", "std"] }

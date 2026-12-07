@@ -187,7 +187,9 @@ fn addon_view(
         store_review: setup.store_review,
         other_owner: pairing == PairingState::OtherOwner
             || chrome.config.linked_earlier.offered("Google Chrome"),
-        connecting: connecting || pairing == PairingState::Connecting,
+        connecting: connecting
+            || pairing == PairingState::Connecting
+            || Browser::Chrome.reconnecting(shared, pairing == PairingState::Paired),
         waiting,
         credential_missing: chrome
             .owner

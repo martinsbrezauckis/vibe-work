@@ -512,7 +512,12 @@ fn a_failed_link_probe_cleanup_reports_its_retained_name_before_revert() {
     use std::os::windows::fs::symlink_file;
     let (f, _) = Fixture::new(&[("tracked", NOTES)], &[]);
     git(&f.repo, &["config", "core.symlinks", "true"]);
-    symlink_file(f.repo.join("tracked"), f.repo.join("link")).unwrap();
+    if !crate::files::link_preflight::test_link_created(
+        symlink_file(f.repo.join("tracked"), f.repo.join("link")),
+        "review::followup_tests::a_failed_link_probe_cleanup_reports_its_retained_name_before_revert",
+    ) {
+        return;
+    }
     git(&f.repo, &["add", "link"]);
     git(&f.repo, &["commit", "-qm", "link"]);
     let baseline = Baseline::take(
@@ -552,7 +557,12 @@ fn a_failed_link_probe_cleanup_reports_its_retained_name_before_revert() {
 fn a_deleted_baseline_symlink_is_refused_if_the_link_probe_is_denied() {
     let (f, _) = Fixture::new(&[("a.txt", b"base\n")], &[]);
     git(&f.repo, &["config", "core.symlinks", "true"]);
-    std::os::windows::fs::symlink_file("a.txt", f.repo.join("z-link")).unwrap();
+    if !crate::files::link_preflight::test_link_created(
+        std::os::windows::fs::symlink_file("a.txt", f.repo.join("z-link")),
+        "review::followup_tests::a_deleted_baseline_symlink_is_refused_if_the_link_probe_is_denied",
+    ) {
+        return;
+    }
     git(&f.repo, &["add", "z-link"]);
     git(&f.repo, &["commit", "-qm", "link"]);
     let baseline = Baseline::take(

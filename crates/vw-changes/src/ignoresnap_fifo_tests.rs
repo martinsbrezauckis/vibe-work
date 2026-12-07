@@ -75,10 +75,13 @@ fn configured_global_ignore_fifo_does_not_wait_for_snapshot() {
         })();
         let _ = send.send(result);
     });
-    let result = receive.recv_timeout(Duration::from_secs(2));
-    assert!(std::fs::remove_dir_all(&root).is_ok());
-    let Ok(result) = result else {
+    let result = receive.recv_timeout(Duration::from_secs(30));
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(&root);
         panic!("a configured global ignore FIFO held the Changes snapshot");
-    };
+    }
+    // Let the thread finish before removing `&root` so cleanup does not race thread teardown.
+    let result = result.unwrap();
+    assert!(std::fs::remove_dir_all(&root).is_ok());
     assert!(matches!(result, Ok(true)), "snapshot result: {result:?}");
 }

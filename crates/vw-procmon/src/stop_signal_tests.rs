@@ -236,6 +236,69 @@ fn stop_group_detects_descendant_that_left_its_group() {
 }
 
 #[test]
+fn stop_group_tree_stops_a_descendant_that_left_the_group() {
+    let (mut shell, target, escaped) =
+        ShellFixture::spawn("set -m", "wait\n").expect("start the escaped-child fixture");
+    let config = StopConfig {
+        term_grace: Duration::from_millis(150),
+        kill_grace: Duration::from_secs(2),
+        poll: Duration::from_millis(25),
+    };
+    let outcome = stop_group_tree(target.pid, Some(target), &config).unwrap();
+    assert!(outcome.gone, "{outcome:?}");
+    shell.wait().expect("wait for the stopped shell to exit");
+    assert!(
+        !crate::os::is_alive(escaped),
+        "the escaped child must be stopped"
+    );
+    // This shell ends as soon as its child dies, so the leader is already gone when the group is checked:
+    // the receipt stays conservative (`left_group`) because nothing can prove what else was re-parented.
+    // A leader that stays up (the connector case) is confirmed; the vw-core-api bridge tests cover that.
+    assert!(outcome.left_group, "{outcome:?}");
+}
+
+/// Without a pidfd a descendant is never signalled by raw pid (the pid could have been reused): it is left
+/// alone and the receipt keeps the warning, while the ordinary group stop still ends the server's group.
+#[cfg(target_os = "linux")]
+#[test]
+fn stop_group_tree_leaves_a_descendant_alone_when_its_pidfd_cannot_be_opened() {
+    let (mut shell, target, escaped) =
+        ShellFixture::spawn("set -m", "wait\n").expect("start the escaped-child fixture");
+    let config = StopConfig {
+        term_grace: Duration::from_millis(150),
+        kill_grace: Duration::from_secs(2),
+        poll: Duration::from_millis(25),
+    };
+    crate::signal::pidfd_fail_hook::set(true);
+    let outcome = stop_group_tree(target.pid, Some(target), &config);
+    crate::signal::pidfd_fail_hook::set(false);
+    let outcome = outcome.unwrap();
+    assert!(outcome.gone, "the group stop still runs: {outcome:?}");
+    assert!(
+        outcome.left_group,
+        "the survivor must be reported: {outcome:?}"
+    );
+    shell.wait().expect("wait for the stopped shell to exit");
+    assert!(
+        crate::os::is_alive(escaped),
+        "no pidfd: the descendant must not be signalled by raw pid"
+    );
+}
+
+#[test]
+fn stop_group_tree_keeps_the_warning_when_the_leader_is_already_gone() {
+    let (mut shell, target, escaped) =
+        ShellFixture::spawn("set -m", "exit\n").expect("start the exiting-parent fixture");
+    assert!(shell.wait().expect("wait for the parent shell").success());
+    let outcome = stop_group_tree(target.pid, Some(target), &StopConfig::default()).unwrap();
+    assert!(outcome.left_group, "{outcome:?}");
+    assert!(
+        crate::os::is_alive(escaped),
+        "a helper whose leader is gone is not reachable and must not be signalled by pid guess"
+    );
+}
+
+#[test]
 fn stop_group_does_not_confirm_after_detached_helpers_parent_exits() {
     let (mut shell, target, escaped) =
         ShellFixture::spawn("set -m", "exit\n").expect("start the exiting-parent fixture");

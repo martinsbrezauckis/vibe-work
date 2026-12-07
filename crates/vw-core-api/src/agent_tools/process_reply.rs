@@ -11,6 +11,9 @@ use vw_agent_tools::wire;
 
 /// Leaves ten seconds for the sidecar's connection/write/read and core answer serialization.
 const REPLY_BUDGET: Duration = wire::CALL_TIMEOUT.saturating_sub(Duration::from_secs(10));
+/// Grace past `start_wait` for `wait_for_it`'s final OS scan and first-output read before
+/// falling back to the pending spawn acknowledgement.
+const READINESS_REPLY_GRACE: Duration = Duration::from_secs(3);
 
 pub(crate) async fn finish(
     job: JoinHandle<Result<Value, String>>,
@@ -34,7 +37,8 @@ async fn finish_with_budget(
             recorded = spawned => {
                 if let Ok(recorded) = recorded {
                     pending = recorded;
-                    match tokio::time::timeout(start_wait.min(budget), &mut job).await {
+                    let wait = start_wait.saturating_add(READINESS_REPLY_GRACE).min(budget);
+                    match tokio::time::timeout(wait, &mut job).await {
                         Ok(result) => match result {
                             Ok(result) => result,
                             Err(error) => {
@@ -128,5 +132,65 @@ mod tests {
             result.unwrap_err(),
             "the command could not be started: folder missing"
         );
+    }
+
+    #[tokio::test]
+    async fn non_listening_process_returns_running_and_first_output() {
+        let (spawned, received) = oneshot::channel();
+        let start_wait = Duration::from_millis(80);
+        let job = tokio::spawn(async move {
+            spawned
+                .send(json!({"pid": 42, "status": "started (readiness pending)"}))
+                .unwrap();
+            // Simulates refresh_ledger + wait_for_it running to start_wait plus one poll/tail step.
+            tokio::time::sleep(start_wait + Duration::from_millis(160)).await;
+            Ok(json!({
+                "pid": 42,
+                "status": "running (not listening yet)",
+                "firstOutput": ["normal start"],
+            }))
+        });
+        let result = finish_with_budget(
+            job,
+            received,
+            start_wait,
+            json!({}),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["status"], "running (not listening yet)", "{result}");
+        assert_eq!(result["firstOutput"], json!(["normal start"]), "{result}");
+    }
+
+    #[tokio::test]
+    async fn stalled_readiness_scan_still_returns_pending_before_wire_budget() {
+        let (spawned, received) = oneshot::channel();
+        let (release, blocked) = oneshot::channel();
+        let job = tokio::spawn(async move {
+            spawned
+                .send(json!({"pid": 42, "status": "started (readiness pending)"}))
+                .unwrap();
+            let _ = blocked.await;
+            Ok(json!({"pid": 42, "status": "running"}))
+        });
+        let began = std::time::Instant::now();
+        let result = finish_with_budget(
+            job,
+            received,
+            Duration::from_millis(20),
+            json!({}),
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        assert!(
+            began.elapsed() < Duration::from_secs(6),
+            "stalled scan waited too long: {:?}",
+            began.elapsed()
+        );
+        assert_eq!(result["pid"], 42);
+        assert_eq!(result["status"], "started (readiness pending)");
+        let _ = release.send(());
     }
 }

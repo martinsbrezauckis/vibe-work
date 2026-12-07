@@ -11,7 +11,8 @@ These limits apply to Vibe Work's Browser tab. Your Chrome uses the Vibe Work ex
 
 Settings > Browser controls how many Browser page engines can stay live across sessions.
 **Auto** is the default. Fixed choices are 1, 2, 3 and 4; memory can reduce any choice.
-The Settings line shows detected total and available memory and the current effective cap.
+The Live browser tabs row in Settings shows the current effective cap (for example "Up to 2 live tabs at once"),
+not the memory figures.
 
 The total-memory allowance is 1 engine below 8 GiB, 2 from 8 GiB, 3 from 16 GiB and 4 from
 28 GiB. Available memory reduces this to 1 below 1,536 MiB or 2 below 3,072 MiB. The effective

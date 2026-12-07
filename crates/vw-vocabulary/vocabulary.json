@@ -155,6 +155,7 @@
     "cliSavedPluginsUnavailable": "This chat needs plugins that are unavailable here. Your saved chat is still there. Open it where it was created.",
     "deleteWorkingCopyWarning": "This chat worked in a copy of the project. The copy may be removed the next time Vibe Work starts. Changed and new files stay recoverable. Files that Git ignores are not kept.",
     "savedInstructionsDeferred": "This chat's saved instructions are waiting for a queued message that has not started. If the chat stays idle, close and reopen Vibe Work to use the saved instructions.",
+    "retiredChatAccessChanged": "This chat was saved in {mode}, which Vibe Work no longer offers. It now uses Accept edits: the agent changes files without asking, and your Ask and Never tool rules still apply.",
     "stopNotConfirmed": "Vibe did not confirm that it stopped this chat's work, so it may still be running. If Stop is still shown, press it again.",
     "stopSubagentNotConfirmed": "Vibe did not confirm that it stopped a subagent chat, so it may still be running. If Stop is still shown, press it again.",
     "stopCommandConfirmed": "Command stopped.",

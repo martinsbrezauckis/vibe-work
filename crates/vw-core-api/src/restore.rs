@@ -28,6 +28,8 @@
 //!   remembered-Full resume token, keeping the visible mode through recovery and the immediate interrupt.
 //!   A custom profile name is never selected by the core: it
 //!   selects Accept edits and says so (`accessModeLowered`).
+//! - A chat saved in a retired mode (Ask, Plan first, Smart approve, Plan on a page) gets its one-time
+//!   explanation as a chat notice after the verified switch (`Access::take_retired_notice`); never repeated.
 
 use std::sync::Arc;
 
@@ -344,7 +346,33 @@ impl Core {
                 ),
             });
         }
+        self.announce_retired_chat(&id);
         Ok(())
+    }
+
+    /// The one-time line for a chat saved in a retired access mode. A chat notice, not a bell alert:
+    /// nothing was lowered, the old mode simply no longer exists. Called after the verified switch.
+    fn announce_retired_chat(&self, id: &str) {
+        let Some(old) = self.shared.access.take_retired_notice(id) else {
+            return;
+        };
+        // `vw-plan` is the page-plan agent: it has no vocabulary entry; the changelog calls it this.
+        let name = if old == "vw-plan" {
+            "Plan on a page"
+        } else {
+            vw_vocabulary::label("accessModes", &old)
+        };
+        self.shared.emit(CoreEvent::Change {
+            change: crate::SessionChange::Notice {
+                session_id: Some(id.to_owned()),
+                method: "warning".to_owned(),
+                params: json!({"warning": {
+                    "code": "retired_chat_access_changed",
+                    "message": vw_vocabulary::texts::RETIRED_CHAT_ACCESS_CHANGED.replace("{mode}", name),
+                }}),
+            },
+            generation: None,
+        });
     }
 
     /// Publishes the verified runtime even when Vibe returned it only in the switch reply.
