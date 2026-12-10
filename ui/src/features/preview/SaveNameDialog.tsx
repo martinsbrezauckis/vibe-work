@@ -10,6 +10,7 @@ import {
   type ReactElement,
   type SubmitEvent,
   useEffect,
+  useId,
   useLayoutEffect,
   useRef,
   useState,
@@ -37,6 +38,7 @@ export function SaveNameDialog({
   focusApp?: () => Promise<void>;
 }): ReactElement {
   const [name, setName] = useState(choice.suggestedName);
+  const nameId = useId();
   const dialog = useRef<HTMLDivElement>(null);
   // The native page beside the prompt can keep the OS keyboard focus (Windows): DOM focus alone left typing and
   // Escape in the page until a click. Take the keyboard to the app once on open, then put the caret back in the field.
@@ -106,21 +108,24 @@ export function SaveNameDialog({
           <h2 id="preview-save-title">Save to vault</h2>
         </header>
         <section>
-          <label className="preview-save-name">
-            <span>Name</span>
-            <input
-              {...literalInputProps}
-              data-testid="preview.save-name-dialog-set-name"
-              data-vault-save-name
-              data-dialog-initial-focus="true"
-              value={name}
-              maxLength={80}
-              autoComplete="off"
-              onChange={(event) => {
-                setName(event.target.value);
-              }}
-            />
-          </label>
+          <div className="key-field">
+            <label htmlFor={nameId}>Name</label>
+            <div className="key-field-row">
+              <input
+                {...literalInputProps}
+                id={nameId}
+                data-testid="preview.save-name-dialog-set-name"
+                data-vault-save-name
+                data-dialog-initial-focus="true"
+                value={name}
+                maxLength={80}
+                autoComplete="off"
+                onChange={(event) => {
+                  setName(event.target.value);
+                }}
+              />
+            </div>
+          </div>
           <p className="preview-save-hint">The selected value goes straight to your vault.</p>
         </section>
         <footer className="modal-actions">

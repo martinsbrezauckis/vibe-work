@@ -144,36 +144,8 @@
   background: var(--raised);
   box-shadow: var(--shadow);
 }
-.preview-save-menu button {
-  width: 100%;
-  border: 0;
-  border-radius: var(--radius-sm);
-  padding: 7px 9px;
-  text-align: left;
-  color: var(--text);
-  background: transparent;
-  cursor: pointer;
-}
-.preview-save-menu button:hover:where(:not(:disabled)),
-.preview-save-menu button:focus-visible {
-  background: var(--hover);
-}
 .preview-save-dialog {
   width: min(440px, 94vw);
-}
-.preview-save-name {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-}
-.preview-save-name input {
-  width: 100%;
-  padding: 9px 11px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  background: var(--bg);
-  color: var(--text);
-  font: inherit;
 }
 .preview-save-hint {
   margin: 8px 0 0;
@@ -382,15 +354,6 @@
 .preview-capture-status code {
   font-size: var(--text-xs);
 }
-.preview-capture-reveal {
-  border: 0;
-  background: none;
-  color: var(--accent, var(--text));
-  text-decoration: underline;
-  cursor: pointer;
-  font-size: var(--text-sm);
-  padding: 0;
-}
 .preview-capture-menu {
   position: absolute;
   top: calc(100% + 4px);
@@ -406,28 +369,17 @@
   display: flex;
   flex-direction: column;
 }
-.preview-capture-item {
+/* A capture row is the shared menu row (Button appearance menu); only its two-line layout and the group rule are placed here. */
+.preview-capture-menu .menu-item {
   display: grid;
   gap: 1px;
-  text-align: left;
-  border: 0;
-  background: none;
-  color: var(--text);
-  border-radius: var(--radius-md);
-  padding: 6px 10px;
-  cursor: pointer;
 }
-.preview-capture-item[data-group="true"] {
+.preview-capture-menu .menu-item[data-group="true"] {
   margin-top: 4px;
   border-top: 1px solid var(--line-2);
   border-top-left-radius: 0;
   border-top-right-radius: 0;
   padding-top: 8px;
-}
-.preview-capture-item:hover:where(:not(:disabled)),
-.preview-capture-item:focus-visible {
-  background: var(--hover);
-  outline: none;
 }
 .preview-capture-label {
   font-size: var(--text-base);

@@ -86,11 +86,20 @@ pub(super) fn for_model(
     let bound_action = (tool == "chrome_execute")
         .then(|| request["action"].as_str())
         .flatten();
+    let own_cancel_pending = tool == "chrome_session"
+        && request["action"] == "open"
+        && super::profile_bindings::own_cancel_pending(
+            &shared.chrome_control,
+            chat,
+            request["profileId"].as_str(),
+            answer.value(),
+        );
     let mut result = super::content::for_model_with_context(
         answer,
         super::content::ReceiptContext {
             profile: bound_profile.as_deref(),
             action: bound_action,
+            own_cancel_pending,
         },
     );
     super::receipt::stamp(shared, tool, request, &mut result);

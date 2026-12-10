@@ -57,6 +57,18 @@ export type SendMode = "send" | "steer" | "queue";
 /** Failures after which Vibe may have received the request: keep the keys for an identical resend. */
 const MAYBE_DELIVERED = new Set(["timeout", "serverUnavailable", "internal"]);
 
+/** Stop requests in this composer; a message already waiting in its send chain keeps its intent. */
+const stopEpochs = new WeakMap<ComposerStore, Map<string, number>>();
+
+function epochsFor(composer: ComposerStore): Map<string, number> {
+  let epochs = stopEpochs.get(composer);
+  if (epochs === undefined) {
+    epochs = new Map();
+    stopEpochs.set(composer, epochs);
+  }
+  return epochs;
+}
+
 function commandStopNote(result: CommandResult): string | null {
   const reply = result.type === "reply" ? obj(result.result) : null;
   if (reply?.["vwCommandStopped"] !== true) return null;
@@ -111,6 +123,7 @@ export function createSendActions(deps: {
   isTemporary?: ((sessionId: string) => boolean) | undefined;
 }) {
   const { core, composer, toasts, runCommand, chains, afterTurn } = deps;
+  const stopEpoch = epochsFor(composer);
   const retries: RetryAttempts =
     deps.retries ?? new Map<string, { turnId: string; outcome: Promise<SendOutcome> }>();
   const entry = (id: string) => core.store.get().sessions[id];
@@ -209,10 +222,11 @@ export function createSendActions(deps: {
     wanted: SendMode,
     content: SentContent,
   ): Promise<SendOutcome> => {
+    const intentEpoch = stopEpoch.get(sessionId) ?? 0;
     const previous = chains.get(sessionId) ?? Promise.resolve();
     const retry = retries.get(sessionId)?.outcome;
     const next = Promise.all([previous, retry]).then(async () => {
-      const outcome = await deliver(sessionId, wanted, content);
+      const outcome = await deliver(sessionId, wanted, content, intentEpoch);
       if (
         outcome.ok &&
         content.restoreOnFailure !== false &&
@@ -241,6 +255,7 @@ export function createSendActions(deps: {
     sessionId: string,
     wanted: SendMode,
     content: SentContent,
+    intentEpoch: number,
   ): Promise<SendOutcome> => {
     const { text, images } = content;
     let context = content.context;
@@ -357,6 +372,9 @@ export function createSendActions(deps: {
           message: asJson(turnContent(text, context, images)),
           clientUserMessageId: keys.clientUserMessageId,
           ...(display === null ? {} : { userDisplayContent: asJson(display) }),
+          ...(mode === "send" && (stopEpoch.get(sessionId) ?? 0) !== intentEpoch
+            ? { vwBrowserStopIntentStale: true }
+            : {}),
         };
         if (mode === "steer" && turnId !== null) params["expectedTurnId"] = turnId;
         result = await call(mode === "steer" ? "turn/steer" : "turn/start", params);
@@ -417,6 +435,7 @@ export function createSendActions(deps: {
     /** Stops the chat and its owned work, including cards waiting after its own turn ended. */
     async stop(sessionId: string): Promise<boolean> {
       if (composer.store.get().compacting[sessionId] === true) {
+        stopEpoch.set(sessionId, (stopEpoch.get(sessionId) ?? 0) + 1);
         try {
           const result = await core.run({ type: "stopSession", sessionId });
           composer.setCompacting(sessionId, false);
@@ -434,6 +453,7 @@ export function createSendActions(deps: {
         (ask) => cardIdOf(ask) !== null && hostOf(state, ask) === sessionId,
       );
       if (turnId === null && !waiting) return false;
+      stopEpoch.set(sessionId, (stopEpoch.get(sessionId) ?? 0) + 1);
       composer.setStopRequested(sessionId, turnId ?? "");
       try {
         const result =

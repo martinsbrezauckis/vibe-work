@@ -285,9 +285,10 @@ pub fn pr_text(
 /// The branch's commits since `base` (oldest first) as `(subject, body)`.
 ///
 /// # Errors
-/// git failures.
+/// git failures, including a `base` git cannot resolve (`NotFound`): an empty list means no commits, never an error.
 pub fn branch_commits(root: &Path, base: &str) -> Result<Vec<(String, String)>, GitError> {
     let range = format!("{base}..HEAD");
+    // Git exiting with an error (a base that is not there) is not "no commits": the caller must be able to tell.
     let text = state::read(
         root,
         &[
@@ -299,7 +300,7 @@ pub fn branch_commits(root: &Path, base: &str) -> Result<Vec<(String, String)>, 
             &range,
         ],
     )?
-    .unwrap_or_default();
+    .ok_or_else(|| GitError::NotFound(format!("git could not list the commits since {base}")))?;
     Ok(text
         .split('\u{1e}')
         .filter_map(|record| {

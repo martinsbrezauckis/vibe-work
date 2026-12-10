@@ -45,6 +45,7 @@ mod remember_rename;
 pub mod repo;
 mod secret;
 pub mod shellx_profile;
+pub mod standing;
 #[cfg(any(windows, test))]
 mod stored_secret;
 mod vault;

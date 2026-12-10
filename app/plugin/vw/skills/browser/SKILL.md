@@ -1,6 +1,6 @@
 ---
 name: browser
-description: Vibe Work's built-in browser (browser_*) for pages, forms, screenshots and app previews; not the user's Chrome or Edge.
+description: The Vibe Work browser (browser_*) for pages, forms, screenshots and app previews; not the user's Chrome or Edge.
 ---
 
 `mcp_vw` tools: `run_typescript`, 60 s/program across all calls.
@@ -45,7 +45,7 @@ Pause holds browser and App preview calls. After Resume, read the page again.
 
 In Accept edits, ordinary GET downloads, listing, waiting and saving a completed download run without a mode card. A stricter user rule can still ask.
 
-Page JavaScript and added styles need Full access: page code can expose site secrets. Cookie/storage values, clipboard text and supported network response bodies also need Full access; Accept edits refuses them. Rendered pages, cookie metadata and storage keys are ordinary reads. Named cookie/storage changes and clipboard writes need Full access. Vault values stay withheld until the user grants that login for its site. Card numbers, PINs and passwords stay withheld in both modes: never retrieve them another way (scripts, captures, re-fetch); tell the user. Accept edits runs ordinary reads, navigation, clicks, typing, choices, fills, GET forms, downloads, listing, waiting and saving downloads without a mode card. Form sends run without confirmation in Accept edits and Full access. This includes page-started, delayed and new-tab form sends, and the user's Submit. In Accept edits, file uploads and connected-browser close keep cards. Built-in close_tab needs no card. Ask rules show one card per call in both modes; Never rules refuse. A later clean page on the same site remains available.
+Page JavaScript and added styles need Full access: page code can expose site secrets. Cookie/storage values, clipboard text and supported network response bodies also need Full access; Accept edits refuses them. Rendered pages, cookie metadata and storage keys are ordinary reads. Named cookie/storage changes and clipboard writes need Full access. Vault values stay withheld until the user grants that login for its site. Card numbers, PINs and passwords stay withheld in both modes: never retrieve them another way (scripts, captures, re-fetch); tell the user. Accept edits runs ordinary reads, navigation, clicks, typing, choices, fills, GET forms, downloads, listing, waiting and saving downloads without a mode card. Form sends run without confirmation in Accept edits and Full access. This includes page-started, delayed and new-tab form sends, and the user's Submit. In Accept edits, file uploads and connected-browser close keep cards. Vibe Work browser close_tab needs no card. Ask rules show one card per call in both modes; Never rules refuse. A later clean page on the same site remains available.
 
 ## More
 

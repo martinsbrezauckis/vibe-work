@@ -170,13 +170,25 @@ pub(crate) fn raw_worktree_refusal(command: &Command) -> Option<CoreError> {
     ))
 }
 
-/// The `session/delete` hook: the session's copy may now be an orphan.
-pub(crate) fn session_deleted(shared: &Shared, session_id: &str) {
+/// The `session/delete` hook: the session's copy may now be an orphan. `copy` is its folder (see
+/// [`crate::worktrees_settle::copy_folder`], read before the store forgot the chat): the leftover-copies count is
+/// read again when the copy is gone, and the empty folder that held it is removed when it is Vibe's own.
+pub(crate) fn session_deleted(
+    shared: &Shared,
+    session_id: &str,
+    copy: Option<crate::worktrees_settle::Copy>,
+) {
     if let Ok(records) = shared.worktrees.records()
         && let Err(error) = records.update(session_id, |r| r.session_deleted = true)
     {
         tracing::warn!(session_id, %error, "worktrees: could not mark a deleted session");
     }
+    tokio::spawn(crate::worktrees_settle::settle_deleted_copy(
+        shared.events.clone(),
+        shared.worktrees.vibe_root().to_path_buf(),
+        copy,
+        crate::worktrees_settle::SETTLE,
+    ));
 }
 
 /// The folder of the worktree on `branch` in the repository at `repo_root` (git's list).

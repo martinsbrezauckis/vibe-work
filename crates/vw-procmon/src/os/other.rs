@@ -20,12 +20,25 @@ use listeners::{Protocol, SocketState};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
 
 use crate::error::ScanError;
-use crate::types::{ProcessInfo, ProcessRef, SelfInfo, Snapshot, SocketListener, StartToken};
+use crate::types::{
+    ProcessInfo, ProcessRef, ProcessState, SelfInfo, Snapshot, SocketListener, StartToken,
+};
 
 /// True when `process` still runs with the same start token (and is not a zombie on macOS).
 pub(crate) fn is_alive(process: ProcessRef) -> bool {
     vw_platform::process_facts(process.pid)
         .is_some_and(|f| f.start_token == process.start.0 && !f.zombie)
+}
+
+/// See `os::state`: a process the OS cannot read is [`ProcessState::Unreadable`] (the OS call cannot tell a missing
+/// process from one it may not open), so only a zombie or another start token counts as gone here.
+pub(crate) fn state(process: ProcessRef) -> ProcessState {
+    match vw_platform::process_facts(process.pid) {
+        None => ProcessState::Unreadable,
+        Some(facts) if facts.start_token != process.start.0 => ProcessState::Replaced,
+        Some(facts) if facts.zombie => ProcessState::Exited,
+        Some(_) => ProcessState::Running,
+    }
 }
 
 /// See `os::port_held_by`: the pids of the port's listeners from the socket table (no process table), each one

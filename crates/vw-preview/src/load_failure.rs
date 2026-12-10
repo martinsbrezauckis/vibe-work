@@ -139,9 +139,12 @@ impl LoadRecord {
             .and_then(|candidate| candidate.failure);
     }
 
-    /// The engine could not finish the main-frame navigation.
+    /// The engine could not finish the main-frame navigation. The guard failure of the page shown before is not what
+    /// this navigation is: it must neither keep the record "loading" over a navigation that has ended nor lend its
+    /// reason to the next one. A failure the guard reported for this navigation itself stays (it is on `navigating`).
     pub(crate) fn engine_failed(&mut self) {
         self.engine_failed = true;
+        self.document = None;
     }
 
     /// A new load starts: the earlier failure is no longer what the webview's page is about.
@@ -383,6 +386,35 @@ mod tests {
         record.guard_failed("example.com", 80, proxy());
         record.document_committed(&url("http://elsewhere.test/"));
         assert_eq!(record.current(), None);
+    }
+
+    #[test]
+    fn an_engine_failed_navigation_is_not_loading_over_the_previous_pages_guard_failure() {
+        let mut record = LoadRecord::default();
+        record.navigation_admitted(&url("http://gone.test/"));
+        record.guard_failed("gone.test", 80, net(NetworkFailure::NameNotFound));
+        record.document_committed(&url("http://gone.test/"));
+        record.navigation_admitted(&url("https://127.0.0.1:18443/"));
+        assert_eq!(record.current(), Some(LoadFailure::Loading));
+        // The engine fails the new navigation: it has ended, and the old page's failure is not its reason.
+        record.engine_failed();
+        assert_eq!(record.current(), None);
+    }
+
+    #[test]
+    fn a_failure_the_guard_reported_for_the_engine_failed_navigation_itself_is_kept() {
+        let mut record = LoadRecord::default();
+        record.navigation_admitted(&url("https://refused.test/"));
+        record.guard_failed(
+            "refused.test",
+            443,
+            LoadFailure::Refused("a network access rule".to_owned()),
+        );
+        record.engine_failed();
+        assert_eq!(
+            record.current(),
+            Some(LoadFailure::Refused("a network access rule".to_owned()))
+        );
     }
 
     #[test]

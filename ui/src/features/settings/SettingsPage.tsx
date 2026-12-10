@@ -370,6 +370,7 @@ export function SettingsPage(): ReactElement {
     chrome?.edge !== undefined,
     chrome?.firefox !== undefined,
     chrome?.safari !== undefined,
+    chrome?.waylandClipboard !== undefined,
   ).filter((r) => offered.some((c) => c.id === r.category));
   const count = `${results.length === 1 ? "1 setting matches" : `${String(results.length)} settings match`} “${view.query.trim()}”`;
   const none = `No setting matches. Press ${formatKeys("Mod+k")} to search everything.`;

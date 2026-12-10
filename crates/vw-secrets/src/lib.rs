@@ -40,14 +40,28 @@
 //!   printed the proxy token is still readable) and holds no value.
 //! - [`scrub_named`] also reports which entry a marker stands for, as a value-free opaque number ([`entry_marker`]).
 //!   No user-chosen text is ever placed in a marker. Registered values are never returned or logged by this crate. The stored forms are wiped from memory when the registry is dropped.
+//! - One value is one entry, however many vault items hold it. Its marker is decided by the entries' holders, not by the
+//!   order they registered in: a number only from an item the app made ([`Source::app_made`], the caller's
+//!   verdict from where the item came from, never a guess from the id's shape) and the agent can see in the secret
+//!   list ([`Source::visible`]) as observed in the last [`VISIBILITY_FRESH`], the smallest such id when several
+//!   qualify; otherwise the bare kind. An id that holds a registered value is never numbered (the number would be a
+//!   function of the value).
+//! - A marker an answer already holds keeps its meaning when a later registration renames the entry: each entry keeps
+//!   the descriptions it had before ([`scrub_named`] names them in the header too), so every marker in an answer's
+//!   body also appears in its header.
+//! - The id of an item the app created ([`register_app_id`]) is known as a whole ([`is_app_id`]): a listing leaves
+//!   it alone in its id fields only. A name, a grant field or any other text that merely holds the id is not sheltered,
+//!   and neither is an id that holds a registered value. The value itself, in every form, is withheld wherever it appears.
 
 use std::fmt::Write as _;
 use std::sync::{OnceLock, PoisonError, RwLock};
+use std::time::{Duration, Instant};
 
 mod named;
 mod stream;
 pub use named::{
-    WithheldName, entry_marker, is_own_id, named_marker, numbered_marker, scrub_named,
+    WithheldName, entry_marker, is_app_id, is_own_id, named_marker, numbered_marker,
+    register_app_id, scrub_named,
 };
 pub use stream::StreamScrub;
 
@@ -102,12 +116,71 @@ impl SecretKind {
     }
 }
 
-struct Entry {
+/// How long an item's visibility to the agent counts for a marker after it was last observed (registered). The app
+/// cannot see another Vault client change an item, so a visibility older than this reads as unknown: the marker is the
+/// bare `vault` until the item is observed again (an unlock, a scan, a read of the secret list or of the value).
+pub const VISIBILITY_FRESH: Duration = Duration::from_secs(300);
+
+/// One vault item or connector that holds a registered value.
+struct Holder {
     kind: SecretKind,
-    name: Option<(SecretKind, String)>,
+    /// The item id or configured name (never shown in a marker; a number is a hash of an app-made id).
+    key: String,
+    app_made: bool,
+    visible: bool,
+    /// When `visible` was last observed.
+    observed: Instant,
+}
+
+impl Holder {
+    /// Whether `visible` was observed recently enough to name a marker at `now`.
+    fn fresh(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.observed) <= VISIBILITY_FRESH
+    }
+}
+
+struct Entry {
+    /// The highest-ranking kind this value was registered as ([`named::priority`]).
+    kind: SecretKind,
+    holders: Vec<Holder>,
+    /// What the entry was called before a later registration changed its description (module docs).
+    retired: Vec<String>,
     /// The value as it is (for de-duplication) and every searched form.
     raw: Zeroizing<Vec<u8>>,
     forms: Vec<Zeroizing<Vec<u8>>>,
+}
+
+impl Entry {
+    /// Takes in one more registration of the same value.
+    fn merge(&mut self, kind: SecretKind, holder: Option<Holder>) {
+        if named::priority(kind) > named::priority(self.kind) {
+            self.kind = kind;
+        }
+        let Some(holder) = holder else { return };
+        match self
+            .holders
+            .iter_mut()
+            .find(|known| known.kind == holder.kind && known.key == holder.key)
+        {
+            Some(known) => *known = holder,
+            None => self.holders.push(holder),
+        }
+    }
+}
+
+/// Where a registered value is held: the kind, the key of the entry (a vault item id, a connector's configured name),
+/// and what the caller knows about it. Never the value.
+#[derive(Debug, Clone, Copy)]
+pub struct Source<'a> {
+    /// What the value is.
+    pub kind: SecretKind,
+    /// The vault item id or the connector's configured name.
+    pub key: &'a str,
+    /// The caller knows the app made this item (from where the item came, such as the stamp the app wrote when it
+    /// created the item), not from the look of its id. Only such an item gets a number in a marker.
+    pub app_made: bool,
+    /// The agent can see this item in the secret list. An item kept for the user only never names a marker.
+    pub visible: bool,
 }
 
 fn registry() -> &'static RwLock<Vec<Entry>> {
@@ -118,35 +191,56 @@ fn registry() -> &'static RwLock<Vec<Entry>> {
 /// Remembers `value` as a stored secret of `kind`. Shorter than [`MIN_LEN`]: no-op. A full registry refuses
 /// new values with a warning (module docs); nothing registered before is ever removed.
 pub fn register(kind: SecretKind, value: &str) {
-    register_with_name(kind, None, value);
+    register_with_holder(kind, None, value);
 }
 
 /// Registers a stored value with the stable key of its entry (a vault item id, a connector's configured name, or
-/// a fixed purpose). The key is never shown: markers carry only [`entry_marker`], a hash of it. Re-registering the
-/// same value keeps one entry. Fixed credential kinds use their fixed name, then connectors, then vault entries.
+/// a fixed purpose). The key is never shown: markers carry only a number made from an app-made id ([`entry_marker`]).
+/// Re-registering the same value keeps one entry. The caller does not say where the item came from, so an id of the
+/// shape the app generates counts as app-made and the item as visible: the vault's own paths use [`register_from`].
 pub fn register_named(kind: SecretKind, entry_key: &str, value: &str) {
-    register_with_name(kind, Some(entry_key), value);
+    register_from(
+        Source {
+            kind,
+            key: entry_key,
+            app_made: named::is_own_id(entry_key),
+            visible: true,
+        },
+        value,
+    );
 }
 
-fn register_with_name(kind: SecretKind, name: Option<&str>, value: &str) {
+/// Registers a stored value held by `source` (see [`Source`]). Registering the same value again, as another item or
+/// the same one with changed standing, keeps one entry: its marker follows the module's naming rule, whichever item
+/// registered last.
+pub fn register_from(source: Source<'_>, value: &str) {
+    register_with_holder(source.kind, Some(source), value);
+}
+
+fn register_with_holder(kind: SecretKind, source: Option<Source<'_>>, value: &str) {
     if value.len() < MIN_LEN {
         return;
     }
     let mut entries = registry().write().unwrap_or_else(PoisonError::into_inner);
-    let name = named::fixed_name(kind)
-        .or(name)
-        .filter(|name| !name.trim().is_empty());
-    if let Some(entry) = entries
-        .iter_mut()
-        .find(|e| e.raw.as_slice() == value.as_bytes())
+    // A fixed credential is named by the app, whatever key the caller gives; an empty key names nothing.
+    let holder = source
+        .filter(|source| named::fixed_name(kind).is_none() && !source.key.trim().is_empty())
+        .map(|source| Holder {
+            kind: source.kind,
+            key: source.key.to_owned(),
+            app_made: source.app_made,
+            visible: source.visible,
+            observed: Instant::now(),
+        });
+    if let Some(at) = entries
+        .iter()
+        .position(|e| e.raw.as_slice() == value.as_bytes())
     {
-        if let Some(name) = name
-            && entry
-                .name
-                .as_ref()
-                .is_none_or(|(known, _)| named::priority(*known) <= named::priority(kind))
-        {
-            entry.name = Some((kind, name.to_owned()));
+        let before = named::description(&entries[at], &entries);
+        entries[at].merge(kind, holder);
+        let after = named::description(&entries[at], &entries);
+        if before != after && !entries[at].retired.contains(&before) {
+            entries[at].retired.push(before);
         }
         return;
     }
@@ -163,12 +257,15 @@ fn register_with_name(kind: SecretKind, name: Option<&str>, value: &str) {
         );
         return;
     }
-    entries.push(Entry {
+    let mut entry = Entry {
         kind,
-        name: name.map(|name| (kind, name.to_owned())),
+        holders: Vec::new(),
+        retired: Vec::new(),
         raw: Zeroizing::new(value.as_bytes().to_vec()),
         forms: forms(value).into_iter().map(Zeroizing::new).collect(),
-    });
+    };
+    entry.merge(kind, holder);
+    entries.push(entry);
 }
 
 /// The kind of the first registered value found in `haystack` in any of its forms, or `None`.

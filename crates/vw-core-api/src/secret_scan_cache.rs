@@ -5,6 +5,7 @@ use crate::{SecretLeakFinding, SecretLeakName};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
+    ops::Range,
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
@@ -118,18 +119,101 @@ pub(crate) fn withhold_parts(text: &str, values: &[&str]) -> String {
     replace_parts(text, values, |_| "[secret withheld]".to_owned())
 }
 
-/// The same partial-match policy, retaining the matching value index when a span has one owner.
+/// The same partial-match policy, retaining the matching value index when a span has one owner or a whole
+/// value accounts for the overlapping matches.
+///
+/// The rendered text is checked again by the same rule: a generated marker (or its boundary with the text that
+/// survives next to it) can itself hold six or more characters of a known value that the source never held. Each
+/// marker whose text touches such a run steps down to the generic marker, and the output is checked again, so the
+/// result never holds value-derived text that matches a value. The generic marker is a fixed string that carries
+/// nothing of any value, so a run it forms with a value's own text (the value may contain the word "secret") is no
+/// disclosure and is not degraded further.
 pub(crate) fn replace_parts(
     text: &str,
     values: &[&str],
     marker: impl Fn(Option<usize>) -> String,
 ) -> String {
-    const MIN: usize = 6;
     let text: Vec<char> = text.chars().collect();
-    let mut hidden = vec![None; text.len()];
+    let (hidden, whole_matches) = hidden_map(&text, values);
+    let mut pieces: Vec<Piece> = Vec::new();
+    let mut i = 0;
+    while i < text.len() {
+        if let Some(first) = hidden[i] {
+            let start = i;
+            let mut matching = (first != usize::MAX).then_some(first);
+            while let Some(Some(found)) = hidden.get(i) {
+                if *found != first {
+                    matching = None;
+                }
+                i += 1;
+            }
+            let named = marker(matching.or_else(|| whole_value_in_span(&whole_matches, start..i)));
+            let generic = marker(None);
+            let mut forms = vec![named];
+            if forms[0] != generic {
+                forms.push(generic);
+            }
+            pieces.push(Piece::Marker { forms, level: 0 });
+        } else {
+            match pieces.last_mut() {
+                Some(Piece::Text(kept)) => kept.push(text[i]),
+                _ => pieces.push(Piece::Text(vec![text[i]])),
+            }
+            i += 1;
+        }
+    }
+    // Every pass steps at least one marker to the generic form, so the loop ends within `markers + 1` passes.
+    for _ in 0..=pieces.len() {
+        let mut out: Vec<char> = Vec::new();
+        let mut ranges = Vec::with_capacity(pieces.len());
+        for piece in &pieces {
+            let start = out.len();
+            match piece {
+                Piece::Text(kept) => out.extend(kept),
+                Piece::Marker { forms, level } => out.extend(forms[*level].chars()),
+            }
+            ranges.push(start..out.len());
+        }
+        let mut covered = vec![false; out.len()];
+        for (_, run) in runs(&out, values) {
+            covered[run].fill(true);
+        }
+        if !covered.contains(&true) {
+            return out.into_iter().collect();
+        }
+        let mut stepped = false;
+        for (piece, range) in pieces.iter_mut().zip(&ranges) {
+            if let Piece::Marker { forms, level } = piece {
+                // A marker touches a run when it overlaps it or sits directly against it.
+                let near = range.start.saturating_sub(1)..(range.end + 1).min(out.len());
+                if *level + 1 < forms.len() && covered[near].contains(&true) {
+                    *level += 1;
+                    stepped = true;
+                }
+            }
+        }
+        if !stepped {
+            return out.into_iter().collect();
+        }
+    }
+    // Not reached: each pass degrades one more marker. Withhold the whole field rather than return unchecked text.
+    String::new()
+}
+
+/// A rendered part: text kept from the source, or a marker with its forms: the named one, then the generic one.
+enum Piece {
+    Text(Vec<char>),
+    Marker { forms: Vec<String>, level: usize },
+}
+
+/// The shortest run withheld; `vw_secrets::is_app_id` uses the same six for the random part of an app id.
+const MIN_RUN: usize = 6;
+
+/// Every run of at least [`MIN_RUN`] characters of `text` that also occurs in a value, with the value's index.
+fn runs(text: &[char], values: &[&str]) -> Vec<(usize, Range<usize>)> {
+    let mut found = Vec::new();
     for (index, value) in values.iter().enumerate() {
         let value: Vec<char> = value.chars().collect();
-        let mut runs = Vec::new();
         for i in 0..text.len() {
             for j in 0..value.len() {
                 let n = text[i..]
@@ -137,13 +221,32 @@ pub(crate) fn replace_parts(
                     .zip(&value[j..])
                     .take_while(|(a, b)| a == b)
                     .count();
-                if n < MIN {
-                    continue;
+                if n >= MIN_RUN {
+                    found.push((index, i..i + n));
                 }
-                runs.push(i..i + n);
             }
         }
-        for run in runs {
+    }
+    found
+}
+
+/// A match of a whole value: the matched range of the text and the value's index.
+type WholeMatch = (Range<usize>, usize);
+
+/// Which value owns each hidden position (`usize::MAX` for several), and the whole-value matches.
+fn hidden_map(text: &[char], values: &[&str]) -> (Vec<Option<usize>>, Vec<WholeMatch>) {
+    let mut hidden = vec![None; text.len()];
+    let mut whole_matches = Vec::new();
+    for (index, value) in values.iter().enumerate() {
+        let length = value.chars().count();
+        let found: Vec<_> = runs(text, &[*value])
+            .into_iter()
+            .map(|(_, run)| run)
+            .collect();
+        for run in found {
+            if run.len() == length {
+                whole_matches.push((run.clone(), index));
+            }
             for position in &mut hidden[run] {
                 *position = Some(match *position {
                     Some(previous) if previous != index => usize::MAX,
@@ -152,24 +255,24 @@ pub(crate) fn replace_parts(
             }
         }
     }
-    let mut out = String::new();
-    let mut i = 0;
-    while i < text.len() {
-        if let Some(first) = hidden[i] {
-            let mut matching = (first != usize::MAX).then_some(first);
-            while let Some(Some(found)) = hidden.get(i) {
-                if *found != first {
-                    matching = None;
-                }
-                i += 1;
-            }
-            out.push_str(&marker(matching));
-        } else {
-            out.push(text[i]);
-            i += 1;
-        }
-    }
-    out
+    (hidden, whole_matches)
+}
+
+/// Prefer the longest whole value when the others occur inside it. Separate whole matches in the same span
+/// leave it ambiguous. The caller still withholds the entire span.
+fn whole_value_in_span(matches: &[WholeMatch], span: Range<usize>) -> Option<usize> {
+    let mut in_span = matches
+        .iter()
+        .filter(|(range, _)| span.start <= range.start && range.end <= span.end);
+    let (longest, owner) = in_span.clone().max_by_key(|(range, _)| range.len())?;
+    in_span
+        .all(|(range, index)| {
+            index == owner
+                || (range.len() < longest.len()
+                    && longest.start <= range.start
+                    && range.end <= longest.end)
+        })
+        .then_some(*owner)
 }
 
 /// Read only ownership fields with serde; other metadata and legacy message arrays are skipped.

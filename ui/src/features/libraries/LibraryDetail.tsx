@@ -12,6 +12,7 @@ import { type ReactElement, useState } from "react";
 import { Selector } from "../../components/Selector";
 import type { LibraryScope } from "../../protocol/core";
 import { processing, statusText } from "../../state/libraries";
+import { sizeText } from "../../state/sizeText";
 import { useKeyReadiness } from "../shell/KeyNotice";
 import { useLibraries, useLibraryActions } from "./hooks";
 
@@ -67,10 +68,7 @@ export function ScopePicker({
 }
 
 function size(bytes: number | null): string {
-  if (bytes === null) return "";
-  if (bytes < 1024) return `${String(bytes)} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
-  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+  return bytes === null ? "" : sizeText(bytes);
 }
 
 /** The selected library, or nothing. */

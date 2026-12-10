@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::{find, register_named};
+use std::time::Duration;
 
 #[test]
 fn a_marker_holds_only_the_kind_and_a_stable_number() {
@@ -206,4 +207,52 @@ fn an_imported_id_is_never_numbered_whatever_its_shape() {
             Some(entry_marker(SecretKind::VaultValue, id))
         );
     }
+}
+
+fn late() -> Instant {
+    Instant::now() + crate::VISIBILITY_FRESH + Duration::from_secs(1)
+}
+
+/// The app cannot see another Vault client make an item user-only, so a visibility observed long ago names no number.
+#[test]
+fn a_visibility_observed_long_ago_names_no_number() {
+    let key = "vibe-work-secret-7a7a7a7a7a7a7a01";
+    let value = "fictional freshness fixture value 0001";
+    register_named(SecretKind::VaultValue, key, value);
+    let describe_at = |now: Instant| {
+        let entries = registry().read().unwrap();
+        let entry = entries
+            .iter()
+            .find(|entry| entry.raw.as_slice() == value.as_bytes())
+            .unwrap();
+        description_with(entry, &entries, Some(now))
+    };
+    assert_eq!(
+        describe_at(Instant::now()),
+        entry_marker(SecretKind::VaultValue, key)
+    );
+    assert_eq!(describe_at(late()), "vault");
+    // Observed again (an unlock, a scan, a read of the list): fresh again.
+    register_named(SecretKind::VaultValue, key, value);
+    assert_eq!(
+        describe_at(Instant::now() + Duration::from_secs(1)),
+        entry_marker(SecretKind::VaultValue, key)
+    );
+}
+
+#[test]
+fn a_number_given_while_the_visibility_was_fresh_still_reaches_the_header_afterwards() {
+    let key = "vibe-work-secret-7a7a7a7a7a7a7a02";
+    let value = "fictional freshness fixture value 0002";
+    register_named(SecretKind::VaultValue, key, value);
+    let number = entry_marker(SecretKind::VaultValue, key);
+    let given = format!("[secret withheld: {number}]");
+    let answer = format!("title {given}, value {value}");
+    let (body, names) = scrub_named_at(answer.as_bytes(), false, late()).unwrap();
+    let items: Vec<String> = names.iter().map(WithheldName::header_item).collect();
+    // The earlier number stays named, and the occurrence found now carries the bare marker.
+    assert!(items.contains(&number), "{items:?}");
+    assert!(items.contains(&"vault".to_owned()), "{items:?}");
+    let body = String::from_utf8(body).unwrap();
+    assert!(!body.contains(value) && body.contains(&given), "{body}");
 }

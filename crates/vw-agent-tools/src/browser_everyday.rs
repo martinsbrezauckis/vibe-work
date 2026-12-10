@@ -19,7 +19,7 @@ pub(crate) fn extend(tools: &mut [Value]) {
     for (key, schema) in [
         (
             "tabs",
-            json!({"type":"array","minItems":1,"maxItems":16,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":64},"description":"inspect_tabs: explicit built-in tab IDs from list_tabs."}),
+            json!({"type":"array","minItems":1,"maxItems":16,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":64},"description":"inspect_tabs: explicit Vibe Work browser tab IDs from list_tabs."}),
         ),
         (
             "format",

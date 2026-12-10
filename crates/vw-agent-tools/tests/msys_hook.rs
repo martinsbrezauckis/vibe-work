@@ -217,24 +217,30 @@ mod tests {
     fn non_windows_hook_leaves_msys_spelling_unchanged() {
         #[cfg(target_os = "macos")]
         let temp = {
-            // The default temp folder is spelled through the `/var` link. A caller that exported the
-            // canonical `/private/var` spelling (the public check does) is mapped back to the linked
-            // spelling, so this test always crosses the link.
+            // This test must cross a symlinked ancestor whatever TMPDIR is. The default temp folder is spelled
+            // through the `/var` link; a caller that exported the canonical `/private/var` or `/private/tmp`
+            // spelling is mapped back to the linked spelling. A temp folder with no linked top folder (an
+            // external drive) falls back to `/tmp`, itself a link to `/private/tmp`.
             let temp = std::env::temp_dir();
             let temp = match temp.strip_prefix("/private") {
                 Ok(linked) => Path::new("/").join(linked),
                 Err(_) => temp,
             };
+            let is_link = |top: &str| {
+                std::fs::symlink_metadata(top).is_ok_and(|m| m.file_type().is_symlink())
+            };
+            let top = temp
+                .components()
+                .nth(1)
+                .map(|c| Path::new("/").join(c.as_os_str()));
+            let temp = match top {
+                Some(top) if is_link(&top.to_string_lossy()) => temp,
+                _ => Path::new("/tmp").to_path_buf(),
+            };
+            let top = Path::new("/").join(temp.components().nth(1).unwrap().as_os_str());
             assert!(
-                temp.starts_with("/var"),
-                "default macOS temp folder: {temp:?}"
-            );
-            assert!(
-                std::fs::symlink_metadata("/var")
-                    .unwrap()
-                    .file_type()
-                    .is_symlink(),
-                "the default /var ancestor must be linked"
+                is_link(&top.to_string_lossy()),
+                "the temp folder's top ancestor must be linked: {temp:?}"
             );
             temp
         };

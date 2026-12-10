@@ -230,10 +230,8 @@ mod tests {
     #[test]
     fn a_watched_process_exit_is_reported_at_once() {
         let (watch, exits) = watcher();
-        let mut child = std::process::Command::new("/bin/sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
+        let mut child =
+            crate::test_spawn::spawn(std::process::Command::new("/bin/sleep").arg("30")).unwrap();
         let process = crate::os::identity(child.id()).expect("the child runs");
         watch.watch(&[process]);
         assert!(
@@ -260,7 +258,8 @@ mod tests {
     #[test]
     fn a_process_gone_before_the_watch_is_reported_at_once() {
         let (watch, exits) = watcher();
-        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let mut child =
+            crate::test_spawn::spawn(&mut std::process::Command::new("/usr/bin/true")).unwrap();
         let process = crate::os::identity(child.id());
         let _ = child.wait();
         let gone = process.unwrap_or(crate::types::ProcessRef {

@@ -15,8 +15,25 @@ use branch::{
 };
 
 /// Reads one `git` command (`args` after `git`). Returns true when a global option (`-C`, `--git-dir`,
-/// `--work-tree`, `--namespace`) points it at another repository or folder.
-pub(crate) fn git(args: &[&str], elsewhere: bool, switched: &mut bool, mut sink: Sink<'_>) -> bool {
+/// `--work-tree`, `--namespace`) points it at another repository or folder. `base` is the folders the shell moved
+/// through before it (`None`: computed at run time) and `git_dir_variable` the value of `GIT_DIR` the command gets.
+pub(crate) fn git(
+    args: &[&str],
+    elsewhere: bool,
+    base: Option<&[String]>,
+    git_dir_variable: Option<&str>,
+    switched: &mut bool,
+    mut sink: Sink<'_>,
+) -> bool {
+    // `base` plus Git's own `-C` folders; `None` once one of them is computed at run time.
+    let mut dirs = base.map(<[String]>::to_vec);
+    let mut chain = |path: &str| {
+        if !crate::gitparse::literal_path(path) {
+            dirs = None;
+        } else if let Some(list) = dirs.as_mut() {
+            list.push(path.to_owned());
+        }
+    };
     let mut away = elsewhere;
     let mut flagged = false;
     let mut i = 0;
@@ -43,6 +60,9 @@ pub(crate) fn git(args: &[&str], elsewhere: bool, switched: &mut bool, mut sink:
                 i += 2;
             }
             "-C" | "--namespace" => {
+                if *a == "-C" {
+                    chain(args.get(i + 1).copied().unwrap_or(""));
+                }
                 away = true;
                 flagged = true;
                 i += 2;
@@ -71,6 +91,7 @@ pub(crate) fn git(args: &[&str], elsewhere: bool, switched: &mut bool, mut sink:
                 i += 1;
             }
             _ if a.starts_with("-C") => {
+                chain(&a[2..]);
                 away = true;
                 flagged = true;
                 i += 1;
@@ -91,7 +112,24 @@ pub(crate) fn git(args: &[&str], elsewhere: bool, switched: &mut bool, mut sink:
     let start = sink.len();
     subcommand(sub, rest, away, switched, &mut sink);
     sink.paths(start, git_dir, work_tree);
+    let (dirs, repo_dir) = named_repository(dirs, git_dir.or(git_dir_variable));
+    sink.place(start, dirs.as_deref(), repo_dir);
     flagged
+}
+
+/// The folders and the repository a commit uses, given the repository `--git-dir`, else `GIT_DIR` (the option wins,
+/// as in Git) names, read from the folder after the `-C`s. `--work-tree` and `GIT_WORK_TREE` alone only move the
+/// working files: Git still finds the repository from the folder. A path computed at run time cannot be resolved
+/// here: the operation keeps the reading of the folder the shell started in.
+fn named_repository(
+    dirs: Option<Vec<String>>,
+    git_dir: Option<&str>,
+) -> (Option<Vec<String>>, Option<&str>) {
+    match git_dir {
+        Some(path) if crate::gitparse::literal_path(path) => (dirs, Some(path)),
+        Some(_) => (None, None),
+        None => (dirs, None),
+    }
 }
 
 /// A `-c key=value` / `--config-env key=VAR` option: an identity key sets the user's identity for this command.

@@ -426,17 +426,10 @@ async fn call_prepared(
                 .unwrap_or(reason)
         })?;
     super::person_stop::read_stop_behind(shared, tool, &answer).await;
+    let mut own_pending = false;
     if request {
-        answer = super::session_start::fresh(
-            shared,
-            session,
-            browser,
-            &pending,
-            &output_request,
-            answer,
-        )
-        .await?;
-        confirm_open_answer(shared, session, &output_request, &answer)?;
+        (answer, own_pending) =
+            settle_open(shared, session, browser, &pending, &output_request, answer).await?;
     }
     scope_result(
         shared,
@@ -451,10 +444,35 @@ async fn call_prepared(
         super::page_plan_catalog::decorate(answer.value_mut(), output_request["action"].as_str());
     }
     super::check::annotate_modes(shared, session, tool, &output_request, answer.value_mut());
-    if let Some(reply) = super::availability::after_call(shared, browser, tool, request, &answer) {
+    if let Some(reply) =
+        super::availability::after_call(shared, browser, tool, request, &answer, own_pending)
+    {
         return Ok(reply);
     }
     super::output_cache::for_model(shared, session, &output_request, answer, tool, clamped)
+}
+
+/// An open's answer: the helper's fresh-start retries, the uncertain-open fence, and whether the answer only says that
+/// this chat's own session still waits for its timed-out action's cancel (then it is neither fenced nor a reconnect).
+async fn settle_open(
+    shared: &Arc<Shared>,
+    session: &str,
+    browser: Browser,
+    pending: &super::person_stop::PendingCall,
+    output_request: &Value,
+    answer: owner::Answer,
+) -> Result<(owner::Answer, bool), String> {
+    let answer =
+        super::session_start::fresh(shared, session, browser, pending, output_request, answer)
+            .await?;
+    confirm_open_answer(shared, session, output_request, &answer)?;
+    let own = super::profile_bindings::own_cancel_pending(
+        &shared.chrome_control,
+        session,
+        output_request["profileId"].as_str(),
+        answer.value(),
+    );
+    Ok((answer, own))
 }
 
 #[cfg(test)]

@@ -31,7 +31,9 @@ fn stop(harness: &Harness, stopped: &AtomicBool) {
 #[test]
 fn a_slow_read_does_not_hold_other_callers() {
     let harness = Harness::new();
-    std::fs::write(harness.cwd.path().join("sleep-ms"), "3000").unwrap();
+    // The slow run holds until released: the proof is ordering (the quick caller is answered while the slow run
+    // is provably still running), not a wall-clock bound that a slow process start on a busy host would break.
+    std::fs::write(harness.cwd.path().join("hold"), "").unwrap();
     let quick = tempfile::tempdir().unwrap();
     let stopped = AtomicBool::new(false);
     std::thread::scope(|scope| {
@@ -43,28 +45,35 @@ fn a_slow_read_does_not_hold_other_callers() {
             )
             .unwrap()
         });
-        // Give the slow run time to start before the quick one connects.
-        std::thread::sleep(Duration::from_millis(500));
+        // Wait (bounded) until the slow run reports that gh is running and holding.
         let started = Instant::now();
-        let reply = call(
-            harness.broker.endpoint(),
-            &Request {
-                argv: vec!["repo".into(), "view".into(), "owner/quick".into()],
-                cwd: quick.path().to_owned(),
-            },
-        )
-        .unwrap();
-        let waited = started.elapsed();
+        while !harness.cwd.path().join("held").exists()
+            && started.elapsed() < Duration::from_secs(60)
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let held = harness.cwd.path().join("held").exists();
+        let reply = held.then(|| {
+            call(
+                harness.broker.endpoint(),
+                &Request {
+                    argv: vec!["repo".into(), "view".into(), "owner/quick".into()],
+                    cwd: quick.path().to_owned(),
+                },
+            )
+            .unwrap()
+        });
         let slow_busy = !slow.is_finished();
+        // Release the slow run and stop serving before any assertion, so a failure never leaves the scope waiting.
+        std::fs::write(harness.cwd.path().join("release"), "").unwrap();
         let slow_reply = slow.join().unwrap();
-        // Stop serving before any assertion, so a failure never leaves the scope waiting on accept.
         stop(&harness, &stopped);
-        assert_eq!(reply.exit_code, 0);
+        assert!(held, "the slow gh run never started");
+        assert_eq!(reply.unwrap().exit_code, 0);
         assert!(
             slow_busy,
-            "the quick read was answered while the slow run was busy (waited {waited:?})"
+            "the quick read was answered only after the slow run had finished"
         );
-        assert!(waited < Duration::from_millis(2000), "waited {waited:?}");
         assert_eq!(slow_reply.exit_code, 0);
         server.join().unwrap();
     });

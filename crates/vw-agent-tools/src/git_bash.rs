@@ -45,7 +45,8 @@ pub(crate) fn run_real(kind: crate::shell_find::Kind, env_real: &str, label: &st
             );
             return ExitCode::from(NOT_FOUND);
         };
-        match vw_platform::kill_job::run_in_kill_job(&real, &[crate::agent_env::GIT_STDIN_VAR]) {
+        let app_owned = std::env::var_os(env_real).is_some();
+        match vw_platform::kill_job::run_in_kill_job(&real, &left_out(app_owned)) {
             // Windows exit codes are 32 bits (an NTSTATUS such as 0xC000013A); passed on unchanged.
             Ok(code) => std::process::exit(i32::from_ne_bytes(code.to_ne_bytes())),
             Err(error) => {
@@ -62,6 +63,19 @@ pub(crate) fn run_real(kind: crate::shell_find::Kind, env_real: &str, label: &st
     }
 }
 
+/// The environment names the real shell does not inherit. The server's git input redirect always goes (see the module
+/// documentation). `app_owned` is true when this program was started by Vibe Work's own Vibe server (`ENV_REAL` is
+/// set there): then Vibe Work's service tokens go too ([`crate::agent_env::SERVICE_TOKEN_VARS`]). A Vibe CLI the person
+/// started themselves has no `ENV_REAL`, and its `MISTRAL_API_KEY` is the person's own, so it stays.
+#[cfg(any(windows, test))]
+fn left_out(app_owned: bool) -> Vec<&'static str> {
+    let mut names = vec![crate::agent_env::GIT_STDIN_VAR];
+    if app_owned {
+        names.extend(crate::agent_env::SERVICE_TOKEN_VARS);
+    }
+    names
+}
+
 /// The real shell: `env_real`'s program, else the one Vibe would find (a Vibe CLI started outside Vibe Work reads our
 /// `shell` line without the app's variable). Never this program (a copy of it would start itself without end).
 #[cfg(windows)]
@@ -71,4 +85,27 @@ fn real_program(kind: crate::shell_find::Kind, env_real: &str) -> Option<std::pa
         candidate.is_file() && std::fs::canonicalize(candidate).is_ok_and(|real| real != me)
     };
     crate::shell_find::resolve_real(kind, env_real, |name| std::env::var(name).ok(), usable)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_env::{GIT_STDIN_VAR, SERVICE_TOKEN_VARS};
+
+    #[test]
+    fn the_apps_agent_shells_do_not_inherit_the_service_tokens() {
+        let names = left_out(true);
+        assert!(names.contains(&GIT_STDIN_VAR), "{names:?}");
+        for token in SERVICE_TOKEN_VARS {
+            assert!(
+                names.contains(&token),
+                "{token} reaches the shell: {names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cli_the_person_started_keeps_its_own_key() {
+        assert_eq!(left_out(false), [GIT_STDIN_VAR]);
+    }
 }

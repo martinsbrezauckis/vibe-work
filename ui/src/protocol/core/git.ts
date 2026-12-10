@@ -279,7 +279,12 @@ existing: PrCard | null,
 /**
  * The sentence the confirmation shows.
  */
-sentence: string, };
+sentence: string,
+/**
+ * Git could not list the branch's commits, so `title` and `body` were drafted without them. The dialog says so
+ * beside the fields; the same sentence is raised once as an alert (`PullRequestDraftPartial`).
+ */
+commitsUnavailable?: boolean, };
 
 export type PrCreatedView = {
 /**

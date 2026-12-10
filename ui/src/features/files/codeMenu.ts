@@ -6,6 +6,7 @@
  * Called by: FileTab (editor and viewer) and SavedComparison (both sides of a compare).
  */
 import { writeClipboard } from "../../state/clipboard";
+import { fileName } from "../../state/pathText";
 import { type MenuItem, menuGroups } from "../../components/RowMenu";
 import type { App } from "../shell/AppContext";
 import { copyText, pointChip } from "./fileMenu";
@@ -105,7 +106,7 @@ export function codeMenu(
       fileChip({
         path: absoluteFilePath(place.path, place.folder),
         project: place.folder,
-        name: place.path.split("/").at(-1) ?? place.path,
+        name: fileName(place.path),
         unsaved: place.unsaved,
         selection: range,
       }),

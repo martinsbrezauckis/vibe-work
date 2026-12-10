@@ -11,6 +11,7 @@ import { type ReactElement, type ReactNode } from "react";
 
 import { Modal } from "../../components/Modal";
 import { useStore } from "../../state/createStore";
+import { sizeText } from "../../state/sizeText";
 import { fileNote, hunkRange } from "./model";
 import type { Confirm } from "./store";
 import type { Changes } from "./store";
@@ -28,13 +29,6 @@ function Paths({ paths, all = false }: { paths: readonly string[]; all?: boolean
       {!all && paths.length > SHOWN && <li>and {String(paths.length - SHOWN)} more</li>}
     </ul>
   );
-}
-
-function size(bytes: number): string {
-  if (bytes === 0) return "0 KB";
-  return bytes >= 1024 * 1024
-    ? `${(bytes / (1024 * 1024)).toFixed(1)} MB`
-    : `${String(Math.max(1, Math.round(bytes / 1024)))} KB`;
 }
 
 function content(confirm: Confirm): { title: string; action: string; body: ReactNode } {
@@ -193,8 +187,8 @@ function content(confirm: Confirm): { title: string; action: string; body: React
               Vibe Work starts keeping versions of{" "}
               <span className="mono">{confirm.plan.folder}</span> and saves a first version of{" "}
               {confirm.plan.files === 1 ? "its" : "all"} {confirm.plan.files}{" "}
-              {confirm.plan.files === 1 ? "file" : "files"} ({size(confirm.plan.bytes)}). This uses
-              git; nothing leaves this computer.
+              {confirm.plan.files === 1 ? "file" : "files"} ({sizeText(confirm.plan.bytes)}). This
+              uses git; nothing leaves this computer.
             </p>
             {confirm.plan.generated.length > 0 && (
               <>

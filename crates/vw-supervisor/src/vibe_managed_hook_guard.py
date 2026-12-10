@@ -112,7 +112,10 @@ def install_managed_hook_guard():
             ordinary, harness_files=harness_files, cwd=cwd,
             plugin_hooks=plugin_hooks, session_plugins=session_plugins,
         )
-        host = [ForeignHookDefinition(
+        # The allowed-note hook is the only host hook the post-tool note guard trusts; its definition comes from there,
+        # built from the validated host list, never from a hook file.
+        host = [(host_note_definition if hook.name == post_name and hook.type.value == "post_tool"  # noqa: F821 - launch.rs prepends vibe_post_tool_note.py
+                 else ForeignHookDefinition)(
             name=hook.name, point=hook.type.value, command=hook.command, source="user",
             match=hook.match, timeout_s=hook.timeout, strict=hook.strict,
         ) for hook in managed]

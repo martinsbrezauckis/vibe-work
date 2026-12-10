@@ -27,8 +27,15 @@
   gap: 8px;
   align-items: center;
 }
-.lib-ask-row input,
-.lib-new input {
+/* The name field has its label above, so the row lines its items up on the bottom edge. */
+.lib-new {
+  align-items: flex-end;
+}
+.lib-new-name {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+.lib-ask-row input {
   flex: 1 1 220px;
   min-width: 0;
   background: var(--bg);
@@ -130,7 +137,7 @@
   font-size: var(--text-base);
 }
 /* "Make library" is a real button next to the field (it read as plain text). */
-.lib-side .lib-new input {
+.lib-side .lib-new .lib-new-name {
   flex-basis: 100%;
 }
 .lib-detail {

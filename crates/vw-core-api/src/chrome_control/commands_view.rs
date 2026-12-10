@@ -1,11 +1,53 @@
 //! The Settings browser card and the agent's view of Your Chrome: one read of the connection, setup and profile
-//! state (`view`, `addon`). Read-only; called by commands, status publishing and the agent tools.
+//! state (`view`, `addon`, `edge_addon`). Read-only; called by commands, status publishing and the agent tools.
 use super::commands::store_review;
 use super::{ChromeControlView, PairingState, agent_browser::Browser, setup};
 use vw_platform::sync::LockRecover;
 
+#[cfg(test)]
+thread_local! {
+    static COMPLETE_VIEWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn view(shared: &crate::core::Shared) -> ChromeControlView {
+    #[cfg(test)]
+    COMPLETE_VIEWS.with(|reads| reads.set(reads.get() + 1));
     super::profile_presence::prune(shared);
+    let chrome = &shared.chrome_control;
+    let setup = chrome_setup(shared);
+    let selections = chrome.selections.lock_or_recover();
+    let edge =
+        cfg!(feature = "your-edge").then(|| Box::new(edge_setup(shared, setup.store_review)));
+    ChromeControlView {
+        browser_preferences: Some(shared.browser_settings.view(shared.preview.is_some())),
+        firefox: super::firefox_commands::setup_view(shared),
+        safari: super::safari::view(shared),
+        edge,
+        pending_selections: selections.ids(),
+        selection_error: selections.error.clone(),
+        enabled: chrome.enabled(),
+        edge_enabled: cfg!(feature = "your-edge").then(|| chrome.edge_enabled()),
+        firefox_enabled: cfg!(feature = "your-firefox").then(|| chrome.firefox_enabled()),
+        firefox_sharing: cfg!(feature = "your-firefox")
+            .then(|| super::firefox_sharing::shown(shared))
+            .flatten(),
+        local_network: true,
+        local_network_applied: true,
+        work: super::work::view(chrome),
+        paired_profiles: super::profiles::optional_view(shared),
+        chat_profiles: super::profile_selection::view(chrome),
+        wayland_clipboard: super::wayland_clipboard::view(
+            &super::wayland_clipboard::Environment::current(),
+        )
+        .map(Box::new),
+        frame_colours: Some(super::frames::colours(shared))
+            .filter(|colours| !colours.is_empty())
+            .map(Box::new),
+        setup,
+    }
+}
+
+fn chrome_setup(shared: &crate::core::Shared) -> setup::ChromeSetupView {
     let chrome = &shared.chrome_control;
     let mut setup = setup::view(&chrome.config, chrome.dir(), &shared.instructions.own_home);
     setup.store_review = setup.state != setup::SetupState::Absent && store_review(shared);
@@ -38,78 +80,136 @@ pub(crate) fn view(shared: &crate::core::Shared) -> ChromeControlView {
         .load(std::sync::atomic::Ordering::SeqCst);
     setup.extension_left = (left && !external).then_some(true);
     setup.extension_restart = (left && external).then_some(true);
-    let selections = chrome.selections.lock_or_recover();
-    let edge = cfg!(feature = "your-edge").then(|| {
-        let mut edge = setup::view_for(
-            &chrome.config,
-            chrome.dir(),
-            &shared.instructions.own_home,
-            "Microsoft Edge",
-        );
-        edge.store_review = setup.store_review;
-        let pairing = chrome.owner.edge_pairing.lock_or_recover();
-        // Like Chrome, a broken shared helper keeps its reinstall diagnosis ahead of pairing state.
-        if edge.package && edge.state != setup::SetupState::RepairRequired {
-            edge.pairing = if pairing.0 == PairingState::Unknown {
-                vw_vocabulary::texts::EDGE_NOT_CONNECTED.into()
-            } else {
-                pairing.0.label("Edge")
-            };
-            edge.fingerprint.clone_from(&pairing.1);
-        }
-        edge.pairing_state = pairing.0;
-        if edge.state == setup::SetupState::WaitingForExtension
-            && edge.pairing_state == PairingState::Paired
-        {
-            edge.state = setup::SetupState::ExtensionAdded;
-        }
-        if let Some(reason) = super::edge_policy::refusal(&chrome.config) {
-            edge.pairing = reason.into();
-            edge.pairing_state = PairingState::Blocked;
-        }
-        drop(pairing);
-        if chrome.config.is_macos() {
-            edge.profiles = super::installation::reported_profiles(shared, Browser::Edge);
-        }
-        edge.profile_names_refused = super::browser_data::refused(chrome, Browser::Edge);
-        edge.addon = Some(super::agent_browser::edge_addon(shared, &edge));
-        Box::new(edge)
-    });
-    ChromeControlView {
-        browser_preferences: Some(shared.browser_settings.view(shared.preview.is_some())),
-        firefox: super::firefox_commands::setup_view(shared),
-        safari: super::safari::view(shared),
-        edge,
-        pending_selections: selections.ids(),
-        selection_error: selections.error.clone(),
-        enabled: chrome.enabled(),
-        edge_enabled: cfg!(feature = "your-edge").then(|| chrome.edge_enabled()),
-        firefox_enabled: cfg!(feature = "your-firefox").then(|| chrome.firefox_enabled()),
-        firefox_sharing: cfg!(feature = "your-firefox")
-            .then(|| super::firefox_sharing::shown(shared))
-            .flatten(),
-        local_network: true,
-        local_network_applied: true,
-        work: super::work::view(chrome),
-        paired_profiles: super::profiles::optional_view(shared),
-        chat_profiles: super::profile_selection::view(chrome),
-        wayland_clipboard: super::wayland_clipboard::view(
-            &super::wayland_clipboard::Environment::current(),
-        )
-        .map(Box::new),
-        frame_colours: Some(super::frames::colours(shared))
-            .filter(|colours| !colours.is_empty())
-            .map(Box::new),
-        setup,
+    setup
+}
+
+fn edge_setup(shared: &crate::core::Shared, review: bool) -> setup::ChromeSetupView {
+    let chrome = &shared.chrome_control;
+    let mut edge = setup::view_for(
+        &chrome.config,
+        chrome.dir(),
+        &shared.instructions.own_home,
+        "Microsoft Edge",
+    );
+    edge.store_review = review;
+    let pairing = chrome.owner.edge_pairing.lock_or_recover();
+    // Like Chrome, a broken shared helper keeps its reinstall diagnosis ahead of pairing state.
+    if edge.package && edge.state != setup::SetupState::RepairRequired {
+        edge.pairing = if pairing.0 == PairingState::Unknown {
+            vw_vocabulary::texts::EDGE_NOT_CONNECTED.into()
+        } else {
+            pairing.0.label("Edge")
+        };
+        edge.fingerprint.clone_from(&pairing.1);
     }
+    edge.pairing_state = pairing.0;
+    if edge.state == setup::SetupState::WaitingForExtension
+        && edge.pairing_state == PairingState::Paired
+    {
+        edge.state = setup::SetupState::ExtensionAdded;
+    }
+    if let Some(reason) = super::edge_policy::refusal(&chrome.config) {
+        edge.pairing = reason.into();
+        edge.pairing_state = PairingState::Blocked;
+    }
+    drop(pairing);
+    if chrome.config.is_macos() {
+        edge.profiles = super::installation::reported_profiles(shared, Browser::Edge);
+    }
+    edge.profile_names_refused = super::browser_data::refused(chrome, Browser::Edge);
+    edge.addon = Some(super::agent_browser::edge_addon(shared, &edge));
+    edge
+}
+
+#[cfg(all(test, feature = "your-edge"))]
+#[tokio::test]
+async fn edge_action_does_not_rebuild_unrelated_browser_cards() {
+    let core = crate::chrome_control::output_tests::core("edge-action-card-reads").await;
+    let expected = view(&core.shared).edge.and_then(|edge| edge.addon).unwrap();
+    COMPLETE_VIEWS.with(|reads| reads.set(0));
+    assert_eq!(Browser::Edge.addon(&core.shared), expected);
+    assert_eq!(COMPLETE_VIEWS.with(std::cell::Cell::get), 0);
+    core.shutdown().await;
+}
+
+#[cfg(all(test, feature = "your-edge"))]
+#[tokio::test]
+async fn action_reply_does_not_rebuild_settings_while_inventory_and_owner_events_do() {
+    let core = crate::chrome_control::output_tests::core("action-reply-settings-view").await;
+    let weak = std::sync::Arc::downgrade(&core.shared);
+    COMPLETE_VIEWS.with(|reads| reads.set(0));
+    super::owner::update_pairing(
+        &weak,
+        &serde_json::json!({"structuredContent":{"status":"completed","data":{}}}),
+    );
+    assert_eq!(
+        COMPLETE_VIEWS.with(std::cell::Cell::get),
+        0,
+        "ordinary action receipts carry no setup change"
+    );
+    super::owner::update_pairing(
+        &weak,
+        &serde_json::json!({"structuredContent":{"profileId":"edge:one","status":"failed","error":{"code":"TARGET_CLOSED"}}}),
+    );
+    assert_eq!(
+        COMPLETE_VIEWS.with(std::cell::Cell::get),
+        0,
+        "an action failure is not a pairing event"
+    );
+    super::owner::update_pairing(
+        &weak,
+        &serde_json::json!({"structuredContent":{"profiles":[],"sessions":[]}}),
+    );
+    assert!(COMPLETE_VIEWS.with(std::cell::Cell::get) > 0);
+    COMPLETE_VIEWS.with(|reads| reads.set(0));
+    super::owner::update_pairing(
+        &weak,
+        &serde_json::json!({"structuredContent":{"profileId":"edge:one","error":{"code":"OWNER_APPROVAL_REQUIRED"}}}),
+    );
+    assert!(COMPLETE_VIEWS.with(std::cell::Cell::get) > 0);
+    core.shutdown().await;
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn chrome_action_does_not_rebuild_unrelated_browser_cards() {
+    let core = crate::chrome_control::output_tests::core("chrome-action-card-reads").await;
+    let expected = view(&core.shared).setup.addon.unwrap();
+    COMPLETE_VIEWS.with(|reads| reads.set(0));
+    assert_eq!(Browser::Chrome.addon(&core.shared), expected);
+    assert_eq!(COMPLETE_VIEWS.with(std::cell::Cell::get), 0);
+    core.shutdown().await;
 }
 
 /// Your Chrome's state now (the card's and the agent's).
 pub(crate) fn addon(shared: &crate::core::Shared) -> super::AddonView {
-    view(shared)
-        .setup
+    super::profile_presence::prune(shared);
+    chrome_setup(shared)
         .addon
         .unwrap_or_else(|| super::addon::view(super::AddonState::NotConnected, ""))
+}
+
+pub(crate) fn edge_addon(shared: &crate::core::Shared) -> super::AddonView {
+    if !cfg!(feature = "your-edge") {
+        return super::addon::view_for(
+            super::AddonState::Unavailable,
+            setup::absent_for(true),
+            Browser::Edge,
+        );
+    }
+    super::profile_presence::prune(shared);
+    edge_setup(
+        shared,
+        shared.chrome_control.config.available() && store_review(shared),
+    )
+    .addon
+    .unwrap_or_else(|| {
+        super::addon::view_for(
+            super::AddonState::Unavailable,
+            setup::absent_for(true),
+            Browser::Edge,
+        )
+    })
 }
 
 /// A confirmed earlier-installation link outranks every other state (not set up, still-live pairing): the card says

@@ -39,6 +39,7 @@ export function SettingsNav(): ReactElement {
     chrome?.edge !== undefined,
     chrome?.firefox !== undefined,
     chrome?.safari !== undefined,
+    chrome?.waylandClipboard !== undefined,
   ).filter((r) => offered.some((c) => c.id === r.category));
   const searching = view.query.trim() !== "";
   const widen = () => {

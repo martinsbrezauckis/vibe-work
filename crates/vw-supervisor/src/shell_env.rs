@@ -1,5 +1,11 @@
 //! Prepares the app-owned startup file for agent Bash commands. Depends on std and config; called by the
 //! launcher and environment builder. Only non-interactive child shells source this file.
+//! The file also removes Vibe Work's service tokens (`MISTRAL_API_KEY`, the proxy token, and `VW_MCP_TOKEN`) from the
+//! shell: Vibe starts each agent command with a copy of the server's environment, and only the server needs them.
+//! This file reaches only a bash; the launcher's command-environment guard (`vibe_command_env_guard.py`) removes them
+//! where Vibe starts the command, whatever shell it picked. A command that reads `/proc/<server pid>/environ` or runs
+//! `ps eww` as the same user can still reach them: this is no isolation from same-user processes (the sandbox is a
+//! later step).
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -12,6 +18,15 @@ use std::sync::atomic::{AtomicU32, Ordering};
 const STARTUP: &str = "# Agent command shells must report failures anywhere in a pipeline.\nset -o pipefail\n\
 # The server's GIT_REDIRECT_STDIN=NUL (Windows) must not empty input the command pipes into git.\n\
 unset GIT_REDIRECT_STDIN\n";
+
+/// The startup file's text: [`STARTUP`], then the removal of Vibe Work's service tokens. The server holds them and Vibe
+/// copies its whole environment into every agent command, which has no use for them.
+fn startup_text() -> String {
+    format!(
+        "{STARTUP}# Vibe Work's service tokens belong to the server, not to the commands it runs.\nunset {}\n",
+        vw_agent_tools::agent_env::SERVICE_TOKEN_VARS.join(" ")
+    )
+}
 
 pub(crate) fn path(home: &Path) -> PathBuf {
     home.join("agent-shell.bash")
@@ -37,7 +52,7 @@ fn write(home: &Path) -> std::io::Result<()> {
         .create_new(true)
         .open(&temp)?;
     let result = (|| {
-        file.write_all(STARTUP.as_bytes())?;
+        file.write_all(startup_text().as_bytes())?;
         drop(file);
         // Replace the directory entry without following a planted startup-file symlink.
         std::fs::rename(&temp, path(home))
@@ -71,6 +86,60 @@ mod tests {
                 .any(|line| line == format!("unset {}", vw_agent_tools::agent_env::GIT_STDIN_VAR)),
             "startup file:\n{text}"
         );
+    }
+
+    #[test]
+    fn the_names_the_shell_drops_are_the_ones_the_server_gets() {
+        assert_eq!(
+            vw_agent_tools::agent_env::SERVICE_TOKEN_VARS,
+            [crate::env::API_KEY_VAR, crate::env::MCP_TOKEN_VAR]
+        );
+    }
+
+    /// Vibe starts each agent command with a copy of the server's whole environment (`vibe/core/utils/shell.py`
+    /// `_shell_environment`, `{**os.environ}`), and the server carries Vibe Work's service tokens: the proxy token as
+    /// `MISTRAL_API_KEY` and the MCP forwarder token. An ordinary command must not read them, in the shell or in a
+    /// program or `sh` it starts. The control run without the start-up file proves the environment carried them.
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_bash_command_cannot_read_the_service_tokens() {
+        const KEY: &str = "vw-test-proxy-token-0123456789abcdef";
+        const MCP: &str = "vw-test-mcp-token-fedcba9876543210";
+        let home = scratch("tokens");
+        prepare(&home).unwrap();
+        let key = crate::env::ApiKey::new(KEY);
+        let mcp = crate::env::ApiKey::new(MCP);
+        let env = crate::env::build_env(&crate::env::EnvPlan {
+            parent: Vec::new(),
+            extra: &[],
+            vibe_home: &home,
+            home: Some(&home),
+            key: Some(&key),
+            mcp_token: Some(&mcp),
+        })
+        .unwrap();
+        let probe = "printf '%s|%s|' \"${MISTRAL_API_KEY-unset}\" \"${VW_MCP_TOKEN-unset}\"; \
+                     sh -c 'printf \"%s|%s\" \"${MISTRAL_API_KEY-unset}\" \"${VW_MCP_TOKEN-unset}\"'";
+        let run = |env: Vec<(std::ffi::OsString, std::ffi::OsString)>| {
+            let out = std::process::Command::new("/bin/bash")
+                .args(["-c", probe])
+                .env_clear()
+                .envs(env)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let without_startup: Vec<_> = env
+            .iter()
+            .filter(|(name, _)| name != "BASH_ENV")
+            .cloned()
+            .collect();
+        let control = run(without_startup);
+        let seen = run(env);
+        std::fs::remove_dir_all(&home).unwrap();
+        assert_eq!(control, format!("{KEY}|{MCP}|{KEY}|{MCP}"), "control run");
+        assert_eq!(seen, "unset|unset|unset|unset");
     }
 
     /// The same as Vibe runs an agent command (`<bash> -c <command>`): the variable the server has is gone.

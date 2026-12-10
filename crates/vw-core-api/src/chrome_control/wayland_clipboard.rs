@@ -109,7 +109,7 @@ pub(super) fn view(env: &Environment) -> Option<WaylandClipboardView> {
     }
     let command = install_command(&env.system_dirs)
         .is_none()
-        .then(|| format!("Install the {PACKAGE} package with your system's package manager."));
+        .then(|| BY_HAND.to_owned());
     Some(WaylandClipboardView { command })
 }
 
@@ -187,22 +187,47 @@ impl Runner for System {
 }
 
 /// Installs the package, then reports whether the line is gone. Never runs anything when the line does not apply
-/// or no package manager is known.
+/// or no package manager is known. Each refusal says what happened, that nothing was installed (or what is left),
+/// and what to do next, in one or two plain sentences.
 pub(super) fn install(env: &Environment, runner: &impl Runner) -> Result<(), String> {
-    let Some(WaylandClipboardView { command: None }) = view(env) else {
-        return Err("Clipboard writes in Wayland browsers do not need an install here.".into());
-    };
-    let argv = install_command(&env.system_dirs)
-        .ok_or_else(|| "No package manager was found to install wl-clipboard.".to_owned())?;
+    match view(env) {
+        None => {
+            return Err(
+                "Nothing was installed. wl-clipboard is already available, or this is not a Wayland session."
+                    .into(),
+            );
+        }
+        Some(WaylandClipboardView { command: Some(_) }) => return Err(no_manager()),
+        Some(WaylandClipboardView { command: None }) => {}
+    }
+    let argv = install_command(&env.system_dirs).ok_or_else(no_manager)?;
     match runner.run(&argv) {
         Ok(true) => {}
-        Ok(false) => return Err("The wl-clipboard install did not finish.".into()),
-        Err(_) => return Err("The system's install prompt could not be started.".into()),
+        Ok(false) => {
+            return Err(
+                "The wl-clipboard install did not finish. Choose Install to try again.".into(),
+            );
+        }
+        Err(_) => {
+            return Err(format!(
+                "The system's password prompt could not be started, so nothing was installed. {BY_HAND}"
+            ));
+        }
     }
     if view(env).is_some() {
-        return Err("wl-clipboard is still not available after the install.".into());
+        return Err(format!(
+            "wl-clipboard is still missing after the install. {BY_HAND}"
+        ));
     }
     Ok(())
+}
+
+/// The next step when the button cannot do the install.
+const BY_HAND: &str = "Install the wl-clipboard package with your system's package manager.";
+
+/// No known package manager: nothing was installed.
+fn no_manager() -> String {
+    format!("No package manager was found, so nothing was installed. {BY_HAND}")
 }
 
 #[cfg(test)]

@@ -46,6 +46,12 @@ pub(super) async fn open(core: &crate::Core, profile: &str) -> Result<Value, Str
     .await
 }
 
+#[path = "cancel_gateway_names_tests.rs"]
+mod cancel_gateway_names_tests;
+#[path = "cancel_pending_open_tests.rs"]
+mod cancel_pending_open_tests;
+#[path = "cancel_wait_open_tests.rs"]
+mod cancel_wait_open_tests;
 #[path = "failed_open_tests.rs"]
 mod failed_open_tests;
 #[path = "profile_binding_storage_tests.rs"]
@@ -204,7 +210,7 @@ async fn agent_cannot_replace_the_chats_profile_binding() {
             error.contains("Not run:")
                 && error.contains("Chrome")
                 && error.contains("Close that browser session first")
-                && error.contains("built-in browser in parallel")
+                && error.contains("Vibe Work browser in parallel")
                 && !error.contains("new chat"),
             "{error}"
         );
@@ -217,7 +223,7 @@ async fn agent_cannot_replace_the_chats_profile_binding() {
         .unwrap_or_default();
     assert!(
         selection.contains("Close that browser session")
-            && selection.contains("built-in browser is available in parallel"),
+            && selection.contains("Vibe Work browser is available in parallel"),
         "{selection}"
     );
     assert_eq!(

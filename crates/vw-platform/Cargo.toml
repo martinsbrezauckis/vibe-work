@@ -115,6 +115,9 @@ block2 = "0.6"
 libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
+# The agent shells' jobs are `win32job::Job`s (vw-agent-tools); `kill_job::terminate_job` ends one through its handle.
+# Same crate and version as vw-agent-tools and vw-terminal, already in the lockfile.
+win32job = { workspace = true }
 # Atomic browser registration transactions, shared by setup and removal.
 winreg = { workspace = true, features = ["transactions"] }
 # WebView2 DevTools screenshot (webview.rs, feature `webview`). Same version as wry 0.57 (lockfile).
@@ -139,7 +142,7 @@ windows-core = "0.62"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb = "0.13"
-libappindicator = { version = "0.9", optional = true }
+libappindicator = { version = "0.10", optional = true }
 png = { workspace = true, optional = true }
 # Bounded StatusNotifier watcher/host detection; same pure-Rust bus transport as notify-rust.
 zbus = "5.19"
@@ -154,10 +157,10 @@ libc = { workspace = true }
 dbus = "0.9"
 # Native click delivery on the Tauri child WebKitGTK widget, using GTK's event queue.
 gtk = { workspace = true, optional = true }
-gdk = { version = "0.18", optional = true }
+gdk = { version = "0.19", optional = true }
 glib = { workspace = true, optional = true }
 webkit2gtk = { workspace = true, optional = true, features = ["v2_40"] }
-javascriptcore-rs = { version = "1.1.2", optional = true }
+javascriptcore-rs = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 # Process hardening without our own `unsafe`: safe wrappers for prctl/setrlimit.

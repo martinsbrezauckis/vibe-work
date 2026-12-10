@@ -2,7 +2,7 @@
  * One core-backed snapshot for the vault's cryptographic lock and the agent's secrets/MCP pause.
  * Shared by the Vault header, status bar and Account controls; core events refresh the snapshot.
  */
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useRef } from "react";
 
 import { toCallError } from "../../protocol/client/types";
 import { createStore, useStore, type Store } from "../../state/createStore";
@@ -81,6 +81,14 @@ export function useVaultAccess() {
   const blocked = useKeyUi(vaultReadiness);
   const keyBusy = useKeyUi((s) => s.busy);
   useEffect(() => shared?.watch(), [shared]);
+  // A saved-keys read that failed and then succeeds (Try again) sends no vault event, so the snapshot taken while the
+  // vault was unreadable would stay ("Agent secrets: unavailable"). Read it again at that moment, as an event would.
+  const offersProblem = useKeyUi((s) => s.offersProblem);
+  const hadOffersProblem = useRef(false);
+  useEffect(() => {
+    if (hadOffersProblem.current && offersProblem === null) void shared?.refresh();
+    hadOffersProblem.current = offersProblem !== null;
+  }, [offersProblem, shared]);
 
   const vaultLocked =
     keyState === "locked" || snapshot.access?.unlocked === false || blocked !== null;

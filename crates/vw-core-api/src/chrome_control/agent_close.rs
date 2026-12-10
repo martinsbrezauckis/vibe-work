@@ -24,7 +24,7 @@ fn target(profile: &str) -> Result<Browser, String> {
         id if id.starts_with("chrome:") && id.len() > "chrome:".len() => Ok(Browser::Chrome),
         id if cfg!(feature = "your-edge") && id.starts_with("edge:") && id.len() > "edge:".len() => Ok(Browser::Edge),
         id if cfg!(feature = "your-safari") && id.starts_with("safari:") && id.len() > "safari:".len() => Ok(Browser::Safari),
-        _ => Err("Not run: close_browser needs an exact external profileId from this chat. It cannot close the built-in browser or the user's own Firefox. For the user's browser, stop this chat's session or use tabs.close_owned for its tabs.".into()),
+        _ => Err("Not run: close_browser needs an exact external profileId from this chat. It cannot close the Vibe Work browser or the user's own Firefox. For the user's browser, stop this chat's session or use tabs.close_owned for its tabs.".into()),
     }
 }
 

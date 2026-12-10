@@ -125,7 +125,11 @@ pub(super) async fn wait(
     session: &str,
     browser: Browser,
 ) -> Result<Option<Value>, String> {
-    if !browser.reconnectable(shared) || browser.addon(shared).state != AddonState::Connecting {
+    // The owner already has a live helper connection, so there is no reconnect wait to diagnose.
+    if super::availability::live(shared, browser)
+        || !browser.reconnectable(shared)
+        || browser.addon(shared).state != AddonState::Connecting
+    {
         return Ok(None);
     }
     let generation = crate::stops::generation(shared, session);
@@ -247,3 +251,29 @@ fn active(shared: &Shared, session: &str, browser: Browser, generation: u64) -> 
 #[cfg(all(test, feature = "your-edge"))]
 #[path = "reconnect_wake_tests.rs"]
 mod wake_tests;
+
+#[cfg(all(test, feature = "your-edge"))]
+#[tokio::test]
+async fn live_browser_skips_reconnect_card_read() {
+    let core = super::output_tests::core("live-reconnect-card-read").await;
+    let chrome = &core.shared.chrome_control;
+    chrome
+        .edge_paired_once
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    chrome.owner.edge_pairing.lock().unwrap().0 = super::PairingState::Paired;
+    assert!(Browser::Edge.reconnectable(&core.shared));
+    assert!(super::availability::live(&core.shared, Browser::Edge));
+    super::agent_browser::ADDON_READS.with(|reads| reads.set(0));
+    assert!(
+        wait(&core.shared, "s", Browser::Edge)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        super::agent_browser::ADDON_READS.with(std::cell::Cell::get),
+        0,
+        "a connected browser has no reconnect wait to diagnose"
+    );
+    core.shutdown().await;
+}

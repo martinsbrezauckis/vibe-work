@@ -168,10 +168,14 @@ export function createWorktrees(deps: {
     /** Runs a worktree request (views use it for options and suggestions). */
     run,
 
-    /** Count at app start and after creation/removal, including Debug API commands; no polling. */
+    /**
+     * Count at app start and after creation/removal, including Debug API commands; no polling. The list of leftover
+     * copies is read again too when a copy changed, so the sidebar's "Leftover copies" count follows at once.
+     */
     watch(): () => void {
       void countCopies();
       return core.listen((event) => {
+        if (event.type === "worktreesChanged") void actions.loadOrphans();
         if (
           event.type === "worktreesChanged" ||
           event.type === "lagged" ||
@@ -188,16 +192,15 @@ export function createWorktrees(deps: {
      * Chooses an existing copy for the next chat, without creating another copy. A folder a Debug API client names
      * is its choice, like Choose folder (folders are given as paths): before the folder is shown, the host runs this
      * exact `pickFolder` as the Debug API's under the request's grant (`ui_grants.rs`), so the copy form's reads
-     * that follow may trust it. Without a grant (from the window alone) it is refused and the folder counts as a
-     * session folder only.
+     * that follow may trust it. When the core refuses that pick, the call fails with its answer and the folder
+     * stays as it was: the client is never told a refused folder was chosen.
      */
     async newChatHere(
       path: string,
       copy: boolean | null = null,
       origin: "ui" | "debug-api" = "ui",
     ): Promise<void> {
-      if (origin === "debug-api")
-        await core.run({ type: "pickFolder", path }).catch(() => undefined);
+      if (origin === "debug-api") await core.run({ type: "pickFolder", path });
       const by = origin === "debug-api" ? "debug-api" : "session";
       forgetCopy();
       shell.actions.setNewFolder(path, by);

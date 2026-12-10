@@ -12,7 +12,7 @@ pub struct Request {
 impl Request {
     pub(crate) fn parse(args: &Value) -> Result<Self, String> {
         if args.get("networkIdle").is_some() {
-            return Err("The built-in browser does not expose complete network activity on every OS. Wait for a page element, text, address or load state instead.".into());
+            return Err("The Vibe Work browser does not expose complete network activity on every OS. Wait for a page element, text, address or load state instead.".into());
         }
         if args.get("expression").is_some() {
             return Err("The built-in wait does not execute arbitrary page scripts. Use a selector, ref, text, address or load state condition.".into());

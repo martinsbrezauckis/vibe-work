@@ -29,7 +29,7 @@ nix = { workspace = true, features = ["signal", "process", "user"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 # pidfd_open / pidfd_send_signal (safe API) to pin a stop target against pid reuse. Already in the lockfile
 # (1.1.5, through listeners' and tempfile's trees).
-rustix = { version = "1.1", default-features = false, features = ["std", "process"] }
+rustix = { version = "1.1", default-features = false, features = ["std", "process", "event"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # kqueue (EVFILT_PROC / NOTE_EXIT) for `exit_watch`: the same nix, one more feature (no new crate).

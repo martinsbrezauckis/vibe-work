@@ -4,11 +4,25 @@
   if (window.__vwPointGuard) return;
   let current = null;
   let keyboardFence = null;
+  // document.open() removes window listeners but keeps this isolated-world object. A fresh act must detect that
+  // loss before sending native input; reattaching now would place the guard behind the page's own listeners.
+  const nonce = new Uint32Array(4);
+  crypto.getRandomValues(nonce);
+  const PROBE = `vibe-work-point-guard-${Array.from(nonce, value => value.toString(16)).join("-")}`;
+  let probe = null, heard = false;
+  window.addEventListener(PROBE, event => { if (event === probe) heard = true; }, true);
   Object.defineProperty(window, "__vwPointGuard", { value: Object.freeze({
     set: guard => { current = guard; },
     clear: guard => { if (current === guard) current = null; },
     holdKeyboard: token => { keyboardFence = token; },
     releaseKeyboard: token => { if (keyboardFence === token) keyboardFence = null; },
+    canReport: () => {
+      heard = false;
+      probe = new Event(PROBE);
+      try { window.dispatchEvent(probe); return heard; }
+      catch { return false; }
+      finally { probe = null; }
+    },
   }) });
   // A document born during native dispatch has no receipt. Use its time origin, not registration/host
   // messages: after 300 ms new input is usable even if the host never discovers this document.

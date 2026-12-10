@@ -4,7 +4,8 @@
  * The status class, name, target and expandable output use labels from Vibe's display fields and status from Vibe's state enum (not
  * guessed from free text), body per kind (`StepBody`).
  * Adapted from ShellX.
- * A finished Chrome Control step also shows its outcome line under the header (`model/chromeOutcome.ts`).
+ * A finished Chrome Control step also shows its outcome line under the header (`model/chromeOutcome.ts`); a background
+ * command that could not start shows "Could not start: <reason>" there while the step is closed (`model/startFailure.ts`).
  * Depends on: model/entries, model/chromeOutcome, StepBody, Time, the transcript store. Called by: StepsGroup.
  * Invariants: memoised on the entry object (a patch to another step does not re-render this one); the
  * open state lives in the store (`step:<entry id>`).
@@ -17,6 +18,7 @@ import { useApp } from "../../shell/AppContext";
 import { useTranscriptUi } from "../hooks";
 import { chromeOutcome, chromeStepLabel, headlessPluginRefusal } from "../model/chromeOutcome";
 import { type Obj, detailOf, effectView, entryId } from "../model/entries";
+import { startFailureLine } from "../model/startFailure";
 import { VideoFrames } from "./VideoFrames";
 import { videoView } from "../model/video";
 import { StepBody } from "./StepBody";
@@ -55,6 +57,8 @@ export const StepItem = memo(function StepItem({ entry }: { entry: Obj }): React
   const label = `${open ? "Hide" : "Show"} details for ${view.verb} ${view.target}${plugin}`;
   const refusal = open ? headlessPluginRefusal(entry) : null;
   const outcome = refusal === null ? chromeOutcome(entry) : null;
+  // A background command that could not start says why while the step is closed; the opened step shows the reason itself.
+  const startFailure = open ? null : startFailureLine(view);
   return (
     <div className={`step ${state}`} data-kind={view.kind || "generic"} data-entry-id={id}>
       <button
@@ -91,6 +95,11 @@ export const StepItem = memo(function StepItem({ entry }: { entry: Obj }): React
       {outcome === null ? null : (
         <p className="step-outcome" data-chrome-outcome="">
           {outcome}
+        </p>
+      )}
+      {startFailure === null ? null : (
+        <p className="step-outcome" data-start-failure="">
+          {startFailure}
         </p>
       )}
       <VideoFrames entry={entry} />

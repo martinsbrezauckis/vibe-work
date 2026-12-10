@@ -1,4 +1,5 @@
-//! Authenticated hook admission for the exact scheduled turn after a settled Stop.
+//! Authenticated hook admission: the exact scheduled turn after a settled Stop, and, for every hook, the turn it belongs to
+//! (a hook of a turn a Stop ended is refused even after the next message lifted the fence).
 //! Depends on Vibe's managed-hook projection, producer identity and the admitted session state.
 
 use super::{HookFence, STOPPED_HOOK, Shared, Value, hook_ticket, hook_ticket_still};
@@ -11,13 +12,57 @@ pub(crate) struct HookAdmission {
     scheduled: Option<ScheduledHook>,
 }
 
+/// The turn a hook's payload names and the process that says it produced the payload.
+struct TurnClaim {
+    turn: String,
+    producer: vw_procmon::ProcessRef,
+}
+
+impl TurnClaim {
+    fn parse(supplied: &Value) -> Option<Self> {
+        let turn = supplied["turnId"]
+            .as_str()
+            .filter(|turn| !turn.is_empty() && turn.len() <= 256)?;
+        let pid = u32::try_from(supplied["pid"].as_u64()?).ok()?;
+        Some(Self {
+            turn: turn.to_owned(),
+            producer: vw_procmon::ProcessRef {
+                pid,
+                start: vw_procmon::StartToken(supplied["startToken"].as_u64()?),
+            },
+        })
+    }
+}
+
+/// The Vibe turn a hook's payload names (`vw_hook_turn`, added by the managed hook guard from Vibe's own turn context),
+/// when the process that produced the payload is Vibe's own server. The usual producer is the server itself, which one
+/// process-identity lookup proves; a producer below it takes the full ownership check.
+async fn proven_turn(shared: &Shared, payload: &Value) -> Option<String> {
+    let claim = TurnClaim::parse(&payload["vw_hook_turn"])?;
+    let leader_pid = super::process::server_pid(shared)?;
+    if claim.producer.pid == leader_pid {
+        let proven = super::process::guard_installed(shared)
+            && super::process::identity(shared, leader_pid) == Some(claim.producer);
+        return proven.then_some(claim.turn);
+    }
+    let leader = super::process::identity(shared, leader_pid)?;
+    prove_producer(shared, claim.producer, leader)
+        .await
+        .ok()
+        .map(|()| claim.turn)
+}
+
 impl HookAdmission {
+    /// Admits one hook. Every tool's hook is held to the turn it belongs to: a hook whose proven turn is one the
+    /// person's Stop ended is refused (the fence lifts with the next message, so this is what keeps the stopped
+    /// turn's late calls out), and so is a hook that cannot prove its turn while a Stop of the chat is remembered.
     pub(crate) async fn admit(
         shared: &Shared,
         source: &str,
         owner: &str,
         payload: &Value,
     ) -> Result<Self, String> {
+        let turn = proven_turn(shared, payload).await;
         let (generations, scheduled) = match hook_ticket(shared, source, owner) {
             Ok(ticket) => (ticket, None),
             Err(error) if !source.is_empty() && source == owner => {
@@ -29,6 +74,9 @@ impl HookAdmission {
             }
             Err(error) => return Err(error),
         };
+        if super::hook_turn_denied(shared, source, owner, turn.as_deref()) {
+            return Err(STOPPED_HOOK.into());
+        }
         Ok(Self {
             source: source.to_owned(),
             owner: owner.to_owned(),
@@ -64,6 +112,37 @@ impl HookAdmission {
     }
 }
 
+/// Proves that `producer` is Vibe's own server (the leader the supervisor started, or a process it owns), with the
+/// managed hook guard installed.
+async fn prove_producer(
+    shared: &Shared,
+    producer: vw_procmon::ProcessRef,
+    leader: vw_procmon::ProcessRef,
+) -> Result<(), String> {
+    if !shared.supervisor.mcp_refresh_guard_installed()
+        || vw_procmon::identity(producer.pid) != Some(producer)
+    {
+        return Err(STOPPED_HOOK.into());
+    }
+    if producer == leader {
+        return Ok(());
+    }
+    let program = shared.supervisor.program();
+    let launchers = shared.supervisor.launcher_programs();
+    let adapter = shared.supervisor.adapter_path();
+    let (producer, leader) = (producer.pid, leader.pid);
+    if tokio::task::spawn_blocking(move || {
+        crate::own_server::is_server(producer, leader, &program, &launchers, &adapter, true)
+    })
+    .await
+    .unwrap_or(false)
+    {
+        Ok(())
+    } else {
+        Err(STOPPED_HOOK.into())
+    }
+}
+
 struct ScheduledHook {
     turn: String,
     producer: vw_procmon::ProcessRef,
@@ -95,29 +174,7 @@ impl ScheduledHook {
     }
 
     async fn prove_producer(&self, shared: &Shared) -> Result<(), String> {
-        if !shared.supervisor.mcp_refresh_guard_installed()
-            || vw_procmon::identity(self.producer.pid) != Some(self.producer)
-        {
-            return Err(STOPPED_HOOK.into());
-        }
-        if self.producer == self.leader {
-            return Ok(());
-        }
-        let program = shared.supervisor.program();
-        let launchers = shared.supervisor.launcher_programs();
-        let adapter = shared.supervisor.adapter_path();
-        let producer = self.producer.pid;
-        let leader = self.leader.pid;
-        if tokio::task::spawn_blocking(move || {
-            crate::own_server::is_server(producer, leader, &program, &launchers, &adapter, true)
-        })
-        .await
-        .unwrap_or(false)
-        {
-            Ok(())
-        } else {
-            Err(STOPPED_HOOK.into())
-        }
+        prove_producer(shared, self.producer, self.leader).await
     }
 
     fn active_generation(&self, shared: &Shared, id: &str) -> Result<Option<u64>, String> {

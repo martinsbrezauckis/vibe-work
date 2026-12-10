@@ -213,7 +213,7 @@ export function StatusBar({ children }: { children?: ReactNode }) {
       <VaultLockControls mode="agent" display="status" />
       {debugOn && (
         <span className="warn" data-testid="statusbar-debug" title="Debug API on 127.0.0.1">
-          ● Debug API<span className="sb-tail"> 127.0.0.1</span>
+          ■ Debug API<span className="sb-tail"> 127.0.0.1</span>
         </span>
       )}
     </footer>

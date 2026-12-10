@@ -262,9 +262,15 @@ impl Layout {
         std::fs::write(self.choice_file(), text)
     }
 
-    /// Removes `choice.json` (installing our own replaces a chosen existing install).
-    pub fn clear_choice(&self) {
-        let _ = std::fs::remove_file(self.choice_file());
+    /// Removes `choice.json` (installing our own replaces a chosen existing install). An absent file is fine.
+    ///
+    /// # Errors
+    /// The OS error: the choice then stays, and the next start would use the earlier Vibe again.
+    pub fn clear_choice(&self) -> std::io::Result<()> {
+        match std::fs::remove_file(self.choice_file()) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
     }
 
     /// Removes an unfinished install folder (no `installed.json`) before a new attempt, or after a failed one.

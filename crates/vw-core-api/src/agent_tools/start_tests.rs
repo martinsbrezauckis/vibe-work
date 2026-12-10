@@ -4,6 +4,38 @@
 use super::*;
 use std::net::TcpListener;
 
+#[cfg(windows)]
+#[tokio::test]
+async fn a_job_shell_without_a_start_token_never_accepts_a_reused_pid_stand_in() {
+    let f = crate::feature_test_core::Fixture::new().await;
+    let log = f.root.join("missing-token.log");
+    let mut started = vw_agent_tools::spawn::start(&vw_agent_tools::spawn::AgentCommand {
+        command: "Start-Sleep -Milliseconds 500",
+        cwd: &f.root,
+        env: &[],
+        log: &log,
+    })
+    .unwrap();
+    assert!(
+        started.job.is_some(),
+        "the shell must have a job for this case"
+    );
+    started.start_token = None;
+    let reused = ProcessRef {
+        pid: started.pid,
+        start: StartToken(u64::MAX),
+    };
+    let identity = super::started_identity_using(&started, |_| Some(reused));
+    while started.exited().is_none() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    f.finish().await;
+    assert_eq!(
+        identity, None,
+        "a later PID lookup named a different process"
+    );
+}
+
 fn reserved_listener(session: &str) -> (PortReservation, TcpListener) {
     // A free port is found by binding port 0 and letting go of it; another process on a busy machine can take it
     // before the lease binds it again, so a taken port is simply tried again with a fresh one.
@@ -120,4 +152,66 @@ fn a_server_on_a_literal_port_is_named_beside_its_leased_port() {
     assert_eq!(super::port_note(28112, &[28112]), None);
     assert_eq!(super::port_note(28112, &[28112, 9229]), None);
     assert_eq!(super::port_note(28112, &[]), None);
+}
+
+/// A program that fails a moment after it starts, when the shell was slow to begin: the wait that has already run out
+/// still reports its exit and first output, not "running (not listening yet)" with nothing in it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_silent_start_that_fails_just_after_its_time_is_up_reports_its_first_output() {
+    let f = crate::feature_test_core::Fixture::new().await;
+    let log = f.root.join("silent-start.log");
+    let env = [("PATH".into(), std::env::var_os("PATH").unwrap())];
+    let started = vw_agent_tools::spawn::start(&AgentCommand {
+        command: "sleep 1; echo boom >&2; exit 3",
+        cwd: &f.root,
+        env: &env,
+        log: &log,
+    })
+    .unwrap();
+    let process = vw_procmon::identity(started.pid).unwrap();
+    let reply = wait_for_it(
+        &f.core.shared,
+        process,
+        &started,
+        &log,
+        28100,
+        Instant::now() + Duration::from_millis(300),
+    );
+    f.finish().await;
+    assert_eq!(reply["status"], "exited (code 3)", "{reply}");
+    assert_eq!(reply["firstOutput"], serde_json::json!(["boom"]), "{reply}");
+}
+
+/// A server that stays silent keeps its answer: the extra wait is bounded and ends in the same status as before.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_silent_start_that_stays_running_still_reads_running_after_the_extra_wait() {
+    let f = crate::feature_test_core::Fixture::new().await;
+    let log = f.root.join("silent-running.log");
+    let env = [("PATH".into(), std::env::var_os("PATH").unwrap())];
+    let started = vw_agent_tools::spawn::start(&AgentCommand {
+        command: "sleep 30",
+        cwd: &f.root,
+        env: &env,
+        log: &log,
+    })
+    .unwrap();
+    let process = vw_procmon::identity(started.pid).unwrap();
+    let began = Instant::now();
+    let reply = wait_for_it(
+        &f.core.shared,
+        process,
+        &started,
+        &log,
+        28100,
+        Instant::now() + Duration::from_millis(200),
+    );
+    let waited = began.elapsed();
+    let _ = std::process::Command::new("kill")
+        .args(["-KILL", "--", &format!("-{}", started.pid)])
+        .status();
+    f.finish().await;
+    assert_eq!(reply["status"], "running (not listening yet)", "{reply}");
+    assert!(waited < Duration::from_secs(4), "{waited:?}");
 }

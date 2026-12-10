@@ -1,9 +1,9 @@
 ---
 name: capture
-description: Save a page's design, structure, media or content, or compare before and after captures in Vibe Work's built-in browser.
+description: Save a page's design, structure, media or content, or compare before and after captures in the Vibe Work browser.
 ---
 
-`browser_capture` saves what the page in the built-in browser is made of into this chat's folder, under `capture/<page>-<time>/`. It captures the page in its tab (without `tab`: your current web tab) as it is now; `browser_act` with `navigate` opens a page (`vw:browser`). Personal browsers: `capture.page`/`capture.media` (`vw:chrome`). The tools are on `mcp_vw` inside `run_typescript`; one program has 60 s for all of its tool calls.
+`browser_capture` saves what the page in the Vibe Work browser is made of into this chat's folder, under `capture/<page>-<time>/`. It captures the page in its tab (without `tab`: your current web tab) as it is now; `browser_act` with `navigate` opens a page (`vw:browser`). Personal browsers: `capture.page`/`capture.media` (`vw:chrome`). The tools are on `mcp_vw` inside `run_typescript`; one program has 60 s for all of its tool calls.
 
 ```ts
 await tools.mcp_vw.browser_act({ action: "navigate", url: "https://example.com/" });

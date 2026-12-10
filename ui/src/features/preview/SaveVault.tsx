@@ -7,6 +7,7 @@ import { Button } from "../../components/Controls";
 import { type ReactElement, useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
+import { Icon } from "../../components/Icon";
 import { IconButton } from "../../components/IconButton";
 import { toCallError } from "../../protocol/client/types";
 import { vaultReadiness } from "../../state/keyReadiness";
@@ -241,7 +242,7 @@ export function SaveVault({
             setMenuOpen((open) => !open);
           }}
         >
-          ▾
+          <Icon name="chevron-down" size={14} />
         </Button>
         {menuOpen && !blocked && (
           <div
@@ -258,9 +259,9 @@ export function SaveVault({
               }
             }}
           >
-            <button
+            <Button
               data-testid="preview.save-vault-choose-3"
-              type="button"
+              appearance="menu"
               role="menuitem"
               data-vault-save="element"
               onClick={() => {
@@ -268,7 +269,7 @@ export function SaveVault({
               }}
             >
               Click an element
-            </button>
+            </Button>
           </div>
         )}
       </div>

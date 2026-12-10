@@ -201,16 +201,15 @@ fn with_agent_tools(
 ) -> Result<vw_supervisor::SupervisorConfig, String> {
     let mut supervisor = launch?;
     let plugin = plugin_root();
-    match vw_host::agent_tools::prepare(
+    let line = vw_host::agent_tools::prepare(
         &mut supervisor,
         core,
         data,
         agent_tools_binary(),
         plugin.as_deref(),
-    ) {
-        Ok(line) => tracing::info!("{line}"),
-        Err(error) => tracing::warn!(%error, "agent tools off: hooks.toml could not be updated"),
-    }
+    )
+    .map_err(|error| format!("agent tools off: hooks.toml could not be updated: {error}"))?;
+    tracing::info!("{line}");
     Ok(supervisor)
 }
 

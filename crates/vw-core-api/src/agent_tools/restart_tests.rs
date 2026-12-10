@@ -20,6 +20,7 @@ async fn restart_card_shows_and_retains_the_launch_command_folder_and_port() {
     let launch = Launch {
         session_id: "s".into(),
         process,
+        executable: None,
         command: "echo approved".into(),
         shell: None,
         cwd: folder.clone(),

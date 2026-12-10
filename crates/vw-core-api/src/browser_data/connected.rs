@@ -11,7 +11,7 @@ pub(super) fn validate(request: &Value, options: &ExtractOptions) -> Result<(), 
             .iter()
             .any(|c| c.selector.is_some() || c.attribute.is_some())
     {
-        return Err("This browser's captured read has no selector/schema evaluator. Use a page.read subtree ref and positional column names, or the built-in browser's extraction selectors.".into());
+        return Err("This browser's captured read has no selector/schema evaluator. Use a page.read subtree ref and positional column names, or the Vibe Work browser's extraction selectors.".into());
     }
     if options.kind == ExtractKind::Table
         && request["args"]["ref"].as_str().is_none()

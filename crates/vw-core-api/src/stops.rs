@@ -23,6 +23,10 @@ mod checked_send;
 mod epoch;
 #[path = "stops_hook_admission.rs"]
 mod hook_admission;
+#[path = "stops_observe.rs"]
+mod observe_flow;
+#[path = "stops_process.rs"]
+mod process;
 #[path = "stops_stale_interrupt.rs"]
 mod stale_interrupt;
 pub(crate) use checked_send::{admit, opened_after_stop, refused_as_stopped, sendable, still};
@@ -30,6 +34,11 @@ pub(crate) use checked_send::{admit, opened_after_stop, refused_as_stopped, send
 pub(crate) use checked_send::{retarget, sent};
 pub(crate) use epoch::{admit_generation, sent_from};
 pub(crate) use hook_admission::HookAdmission;
+pub(crate) use observe_flow::{
+    STOPPED_HOOK, hook_ticket, hook_ticket_still, hook_turn_denied, observe_from, turn_generation,
+};
+#[cfg(test)]
+pub(crate) use observe_flow::{hook_fenced, observe};
 pub(crate) use stale_interrupt::error as stale_interrupt_error;
 pub(crate) use stale_interrupt::{SteerAdmission, stale_steer, steer_error, steer_params_error};
 #[cfg(test)]
@@ -68,6 +77,19 @@ impl HookFence {
     }
 }
 
+/// A turn the person's Stop ended, kept so that a late pre-tool hook of it is refused after later Stops too: the hook
+/// fence lifts with the next message and `stopped_turns` forgets the turns of an earlier Stop.
+struct Denied {
+    turn: String,
+    /// The Vibe server process that ran the turn when the Stop ended it. Once that process is gone no hook of the turn
+    /// can still arrive. `None`: not known, so the turn stays until its session is removed.
+    producer: Option<vw_procmon::ProcessRef>,
+}
+
+/// The most denied turns one chat keeps. A memory bound far beyond any real run, not a rule: a turn goes earlier only
+/// when its producer or its session is gone ([`prune_denied`]).
+const DENIED_MAX: usize = 4096;
+
 #[derive(Default)]
 struct Chat {
     generation: u64,
@@ -85,6 +107,11 @@ struct Chat {
     /// way when that Stop came and does not lift it (`sent`). A later failed or interrupted turn raises `generation`
     /// but not this.
     stop_generation: u64,
+    /// The browser Stop remains until a new person turn is accepted, even when a runtime turn
+    /// independently clears the ordinary app fence.
+    browser_stop_generation: Option<u64>,
+    /// The Stop generation whose accepted message most recently reopened the browser.
+    browser_lift_generation: Option<u64>,
     /// The last failed or interrupted turn counted, so a turn announced again counts once.
     ended: Option<String>,
     /// The turn the last checked app send started, with the generation it was checked under, until that turn ends,
@@ -104,6 +131,23 @@ struct Chat {
     /// While the person's Stop holds: the turns it ends (the turn it named or was pointed at, the chat's running
     /// turn, the turn of the chat's latest card). A late card of one of them closes; at most [`STOPPED_TURNS`].
     stopped_turns: Vec<String>,
+    /// Every turn a Stop ended for this chat that a late hook can still name (see [`Denied`]).
+    denied: Vec<Denied>,
+    /// A stopped child was published without a turn ID. Its hooks stay denied until the stopped
+    /// turn is identified and recorded, or the child's session is conclusively removed. Holds
+    /// the fence generation, owner session, stopped owner turn used to prove that identity, and
+    /// the stopped turn's original producer so later pruning cannot trust a newer server.
+    unresolved_child_stop: Option<(u64, String, Option<String>, Option<vw_procmon::ProcessRef>)>,
+    /// The latest turn of this chat the event stream itself has shown (`follow_stream`), not the one a send's reply
+    /// announced. It only moves forward in the store's order of the chat's turns, and from nothing only to a turn that
+    /// is running and was not stopped. A child the stream publishes while this is a turn a Stop ended was spawned by
+    /// stopped work.
+    stream_turn: Option<String>,
+    /// The owner whose stream `deny_stopped_child` judged this chat's publication against, with the owner's
+    /// `stop_generation` at that moment, set once a denial or fence was recorded for it or it was judged to belong to
+    /// the owner's later work. A subagent of an owner whose stream shows only a stopped turn that was not judged under
+    /// that owner and that very Stop is refused: a judgment made before a later Stop of the owner does not carry over.
+    judged: Option<(String, u64)>,
     /// The chat the person's Stop named, as opposed to the subagents it reached through that chat.
     aimed: bool,
     /// The named Stop finished and Vibe took it (the turn was interrupted, none was running, or the channel closed):
@@ -130,6 +174,67 @@ fn note_turn(turns: &mut Vec<String>, turn: Option<&str>) {
     turns.push(turn.to_owned());
 }
 
+/// The Vibe server process running now: the producer of every turn a Stop ends now.
+fn producer_now(shared: &Shared) -> Option<vw_procmon::ProcessRef> {
+    process::identity(shared, process::server_pid(shared)?)
+}
+
+/// Records a turn a Stop ended, in both lists.
+fn note_stopped(chat: &mut Chat, turn: Option<&str>, producer: Option<vw_procmon::ProcessRef>) {
+    note_turn(&mut chat.stopped_turns, turn);
+    let Some(turn) = turn.filter(|turn| !turn.is_empty()) else {
+        return;
+    };
+    if chat.denied.iter().any(|denied| denied.turn == turn) {
+        return;
+    }
+    if chat.denied.len() == DENIED_MAX {
+        chat.denied.remove(0);
+    }
+    chat.denied.push(Denied {
+        turn: turn.to_owned(),
+        producer,
+    });
+}
+
+/// Drops the denied turns of `sessions` whose producer is conclusively gone (the server process that ran them exited, or
+/// its pid belongs to another process now, so none of their hooks can still arrive). The process lookups run outside the
+/// Stops lock.
+fn prune_denied(shared: &Shared, sessions: &[&str]) {
+    let ids: Vec<String> = sessions
+        .iter()
+        .map(|session| shared.channels.canonical(session))
+        .collect();
+    let producers: Vec<vw_procmon::ProcessRef> = {
+        let chats = shared.stops.chats();
+        ids.iter()
+            .filter_map(|id| chats.get(id))
+            .flat_map(|chat| chat.denied.iter().filter_map(|denied| denied.producer))
+            .collect()
+    };
+    // Gone means a confirmed exit or another process under the pid: a reading that could not tell (unreadable) keeps the
+    // turns, because forgetting a live server's stopped turn would let its late hook through.
+    let gone: Vec<vw_procmon::ProcessRef> = producers
+        .into_iter()
+        .filter(|producer| {
+            matches!(
+                process::state(shared, *producer),
+                vw_procmon::ProcessState::Replaced | vw_procmon::ProcessState::Exited
+            )
+        })
+        .collect();
+    if gone.is_empty() {
+        return;
+    }
+    let mut chats = shared.stops.chats();
+    for id in ids {
+        if let Some(chat) = chats.get_mut(&id) {
+            chat.denied
+                .retain(|denied| !denied.producer.is_some_and(|p| gone.contains(&p)));
+        }
+    }
+}
+
 /// Lifts a settled Stop of chat `id` for it and its subagents when `turn` is none of the turns it ended. True when
 /// lifted. A subagent stopped on its own keeps its own Stop.
 fn lift(shared: &Shared, chats: &mut HashMap<String, Chat>, id: &str, turn: &str) -> bool {
@@ -146,6 +251,9 @@ fn lift(shared: &Shared, chats: &mut HashMap<String, Chat>, id: &str, turn: &str
 #[derive(Default)]
 pub(crate) struct Stops {
     chats: Mutex<HashMap<String, Chat>>,
+    /// Serializes browser Stop/resume after the chat decision, so late operations reconcile to
+    /// the current decision instead of replaying an older one.
+    browser_transition: Mutex<()>,
     /// Woken whenever a `session/compact` forward of any chat starts, so a waiting Stop re-checks at once
     /// (`dispatch_compaction::stop_lock`).
     compaction_started: tokio::sync::Notify,
@@ -154,9 +262,17 @@ pub(crate) struct Stops {
     ended: tokio::sync::Notify,
     /// Wakes an authenticated hook that overtook its own turn/occurrence notifications or Stop settlement.
     scheduled_hook_changed: tokio::sync::Notify,
+    /// A test's script of what the system says about processes (`process::Script`); none in the app.
+    #[cfg(test)]
+    script: Mutex<Option<process::Script>>,
 }
 
 impl Stops {
+    /// Whether any chat still remembers a Stop's turn: with none, the stream-order checks have nothing to judge.
+    fn any_denied(&self) -> bool {
+        self.chats().values().any(|chat| !chat.denied.is_empty())
+    }
+
     // Lock order: Stops -> SessionStore. Admission never takes Stops under the store lock;
     // it only queues its Applied for the pump after unlocking.
     fn chats(&self) -> MutexGuard<'_, HashMap<String, Chat>> {
@@ -239,6 +355,36 @@ pub(crate) fn generation(shared: &Shared, session: &str) -> u64 {
     let chat = chats.entry(id).or_default();
     epoch::sync(chat, current.generation());
     chat.generation
+}
+
+/// A pending browser Stop prevents early turn accounting from reopening browser sessions.
+pub(crate) fn begin_browser_turn(shared: &Shared, session: &str) {
+    let _transition = shared.stops.browser_transition.lock_or_recover();
+    let id = shared.channels.canonical(session);
+    if shared
+        .stops
+        .chats()
+        .get(&id)
+        .is_some_and(|chat| chat.browser_stop_generation.is_some())
+    {
+        return;
+    }
+    crate::browser::turn_started(shared, session);
+}
+
+/// Applies a person's Stop using the latest chat decision. A newer accepted message may already
+/// have lifted it while Stop was finishing its browser cleanup.
+fn stop_browser_if_current(shared: &Shared, session: &str) {
+    let _transition = shared.stops.browser_transition.lock_or_recover();
+    let id = shared.channels.canonical(session);
+    if shared
+        .stops
+        .chats()
+        .get(&id)
+        .is_some_and(|chat| chat.browser_stop_generation.is_some())
+    {
+        crate::browser::stop_for_chat(shared, session);
+    }
 }
 
 /// Resume may wait for its first Vibe producer. It still loses authority at a person Stop
@@ -336,26 +482,30 @@ pub(crate) fn requested(shared: &Shared, command: &Command) -> Vec<String> {
 /// The chat a person's Stop names (its subagents are marked by [`stopped`] only), with the turn it names.
 pub(crate) fn aim(shared: &Shared, session: &str, turn: Option<&str>) {
     let id = shared.channels.canonical(session);
+    let producer = producer_now(shared);
     let mut chats = shared.stops.chats();
     let chat = chats.entry(id).or_default();
     chat.aimed = true;
-    note_turn(&mut chat.stopped_turns, turn);
+    note_stopped(chat, turn, producer);
 }
 
 /// A turn a running Stop interrupts (the turn its interrupt names after [`checked_send::retarget`], the root's active
 /// turn when the chat is stopped as a whole, a subagent's turn): its late cards close too.
 pub(crate) fn ends_turn(shared: &Shared, session: &str, turn: &str) {
     let id = shared.channels.canonical(session);
+    let producer = producer_now(shared);
     if let Some(chat) = shared.stops.chats().get_mut(&id)
         && chat.stopping > 0
     {
-        note_turn(&mut chat.stopped_turns, Some(turn));
+        note_stopped(chat, Some(turn), producer);
     }
 }
 
 /// Invalidate earlier decisions immediately and stop protected-change work.
 pub(crate) fn stopped(shared: &Shared, session: &str) {
     let id = shared.channels.canonical(session);
+    let producer = producer_now(shared);
+    prune_denied(shared, &[session, &id]);
     let held_ask = shared.asks.list().iter().any(|ask| {
         ask.session.as_deref() == Some(session) || ask.session.as_deref() == Some(id.as_str())
     });
@@ -377,6 +527,7 @@ pub(crate) fn stopped(shared: &Shared, session: &str) {
         chat.stopped_by_person = true;
         chat.hook_fence = Some(HookFence::Unsettled(chat.generation));
         chat.stop_generation = chat.generation;
+        chat.browser_stop_generation = Some(chat.stop_generation);
         chat.stopping += 1;
         if held_ask {
             chat.had_held_ask = HeldAskAtStop::Present;
@@ -402,7 +553,7 @@ pub(crate) fn stopped(shared: &Shared, session: &str) {
             })
             .cloned();
         for turn in [active, latest, started, card] {
-            note_turn(&mut chat.stopped_turns, turn.as_deref());
+            note_stopped(chat, turn.as_deref(), producer);
         }
     }
     shared.stops.ended.notify_waiters();
@@ -421,10 +572,10 @@ pub(crate) fn stopped(shared: &Shared, session: &str) {
     shared.paused_tools.stop_chat(session);
     shared.paused_tools.stop_chat(&id);
     crate::chrome_control::stop_chat(shared, session);
-    crate::browser::stop_for_chat(shared, session);
+    stop_browser_if_current(shared, session);
     if id != session {
         crate::chrome_control::stop_chat(shared, &id);
-        crate::browser::stop_for_chat(shared, &id);
+        stop_browser_if_current(shared, &id);
     }
     crate::protected_changes::stop(shared, session);
     if id != session {
@@ -527,207 +678,40 @@ pub(crate) fn personally_stopped(shared: &Shared, session: &str) -> bool {
         .is_some_and(|c| c.stopped_by_person)
 }
 
-/// Whether an authenticated pre-tool hook may still belong to a turn stopped by the person.
-/// A later turn event alone cannot prove that the hook came from a new request.
+/// A test's script of the system: the Vibe server it runs (`None`: no server and no guard) and what the system says about
+/// a recorded process.
 #[cfg(test)]
-pub(crate) fn hook_fenced(shared: &Shared, session: &str) -> bool {
-    shared
-        .stops
-        .chats()
-        .get(&shared.channels.canonical(session))
-        .is_some_and(|chat| chat.hook_fence.is_some())
-}
-
-const STOPPED_HOOK: &str = "Not run: this tool call belongs to a stopped turn.";
-
-/// The hook's source and parent generations at admission. A Stop during an open hook invalidates
-/// this ticket even if the person starts another turn before the old hook finishes.
-pub(crate) fn hook_ticket(
+pub(crate) fn script_processes(
     shared: &Shared,
-    source: &str,
-    owner: &str,
-) -> Result<(u64, u64), String> {
-    let source = shared.channels.canonical(source);
-    let owner = shared.channels.canonical(owner);
-    let mut chats = shared.stops.chats();
-    let current = shared.store.generation_guard();
-    epoch::sync(
-        chats.entry(source.clone()).or_default(),
-        current.generation(),
-    );
-    epoch::sync(
-        chats.entry(owner.clone()).or_default(),
-        current.generation(),
-    );
-    let source_chat = chats.get(&source);
-    let owner_chat = chats.get(&owner);
-    if source_chat.is_some_and(|chat| chat.hook_fence.is_some())
-        || owner_chat.is_some_and(|chat| chat.hook_fence.is_some())
-    {
-        return Err(STOPPED_HOOK.into());
-    }
-    Ok((
-        source_chat.map_or(0, |chat| chat.generation),
-        owner_chat.map_or(0, |chat| chat.generation),
-    ))
-}
-
-/// Recheck after any person wait or other await in a pre-tool hook, before allowing execution.
-pub(crate) fn hook_ticket_still(
-    shared: &Shared,
-    source: &str,
-    owner: &str,
-    ticket: (u64, u64),
-) -> Result<(), String> {
-    if hook_ticket(shared, source, owner)? == ticket {
-        Ok(())
-    } else {
-        Err(STOPPED_HOOK.into())
-    }
-}
-
-/// The generation an app send for `turn` is bound to: the one the chat's latest turn started under when `turn` is
-/// that turn, else the chat's current generation.
-pub(crate) fn turn_generation(shared: &Shared, session: &str, turn: Option<&str>) -> u64 {
-    let id = shared.channels.canonical(session);
-    let mut chats = shared.stops.chats();
-    let current = shared.store.generation_guard();
-    let chat = chats.entry(id).or_default();
-    epoch::sync(chat, current.generation());
-    match &chat.turn {
-        Some((latest, started, _)) if Some(latest.as_str()) == turn => *started,
-        _ => chat.generation,
-    }
-}
-
-/// Failed or interrupted turns invalidate old decisions once; hook disconnect closes their prompts.
-#[cfg(test)]
-pub(crate) fn observe(shared: &Shared, change: &vw_session::Change) {
-    observe_from(shared, change, None, None);
-}
-
-pub(crate) fn observe_from(
-    shared: &Shared,
-    change: &vw_session::Change,
-    producer: Option<u64>,
-    boundary: Option<u64>,
+    server: Option<vw_procmon::ProcessRef>,
+    state: fn(vw_procmon::ProcessRef) -> vw_procmon::ProcessState,
 ) {
-    match change {
-        vw_session::Change::TurnUpserted { session_id, turn } => {
-            let status = turn["status"].as_str();
-            let turn_id = turn["id"].as_str();
-            let id = shared.channels.canonical(session_id);
-            let family = if status == Some("in_progress") {
-                crate::stop_tree::family(shared, &id)
-            } else {
-                Vec::new()
-            };
-            let mut rose = false;
-            {
-                let mut chats = shared.stops.chats();
-                let ended = matches!(
-                    status,
-                    Some("completed" | "failed" | "interrupted" | "cancelled")
-                );
-                let current = shared.store.generation_guard();
-                let admitted = current.generation();
-                let superseded =
-                    producer.is_some_and(|source| admitted.is_some_and(|now| source < now));
-                let chat = chats.entry(id.clone()).or_default();
-                epoch::sync(chat, admitted);
-                if superseded && (boundary.is_none() || status == Some("in_progress")) {
-                    return;
-                }
-                let newer_live = boundary.or(producer).is_some_and(|boundary| {
-                    chat.turn_producer.is_some_and(|origin| origin >= boundary)
-                        && chat.turn.as_ref().is_some_and(|(latest, _, done)| {
-                            !*done && Some(latest.as_str()) != turn_id
-                        })
-                });
-                if ended
-                    && chat
-                        .started
-                        .as_ref()
-                        .is_some_and(|(started, _)| Some(started.as_str()) == turn_id)
-                {
-                    chat.started = None;
-                }
-                let previous = chat.turn.as_ref().map(|(id, _, _)| id.clone());
-                track_turn(chat, turn_id, status == Some("in_progress"), ended);
-                if status == Some("in_progress")
-                    && chat
-                        .turn
-                        .as_ref()
-                        .is_some_and(|(id, _, _)| Some(id.as_str()) == turn_id)
-                    && (previous.as_deref() != turn_id || chat.turn_producer.is_none())
-                {
-                    chat.turn_producer = producer;
-                }
-                if matches!(status, Some("failed" | "interrupted")) {
-                    let counted = turn_id.is_some() && chat.ended.as_deref() == turn_id;
-                    if !counted && !newer_live {
-                        // The producer advance already invalidated old tickets. Counting a
-                        // boundary or superseded terminal event as another Stop would invalidate
-                        // tickets captured in the new generation before this effect arrived.
-                        if boundary.is_none() && !superseded {
-                            chat.generation += 1;
-                            rose = true;
-                        }
-                        chat.ended = turn_id.map(str::to_owned);
-                    }
-                }
-                // Any turn of the chat other than the ones its settled Stop ended starts fresh.
-                if status == Some("in_progress")
-                    && let Some(turn) = turn_id
-                {
-                    epoch::lift_family(&mut chats, &id, turn, family);
-                }
-                drop(current);
-            }
-            if rose {
-                shared.stops.ended.notify_waiters();
-            }
-            shared.stops.scheduled_hook_changed.notify_waiters();
-        }
-        vw_session::Change::EntryUpserted {
-            session_id,
-            entry,
-            replaced: false,
-        } => {
-            hook_admission::observe_schedule(shared, session_id, entry, producer);
-        }
-        vw_session::Change::SessionPatched { .. } => {
-            shared.stops.scheduled_hook_changed.notify_waiters();
-        }
-        // A chat that never saw a Stop is forgotten (its lookups answer 0 either way); a stopped one keeps its
-        // generation, so an old continuation never sees 0 again.
-        vw_session::Change::Removed { session_id } => {
-            let id = shared.channels.canonical(session_id);
-            {
-                let mut chats = shared.stops.chats();
-                if chats.get(&id).is_some_and(|c| c.generation == 0) {
-                    chats.remove(&id);
-                }
-            }
-            shared.stops.ended.notify_waiters();
-            shared.stops.scheduled_hook_changed.notify_waiters();
-        }
-        _ => {}
-    }
+    *shared.stops.script.lock().unwrap() = Some(process::Script { server, state });
 }
 
-/// The pump's view of the chat's latest turn: a new turn the core did not start itself (a queued message) is taken
-/// once the previous one ended; a lagging event of an older turn changes nothing.
-fn track_turn(chat: &mut Chat, turn_id: Option<&str>, running: bool, ended: bool) {
-    let Some(turn_id) = turn_id else {
-        return;
-    };
-    match &mut chat.turn {
-        Some((latest, _, done)) if latest.as_str() == turn_id => *done |= ended,
-        Some((_, _, false)) => {}
-        _ if running => chat.turn = Some((turn_id.to_owned(), chat.generation, false)),
-        _ => {}
-    }
+/// A test's denied turn with the producer it names (the live process, or one that is gone).
+#[cfg(test)]
+fn deny_for_test(
+    shared: &Shared,
+    session: &str,
+    turn: &str,
+    producer: Option<vw_procmon::ProcessRef>,
+) {
+    let id = shared.channels.canonical(session);
+    note_stopped(
+        shared.stops.chats().entry(id).or_default(),
+        Some(turn),
+        producer,
+    );
+}
+
+/// The denied turns kept for `session`, oldest first.
+#[cfg(test)]
+fn denied_for_test(shared: &Shared, session: &str) -> Vec<String> {
+    let id = shared.channels.canonical(session);
+    shared.stops.chats().get(&id).map_or_else(Vec::new, |chat| {
+        chat.denied.iter().map(|d| d.turn.clone()).collect()
+    })
 }
 
 #[cfg(test)]
@@ -741,6 +725,18 @@ mod wait_tests;
 #[cfg(test)]
 #[path = "stops_turn_tests.rs"]
 mod turn_tests;
+
+#[cfg(test)]
+#[path = "stops_hook_turn_tests.rs"]
+mod hook_turn_tests;
+
+#[cfg(test)]
+#[path = "stops_browser_tests.rs"]
+mod browser_tests;
+
+#[cfg(test)]
+#[path = "stops_hook_child_tests.rs"]
+mod hook_child_tests;
 
 #[cfg(all(test, unix))]
 #[path = "stops_pending_resume_tests.rs"]

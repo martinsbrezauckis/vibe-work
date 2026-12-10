@@ -225,6 +225,7 @@ mod key_events;
 mod key_replace;
 mod mistral_keys;
 pub use mistral_keys::{MistralKeyTestView, MistralKeyView};
+mod builtin_plugin;
 mod keys;
 mod left_running;
 mod left_running_view;
@@ -436,6 +437,7 @@ mod worktrees_adopt;
 mod worktrees_deleted;
 mod worktrees_remove;
 mod worktrees_restore;
+mod worktrees_settle;
 mod worktrees_start;
 mod worktrees_view;
 
@@ -447,6 +449,7 @@ pub use app_settings::{read_app_settings, write_app_settings};
 pub use browser_view::{
     BrowserRequest, BrowserResult, BrowserShot, LocalNetworkSite, UnansweredSite,
 };
+pub use builtin_plugin::BuiltinPlugin;
 pub use changes_facts::path_key;
 pub use changes_slots::ChangesTestHooks;
 pub use changes_view::{

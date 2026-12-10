@@ -13,10 +13,10 @@ pub(crate) fn properties(connected: bool) -> Map<String, Value> {
         "saveTo":{"enum":["csv","xlsx"],"description":"Save rendered rows in a new CSV or spreadsheet in this chat's folder."},
         "extract":{"type":"object","properties":{
             "kind":{"enum":["table","list","links"]},
-            "selector":{"type":"string","maxLength":2000,"description":"Built-in only: CSS for table roots or repeated items. Defaults to table, li/[role=listitem], or a[href]."},
-            "index":{"type":"integer","minimum":0,"maximum":63,"description":"Built-in only: table index in main-document then frame order."},
+            "selector":{"type":"string","maxLength":2000,"description":"Vibe Work browser only: CSS for table roots or repeated items. Defaults to table, li/[role=listitem], or a[href]."},
+            "index":{"type":"integer","minimum":0,"maximum":63,"description":"Vibe Work browser only: table index in main-document then frame order."},
             "header":{"type":"boolean","description":"Connected tables: first row is a header (default true); false for a continuation without headers."},
-            "columns":{"type":"array","maxItems":32,"items":column,"description":"Named columns. Tables rename by position. Built-in lists/links support relative CSS and text/href values; connected reads support names only."}
+            "columns":{"type":"array","maxItems":32,"items":column,"description":"Named columns. Tables rename by position. Vibe Work browser lists/links support relative CSS and text/href values; connected reads support names only."}
         },"required":["kind"],"additionalProperties":false},
         "appendFrom":{"type":"string","description":"Previous export's collection filename, in this chat folder. Creates a new collection and file."},
         "deduplicate":{"type":"boolean","default":false,"description":"Remove identical rows when accumulating repeated or overlapping pages."}

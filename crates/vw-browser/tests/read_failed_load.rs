@@ -228,3 +228,27 @@ async fn a_failure_reported_for_an_earlier_load_changes_nothing_and_writes_no_ro
     assert!(!hooks.main_load_failed_for(&label(&rig), None, &mut || rows += 1));
     assert_eq!(rows, 1);
 }
+
+/// The engine's failure of a load that the app's own guard refused (an https tunnel answered with a refusal) is
+/// recorded by the engine as "tunnel connection failed". That is not the reason (the refusal is the app's own answer),
+/// so now that the engine's failure ends the load on every platform, the read must not turn it into the proxy sentence.
+///
+/// PREDICT (before the change): the read answers "the proxy connection failed" for a policy refusal.
+#[tokio::test]
+async fn a_load_the_guard_refused_is_not_given_the_engines_tunnel_reason() {
+    let rig = Rig::new().await;
+    *rig.engine.capture_native_requests.lock().unwrap() = Some(json!({"requests":[
+        {"url":URL,"finalUrl":URL,"type":"Document","finished":true,"error":"net::ERR_TUNNEL_CONNECTION_FAILED"}
+    ]}));
+    let url: url::Url = URL.parse().unwrap();
+    assert!(rig.engine.hooks().allow_navigation(&label(&rig), &url));
+    rig.service.note_load_failure(
+        &[label(&rig)],
+        url.host_str().unwrap(),
+        url.port_or_known_default().unwrap(),
+        &vw_preview::LoadFailure::Refused("a network access rule".to_owned()),
+    );
+    loading(&rig);
+    assert!(fail(&rig));
+    assert_eq!(read_error(&rig).await, GENERIC_ERROR_PAGE);
+}

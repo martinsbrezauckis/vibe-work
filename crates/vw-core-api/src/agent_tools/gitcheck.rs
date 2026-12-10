@@ -188,7 +188,7 @@ async fn decide(
     let (found, own_branch, occupied) = reading;
     let own_branch = own_branch.as_deref();
     let (verdict, how) = if found.needs_identity()
-        && let Err(reason) = crate::git_identity_ask::ensure(shared, session, cwd).await
+        && let Err(reason) = check_identity(shared, session, cwd, &found).await
     {
         (Err(reason), "refused (no identity)")
     } else {
@@ -226,6 +226,21 @@ async fn decide(
     };
     tracing::info!(session, ops = found.ops.len(), decision = how, "git guard");
     verdict
+}
+
+async fn check_identity(
+    shared: &Arc<Shared>,
+    session: &str,
+    cwd: &Path,
+    found: &GitScan,
+) -> Result<(), String> {
+    crate::git_identity_ask::ensure(
+        shared,
+        session,
+        &found.identity_repos(cwd),
+        found.identity_uncertain(),
+    )
+    .await
 }
 
 /// Remote-write and credential refusals and how they are logged.

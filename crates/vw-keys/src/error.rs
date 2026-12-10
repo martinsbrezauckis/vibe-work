@@ -38,6 +38,9 @@ pub enum KeyError {
     /// The key service's settings file could not be written.
     #[error("could not save the key setting: {0}")]
     Settings(String),
+    /// The credential store refused to delete the copy of the network settings key.
+    #[error("the network settings key copy could not be deleted: {0}")]
+    NetworkKeyCopy(String),
     /// A project secret's name or value is not acceptable.
     #[error("{0}")]
     InvalidSecret(&'static str),

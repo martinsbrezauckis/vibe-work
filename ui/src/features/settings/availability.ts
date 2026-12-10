@@ -1,7 +1,8 @@
 /**
  * Which Settings categories this window offers: Updates only when the build has an update channel (a
- * package-managed or development build has none, and its section would be empty) or carries one that was refused
- * (the section then says why update checks are off). Every other category is always there.
+ * package-managed or development build has none, and its section would be empty), carries one that was refused
+ * (the section then says why update checks are off) or could not be read (the section then says so, with a Try
+ * again). Every other category is always there.
  * Depends on: react, AppContext. Called by: SettingsNav, SettingsPage, settingsRoutes.
  */
 import { useSyncExternalStore } from "react";
@@ -15,11 +16,13 @@ function categories(updates: boolean): readonly SettingsCategory[] {
   return updates ? SETTINGS_CATEGORIES : SETTINGS_CATEGORIES.filter((c) => c.id !== "updates");
 }
 
-/** Whether Settings shows Updates: a channel, or a refused one to explain. */
+/** Whether Settings shows Updates: a channel, a refused one to explain, or a failed read to retry. */
 function showsUpdates(
-  state: { available: boolean; offReason: string | null } | undefined,
+  state: { available: boolean; offReason: string | null; readError: string | null } | undefined,
 ): boolean {
-  return state !== undefined && (state.available || state.offReason !== null);
+  return (
+    state !== undefined && (state.available || state.offReason !== null || state.readError !== null)
+  );
 }
 
 /** The categories `app` offers, in column order. */

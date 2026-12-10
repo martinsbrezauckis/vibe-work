@@ -46,8 +46,10 @@ macos-proxy = ["vw-webview/macos-proxy"]
 dirs = "7"
 tauri = { workspace = true, features = ["tray-icon"] }
 # Native dialogs (folder picker, delete confirmation), used from Rust only: the webview gets no plugin
-# permission (capabilities/main.json lists bridge commands only). Pinned exactly. Notifications use vw-platform (notify-rust), see its notify.rs for why.
-tauri-plugin-dialog = "=2.8.1"
+# permission (capabilities/main.json lists bridge commands only). Pinned exactly. 2.9.0 is the first release whose GTK3
+# backend (rfd 0.18) matches Tauri 2.13 / GTK 0.19 (2.8.x need gtk-sys 0.18; one `links = "gtk-3"` per graph).
+# Notifications use vw-platform (notify-rust), see its notify.rs for why.
+tauri-plugin-dialog = "=2.9.0"
 # `tauri::generate_context!` emits `serde_json` values for a build whose config has plugin settings (the
 # updater channel of a release or test overlay), so the crate must name it.
 serde_json = { workspace = true }

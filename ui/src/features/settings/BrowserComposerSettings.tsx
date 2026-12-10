@@ -16,7 +16,8 @@ const cardNames: Record<ComposerBrowser, string> = {
 };
 
 /**
- * Switches on a browser's Settings card: "Show in composer", plus "Use Vibe Work browser" on the built-in card.
+ * Switches on a browser's Settings card: "Show in composer", plus "Use Vibe Work browser" and "Use while hidden" (the
+ * agent keeps using the browser while the window is hidden) on the built-in card.
  * Each click sends the change to the core and shows an error line when saving fails.
  */
 export function BrowserComposerSettings({ browser }: { browser: ComposerBrowser }) {
@@ -56,10 +57,10 @@ export function BrowserComposerSettings({ browser }: { browser: ComposerBrowser 
       )}
       {browser === "Builtin" && (
         <SettingsRow data-setting="builtin-hidden-input">
-          <span>Let the agent use the browser while Vibe Work is hidden</span>
+          <span>Use while hidden</span>
           <Switch
             data-testid="settings.builtin-hidden-input"
-            aria-label="Let the agent use the browser while Vibe Work is hidden"
+            aria-label="Use while hidden for Vibe Work browser"
             aria-checked={prefs?.hiddenInput ?? false}
             disabled={busy || view == null || prefs?.builtinAvailable === false}
             onClick={() => {

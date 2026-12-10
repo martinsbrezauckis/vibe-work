@@ -4,7 +4,7 @@
 //! Git folders: a per-session **baseline** tree built through a temporary index in our app data
 //! ([`Baseline`]), the working tree diffed against it ([`refresh`]), [`keep`] (the baseline moves) and
 //! [`revert`] (the working tree moves back), a debounced file [`watch`]er. Git never reads or writes the
-//! working tree here: we read files, store them with `hash-object --no-filters`, diff lines in Rust and
+//! working tree here: we read files, store their bytes as Git blobs, diff lines in Rust and
 //! write reverted files ourselves, so a repository's filters, diff drivers and hooks never run. A refresh still
 //! counts a file unchanged when only the line endings git converts on checkout differ (`eol`: git's own rule,
 //! repeated in Rust). Folders without git: whether the
@@ -15,7 +15,7 @@
 //! Vibe's protocol. Called by: vw-core-api (`changes` command, turn hooks, live refresh).
 //! Invariants:
 //! - Never writes the user's index, HEAD, branches, refs, stash or config; the only repository writes are
-//!   loose objects (and, for `init_repository`, what the user confirmed).
+//!   Git objects (and, for `init_repository`, what the user confirmed).
 //! - Never runs a program the repository names (filters, textconv, external diff, fsmonitor, hooks, pager):
 //!   tested with a hostile repository.
 //! - Every action checks that its target is what the user saw; otherwise nothing is written (`Stale`).
@@ -40,6 +40,7 @@ mod parse;
 mod paths;
 mod plain;
 mod read_fixed;
+mod record_progress;
 mod repo;
 mod review;
 mod statcache;
@@ -53,8 +54,16 @@ mod git_fifo_timeout_tests;
 mod git_unix_controls_tests;
 #[cfg(test)]
 mod hold_recovery_tests;
+#[cfg(test)]
+mod not_run;
+#[cfg(test)]
+mod revert_temp_proof_tests;
+#[cfg(test)]
+mod test_logs;
 #[cfg(all(test, unix))]
 mod variable_race_tests;
+#[cfg(test)]
+mod walkhash_tests;
 
 pub use baseline::{Baseline, FULL_PASS, Loaded, against_head, diff_against_head};
 pub use diff::{MAX_CHANGED_LINES, MAX_COMPARE_BYTES, MAX_DIFF_BYTES, refresh};
@@ -74,6 +83,7 @@ pub use plain::{
     FALLBACK_EMAIL, FALLBACK_NAME, InitPlan, MANIFESTS, SOURCE_EXTENSIONS, dismiss_offer,
     init_repository, init_repository_with_identity, looks_like_code, offer_dismissed, plan_init,
 };
+pub use record_progress::{RecordProgress, with_record_progress};
 pub use repo::{MIN_GIT, Repo, discover, head_tree};
 pub use review::{
     RevertConfirmation, UserSaveUndo, keep, prepare_revert, record_user_save, repository_relative,

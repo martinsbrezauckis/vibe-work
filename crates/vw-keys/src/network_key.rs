@@ -52,19 +52,27 @@ fn copy_account(vault: &Vault) -> String {
     network_key_account(&vault.location().profile_dir)
 }
 
-/// Deletes the credential store's copy (the switch is on). A failed delete is logged.
-pub(crate) fn drop_copy(vault: &Vault) {
-    if let Err(error) = vault.device_store().delete(&copy_account(vault)) {
-        tracing::warn!(%error, "network settings: the key copy was not deleted");
-    }
+/// Deletes the credential store's copy (the switch is on).
+///
+/// # Errors
+/// [`KeyError::NetworkKeyCopy`] when the store refuses: the copy is then still there.
+pub(crate) fn drop_copy(vault: &Vault) -> Result<(), KeyError> {
+    vault
+        .device_store()
+        .delete(&copy_account(vault))
+        .map_err(|error| KeyError::NetworkKeyCopy(error.to_string()))
 }
 
 /// The switch was turned on (the copy is deleted) or off (an open vault stores the copy now).
-pub(crate) fn switch_changed(vault: &Vault, lock_on_quit: bool) {
+///
+/// # Errors
+/// [`KeyError::NetworkKeyCopy`] when the switch is on and the copy could not be deleted.
+pub(crate) fn switch_changed(vault: &Vault, lock_on_quit: bool) -> Result<(), KeyError> {
     if lock_on_quit {
-        drop_copy(vault);
+        drop_copy(vault)
     } else {
         unlocked(vault);
+        Ok(())
     }
 }
 

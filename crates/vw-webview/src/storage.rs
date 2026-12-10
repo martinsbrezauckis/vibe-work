@@ -3,14 +3,14 @@
 //! - Linux (`WebKitGTK`) and Windows (`WebView2`): `data_directory(<storage root>/<key hex>)`: Tauri keys a `WebKitGTK`
 //!   web context / a `WebView2` environment by that folder. Web pages share a browser key; Local/Lan pages keep
 //!   per-session keys (the local-network page the user opened uses a folder inside its session's folder,
-//!   `engine::folder_guard`, deleted with it). Wry 0.57 configures a persistent text cookie jar in that Linux directory
+//!   `engine::folder_guard`, deleted with it). Wry 0.58 configures a persistent text cookie jar in that Linux directory
 //!   (`webkitgtk/web_context.rs:30-48`); session-only cookies may expire when its process ends.
-//! - Windows also: `data_store_identifier(<key>)`, which the patched tauri-runtime-wry (`third_party/`)
-//!   applies as the `WebView2` profile name. `WEBVIEW2_USER_DATA_FOLDER` and the `UserDataFolder` policy replace
+//! - Windows also: `profile_identifier(<key>)`, which tauri-runtime-wry 2.13 applies as the `WebView2` profile name
+//!   (32 lowercase hex characters of the key, the name the earlier patched copy gave). `WEBVIEW2_USER_DATA_FOLDER` and the `UserDataFolder` policy replace
 //!   every environment's folder with one shared folder. A profile per session keeps cookies apart;
 //!   a shared profile can expose cookies between sessions. The engine checks the profile after the
 //!   mount and refuses a preview without it.
-//! - macOS 14+: `data_store_identifier(<key>)` (`WKWebsiteDataStore(forIdentifier:)`). Below 14, public browser
+//! - macOS 14+: `profile_identifier(<key>)` (`WKWebsiteDataStore(forIdentifier:)`). Below 14, public browser
 //!   pages use the persistent default store (also used by the trusted main window); local/LAN pages are incognito.
 //!   With the feature `macos-proxy` (required in app builds, minimum macOS 14) always the identified store:
 //!   the store carries the network guard's proxy (`engine` `proxy_for`, one listener per store).
@@ -36,7 +36,7 @@ pub(crate) fn with_storage(builder: WebviewBuilder<Wry>, storage: &Storage) -> W
             return builder.incognito(true);
         }
         if identified_stores() {
-            builder.data_store_identifier(storage.key.bytes())
+            builder.profile_identifier(storage.key.bytes())
         } else if storage.is_shared_web() {
             builder
         } else {
@@ -52,7 +52,7 @@ pub(crate) fn with_storage(builder: WebviewBuilder<Wry>, storage: &Storage) -> W
         }
         let builder = builder.data_directory(storage.dir.clone());
         #[cfg(windows)]
-        let builder = builder.data_store_identifier(storage.key.bytes());
+        let builder = builder.profile_identifier(storage.key.bytes());
         builder
     }
 }
@@ -75,7 +75,7 @@ pub(crate) async fn wipe(
     #[cfg(target_os = "macos")]
     if identified_stores()
         && !test_profile()
-        && let Err(error) = app.remove_data_store(storage.key.bytes()).await
+        && let Err(error) = app.remove_profile(storage.key.bytes()).await
     {
         tracing::warn!(%error, "preview data store could not be removed");
     }

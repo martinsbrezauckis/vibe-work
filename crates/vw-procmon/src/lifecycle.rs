@@ -21,7 +21,7 @@ use crate::error::LedgerError;
 use crate::ledger::{Ledger, LedgerEntry};
 use crate::monitor::ProcMon;
 use crate::os;
-use crate::registry::{ProcessClass, ProcessGroup};
+use crate::registry::{ProcessClass, ProcessGroup, RegistrationId};
 use crate::stop::{Authority, StopOutcome, stop};
 use crate::types::{ProcessInfo, ProcessRef, Snapshot};
 use crate::view::{ProcessView, SessionEndReport};
@@ -56,6 +56,7 @@ fn server_entries(
             session_id: None,
             class: ProcessClass::Owned,
             name: info.exe_name(),
+            executable: info.exe.clone(),
             arg_count: words_of(info).len().saturating_sub(1),
             keep_running: false,
             ports: snapshot.ports_of(server.pid),
@@ -179,14 +180,20 @@ impl ProcMon {
         }
         match entry.class {
             ProcessClass::Owned => {
+                let proof = self.restore_proof(entry);
                 let inputs = self.inputs(&[]);
                 let mut done = item(entry);
-                match stop(
+                let result = stop(
                     entry.process,
                     &Authority::Ledger,
                     &inputs,
+                    &self.inner.registry,
                     &self.inner.config.stop,
-                ) {
+                );
+                if let Some(id) = proof {
+                    let _ = self.inner.registry.unregister(id);
+                }
+                match result {
                     Ok(outcome) if outcome.gone => {
                         done.outcome = Some(outcome);
                         report.stopped.push(done);
@@ -225,6 +232,26 @@ impl ProcMon {
         }
     }
 
+    /// The earlier instance's exit handle is gone. The saved pid, start token, same user and executable are
+    /// re-verified against the live process (the proof of a restored launch) and, when they still match, the
+    /// entry is registered with a new exit handle so a Stop may signal it; an entry without that proof stays
+    /// refused. The caller unregisters the returned id once its stop is over.
+    pub(crate) fn restore_proof(&self, entry: &LedgerEntry) -> Option<RegistrationId> {
+        entry.executable.as_deref().and_then(|executable| {
+            self.inner.registry.register_restored_launch(
+                crate::registry::OwnProcess {
+                    session_id: entry.session_id.clone(),
+                    process: entry.process,
+                    group: entry.group.clone(),
+                    class: entry.class,
+                    label: "ledger".to_owned(),
+                    keep_running: false,
+                },
+                executable,
+            )
+        })
+    }
+
     fn lock_adopted(&self) -> std::sync::MutexGuard<'_, Vec<Adopted>> {
         self.inner.adopted.lock_or_recover()
     }
@@ -254,20 +281,16 @@ impl ProcMon {
                 .alive(own.process.pid)
                 .is_some_and(|p| p.start == Some(own.process.start))
             {
-                let words = snapshot
-                    .processes
-                    .get(&own.process.pid)
-                    .map_or_else(|| os::cmdline(own.process.pid), words_of);
+                let info = snapshot.processes.get(&own.process.pid);
+                let words = info.map_or_else(|| os::cmdline(own.process.pid), words_of);
                 seen.insert(own.process);
                 entries.push(LedgerEntry {
                     process: own.process,
                     group: own.group.clone(),
                     session_id: own.session_id.clone(),
                     class: own.class,
-                    name: snapshot
-                        .processes
-                        .get(&own.process.pid)
-                        .and_then(ProcessInfo::exe_name),
+                    name: info.and_then(ProcessInfo::exe_name),
+                    executable: info.and_then(|p| p.exe.clone()),
                     arg_count: words.len().saturating_sub(1),
                     keep_running: own.keep_running,
                     ports: snapshot.ports_of(own.process.pid),
@@ -307,6 +330,7 @@ impl ProcMon {
                 session_id: Some(session.to_owned()),
                 class: ProcessClass::Agent,
                 name: info.exe_name(),
+                executable: info.exe.clone(),
                 arg_count: words_of(info).len().saturating_sub(1),
                 keep_running: false,
                 ports: snapshot.ports_of(info.pid),
@@ -367,6 +391,7 @@ impl ProcMon {
                 own.process,
                 &Authority::Session(session_id.to_owned()),
                 &inputs,
+                &self.inner.registry,
                 &self.inner.config.stop,
             ) {
                 Ok(outcome) => {

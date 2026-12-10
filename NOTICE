@@ -61,17 +61,20 @@ offscreen native-view parking (ui/src/features/preview/, crates/vw-preview/src/s
 crates/vw-webview/src/platform.rs) are adapted from ShellX's browser, preserving
 Vibe Work's per-tab ownership and viewport dimensions while chrome is open.
 
-tauri-runtime-wry 2.12.1 (Apache License 2.0 OR MIT), Copyright (c) 2017 - Present Tauri Apps Contributors: a
+tauri-runtime-wry 2.13.0 (Apache License 2.0 OR MIT), Copyright (c) 2017 - Present Tauri Apps Contributors: a
 modified copy is built instead of the published crate (third_party/tauri-runtime-wry). Change: src/lib.rs, marked
-"VIBE WORK PATCH": on Windows the webview's data store identifier is applied as its WebView2 profile name (after
-tauri-apps/tauri pull request 16054). Every other file is unchanged (third_party/tauri-runtime-wry/PROVENANCE.json);
+"VIBE WORK PATCH": Linux child webviews start hidden until the preview engine places them, and the local proxy's
+sign-in credentials are passed on to the webview engine. Every other file is unchanged (third_party/tauri-runtime-wry/PROVENANCE.json);
 the license texts are in third_party/tauri-runtime-wry/LICENSE-APACHE-2.0 and
 third_party/tauri-runtime-wry/LICENSE-MIT.
 
-wry 0.57.0 (Apache License 2.0 OR MIT), Copyright (c) 2020-2023 Ngo Iok Ui & Tauri Programme within The Commons Conservancy:
+wry 0.58.2 (Apache License 2.0 OR MIT), Copyright (c) 2020-2023 Ngo Iok Ui & Tauri Programme within The Commons Conservancy:
 a modified copy is built instead of the published crate (third_party/wry). Changes marked "VIBE WORK PATCH"
 in src/lib.rs and src/wkwebview/navigation.rs expose scoped main-frame context during the WK navigation
-callback through the added src/navigation_context.rs. MOBILE.md and src/proxy.rs use host placeholders in
+callback through the added src/navigation_context.rs. Further changes marked "VIBE WORK PATCH" or listed in
+PROVENANCE.json: the local proxy's sign-in credentials (src/proxy.rs, src/webkitgtk, src/webview2, src/wkwebview),
+a gate before the macOS file panel (added src/file_panel.rs), per-webview download handling, and macOS element
+full screen without a window. MOBILE.md and src/proxy.rs use host placeholders in
 documentation examples for the export rules; SECURITY.md has trailing whitespace removed.
 Every other upstream file is unchanged; hashes are
 in third_party/wry/PROVENANCE.json. License texts are in third_party/wry/LICENSE-APACHE and

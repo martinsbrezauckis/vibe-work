@@ -1,0 +1,537 @@
+{
+ "about": "One rule for every source scan that reads Rust runtime text (the browser wording guard, the listener-bind scan, the proxy-route scan, the uninstall data-file scan). The text is read as Rust tokens: comments (line, doc, nested block), strings (normal, byte, C, raw with any number of #) and character literals are single tokens, so a cfg, a brace or a mod inside one is never read. A module whose cfg holds only under cargo test is blanked from its real #[cfg(...)] attribute to its matching closing brace (brace depth over tokens, line breaks kept); a plain #[cfg(test)] module is a gate like the others (clippy's items_after_test_module keeps real code from following one, so nothing runtime is hidden). A gate counts only as a real outer attribute at item level of the file or of an inline module whose own attributes are plain (doc, allow, warn, deny, forbid, expect, cfg, path, macro_use, deprecated, must_use, rustfmt::, clippy::), outside every macro invocation or macro_rules body (a macro can consume the cfg and emit the module) and outside every function or block body. Fail closed: text that cannot be tokenised, brackets that do not pair, a module whose end is not found, a bodiless declaration, a cfg_attr, an inner #![cfg(test)], an attribute macro on the module or on its enclosing module, and any other cfg are kept. runtimeLines are the 1-based numbers of the non-blank lines left in the runtime text (a comment after a closing brace stays). Replayed by tests/public/rust (netguard own_bind_sites) and by the private release and UI checks.test.ts.",
+ "cases": [
+  {
+   "name": "a module gated by all(test, feature) is blanked and the runtime lines around it stay",
+   "source": "let hint = format!(\"Ask the person to press Reconnect.\");\n#[cfg(all(test, feature = \"x\"))]\nmod tests {\n    fn t() { f().expect(\"the person pressed Reconnect\"); }\n}\nfn after() { let x = format!(\"Ask the person again.\"); }\n",
+   "runtimeLines": [
+    1,
+    6
+   ]
+  },
+  {
+   "name": "a module gated by all(feature, test) is blanked and the runtime lines around it stay",
+   "source": "let hint = format!(\"Ask the person to press Reconnect.\");\n#[cfg(all(feature = \"x\", test))]\nmod tests {\n    fn t() { f().expect(\"the person pressed Reconnect\"); }\n}\nfn after() { let x = format!(\"Ask the person again.\"); }\n",
+   "runtimeLines": [
+    1,
+    6
+   ]
+  },
+  {
+   "name": "a module gated by all(test) is blanked and the runtime lines around it stay",
+   "source": "let hint = format!(\"Ask the person to press Reconnect.\");\n#[cfg(all(test))]\nmod tests {\n    fn t() { f().expect(\"the person pressed Reconnect\"); }\n}\nfn after() { let x = format!(\"Ask the person again.\"); }\n",
+   "runtimeLines": [
+    1,
+    6
+   ]
+  },
+  {
+   "name": "a plain cfg(test) module is blanked like any other gate and the runtime lines after it stay",
+   "source": "let hint = format!(\"Ask the person to press Reconnect.\");\n#[cfg(test)]\nmod tests {\n    fn t() { f().expect(\"the person pressed Reconnect\"); }\n}\nfn after() { let x = format!(\"Ask the person again.\"); }\n",
+   "runtimeLines": [
+    1,
+    6
+   ]
+  },
+  {
+   "name": "a bodiless cfg(test) declaration cuts nothing",
+   "source": "let hint = format!(\"Ask the person to press Reconnect.\");\n#[cfg(test)]\nmod tests;\nfn after() { let x = format!(\"Ask the person again.\"); }\n",
+   "runtimeLines": [
+    1,
+    2,
+    3,
+    4
+   ]
+  },
+  {
+   "name": "#[cfg(any(test, unix))] is not test-only: its module is runtime text",
+   "source": "#[cfg(any(test, unix))]\nmod m {\n    const A: &str = \"the person\";\n}\n",
+   "runtimeLines": [
+    1,
+    2,
+    3,
+    4
+   ]
+  },
+  {
+   "name": "#[cfg(all(not(test), unix))] is not test-only: its module is runtime text",
+   "source": "#[cfg(all(not(test), unix))]\nmod m {\n    const A: &str = \"the person\";\n}\n",
+   "runtimeLines": [
+    1,
+    2,
+    3,
+    4
+   ]
+  },
+  {
+   "name": "#[cfg(feature = \"test\")] is not test-only: its module is runtime text",
+   "source": "#[cfg(feature = \"test\")]\nmod m {\n    const A: &str = \"the person\";\n}\n",
+   "runtimeLines": [
+    1,
+    2,
+    3,
+    4
+   ]
+  },
+  {
+   "name": "#[cfg(all(feature = \"test\", unix))] is not test-only: its module is runtime text",
+   "source": "#[cfg(all(feature = \"test\", unix))]\nmod m {\n    const A: &str = \"the person\";\n}\n",
+   "runtimeLines": [
+    1,
+    2,
+    3,
+    4
+   ]
+  },
+  {
+   "name": "a declaration without a body is never skipped",
+   "source": "#[cfg(all(test, feature = \"x\"))]\nmod tests;\nlet hint = format!(\"Ask the person to press Reconnect.\");\n",
+   "runtimeLines": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "name": "a module whose end is not found is kept, so a scan fails instead of skipping text",
+   "source": "#[cfg(all(test, feature = \"x\"))]\nmod tests {\n    f().expect(\"the person pressed Reconnect\");\n",
+   "runtimeLines": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "name": "a test-gated module inside a module closes at its own indentation and the code after it stays",
+   "source": "mod outer {\n    fn run() {}\n    #[cfg(all(test, unix))]\n    mod tests {\n        fn t() {}\n    }\n    fn after() {}\n}\n",
+   "runtimeLines": [
+    1,
+    2,
+    7,
+    8
+   ]
+  },
+  {
+   "name": "a visibility keyword and a second attribute between the gate and the module do not hide it",
+   "source": "let hint = format!(\"Ask the person to press Reconnect.\");\n#[cfg(all(test, unix))]\n#[path = \"x_tests.rs\"]\npub(crate) mod x {\n    fn t() { f().expect(\"the person pressed Reconnect\"); }\n}\nfn after() { let x = format!(\"Ask the person again.\"); }\n",
+   "runtimeLines": [
+    1,
+    7
+   ]
+  },
+  {
+   "name": "a closing brace in a string inside the module does not end it early",
+   "source": "#[cfg(all(test, feature = \"x\"))]\nmod tests {\n    let s = \"}\";\n    f().expect(\"the person pressed Reconnect\");\n}\nfn after() { let x = format!(\"Ask the person again.\"); }\n",
+   "runtimeLines": [
+    6
+   ]
+  },
+  {
+   "name": "a cfg(test) in a line comment gates nothing: the module after it is shipped code",
+   "source": "// #[cfg(test)]\nmod shipped {\n    fn serve() { let _ = std::net::TcpListener::bind(\"127.0.0.1:0\"); let _ = reqwest::Proxy::all(\"http://x\"); }\n}\n",
+   "runtimeLines": [
+    1,
+    2,
+    3,
+    4
+   ]
+  },
+  {
+   "name": "a cfg(test) in a block comment gates nothing",
+   "source": "/* #[cfg(test)] */\nmod shipped {\n    fn serve() { let _ = std::net::TcpListener::bind(\"127.0.0.1:0\"); let _ = reqwest::Proxy::all(\"http://x\"); }\n}\n",
+   "runtimeLines": [
+    1,
+    2,
+    3,
+    4
+   ]
+  },
+  {
+   "name": "a cfg(test) in a nested block comment gates nothing",
+   "source": "/* outer /* #[cfg(test)] */ still a comment */\nmod shipped {\n    fn serve() { let _ = std::net::TcpListener::bind(\"127.0.0.1:0\"); let _ = reqwest::Proxy::all(\"http://x\"); }\n}\n",
+   "runtimeLines": [
+    1,
+    2,
+    3,
+    4
+   ]
+  },
+  {
+   "name": "a cfg(test) in a doc comment gates nothing",
+   "source": "/// #[cfg(test)]\nmod shipped {\n    fn serve() { let _ = std::net::TcpListener::bind(\"127.0.0.1:0\"); let _ = reqwest::Proxy::all(\"http://x\"); }\n}\n",
+   "runtimeLines": [
+    1,
+    2,
+    3,
+    4
+   ]
+  },
+  {
+   "name": "a cfg(test) and a module header inside a raw string gate nothing: the real module after it is shipped code",
+   "source": "const NOTE: &str = r#\"\n#[cfg(test)]\nmod fake {\n\"#;\nmod shipped {\n    fn serve() { let _ = std::net::TcpListener::bind(\"127.0.0.1:0\"); let _ = reqwest::Proxy::all(\"http://x\"); }\n}\n",
+   "runtimeLines": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7
+   ]
+  },
+  {
+   "name": "a raw string with more hashes ends at its own closing quote and hashes",
+   "source": "const NOTE: &str = r##\"\n#[cfg(test)]\nmod fake {\n\"#\"##;\nmod shipped {\n    fn serve() { let _ = std::net::TcpListener::bind(\"127.0.0.1:0\"); let _ = reqwest::Proxy::all(\"http://x\"); }\n}\n",
+   "runtimeLines": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7
+   ]
+  },
+  {
+   "name": "a cfg(test) and a module header inside a normal string gate nothing",
+   "source": "const NOTE: &str = \"\n#[cfg(test)]\nmod fake {\n\";\nmod shipped {\n    fn serve() { let _ = std::net::TcpListener::bind(\"127.0.0.1:0\"); let _ = reqwest::Proxy::all(\"http://x\"); }\n}\n",
+   "runtimeLines": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7
+   ]
+  },
+  {
+   "name": "a comment after the closing brace of a real test module does not hide the next module",
+   "source": "#[cfg(test)]\nmod tests {\n    fn sample() {}\n} // tests\nmod shipped {\n    fn serve() { let _ = std::net::TcpListener::bind(\"127.0.0.1:0\"); let _ = reqwest::Proxy::all(\"http://x\"); }\n}\n",
+   "runtimeLines": [
+    4,
+    5,
+    6,
+    7
+   ]
+  },
+  {
+   "name": "a block comment right after the closing brace does not hide the next module",
+   "source": "#[cfg(test)]\nmod tests {\n}/* tests */\nmod shipped {\n    fn serve() { let _ = std::net::TcpListener::bind(\"127.0.0.1:0\"); let _ = reqwest::Proxy::all(\"http://x\"); }\n}\n",
+   "runtimeLines": [
+    3,
+    4,
+    5,
+    6
+   ]
+  },
+  {
+   "name": "a one-line test module is blanked and the module after it is read",
+   "source": "#[cfg(test)] mod tests { fn t() {} }\nmod shipped {\n    fn serve() { let _ = std::net::TcpListener::bind(\"127.0.0.1:0\"); let _ = reqwest::Proxy::all(\"http://x\"); }\n}\n",
+   "runtimeLines": [
+    2,
+    3,
+    4
+   ]
+  },
+  {
+   "name": "a brace character literal inside a test module does not end it",
+   "source": "#[cfg(test)]\nmod tests {\n    let c = '}';\n}\nfn after() {}\n",
+   "runtimeLines": [
+    5
+   ]
+  },
+  {
+   "name": "a lifetime inside a test module is not a character literal",
+   "source": "#[cfg(test)]\nmod tests {\n    fn f<'a>(x: &'a str) -> &'a str { x }\n}\nfn after() {}\n",
+   "runtimeLines": [
+    5
+   ]
+  },
+  {
+   "name": "a brace inside a raw string in a test module does not end it",
+   "source": "#[cfg(test)]\nmod tests {\n    let r = r#\"}\"#;\n}\nfn after() {}\n",
+   "runtimeLines": [
+    5
+   ]
+  },
+  {
+   "name": "an escaped quote character inside a test module does not open a literal",
+   "source": "#[cfg(test)]\nmod tests {\n    let q = '\\'';\n}\nfn after() {}\n",
+   "runtimeLines": [
+    5
+   ]
+  },
+  {
+   "name": "a brace inside a byte string in a test module does not end it",
+   "source": "#[cfg(test)]\nmod tests {\n    let b = b\"}\";\n}\nfn after() {}\n",
+   "runtimeLines": [
+    5
+   ]
+  },
+  {
+   "name": "an unterminated string anywhere keeps all text",
+   "source": "#[cfg(test)]\nmod tests {\n}\nlet s = \"unterminated;\n",
+   "runtimeLines": [
+    1,
+    2,
+    3,
+    4
+   ]
+  },
+  {
+   "name": "an unterminated block comment anywhere keeps all text",
+   "source": "#[cfg(test)]\nmod tests {\n}\n/* never closed\n",
+   "runtimeLines": [
+    1,
+    2,
+    3,
+    4
+   ]
+  },
+  {
+   "name": "an attribute with spaces and a comment before the module is still a gate",
+   "source": "#[ cfg ( test ) ]\n// note\nmod tests {\n    fn t() {}\n}\nfn after() {}\n",
+   "runtimeLines": [
+    6
+   ]
+  },
+  {
+   "name": "a string in a following attribute does not end the module early",
+   "source": "#[cfg(test)]\n#[path = \"}.rs\"]\nmod tests {\n}\nfn after() {}\n",
+   "runtimeLines": [
+    5
+   ]
+  },
+  {
+   "name": "an inner attribute gates the file, not a module, and is kept",
+   "source": "#![cfg(test)]\nmod shipped {\n    fn serve() { let _ = std::net::TcpListener::bind(\"127.0.0.1:0\"); let _ = reqwest::Proxy::all(\"http://x\"); }\n}\n",
+   "runtimeLines": [
+    1,
+    2,
+    3,
+    4
+   ]
+  },
+  {
+   "name": "a cfg(test) module inside a macro invocation is not a gate: a macro can drop the attribute and emit the module (strip_cfg)",
+   "source": "macro_rules! strip_cfg { (#[cfg(test)] $item:item) => { $item }; }\nstrip_cfg! {\n    #[cfg(test)]\n    mod shipped {\n        fn serve() { let _ = std::net::TcpListener::bind(\"127.0.0.1:0\"); let _ = reqwest::Proxy::all(\"http://x\"); }\n    }\n}\n",
+   "runtimeLines": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7
+   ]
+  },
+  {
+   "name": "a cfg(test) module inside a parenthesised macro invocation is kept",
+   "source": "strip_cfg!(\n    #[cfg(test)]\n    mod shipped {\n        fn serve() { let _ = std::net::TcpListener::bind(\"127.0.0.1:0\"); let _ = reqwest::Proxy::all(\"http://x\"); }\n    }\n);\n",
+   "runtimeLines": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6
+   ]
+  },
+  {
+   "name": "a cfg(test) module inside a bracketed macro invocation is kept",
+   "source": "strip_cfg![\n    #[cfg(test)]\n    mod shipped {\n        fn serve() { let _ = std::net::TcpListener::bind(\"127.0.0.1:0\"); let _ = reqwest::Proxy::all(\"http://x\"); }\n    }\n];\n",
+   "runtimeLines": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6
+   ]
+  },
+  {
+   "name": "a cfg(test) module inside a macro_rules body is kept",
+   "source": "macro_rules! emit {\n    () => {\n        #[cfg(test)]\n        mod shipped {\n            fn serve() { let _ = std::net::TcpListener::bind(\"127.0.0.1:0\"); let _ = reqwest::Proxy::all(\"http://x\"); }\n        }\n    };\n}\n",
+   "runtimeLines": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8
+   ]
+  },
+  {
+   "name": "a cfg(test) module inside a module inside a macro invocation is kept",
+   "source": "strip_cfg! {\n    mod outer {\n        #[cfg(test)]\n        mod shipped {\n            fn serve() { let _ = std::net::TcpListener::bind(\"127.0.0.1:0\"); let _ = reqwest::Proxy::all(\"http://x\"); }\n        }\n    }\n}\n",
+   "runtimeLines": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8
+   ]
+  },
+  {
+   "name": "a real test module after a macro invocation is still blanked and the macro input stays",
+   "source": "strip_cfg! {\n    #[cfg(test)]\n    mod shipped {\n        fn serve() { let _ = std::net::TcpListener::bind(\"127.0.0.1:0\"); let _ = reqwest::Proxy::all(\"http://x\"); }\n    }\n}\n#[cfg(test)]\nmod tests {\n    fn t() { f(); }\n}\nfn after() {}\n",
+   "runtimeLines": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    11
+   ]
+  },
+  {
+   "name": "a cfg(test) module inside a function body is not at item level and is kept",
+   "source": "fn build() {\n    #[cfg(test)]\n    mod shipped {\n        fn serve() { let _ = std::net::TcpListener::bind(\"127.0.0.1:0\"); let _ = reqwest::Proxy::all(\"http://x\"); }\n    }\n}\n",
+   "runtimeLines": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6
+   ]
+  },
+  {
+   "name": "a cfg(test) module inside a block expression is not at item level and is kept",
+   "source": "const _: () = {\n    #[cfg(test)]\n    mod shipped {\n        fn serve() { let _ = std::net::TcpListener::bind(\"127.0.0.1:0\"); let _ = reqwest::Proxy::all(\"http://x\"); }\n    }\n};\n",
+   "runtimeLines": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6
+   ]
+  },
+  {
+   "name": "a cfg_attr before the cfg may be a macro that drops it: the module is kept",
+   "source": "#[cfg_attr(not(test), strip_cfg)]\n#[cfg(test)]\nmod shipped {\n    fn serve() { let _ = std::net::TcpListener::bind(\"127.0.0.1:0\"); let _ = reqwest::Proxy::all(\"http://x\"); }\n}\n",
+   "runtimeLines": [
+    1,
+    2,
+    3,
+    4,
+    5
+   ]
+  },
+  {
+   "name": "a cfg_attr is not a cfg: its module is kept",
+   "source": "#[cfg_attr(test, cfg(test))]\nmod shipped {\n    fn serve() { let _ = std::net::TcpListener::bind(\"127.0.0.1:0\"); let _ = reqwest::Proxy::all(\"http://x\"); }\n}\n",
+   "runtimeLines": [
+    1,
+    2,
+    3,
+    4
+   ]
+  },
+  {
+   "name": "a cfg_attr on the gated module is an uncertain spelling: the module is kept",
+   "source": "#[cfg(test)]\n#[cfg_attr(unix, path = \"x.rs\")]\nmod shipped {\n    fn serve() { let _ = std::net::TcpListener::bind(\"127.0.0.1:0\"); let _ = reqwest::Proxy::all(\"http://x\"); }\n}\n",
+   "runtimeLines": [
+    1,
+    2,
+    3,
+    4,
+    5
+   ]
+  },
+  {
+   "name": "an inner cfg(test) in a module gates nothing the rule can prove: the module is kept",
+   "source": "mod outer {\n    #![cfg(test)]\n    fn serve() { let _ = std::net::TcpListener::bind(\"127.0.0.1:0\"); let _ = reqwest::Proxy::all(\"http://x\"); }\n}\n",
+   "runtimeLines": [
+    1,
+    2,
+    3,
+    4
+   ]
+  },
+  {
+   "name": "an attribute macro before the cfg may drop it: the module is kept",
+   "source": "#[strip_cfg]\n#[cfg(test)]\nmod shipped {\n    fn serve() { let _ = std::net::TcpListener::bind(\"127.0.0.1:0\"); let _ = reqwest::Proxy::all(\"http://x\"); }\n}\n",
+   "runtimeLines": [
+    1,
+    2,
+    3,
+    4,
+    5
+   ]
+  },
+  {
+   "name": "an attribute macro on the enclosing module may rewrite what is inside: the module is kept",
+   "source": "#[strip_all_cfg]\nmod outer {\n    #[cfg(test)]\n    mod shipped {\n        fn serve() { let _ = std::net::TcpListener::bind(\"127.0.0.1:0\"); let _ = reqwest::Proxy::all(\"http://x\"); }\n    }\n}\n",
+   "runtimeLines": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7
+   ]
+  },
+  {
+   "name": "a plain attribute before the cfg(test) module does not stop the gate",
+   "source": "#[allow(dead_code)]\n#[cfg(test)]\nmod tests {\n    fn t() { f(); }\n}\nfn after() {}\n",
+   "runtimeLines": [
+    1,
+    6
+   ]
+  },
+  {
+   "name": "a cfg on a feature before the cfg(test) is the gate's predicate: not test-only, so the module is kept (reads more, never less)",
+   "source": "#[cfg(feature = \"x\")]\n#[cfg(test)]\nmod tests {\n    fn t() { f(); }\n}\nfn after() {}\n",
+   "runtimeLines": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6
+   ]
+  },
+  {
+   "name": "a closing brace with no opener anywhere keeps all text",
+   "source": "fn a() {}\n}\n#[cfg(test)]\nmod tests {\n    fn t() { f(); }\n}\n",
+   "runtimeLines": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6
+   ]
+  },
+  {
+   "name": "an opener that never closes anywhere keeps all text",
+   "source": "fn a( {\n#[cfg(test)]\nmod tests {\n    fn t() { f(); }\n}\n",
+   "runtimeLines": [
+    1,
+    2,
+    3,
+    4,
+    5
+   ]
+  },
+  {
+   "name": "a test module inside a pub(crate) module is at item level and is blanked",
+   "source": "pub(crate) mod outer {\n    #[cfg(test)]\n    mod tests {\n        fn t() { f(); }\n    }\n    fn after() {}\n}\n",
+   "runtimeLines": [
+    1,
+    6,
+    7
+   ]
+  }
+ ]
+}

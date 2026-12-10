@@ -10,6 +10,9 @@
  *   payload summary or the body excerpt; they show the status code, Vibe's/the provider's message, the
  *   model and the request id, which is what support asks for. Vibe 3 SDK errors carry a status and body;
  *   their details preserve that body after the core view has scrubbed stored secrets.
+ * - A provider error with no status code (`status: N/A`) says "The model provider returned an error:" and the
+ *   provider's own message trimmed to one plain line of about 160 characters; with no readable message (none, raw
+ *   JSON without a message, an internal name) it says only "The model provider returned an error.".
  * - Vibe's texts are the ones in `vibe/core/llm/exceptions.py` (`BackendError._fmt`): a one-line
  *   invalid-key text, a one-line rate-limit text, an invalid-model text, and the generic block
  *   `LLM backend error [provider]` with `key: value` lines.
@@ -341,6 +344,50 @@ function hasRelayEnvelope(raw: string): boolean {
   }
 }
 
+/** How a provider error that carries no status code starts. */
+const NO_STATUS = "The model provider returned an error";
+/** About how long the provider's own message may be in that line. */
+const MESSAGE_LIMIT = 160;
+
+/** A plain sentence from the text of a JSON error body (`error.message`, `message`, `detail`), else `null`. */
+function jsonMessage(value: unknown, depth = 0): string | null {
+  if (typeof value === "string") return value;
+  if (typeof value !== "object" || value === null || depth > 3) return null;
+  for (const key of ["message", "detail", "error"]) {
+    const found = jsonMessage((value as Record<string, unknown>)[key], depth + 1);
+    if (found !== null) return found;
+  }
+  return null;
+}
+
+/**
+ * The provider's own message as one plain line of about 160 characters, or `null` when it has none a person can
+ * read: raw JSON is reduced to its message text, and anything that still looks like JSON or carries one of this
+ * app's internal names is dropped.
+ */
+function plainMessage(message: string): string | null {
+  let text = message.trim();
+  if (text.startsWith("{") || text.startsWith("[")) {
+    try {
+      text = jsonMessage(JSON.parse(text))?.trim() ?? "";
+    } catch {
+      return null;
+    }
+  }
+  text = text.replace(/\s+/g, " ");
+  if (text === "" || text === "no message") return null;
+  if (/[{}]|":|\bvibe_work_|\bLLM backend error\b/.test(text)) return null;
+  if (text.length <= MESSAGE_LIMIT) return text;
+  const cut = text.slice(0, MESSAGE_LIMIT);
+  return `${cut.slice(0, Math.max(cut.lastIndexOf(" "), MESSAGE_LIMIT / 2)).trimEnd()}…`;
+}
+
+/** The line for a provider error without a status code: the provider's own message when it has a readable one. */
+function noStatusLine(message: string): string {
+  const line = plainMessage(message);
+  return line === null ? `${NO_STATUS}.` : `${NO_STATUS}: ${line}`;
+}
+
 /** The plain line for a failure: what happened and what to do, without codes. */
 export function plainLine(failure: ProviderFailure): string {
   const status = failure.status;
@@ -352,8 +399,7 @@ export function plainLine(failure: ProviderFailure): string {
     return "The request failed. Your saved messages are kept. Check your network, or your proxy in Settings > Network, then try again.";
   if (status !== null && status >= 500)
     return "Mistral had a problem on its side. Your saved messages are kept. Try again in a moment.";
-  if (status === null)
-    return "Vibe Work could not reach Mistral. Your saved messages are kept. Check your network, or your proxy in Settings > Network, then try again.";
+  if (status === null) return noStatusLine(failure.message);
   if (status === 400 || status === 404 || status === 422)
     return "Mistral could not accept this request. Your saved messages are kept. To see its message, turn on “Show the provider's own error text” in Settings > General.";
   return "The request to Mistral failed. Your saved messages are kept. Try again.";

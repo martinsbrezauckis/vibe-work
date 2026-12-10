@@ -18,6 +18,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use vw_session::LoadKind;
 
+use crate::changes::CleanupIssue;
 use crate::core::Shared;
 use crate::error::CoreError;
 use crate::view::SessionSnapshot;
@@ -78,8 +79,15 @@ fn effect(method: &str) -> Effect {
     }
 }
 
-/// Applies the store effect of a successful `method` call. Returns the id of the session whose
-/// state was loaded, when one was.
+/// Methods that may hand the source chat's resources to a replacement chat.
+pub(crate) fn can_hand_off(method: &str) -> bool {
+    matches!(
+        method,
+        "session/rewind" | "session/compact" | "session/history/clear"
+    )
+}
+
+/// Applies the store effect of a successful `method` call. Returns the Changes cleanup issue, if any.
 ///
 /// # Errors
 /// [`CoreError`] (`internal`) when a loading method's result carries no usable state.
@@ -89,7 +97,7 @@ pub(crate) async fn observe(
     method: &str,
     params: &Value,
     result: &Value,
-) -> Result<Option<String>, CoreError> {
+) -> Result<Option<CleanupIssue>, CoreError> {
     observe_from(shared, method, params, result, None).await
 }
 
@@ -99,7 +107,7 @@ pub(crate) async fn observe_from(
     params: &Value,
     result: &Value,
     generation: Option<u64>,
-) -> Result<Option<String>, CoreError> {
+) -> Result<Option<CleanupIssue>, CoreError> {
     observe_fenced_from(shared, method, params, result, generation, None).await
 }
 
@@ -136,7 +144,7 @@ pub(crate) async fn observe_fenced_from(
     result: &Value,
     generation: Option<u64>,
     fence: Option<&vw_session::ResumeFence>,
-) -> Result<Option<String>, CoreError> {
+) -> Result<Option<CleanupIssue>, CoreError> {
     if let Some(generation) = generation {
         let Some(boundary) = shared.store.advance_generation(generation) else {
             return Err(superseded(method));
@@ -165,7 +173,9 @@ pub(crate) async fn observe_fenced_from(
         Effect::Delete => {
             if let Some(id) = params.get("sessionId").and_then(Value::as_str) {
                 // Everything of a deleted session ends in one place (`session_end.rs`).
-                crate::session_end::deleted(shared, id).await;
+                return Ok(crate::session_end::deleted(shared, id)
+                    .await
+                    .then_some(CleanupIssue::FilesRetained));
             }
             Ok(None)
         }
@@ -232,19 +242,26 @@ pub(crate) async fn observe_fenced_from(
             if let Some(applied) = applied {
                 let _ = shared.loads.send(applied).await;
             }
-            // `/clear` and a rewind into a new session answer a new id (the channel already moved):
-            // the session's resources follow it (`handoff`). A fork keeps its source's.
-            if matches!(
-                method,
-                "session/rewind" | "session/compact" | "session/history/clear"
-            ) && let Some(old) = source.filter(|s| *s != id)
-            {
-                crate::handoff::handed_off(shared, old, &id).await;
-            }
+            let cleanup_issue = observe_handoff(shared, method, source, &id).await;
             crate::projects::retry_linked_folders(shared).await;
-            Ok(Some(id))
+            Ok(cleanup_issue)
         }
     }
+}
+
+// On a replacement, resources follow the new ID. A fork keeps its source's.
+async fn observe_handoff(
+    shared: &Arc<Shared>,
+    method: &str,
+    source: Option<&str>,
+    destination: &str,
+) -> Option<CleanupIssue> {
+    if can_hand_off(method)
+        && let Some(source) = source.filter(|source| *source != destination)
+    {
+        return crate::handoff::handed_off(shared, source, destination).await;
+    }
+    None
 }
 
 async fn observe_before_effect(

@@ -39,6 +39,10 @@ mod readonly_tests;
 #[path = "preview_maintenance_tests.rs"]
 mod maintenance_tests;
 
+#[cfg(test)]
+#[path = "previews_wipe_list_tests.rs"]
+mod wipe_list_tests;
+
 /// The preview engine and settings the app hands to the core. `None` in `CoreConfig::preview`: no previews (the
 /// `preview` command and the agent tools answer that the preview is not available in this build).
 #[derive(Clone)]
@@ -72,6 +76,9 @@ pub(crate) struct PreviewHub {
     /// Forwards the agent browser's state changes.
     browser_task: Mutex<Option<JoinHandle<()>>>,
     pub(crate) pending_wipes: PathBuf,
+    /// Website-data folders a failed write of the wipe list could not record: kept here and written again with the
+    /// next wipe and when the core quits.
+    unrecorded_wipes: Mutex<Vec<PathBuf>>,
     task: Mutex<Option<JoinHandle<()>>>,
     /// Re-checks the previews' ports.
     ports_task: Mutex<Option<JoinHandle<()>>>,
@@ -110,6 +117,9 @@ pub(crate) fn open(setup: Option<PreviewSetup>) -> Option<Arc<PreviewHub>> {
         return None;
     }
     let pending_wipes = setup.config.storage_root.join("wipe-pending.json");
+    // Set-aside lists are revisited first (their valid entries join the list), then the list is worked off.
+    let unrecorded_wipes = Mutex::new(Vec::new());
+    add_wipes(&pending_wipes, Vec::new(), &unrecorded_wipes);
     retry_wipes(&pending_wipes);
     let service = PreviewService::new(setup.engine, setup.config);
     let exits = Arc::new(tokio::sync::Notify::new());
@@ -123,6 +133,7 @@ pub(crate) fn open(setup: Option<PreviewSetup>) -> Option<Arc<PreviewHub>> {
         browser,
         browser_task: Mutex::new(None),
         pending_wipes,
+        unrecorded_wipes,
         task: Mutex::new(None),
         ports_task: Mutex::new(None),
         exits,
@@ -134,31 +145,227 @@ pub(crate) fn open(setup: Option<PreviewSetup>) -> Option<Arc<PreviewHub>> {
     }))
 }
 
-/// Removes folders listed by an earlier run (a deleted session's website data that was still in use then).
-fn retry_wipes(list: &std::path::Path) {
-    let Ok(text) = std::fs::read_to_string(list) else {
-        return;
+/// The folders a list file names. An absent file is an empty list; a file that cannot be read, or does not parse,
+/// is an error that says why: it is a record of folders that still hold website data, never an empty list.
+fn read_wipes(list: &std::path::Path) -> Result<Vec<PathBuf>, String> {
+    let text = match std::fs::read_to_string(list) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("cannot be read: {error}")),
     };
-    let paths: Vec<PathBuf> = serde_json::from_str(&text).unwrap_or_default();
-    let left: Vec<PathBuf> = paths
-        .into_iter()
-        .filter(|p| p.exists() && std::fs::remove_dir_all(p).is_err())
-        .collect();
-    record_wipes(list, &left);
+    serde_json::from_str(&text).map_err(|error| format!("is damaged: {error}"))
 }
 
-fn record_wipes(list: &std::path::Path, left: &[PathBuf]) {
-    if left.is_empty() {
-        let _ = std::fs::remove_file(list);
-        return;
-    }
-    if let Ok(text) = serde_json::to_vec(left) {
-        let temp = list.with_extension("json.new");
-        let _ = std::fs::remove_file(&temp);
-        if vw_platform::write_private_new(&temp, &text).is_ok() {
-            let _ = std::fs::rename(&temp, list);
+/// Removes the website-data folders listed by an earlier run (a deleted session's data that was still in use then). A
+/// list that cannot be read stays exactly as it is: it is not replaced by an empty one. The list is only a claim: an
+/// entry is removed only when it is a plain, link-free profile folder of this app directly inside the storage folder
+/// (`vw_platform::child_folder`, with the app's own 32-hex folder names); an entry that definitely is none (a link, a
+/// path outside the storage folder, another name) is logged and dropped, never deleted. An entry that could not be
+/// inspected (access denied, a busy disk) says nothing about the folder: it stays on the list for the next start.
+fn retry_wipes(list: &std::path::Path) {
+    let paths = match read_wipes(list) {
+        Ok(paths) => paths,
+        Err(why) => {
+            tracing::warn!(file = ?list, why, "previews: the list of website data to remove cannot be used; it is left as it is");
+            return;
+        }
+    };
+    let root = list.parent().unwrap_or_else(|| std::path::Path::new(""));
+    let mut left = Vec::new();
+    for entry in paths {
+        match wipe_entry(root, &entry) {
+            vw_platform::child_folder::Child::Gone => {}
+            vw_platform::child_folder::Child::Plain => {
+                if let Err(error) = std::fs::remove_dir_all(&entry) {
+                    tracing::warn!(folder = ?entry, %error, "previews: website data could not be removed yet; it is tried again at the next start");
+                    left.push(entry);
+                }
+            }
+            vw_platform::child_folder::Child::Refused(why) => {
+                tracing::warn!(entry = ?entry, why, "previews: an entry of the list of website data to remove is not a website-data folder of this app; it was dropped and nothing was deleted");
+            }
+            vw_platform::child_folder::Child::Unreadable(why) => {
+                tracing::warn!(entry = ?entry, why, "previews: an entry of the list of website data to remove could not be inspected yet; nothing was deleted and it is tried again at the next start");
+                left.push(entry);
+            }
         }
     }
+    if let Err(error) = record_wipes(list, &left) {
+        tracing::warn!(file = ?list, %error, folders = ?left, "previews: the list of website data to remove was not written; the earlier list stays");
+    }
+}
+
+/// Judges an entry of the wipe list against the storage folder `root`.
+#[cfg(not(test))]
+fn wipe_entry(root: &std::path::Path, entry: &std::path::Path) -> vw_platform::child_folder::Child {
+    vw_platform::child_folder::judge(root, entry, vw_preview::is_storage_folder_name)
+}
+
+#[cfg(test)]
+thread_local! {
+    // Test seam: how many more lookups of an entry itself fail with "access denied" (then they work again).
+    static ENTRY_LOOKUPS_FAIL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Judges an entry of the wipe list against the storage folder `root` (tests can make the lookup of the entry fail).
+#[cfg(test)]
+fn wipe_entry(root: &std::path::Path, entry: &std::path::Path) -> vw_platform::child_folder::Child {
+    vw_platform::child_folder::judge_with(
+        root,
+        entry,
+        vw_preview::is_storage_folder_name,
+        |path: &std::path::Path| {
+            let fails = path == entry
+                && ENTRY_LOOKUPS_FAIL.with(|left| {
+                    let now = left.get();
+                    left.set(now.saturating_sub(1));
+                    now > 0
+                });
+            if fails {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            } else {
+                std::fs::symlink_metadata(path)
+            }
+        },
+    )
+}
+
+/// Adds `left` to the list of folders to remove at the next start, with the folders an earlier failed write left in
+/// `unrecorded` (memory; they are tried again with every call). A list that cannot be read is moved aside unchanged
+/// first (`vw_platform::set_aside`). Every set-aside list (`wipe-pending.json.bad-*`) is revisited on every call: its
+/// entries that are still valid (see [`wipe_entry`]) are carried into the list, and one that cannot be read stays where
+/// it is. When the list cannot be moved aside, or the new list cannot be written, the folders stay in `unrecorded`
+/// and the earlier list stays as it was: no wipe is forgotten while the app runs (when the storage stays unwritable
+/// until the app quits, they are lost: an accepted limit). One lock (`unrecorded`) covers the whole read-modify-write,
+/// so wipes added at the same moment never overwrite each other's entries.
+fn add_wipes(
+    list: &std::path::Path,
+    left: Vec<PathBuf>,
+    unrecorded: &std::sync::Mutex<Vec<PathBuf>>,
+) {
+    let mut pending = unrecorded.lock_or_recover();
+    let mut fresh = std::mem::take(&mut *pending);
+    fresh.extend(left);
+    let root = list.parent().unwrap_or_else(|| std::path::Path::new(""));
+    let mut moved_aside = false;
+    let mut all = match read_wipes(list) {
+        Ok(all) => all,
+        Err(why) => {
+            if let Some(aside) = vw_platform::set_aside(list, vw_projects::now_ms()) {
+                tracing::warn!(file = ?aside, why, "previews: the list of website data to remove was moved aside unchanged; a new list starts with its entries that are still valid");
+                moved_aside = true;
+                Vec::new()
+            } else {
+                tracing::warn!(file = ?list, why, folders = ?fresh, "previews: the list of website data to remove cannot be used and could not be moved aside; it is left as it is and these folders are kept in memory");
+                pending.extend(fresh);
+                return;
+            }
+        }
+    };
+    fresh.extend(carry_asides(root));
+    let before = all.len();
+    for folder in &fresh {
+        if !all.contains(folder) {
+            all.push(folder.clone());
+        }
+    }
+    if !moved_aside && all.len() == before {
+        return;
+    }
+    if let Err(error) = record_wipes(list, &all) {
+        tracing::warn!(file = ?list, %error, folders = ?fresh, "previews: the list of website data to remove was not written; the earlier list stays and these folders are kept in memory");
+        pending.extend(fresh);
+    }
+}
+
+/// The still valid entries of every set-aside list in `root` (`wipe-pending.json.bad-<stamp>`); a list that cannot
+/// be read yields nothing and stays.
+fn carry_asides(root: &std::path::Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut carried = Vec::new();
+    for entry in entries.flatten() {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("wipe-pending.json.bad-")
+        {
+            for folder in salvage_wipes(root, &entry.path()) {
+                if !carried.contains(&folder) {
+                    carried.push(folder);
+                }
+            }
+        }
+    }
+    carried
+}
+
+/// The entries of a set-aside list that can still be acted on: its JSON strings (a damaged list is read leniently),
+/// each judged by [`wipe_entry`]; a profile folder that still exists, or whose inspection failed for now, is carried
+/// (a refused or absent one is not).
+fn salvage_wipes(root: &std::path::Path, aside: &std::path::Path) -> Vec<PathBuf> {
+    let Ok(text) = std::fs::read_to_string(aside) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for candidate in json_strings(&text) {
+        let entry = PathBuf::from(candidate);
+        let carried = matches!(
+            wipe_entry(root, &entry),
+            vw_platform::child_folder::Child::Plain
+                | vw_platform::child_folder::Child::Unreadable(_)
+        );
+        if carried && !found.contains(&entry) {
+            found.push(entry);
+        }
+    }
+    found
+}
+
+/// The complete JSON string literals of `text`, decoded, in order (a cut-off one at the end is dropped).
+fn json_strings(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = text.char_indices();
+    while let Some((start, c)) = chars.next() {
+        if c != '"' {
+            continue;
+        }
+        let mut escaped = false;
+        for (end, d) in chars.by_ref() {
+            if escaped {
+                escaped = false;
+            } else if d == '\\' {
+                escaped = true;
+            } else if d == '"' {
+                if let Ok(decoded) = serde_json::from_str::<String>(&text[start..=end]) {
+                    out.push(decoded);
+                }
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Writes the list (temp file, then rename: the old list stays whole when anything fails); an empty list removes the
+/// file. An absent file to remove is fine.
+///
+/// # Errors
+/// The OS error: the folders named are then not recorded, and the earlier list is as it was.
+fn record_wipes(list: &std::path::Path, left: &[PathBuf]) -> std::io::Result<()> {
+    if left.is_empty() {
+        return match std::fs::remove_file(list) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        };
+    }
+    let text = serde_json::to_vec(left).map_err(std::io::Error::other)?;
+    let temp = list.with_extension("json.new");
+    let _ = std::fs::remove_file(&temp);
+    vw_platform::write_private_new(&temp, &text)
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    std::fs::rename(&temp, list)
 }
 
 /// Starts forwarding preview changes as `previewChanged` core events, and the network guard: its
@@ -311,12 +518,9 @@ pub(crate) async fn session_ended(shared: &Shared, session_id: &str, deleted: bo
             count = left.len(),
             "preview data kept until the next start (still in use)"
         );
-        let mut all: Vec<PathBuf> = std::fs::read_to_string(&hub.pending_wipes)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default();
-        all.extend(left);
-        record_wipes(&hub.pending_wipes, &all);
+    }
+    if !left.is_empty() || !hub.unrecorded_wipes.lock_or_recover().is_empty() {
+        add_wipes(&hub.pending_wipes, left, &hub.unrecorded_wipes);
     }
 }
 
@@ -334,6 +538,10 @@ pub(crate) async fn shutdown(shared: &Shared) {
             }
         }
         hub.service.shutdown().await;
+        // Folders an earlier failed write could not record get one more try before the core is gone.
+        if !hub.unrecorded_wipes.lock_or_recover().is_empty() {
+            add_wipes(&hub.pending_wipes, Vec::new(), &hub.unrecorded_wipes);
+        }
         if let Some(guard) = &hub.guard {
             guard.shutdown();
         }

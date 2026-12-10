@@ -8,7 +8,7 @@
  * covers an action the user did not open; texts are Vibe Work's own (the page's words are never shown here).
  */
 import type { CaptureBlock } from "../../protocol/core";
-import { Button } from "../../components/Controls";
+import { Button, IconButton, LinkButton } from "../../components/Controls";
 import {
   Fragment,
   type KeyboardEvent,
@@ -159,28 +159,23 @@ export function CaptureMenu({
                   ` · ${String(last.keptAsLinks)} picture${last.keptAsLinks === 1 ? "" : "s"} kept as links`}
                 {last.skipped > 0 &&
                   `, ${String(last.skipped)} part${last.skipped === 1 ? "" : "s"} skipped (see capture.json)`}
-                <button
+                <LinkButton
                   data-testid="preview.capture-menu-reveal"
-                  type="button"
-                  className="preview-capture-reveal"
                   onClick={() => {
                     reveal(last.path);
                   }}
                 >
                   Show in folder
-                </button>
-                <button
+                </LinkButton>
+                <IconButton
                   data-testid="preview.capture-menu-dismiss"
-                  type="button"
-                  className="ibtn"
-                  aria-label="Dismiss"
-                  title="Dismiss"
+                  icon="x"
+                  iconSize={12}
+                  label="Dismiss"
                   onClick={() => {
                     capture.dismiss(sessionId);
                   }}
-                >
-                  <Icon name="x" size={12} />
-                </button>
+                />
               </>
             )}
           </span>
@@ -209,12 +204,11 @@ export function CaptureMenu({
                   {kind.caption}
                 </p>
               )}
-              <button
+              <Button
                 data-testid="preview.capture-menu-choose"
                 data-item-id={kind.id}
-                type="button"
+                appearance="menu"
                 role="menuitem"
-                className="preview-capture-item"
                 data-group={kind.group === true}
                 data-capture={kind.id}
                 onClick={() => {
@@ -223,7 +217,7 @@ export function CaptureMenu({
               >
                 <span className="preview-capture-label">{kind.label}</span>{" "}
                 <span className="preview-capture-hint">{kind.hint}</span>
-              </button>
+              </Button>
             </Fragment>
           ))}
           <p className="preview-capture-note">

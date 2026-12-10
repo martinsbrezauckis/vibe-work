@@ -472,6 +472,7 @@ pub(crate) fn reason(error: &KeyError) -> &'static str {
         KeyError::NothingToImport => "nothingToImport",
         KeyError::Existing(_) => "existingKeyChange",
         KeyError::Settings(_) => "settings",
+        KeyError::NetworkKeyCopy(_) => "networkKeyCopy",
         KeyError::InvalidSecret(_) => "invalidSecret",
         KeyError::NameTaken => "nameTaken",
         KeyError::NotOwnSecret => "notOwnSecret",

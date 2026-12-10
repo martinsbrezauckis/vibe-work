@@ -277,6 +277,17 @@ pub(crate) fn turn_started(shared: &Shared, session_id: &str) {
     }
 }
 
+/// Reopens only the browser sessions of an accepted new turn whose Stop was lifted.
+pub(crate) fn lift_stop(shared: &Shared, session_id: &str) {
+    if let Some(hub) = &shared.preview {
+        hub.service.browser_turn_started(session_id);
+        hub.browser.sessions().resume(session_id);
+        for key in hub.service.web_tabs(session_id) {
+            hub.browser.sessions().resume(&key);
+        }
+    }
+}
+
 /// Chat Stop also fences built-in browser work and releases its activity without closing the document.
 pub(crate) fn stop_for_chat(shared: &Shared, session_id: &str) {
     if let Some(hub) = &shared.preview {

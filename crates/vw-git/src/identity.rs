@@ -55,14 +55,49 @@ pub fn effective(
     root: &Path,
     global: Global<'_>,
 ) -> Result<(Option<String>, Option<String>), GitError> {
+    effective_from(root, None, global)
+}
+
+/// Like [`effective`] for a command that names its repository itself (`--git-dir`, `GIT_DIR`): the settings of
+/// `git_dir` (a path as the command would resolve it), not of the repository found from `near`, any existing folder to
+/// run Git in. A `git_dir` that is not a repository (yet) has no settings of its own, so only `global` counts.
+/// # Errors
+/// Git failures other than a missing setting.
+pub fn effective_in(
+    near: &Path,
+    git_dir: &Path,
+    global: Global<'_>,
+) -> Result<(Option<String>, Option<String>), GitError> {
+    effective_from(near, Some(git_dir), global)
+}
+
+fn effective_from(
+    root: &Path,
+    git_dir: Option<&Path>,
+    global: Global<'_>,
+) -> Result<(Option<String>, Option<String>), GitError> {
     let one = |key: &str| -> Result<Option<String>, GitError> {
         // Outside a repository `--local` fails: no repository value.
-        if let Ok(Some(value)) = scoped(root, key, &["--local"]) {
+        if let Ok(Some(value)) = scoped(root, git_dir, key, &["--local"]) {
             return Ok(Some(value));
         }
         global_setting(root, key, global)
     };
     Ok((one("user.name")?, one("user.email")?))
+}
+
+/// Like [`effective`] for a folder that does not exist yet (a command that creates it, then commits there): a new
+/// repository has no settings of its own, so only `global` counts. `near` is any existing folder to run Git in.
+/// # Errors
+/// Git failures other than a missing setting.
+pub fn effective_new(
+    near: &Path,
+    global: Global<'_>,
+) -> Result<(Option<String>, Option<String>), GitError> {
+    Ok((
+        global_setting(near, "user.name", global)?,
+        global_setting(near, "user.email", global)?,
+    ))
 }
 
 /// Saves `identity` in `global`, only for a field that has no value there yet (an existing global value is never
@@ -123,9 +158,20 @@ fn global_setting(root: &Path, key: &str, global: Global<'_>) -> Result<Option<S
     }
 }
 
-fn scoped(root: &Path, key: &str, scope: &[&str]) -> Result<Option<String>, GitError> {
+fn scoped(
+    root: &Path,
+    git_dir: Option<&Path>,
+    key: &str,
+    scope: &[&str],
+) -> Result<Option<String>, GitError> {
+    let option = git_dir.map(|dir| {
+        let mut option = std::ffi::OsString::from("--git-dir=");
+        option.push(dir);
+        option
+    });
     let out = Call::new(root, Index::User)
         .profile(Profile::Worktree)
+        .args(option)
         .args(["config"])
         .args(scope)
         .args(["--get", key])

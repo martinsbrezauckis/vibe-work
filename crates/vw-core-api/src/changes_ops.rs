@@ -275,7 +275,8 @@ impl Core {
         if self.review_ready(session_id, &folder) {
             return;
         }
-        let deadline = tokio::time::Instant::now() + self.shared.config.changes_baseline_limit;
+        let started = tokio::time::Instant::now();
+        let mut deadline = started + self.shared.config.changes_baseline_limit;
         // One writer of a session's baseline folder at a time: wait (within the limit) for one running.
         let Some(claim) = self
             .shared
@@ -304,20 +305,42 @@ impl Core {
         let target = folder.clone();
         let hooks = self.shared.config.changes_test_hooks.clone();
         let written = claim.written.clone();
+        // The recording tells how many files it listed; a bigger folder is allowed more time (see below).
+        let listed = Arc::new(crate::changes::Listed::new(session_id, hooks.clone()));
+        let sink = listed.clone();
         let mut work = tokio::task::spawn_blocking(move || {
             if let Some(hooks) = &hooks {
                 hooks.before_take(&id);
             }
-            hub_owner
-                .changes
-                .ensure(&id, &target, Some(&claim), &|| hub_owner.place_of(&id));
+            vw_changes::with_record_progress(sink, || {
+                hub_owner
+                    .changes
+                    .ensure(&id, &target, Some(&claim), &|| hub_owner.place_of(&id));
+            });
             if let Some(hooks) = &hooks {
                 hooks.after_take(&id);
             }
             claim
         });
-        if tokio::time::timeout_at(deadline, &mut work).await.is_ok() {
-            return;
+        // The limit is the base one; once the folder is listed and is bigger than the free size it grows with the file
+        // count (never past the ceiling), measured from the start, so a small folder keeps exactly the base limit.
+        let config = &self.shared.config;
+        loop {
+            if tokio::time::timeout_at(deadline, &mut work).await.is_ok() {
+                return;
+            }
+            let scaled = started
+                + crate::changes::scaled_limit(
+                    config.changes_baseline_limit,
+                    listed.files.load(std::sync::atomic::Ordering::SeqCst),
+                    config.changes_baseline_free_files,
+                    config.changes_baseline_per_file,
+                    config.changes_baseline_ceiling,
+                );
+            if scaled <= deadline || tokio::time::Instant::now() >= scaled {
+                break;
+            }
+            deadline = scaled;
         }
         warn!(
             session_id,

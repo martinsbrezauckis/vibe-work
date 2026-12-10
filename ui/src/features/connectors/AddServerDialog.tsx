@@ -186,6 +186,9 @@ function Dialog(): ReactElement {
         <h2 id="add-server-title">Add an MCP server</h2>
       </header>
       <section>
+        <p className="cmuted">
+          An MCP server gives Vibe extra tools. It is a web address or a program on this computer.
+        </p>
         {command ? null : (
           <>
             <label className="cfield">

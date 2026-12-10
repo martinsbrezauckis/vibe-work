@@ -281,7 +281,7 @@ where
     }
 }
 
-async fn hook_receipt(shared: &Arc<Shared>, args: &Value) -> Result<Value, String> {
+pub(super) async fn hook_receipt(shared: &Arc<Shared>, args: &Value) -> Result<Value, String> {
     let source = args["session_id"].as_str().unwrap_or_default();
     let owner = super::hook_rules::parent_session_id(
         args,

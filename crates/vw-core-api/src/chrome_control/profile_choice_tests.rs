@@ -377,7 +377,7 @@ async fn the_card_waits_in_the_authenticated_hook_before_the_open_runs() {
     .unwrap_err();
     assert!(
         refused.contains("Close that browser session first")
-            && refused.contains("built-in browser in parallel"),
+            && refused.contains("Vibe Work browser in parallel"),
         "{refused}"
     );
     core.shutdown().await;

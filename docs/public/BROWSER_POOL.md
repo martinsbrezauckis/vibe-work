@@ -1,6 +1,6 @@
 # Browser tabs and memory allowance
 
-The Browser panel has a pinned **App preview** for the session's own local servers and
+The Browser panel has a pinned **App preview** for the chat's own local servers and
 separate web tabs. Switching pages preserves each tab's address and native view. The agent
 uses its current web tab; its browsing never replaces App preview. User-created web tabs
 require a reviewed handoff before the agent can control them. Taking a tab back cancels
@@ -9,7 +9,7 @@ pending agent use. Tab handoff grants no vault access.
 These limits apply to Vibe Work's Browser tab. Your Chrome uses the Vibe Work extension separately; see
 [setup and permissions](BROWSER_CONTROL.md).
 
-Settings > Browser controls how many Browser page engines can stay live across sessions.
+Settings > Browser controls how many Browser page engines can stay live across chats.
 **Auto** is the default. Fixed choices are 1, 2, 3 and 4; memory can reduce any choice.
 The Live browser tabs row in Settings shows the current effective cap (for example "Up to 2 live tabs at once"),
 not the memory figures.
@@ -19,7 +19,7 @@ The total-memory allowance is 1 engine below 8 GiB, 2 from 8 GiB, 3 from 16 GiB 
 cap is the smallest of these allowances and a fixed setting, with a minimum of 1. Missing memory
 information allows 1. On Linux, readable unified cgroup limits also constrain the allowance.
 
-The pool includes the pinned App preview and every web tab, including pages of the session's
+The pool includes the pinned App preview and every web tab, including pages of the chat's
 own local servers. The user-only Settings sign-in page retains its separate behavior. Admission is checked at the
 engine mount boundary, including reads and layouts that restore a suspended page.
 
@@ -38,10 +38,10 @@ The waiting queue holds up to four pages per chat and 16 across chats; further r
 A page can finish waiting before the receipt is returned, in which case its status is `notWaiting`.
 
 The selected browser panel remains protected while a modal temporarily parks its native view.
-Closing the panel, switching pages or switching to another session removes that page's panel
+Closing the panel, switching pages or switching to another chat removes that page's panel
 protection; the agent's current page and pending saves retain their own protection.
 
-Turn end keeps the document alive. Hiding the panel, switching sessions, or opening a modal only
+Turn end keeps the document alive. Hiding the panel, switching chats, or opening a modal only
 parks the view. A name prompt keeps its one-use save choice until the user finishes or cancels,
 and the save checks the same document before confirmation. It has no fixed two-minute expiry.
 The periodic idle check may close an eligible hidden engine after ten minutes without use;
@@ -51,7 +51,7 @@ or falling available memory changes new-engine admission; existing documents are
 closed to meet a lower cap. Eviction closes the engine before freeing its slot and retains its URL
 and website data. A failed engine close retains its admission rather than permitting another
 engine to consume the same slot.
-Session deletion and handoff also retain a mount whose close failed, so a later close can retry
+Deleting a chat or handing off its pages also retains a mount whose close failed, so a later close can retry
 with the original identity instead of losing track of the engine.
 
 The typed command API also exposes the pool to the Debug API with user rights:

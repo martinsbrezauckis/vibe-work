@@ -47,4 +47,4 @@ export type ErrorCode = "denied" | "invalidParams" | "confirmationRequired" | "c
 
 export type RepairTarget = "appConfig";
 
-export type AlertKind = "bypassToolPermissions" | "resyncPaused" | "accessModeLowered" | "accessModeUnverified" | "turnsInterrupted" | "reopenFailed" | "modelChoiceNotRestored" | "temporaryCleanupFailed" | "temporaryCleanupRecovered" | "remoteFileCleanupFailed" | "libraryListPartial" | "pluginReloadFailed" | "networkSettingsRejected" | "toolsUnavailable" | "browserPairingFailed" | "localNetworkUnanswered";
+export type AlertKind = "bypassToolPermissions" | "resyncPaused" | "accessModeLowered" | "accessModeUnverified" | "turnsInterrupted" | "reopenFailed" | "modelChoiceNotRestored" | "temporaryCleanupFailed" | "temporaryCleanupRecovered" | "remoteFileCleanupFailed" | "libraryListPartial" | "pluginReloadFailed" | "networkSettingsRejected" | "toolsUnavailable" | "browserPairingFailed" | "localNetworkUnanswered" | "gitSettingsDamaged" | "pullRequestDraftPartial";

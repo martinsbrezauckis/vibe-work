@@ -56,7 +56,7 @@ Index (`index.html`, kind `index`): its head is the manifest: also `handbook.pro
 const style = await tools.mcp_vw.handbook_check({repair: "stylesheet"});
 ```
 
-`repair: "stylesheet"` creates the folder and stylesheet, repairs an unmarked/incomplete file, or updates an earlier Vibe Work stylesheet (keeping rules appended to it) without asking the user. It keeps the canonical 1.2 stylesheet with appended custom rules. Complete version-marked edits or unknown versions are preserved: `stylesheet.status` is `conflict` and HB-E11 remains. On a new folder the check reports index and page errors until the pages exist.
+`repair: "stylesheet"` creates the folder and stylesheet, repairs an unmarked/incomplete file, or updates an earlier Vibe Work stylesheet (keeping rules appended to it). In Accept edits the app asks the user to approve the repair first, so say a card may appear and wait for the answer; Full access skips that card. It keeps the canonical 1.2 stylesheet with appended custom rules. Complete version-marked edits or unknown versions are preserved: `stylesheet.status` is `conflict` and HB-E11 remains. On a new folder the check reports index and page errors until the pages exist.
 
 Markdown files in the folder are "lite" pages (optional front matter: `title`, `kind`, `status`, `created`, `updated`, `summary`, `related`); the index lists them. Without front matter, one in `decisions/`, `plans/`, `reports/` or `research/` is read as that kind. Markdown plans number steps by position.
 

@@ -509,6 +509,8 @@ def install_shell_ownership_guard(adapter):
 
     @wraps(spawn_shell)
     async def spawn(argv, *, cwd, env):
+        # The process started below gets exactly this environment, so the service tokens go here, for every shell.
+        env = without_service_tokens(env)  # noqa: F821 - launch.rs prepends vibe_command_env_guard.py
         turn = current.get()
         if turn is None:
             return await spawn_shell(argv, cwd=cwd, env=env)

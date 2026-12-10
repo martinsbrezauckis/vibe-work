@@ -1,8 +1,8 @@
 # Vibe Work
 
 A desktop app for Mistral's Vibe coding agent, for Windows, macOS and Linux. It runs Vibe's own app-server and gives
-it a window: sessions grouped in projects, approvals you read before you answer, the changes a session made, git from
-commit to pull request, a terminal, a preview of the app the agent builds, a browser the agent uses while you watch,
+it a window: chats grouped in projects, approvals you read before you answer, the changes a chat made, git from
+commit to pull request, a terminal, a preview of the app the agent builds, the Vibe Work browser the agent uses while you watch,
 and the project's handbook pages.
 
 An independent open-source project, part of the ShellX family of apps
@@ -14,7 +14,7 @@ An independent open-source project, part of the ShellX family of apps
   <img src="docs/public/images/vibe-work-016-dark.webp" alt="Vibe Work with three projects, a pending one-line edit to approve, and the Changes panel." width="1920">
 </picture>
 
-Version 0.1.25 is built for Vibe 3.2.1 on Python 3.14.8.
+Version 0.1.26 is built for Vibe 3.2.1 on Python 3.14.8.
 Something specific you want Vibe Work to do? Post it in
 [Discussions](https://github.com/martinsbrezauckis/vibe-work/discussions). Changes per version: `CHANGELOG.md`.
 Questions and reports: `CONTRIBUTING.md`.
@@ -24,12 +24,14 @@ Questions and reports: `CONTRIBUTING.md`.
 - **One-screen setup.** Installs Vibe after you confirm and keeps your Mistral API key in an encrypted vault. Vibe
   gets a placeholder; a local proxy adds the real key to Mistral requests.
 - **Chats in projects.** Pick a folder and a model and type; answers stream in with their steps. Type @ to mention a
-  file or another session in the same folder; Up and Down in an empty message box recall earlier prompts, shared
+  file or another chat in the same folder; Up and Down in an empty message box recall earlier prompts, shared
   with the Vibe CLI. The agent searches text and file names in the chat's folders, respecting ignored files.
   Settings > Models and agent > Compaction point sets when each model's chats are compacted. Temporary chats need no
   folder: without one they work in an empty folder of their own. They are deleted when you quit.
+- **Diagrams.** Mermaid diagrams in an answer are drawn in the chat. Open larger shows one in the side panel with
+  zoom, Fit and Full size, and you can copy it or save it as a picture.
 - **Import setup.** Settings > General > Import from another agent lets you review and bring selected instructions,
-  skills and MCP servers from another coding agent's setup.
+  skills and MCP servers (programs that give Vibe extra tools) from another coding agent's setup.
 - **Video review.** The agent can look at a local video on Windows, macOS and Linux through selected frames, scene
   changes and contact sheets shown in the chat, using the video support your computer already has.
 - **Needs you.** A badge on the app icon or a mark in the tray shows when a chat is waiting for you.
@@ -48,9 +50,9 @@ Questions and reports: `CONTRIBUTING.md`.
   chat again when it reconnects. Closing the chat also declines its cards. A new card waits until you stop typing,
   and a held key does not answer it.
   Review and revoke permissions in Settings > Allowed without asking.
-- **Changes and line comments.** Everything a session changed, hunk by hunk, with keep and revert. A line comment
+- **Changes and line comments.** Everything a chat changed, hunk by hunk, with keep and revert. A line comment
   goes back to the agent.
-- **A copy per session.** A session can work in its own copy of the project on its own branch. A `.worktreeinclude`
+- **A copy per chat.** A chat can work in its own copy of the project on its own branch. A `.worktreeinclude`
   file copies files such as `.env` into each new copy. A copy is removed only when you choose Remove.
 - **Commit, push, pull request.** Commit with a message drafted in your repository's style, Push with your own git
   sign-in, and pull requests through `gh` or the forge's page (GitHub, GitLab.com, Codeberg) with checks and reviews.
@@ -58,7 +60,7 @@ Questions and reports: `CONTRIBUTING.md`.
   you once and saves them in Git's settings.
 - **Files and history.** Browse folders, search names and text, and open a result at its line. History shows saved
   versions, who changed what and what has not been published. Its repository view includes the project, subfolders
-  and session copies, with Commit, Publish branch and Bring into main.
+  and chat copies, with Commit, Publish branch and Bring into main.
 - **Code editor.** Open files in separate tabs, open a second editor to the side, or compare with a saved version.
   Vibe can read your open file and selection. Changes on different lines merge; changes on the same lines ask you
   which to keep. Open files save before Vibe works by default (Settings > General). HTML and Markdown open as a
@@ -66,7 +68,7 @@ Questions and reports: `CONTRIBUTING.md`.
   file tabs and how HTML and Markdown open.
 - **App preview.** The agent's dev server in the side panel. Point at an element to send the agent a note with a
   picture.
-- **Agent browser.** Web tabs the agent opens, reads, fills in and clicks through while you watch, with Stop. Logins
+- **Vibe Work browser.** Web tabs the agent opens, reads, fills in and clicks through while you watch, with Stop. Logins
   come from the vault for sites you allow; the agent never sees the password. It also works inside embedded frames
   such as sign-in boxes. It clicks canvas and image controls, and controls that only accept a real mouse click, only
   while the page still shows what it checked. Choose Accept edits or Full access for each chat; old Ask chats reopen
@@ -74,15 +76,15 @@ Questions and reports: `CONTRIBUTING.md`.
   Full access also allows private browser data and page scripts.
   Vault sign-in works in both modes with its separate vault and site permissions.
   On Windows, macOS and Linux, Settings > Browser blocks ads and trackers
-  (Off, Balanced, Strict). A switch in Settings > Browser, "Let the agent use the browser while Vibe Work is hidden"
-  (off by default), lets the agent keep working in the built-in browser while the window is hidden or minimized; the
+  (Off, Balanced, Strict). A switch in Settings > Browser, "Use while hidden" under Vibe Work browser
+  (off by default), lets the agent keep working in the Vibe Work browser while the window is hidden or minimized; the
   tray shows which chats use the browser.
 - **Your Chrome, Your Edge, Your Safari and Your Firefox.** Connect the extension in Settings > Browser > Your Chrome
   or Your Edge (Connect Chrome or Connect Edge), or on macOS in Settings > Browser > Your Safari. The agent works in
   your own Chrome, Microsoft Edge or Safari: each chat in its own window, as far as the chat's access mode allows,
-  with Stop, Pause and Resume in the extension frame. Chrome and Edge use the browser extension 0.1.24 from the Chrome Web Store.
+  with Stop, Pause and Resume in the extension frame. Chrome and Edge use the Vibe Work browser extension from the Chrome Web Store.
   The Safari extension is built into the app and carries the app version. A chat uses one of these browsers next to the
-  built-in one: it locks to it once the agent uses it, and closing its window ends that session. In Firefox the agent works in its own
+  Vibe Work browser: it locks to it once the agent uses it, and closing its window ends the chat's use of it. In Firefox the agent works in its own
   window: once Your Firefox is turned on under Settings > Browser, Vibe Work opens it with an empty profile when a chat
   starts using Firefox (on Linux also Ubuntu's Snap Firefox).
   Local pages open like in a normal browser. To share from your own
@@ -97,7 +99,7 @@ Questions and reports: `CONTRIBUTING.md`.
   and styles for sharing.
 - **Handbook and Projects overview.** Plans, notes, decisions and clickable prototypes as pages beside the chat; the
   plan panel follows the agent's progress. The Projects page shows every project's status and plans.
-- **Processes.** Every process and port is tied to its session; running ones are listed in the status bar with Stop.
+- **Processes.** Every process and port is tied to its chat; running ones are listed in the status bar with Stop.
   Servers you start in a chat's Terminal tab are listed too, with their ports.
 - **Project secrets.** Keys and tokens in the vault, each set to Ask, Always or User only; a command gets the
   value, the agent never sees it. An optional check finds your stored secrets in saved chats and names those chats.
@@ -105,7 +107,7 @@ Questions and reports: `CONTRIBUTING.md`.
   each rule can be switched in Settings.
 - **Company networks.** Settings > Network: HTTP, HTTPS or SOCKS proxies, addresses that skip them and a company certificate, with a
   connection test.
-- **Search, export, attachments.** Search across sessions, messages and files; export a session; attach images and
+- **Search, export, attachments.** Search across chats, messages and files; export a chat; attach images and
   documents by picker, paste or drop. Long pastes fold into an openable chip. Turn on Send to Vibe Work in
   Settings > General to add files and folders from your file manager's right-click menu.
 - **Right-click actions.** Point Vibe at a file, a line, selected terminal output, a web page or a handbook section.
@@ -127,6 +129,8 @@ Questions and reports: `CONTRIBUTING.md`.
   needs a connector you have not set up, the agent can point you to it; you connect it yourself.
   Install offers show the source, licence and what runs before you confirm. A plugin you put in Vibe Work's plugins
   folder yourself stays off until you turn it on.
+  ShellX Cut, from the same family of apps, can be added in Tools so Vibe can read and edit your video projects in it;
+  if Cut is not installed, Vibe Work links to [its download page](https://theshellx.com/download/cut).
   For the Headless browser’s Chromium download, allow it in your antivirus or retry after its scan finishes.
 - **Libraries and images.** Ask across documents stored in your Mistral account, with cited sources; create and edit
   images with Mistral's image generation. Both are billed by Mistral on your API key.
@@ -134,7 +138,7 @@ Questions and reports: `CONTRIBUTING.md`.
 - **Debug API.** A local API that lets a test or another agent use the app as you do; off until you turn it on in
   Settings > Developer. Tools need its token, kept in your vault. Manual: `docs/public/DEBUG_API.md`.
 
-Sessions are Vibe's own sessions and are shared with the Vibe CLI by default.
+Chats are stored as Vibe's own sessions and are shared with the Vibe CLI by default.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/public/images/app-preview-dark.webp">
@@ -192,7 +196,7 @@ computer on, enter the password once.
 Permission cards show the action and wait until you answer. Saying No on Vibe's own approval card stops the
 turn; write what to do instead in the chat. No on a card for a tool rule you set refuses only that call; the turn
 can continue. A No in Vibe Work's own prompts answers only that call and the turn
-goes on; the agent receives: `Not run: the user declined this. Nothing was done, so report it as not done, never as done. Explain why it is needed for the user's delegated task.` A tool guard prefixes this reason with its name. Ctrl/Cmd+Shift+A goes to a waiting prompt. The session header lists its permissions; Settings > Allowed without asking lists permissions
+goes on; the agent receives: `Not run: the user declined this. Nothing was done, so report it as not done, never as done. Explain why it is needed for the user's delegated task.` A tool guard prefixes this reason with its name. Ctrl/Cmd+Shift+A goes to a waiting prompt. The chat header lists its permissions; Settings > Allowed without asking lists permissions
 you can revoke and links to the controls for lasting choices.
 
 ## What leaves your computer
@@ -208,7 +212,7 @@ you can revoke and links to the controls for lasting choices.
 - **Send feedback:** only when you press Send: the report you reviewed, and the screenshot and app and system
   info if you added them.
 
-Vibe Work sends no telemetry of its own. Sessions are stored by Vibe; settings and records stay in Vibe Work's data
+Vibe Work sends no telemetry of its own. Chats are stored by Vibe; settings and records stay in Vibe Work's data
 folder; keys stay in the encrypted vault.
 
 ## Security model
@@ -266,7 +270,7 @@ and Linux (`.github/workflows/ci.yml`).
 The vault crate (`crates/vw-vault`) uses the storage core of ShellX Vault (`third_party/shellx-vault/`, MIT,
 unchanged), so Vibe Work reads and writes the ShellX Vault format. Vibe Work's own vault lives in a `Vibe Work Vault`
 folder beside the app's data folder. Updates and reinstalls keep user data; on Windows, uninstall offers optional
-cleanup of settings and of session data, each unchecked by default.
+cleanup of settings and of chat data, each unchecked by default.
 
 ## Layout
 

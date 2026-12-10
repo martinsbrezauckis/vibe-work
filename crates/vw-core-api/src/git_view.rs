@@ -446,6 +446,11 @@ pub struct PrPlanView {
     pub existing: Option<PrCard>,
     /// The sentence the confirmation shows.
     pub sentence: String,
+    /// Git could not list the branch's commits, so `title` and `body` were drafted without them. The dialog says so
+    /// beside the fields; the same sentence is raised once as an alert (`PullRequestDraftPartial`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub commits_unavailable: Option<bool>,
 }
 
 /// The result of `createPr`.

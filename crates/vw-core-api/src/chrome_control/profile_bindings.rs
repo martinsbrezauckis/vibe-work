@@ -5,10 +5,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::HashMap, path::Path};
 use vw_platform::sync::LockRecover;
+#[path = "profile_bindings_diag.rs"]
+mod diag;
 #[path = "profile_bindings_status.rs"]
 mod status;
+pub(super) use diag::{diagnose_open_answer, fence_key_kind};
 pub(super) use status::{
-    migrate, observe, open_ended, reconcile_completed_status, session_profile,
+    cancel_pending, migrate, observe, open_ended, reconcile_completed_status, session_profile,
 };
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -647,4 +650,86 @@ pub(super) fn adopt(chrome: &ChromeControl, old: &str, new: &str) -> Result<(), 
     forget(chrome, old);
     chrome.chat_profiles.lock_or_recover().remove(old);
     Ok(())
+}
+
+/// True when `answer` is the helper's refusal of an open for THIS chat's own earlier session while the browser has not
+/// yet confirmed the cancel of its timed-out action. The fence exists for opens that MAY have created an unknown
+/// session; this answer names the chat's already known session, still connecting, so no new session exists and
+/// skipping the fence grants nothing (no lease, no session is admitted from it). Everything the exemption relies on is
+/// asserted here, never assumed from the helper: `SESSION_NOT_READY` without an unknown status, the row connecting with
+/// a pending cancel and a confirmed history, naming this chat, the requested profile (or the chat's bound one) and a
+/// session id this chat's identity record holds on that profile (the previous turn's lease may already be retired). It
+/// is false once the chat is fenced, so the fence, the reconnect wording and the agent sentence always agree. Anything
+/// else keeps the ordinary fence; nothing retries, the agent's next call goes through every check again.
+pub(super) fn own_cancel_pending(
+    chrome: &ChromeControl,
+    chat: &str,
+    requested: Option<&str>,
+    answer: &Value,
+) -> bool {
+    let error = &answer["structuredContent"]["error"];
+    let row = &error["details"]["session"];
+    if error["code"] != "SESSION_NOT_READY"
+        || row["state"] != "connecting"
+        || !cancel_pending(row)
+        || !known_own_session(chrome, chat, answer)
+    {
+        return false;
+    }
+    // The agent may name the profile or only the browser ("edge"); the identity record says which profile and browser
+    // the session is, so a browser name must match that record's browser and a profile id must equal its profile.
+    let held = row["sessionId"].as_str().and_then(|id| {
+        chrome
+            .bindings
+            .lock_or_recover()
+            .sessions
+            .get(id)
+            .map(|held| held.profile.clone())
+    });
+    let Some(held) = held else { return false };
+    match requested {
+        None => true,
+        Some(asked) if is_browser_name(asked) => {
+            let browser = super::agent_browser::Browser::from_profile(&held);
+            asked.eq_ignore_ascii_case(browser.id()) || asked == browser.name()
+        }
+        Some(asked) => super::profile_ids::same(asked, &held),
+    }
+}
+
+fn is_browser_name(name: &str) -> bool {
+    ["chrome", "edge", "safari", "firefox"]
+        .iter()
+        .any(|bare| name.eq_ignore_ascii_case(bare))
+        || [
+            vw_vocabulary::texts::CHROME_NAME,
+            vw_vocabulary::texts::EDGE_NAME,
+        ]
+        .contains(&name)
+}
+
+/// True when the helper's answer to an open only reports THIS chat's own earlier session (its id is held by this chat's
+/// identity record on the row's profile, with a confirmed history): no new session was created, so there is nothing an
+/// unconfirmed-open fence could wait for, and a fence keyed on that id would never lift while the session lives. False
+/// for an unknown status, an unknown or foreign id, a never-confirmed row or a chat that is already fenced.
+pub(super) fn known_own_session(chrome: &ChromeControl, chat: &str, answer: &Value) -> bool {
+    let row = &answer["structuredContent"]["error"]["details"]["session"];
+    let (Some(id), Some(profile)) = (row["sessionId"].as_str(), row["profileId"].as_str()) else {
+        return false;
+    };
+    if answer["structuredContent"]["status"] == "unknown"
+        || uncertain(chrome, chat)
+        || row["clientSessionId"] != chat
+        || !row["lastConfirmed"].is_object()
+    {
+        return false;
+    }
+    chrome
+        .bindings
+        .lock_or_recover()
+        .sessions
+        .get(id)
+        .is_some_and(|held| {
+            held.chat.as_deref() == Some(chat) && super::profile_ids::same(&held.profile, profile)
+        })
 }

@@ -5,7 +5,7 @@ use serde_json::Value;
 
 impl Core {
     /// Tracks browser use for a submitted or queued turn before forwarding it.
-    pub(super) fn start_browser_turn(&self, method: &str, params: &Value) -> Option<String> {
+    pub(crate) fn start_browser_turn(&self, method: &str, params: &Value) -> Option<String> {
         // The user's next message lifts a Stop of the agent's browser use.
         let browser_start = matches!(method, "turn/start" | "turn/retry" | "session/turn/enqueue")
             .then(|| {
@@ -21,7 +21,7 @@ impl Core {
             if method == "turn/retry" && self.retry_has_moved(id, params) {
                 return None;
             }
-            crate::browser::turn_started(&self.shared, id);
+            crate::stops::begin_browser_turn(&self.shared, id);
         }
         browser_start
     }

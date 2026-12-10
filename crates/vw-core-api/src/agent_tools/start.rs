@@ -11,14 +11,22 @@
 //!   finish after the reply; `process_reply` never lets them hide a successful spawn behind a timeout.
 //! - Blocking: called on `spawn_blocking`.
 
+#[cfg(windows)]
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use vw_platform::sync::LockRecover;
 
 use serde_json::{Value, json};
 use vw_agent_tools::output;
-use vw_agent_tools::spawn::{AgentCommand, start};
-use vw_procmon::{OwnProcess, PortReservation, ProcessClass, ProcessGroup, ProcessRef, local_urls};
+use vw_agent_tools::spawn::{AgentCommand, Started, start};
+#[cfg(windows)]
+use vw_procmon::JobRef;
+use vw_procmon::{
+    OwnProcess, PortReservation, ProcessClass, ProcessGroup, ProcessRef, StartToken, local_urls,
+};
 
+#[cfg(windows)]
+use super::job_handle::StartedJob;
 use super::launches::Launch;
 use super::session::{folders, inside, tree_listeners, url};
 use super::{AgentTools, StartedHere};
@@ -28,8 +36,23 @@ use crate::core::Shared;
 #[path = "start_tests.rs"]
 mod tests;
 
+/// The clause of the busy-port refusal of a restart that says the old process ended, and the warning that already
+/// exists (`process_restart`) that stands in for it when nothing proves that the old process, and what it left
+/// running, ended.
+pub(super) const OLD_PROCESS_STOPPED: &str = "the old process was stopped";
+pub(super) const BACKGROUND_MAY_RUN: &str =
+    "programs it started in the background may still be running";
 /// The label of processes started through `process_start` (registry, Debug API views). Never the command.
 pub(crate) const LABEL: &str = "process_start";
+#[cfg(test)]
+thread_local! {
+    /// Test seam: a test sets it on its own thread so that `process_start` waits, right after the shell started, until
+    /// the shell has exited and released its process, which is the order a quick command takes before the core looks it up.
+    pub(crate) static HOLD_AFTER_START: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// How much longer a start that is still silent (not exited, not listening, nothing in its log) is awaited once its
+/// time is up. Short enough to stay inside the reply's grace past `start_wait` (`process_reply`).
+const SILENT_START_GRACE: Duration = Duration::from_secs(2);
 /// What to start.
 pub(crate) struct StartRequest<'a> {
     pub(crate) session_id: &'a str,
@@ -98,7 +121,7 @@ fn pick_port(
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(format!(
-                    "restart port {port} is not available to bind yet; the old process was stopped; call processes_list and start again on an available leased port"
+                    "restart port {port} is not available to bind yet; {OLD_PROCESS_STOPPED}; call processes_list and start again on an available leased port"
                 ));
             }
             // A stopped server's sockets can outlive it briefly. Keep its reservation while waiting.
@@ -169,25 +192,25 @@ pub(crate) fn process_start(
         log: &log,
     })
     .map_err(|e| format!("the command could not be started: {e}"))?;
-    let process = identity_of(started.pid)
+    #[cfg(test)]
+    if HOLD_AFTER_START.with(std::cell::Cell::get) {
+        while started.exited().is_none() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // The reaper releases the shell's process right after it records the exit.
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    let process = started_identity(&started)
         .ok_or_else(|| "the process ended before Vibe Work could record it".to_owned());
     let process = match process {
         Ok(p) => p,
         Err(e) => return Ok(exited_early(&started, &log, port, &e)),
     };
-    let _ = shared.procmon.registry().register(OwnProcess {
-        session_id: Some(request.session_id.to_owned()),
-        process,
-        group: started
-            .group
-            .map_or(ProcessGroup::None, |pgid| ProcessGroup::Unix { pgid }),
-        class: ProcessClass::Agent,
-        label: LABEL.to_owned(),
-        keep_running: false,
-    });
+    register_shell(shared, request.session_id, process, &started);
     tools.launches.insert(Launch {
         session_id: request.session_id.to_owned(),
         process,
+        executable: observed_executable(process),
         command: command.to_owned(),
         shell: Some(started.shell.to_owned()),
         cwd: cwd.clone(),
@@ -223,7 +246,68 @@ pub(crate) fn process_start(
     if let Err(error) = shared.procmon.refresh_ledger(&sessions) {
         tracing::warn!(%error, "ledger refresh after process_start failed");
     }
-    Ok(wait_for_it(shared, process, &started, &log, port, deadline))
+    let reply = wait_for_it(shared, process, &started, &log, port, deadline);
+    // The shell has usually exec'd into the real program by now: that executable is what Stop re-verifies
+    // after a restart.
+    tools
+        .launches
+        .update_executable(process, observed_executable(process));
+    Ok(reply)
+}
+
+/// The OS-reported executable of the live `process` (same pid, start token and user), if it can be read.
+fn observed_executable(process: ProcessRef) -> Option<std::path::PathBuf> {
+    vw_procmon::snapshot().ok().and_then(|snapshot| {
+        snapshot.alive(process.pid).and_then(|info| {
+            (info.start == Some(process.start) && info.same_user == Some(true))
+                .then(|| info.exe.clone())
+                .flatten()
+        })
+    })
+}
+
+/// Registers the started shell as the chat's `agent` process: with its Unix group, or on Windows with the Job Object
+/// it was started in (what the shell leaves running stays the chat's after it exits). A shell that could not be put
+/// in a job is registered without one, exactly as before: its start went well and is not failed over this.
+fn register_shell(shared: &Shared, session_id: &str, process: ProcessRef, started: &Started) {
+    let registration = OwnProcess {
+        session_id: Some(session_id.to_owned()),
+        process,
+        group: started
+            .group
+            .map_or(ProcessGroup::None, |pgid| ProcessGroup::Unix { pgid }),
+        class: ProcessClass::Agent,
+        label: LABEL.to_owned(),
+        keep_running: false,
+    };
+    #[cfg(windows)]
+    if let Some(job) = &started.job {
+        let name = format!("{LABEL}-{}", started.pid);
+        let _ = shared.procmon.registry().register_with_job(
+            OwnProcess {
+                group: ProcessGroup::WindowsJob { name },
+                ..registration
+            },
+            JobRef::new(Arc::new(StartedJob(job.clone()))),
+        );
+        return;
+    }
+    #[cfg(windows)]
+    if let Some(error) = &started.job_error {
+        tracing::warn!(%error, pid = started.pid, "the shell of process_start has no job; it is tracked without one");
+    }
+    #[cfg(target_os = "linux")]
+    let _ = shared
+        .procmon
+        .registry()
+        .register_with_pidfd(registration, started.original_pidfd.clone());
+    #[cfg(target_os = "macos")]
+    let _ = shared
+        .procmon
+        .registry()
+        .register_with_exit_queue(registration, started.original_exit_queue.clone());
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = shared.procmon.registry().register(registration);
 }
 
 /// The same command already running for the session in the same folder (the model can start a
@@ -305,6 +389,29 @@ fn add_port_note(reply: &mut Value, leased: u16, listening: &[u16]) {
     }
 }
 
+/// The identity of a started shell. A shell that was started in a job (Windows) has its start token from the start
+/// itself, so it is registered, with its job, even when it exited before this lookup: what it started is still in the
+/// job. Otherwise the pid's identity is looked up (it must still run).
+fn started_identity(started: &Started) -> Option<ProcessRef> {
+    started_identity_using(started, identity_of)
+}
+
+fn started_identity_using(
+    started: &Started,
+    lookup: impl FnOnce(u32) -> Option<ProcessRef>,
+) -> Option<ProcessRef> {
+    if started.job.is_some() {
+        // The reaper may have released the Child handle by now. A later PID lookup could name a different process;
+        // without the token captured while that handle was owned, this job cannot be registered safely.
+        started.start_token.map(|start| ProcessRef {
+            pid: started.pid,
+            start: StartToken(start),
+        })
+    } else {
+        lookup(started.pid)
+    }
+}
+
 /// The pid's identity (start token), retried briefly while the OS publishes the new process.
 fn identity_of(pid: u32) -> Option<ProcessRef> {
     for _ in 0..50 {
@@ -341,6 +448,8 @@ fn wait_for_it(
 ) -> Value {
     let mut listeners = Vec::new();
     let mut urls: Vec<String>;
+    let mut deadline = deadline;
+    let mut graced = false;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if !remaining.is_zero() {
@@ -350,11 +459,19 @@ fn wait_for_it(
         if let Ok(snapshot) = shared.procmon.scan() {
             listeners = tree_listeners(&snapshot, process);
         }
-        urls = output::tail(log, 16 * 1024)
-            .map(|text| local_urls(&text).into_iter().map(|u| u.text).collect())
-            .unwrap_or_default();
-        if exited.is_some() || !listeners.is_empty() || Instant::now() >= deadline {
+        let text = output::tail(log, 16 * 1024).unwrap_or_default();
+        urls = local_urls(&text).into_iter().map(|u| u.text).collect();
+        if exited.is_some() || !listeners.is_empty() {
             break;
+        }
+        if Instant::now() >= deadline {
+            // Still silent: the shell may be slow to start (PowerShell on a machine that has not run it yet), and
+            // a program that fails a moment later would read as running with no output. Wait once more.
+            if graced || !text.trim().is_empty() {
+                break;
+            }
+            graced = true;
+            deadline = Instant::now() + SILENT_START_GRACE;
         }
     }
     if !listeners.is_empty() {

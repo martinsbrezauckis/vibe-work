@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use super::{CaseRules, case_rules};
+use crate::not_run::not_run;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -54,7 +55,7 @@ fn upper_case_git_fifo_does_not_wait() {
     let root = TempRoot::new();
     assert!(std::fs::create_dir(root.0.join(".git")).is_ok());
     if std::fs::symlink_metadata(root.0.join(".GIT")).is_ok() {
-        println!("SKIPPED: this volume aliases .GIT and .git");
+        not_run!("needs a volume where .GIT and .git are two names: this volume aliases them");
         return;
     }
     fifo(&root.0.join(".GIT"));
@@ -73,7 +74,7 @@ fn upper_case_git_symlink_to_fifo_does_not_wait() {
     let root = TempRoot::new();
     assert!(std::fs::create_dir(root.0.join(".git")).is_ok());
     if std::fs::symlink_metadata(root.0.join(".GIT")).is_ok() {
-        println!("SKIPPED: this volume aliases .GIT and .git");
+        not_run!("needs a volume where .GIT and .git are two names: this volume aliases them");
         return;
     }
     fifo(&root.0.join("pipe"));

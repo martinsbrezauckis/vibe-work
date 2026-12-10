@@ -7,7 +7,7 @@
  */
 import { useErrorText } from "../../state/errorDetail";
 import { Button } from "../../components/Controls";
-import { type ReactElement, type SyntheticEvent, useEffect, useRef, useState } from "react";
+import { type ReactElement, type SyntheticEvent, useEffect, useId, useRef, useState } from "react";
 import "../../styles/libraries.css";
 import type { LibraryScope } from "../../protocol/core";
 import { scopeText } from "../../state/libraries";
@@ -21,6 +21,7 @@ function NewLibrary(): ReactElement {
   const blocked = useKeyReadiness() !== null;
   const actions = useLibraryActions();
   const busy = useLibraries((s) => s.busy);
+  const nameId = useId();
   const [name, setName] = useState("");
   const [scope, setScope] = useState<LibraryScope>({ kind: "global" });
   const submit = (e: SyntheticEvent) => {
@@ -32,16 +33,20 @@ function NewLibrary(): ReactElement {
   };
   return (
     <form className="lib-new" onSubmit={submit} aria-label="New library">
-      <input
-        data-testid="libraries.libraries-page-set-name"
-        value={name}
-        placeholder="New library name"
-        aria-label="New library name"
-        maxLength={100}
-        onChange={(e) => {
-          setName(e.target.value);
-        }}
-      />
+      <div className="key-field lib-new-name">
+        <label htmlFor={nameId}>New library name</label>
+        <div className="key-field-row">
+          <input
+            id={nameId}
+            data-testid="libraries.libraries-page-set-name"
+            value={name}
+            maxLength={100}
+            onChange={(e) => {
+              setName(e.target.value);
+            }}
+          />
+        </div>
+      </div>
       <ScopePicker
         testId="libraries.create-scope"
         value={scope}

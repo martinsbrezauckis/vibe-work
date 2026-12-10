@@ -16,7 +16,9 @@ use std::time::Instant;
 
 use crate::error::ScanError;
 use crate::procnet::parse_proc_net_tcp;
-use crate::types::{ProcessInfo, ProcessRef, SelfInfo, Snapshot, SocketListener, StartToken};
+use crate::types::{
+    ProcessInfo, ProcessRef, ProcessState, SelfInfo, Snapshot, SocketListener, StartToken,
+};
 
 /// Fields of `/proc/<pid>/stat` we use.
 struct Stat {
@@ -29,7 +31,10 @@ struct Stat {
 }
 
 fn read_stat(dir: &Path) -> Option<Stat> {
-    let raw = fs::read_to_string(dir.join("stat")).ok()?;
+    parse_stat(&fs::read_to_string(dir.join("stat")).ok()?)
+}
+
+fn parse_stat(raw: &str) -> Option<Stat> {
     let open = raw.find('(')?;
     let close = raw.rfind(')')?;
     let name = raw.get(open + 1..close)?.to_owned();
@@ -62,6 +67,32 @@ pub(crate) fn read_cmdline(pid: u32) -> Vec<String> {
 pub(crate) fn is_alive(process: ProcessRef) -> bool {
     read_stat(Path::new(&format!("/proc/{}", process.pid)))
         .is_some_and(|s| s.start == process.start.0 && !matches!(s.state, 'Z' | 'X'))
+}
+
+/// What `/proc` says about `process`: the same process still running, another process under its pid (pid reuse),
+/// exited (no entry, or a zombie), or nothing certain (an entry that cannot be read or parsed).
+pub(crate) fn state(process: ProcessRef) -> ProcessState {
+    match fs::read_to_string(format!("/proc/{}/stat", process.pid)) {
+        Ok(raw) => classify(parse_stat(&raw), process),
+        // A missing entry counts as exit only while /proc itself answers: an unmounted or hidden /proc says nothing.
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && fs::metadata("/proc/self/stat").is_ok() =>
+        {
+            ProcessState::Exited
+        }
+        Err(_) => ProcessState::Unreadable,
+    }
+}
+
+/// The state a parsed `stat` (or the failure to parse it) gives for `process`.
+fn classify(stat: Option<Stat>, process: ProcessRef) -> ProcessState {
+    match stat {
+        None => ProcessState::Unreadable,
+        Some(stat) if stat.start != process.start.0 => ProcessState::Replaced,
+        Some(stat) if matches!(stat.state, 'Z' | 'X') => ProcessState::Exited,
+        Some(_) => ProcessState::Running,
+    }
 }
 
 /// The identity of `pid` from its `stat` (None when gone or a zombie).
@@ -220,4 +251,73 @@ pub(crate) fn snapshot() -> Result<Snapshot, ScanError> {
         },
         took: started.elapsed(),
     })
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::*;
+
+    fn stat(state: char, start: u64) -> Stat {
+        Stat {
+            name: "vibe".into(),
+            state,
+            ppid: 1,
+            pgid: 1,
+            sid: 1,
+            start,
+        }
+    }
+
+    fn recorded() -> ProcessRef {
+        ProcessRef {
+            pid: 42,
+            start: StartToken(7),
+        }
+    }
+
+    /// An entry that could not be read or parsed is "cannot tell", never "gone".
+    #[test]
+    fn an_unreadable_entry_is_not_an_exit() {
+        assert_eq!(classify(None, recorded()), ProcessState::Unreadable);
+    }
+
+    #[test]
+    fn the_same_start_token_runs_another_one_is_a_reused_pid_and_a_zombie_exited() {
+        assert_eq!(
+            classify(Some(stat('S', 7)), recorded()),
+            ProcessState::Running
+        );
+        assert_eq!(
+            classify(Some(stat('S', 8)), recorded()),
+            ProcessState::Replaced
+        );
+        assert_eq!(
+            classify(Some(stat('Z', 7)), recorded()),
+            ProcessState::Exited
+        );
+        assert_eq!(
+            classify(Some(stat('X', 7)), recorded()),
+            ProcessState::Exited
+        );
+        assert_eq!(
+            classify(Some(stat('Z', 8)), recorded()),
+            ProcessState::Replaced
+        );
+    }
+
+    #[test]
+    fn this_process_runs_a_wrong_token_replaced_and_a_pid_no_process_has_exited() {
+        let me = identity(std::process::id()).expect("this process has an identity");
+        assert_eq!(state(me), ProcessState::Running);
+        let reused = ProcessRef {
+            pid: me.pid,
+            start: StartToken(me.start.0 + 1),
+        };
+        assert_eq!(state(reused), ProcessState::Replaced);
+        let gone = ProcessRef {
+            pid: u32::MAX - 1,
+            start: StartToken(1),
+        };
+        assert_eq!(state(gone), ProcessState::Exited);
+    }
 }

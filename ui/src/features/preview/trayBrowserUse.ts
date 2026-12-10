@@ -40,7 +40,7 @@ export function runTrayAction(
   return (
     app.core?.run({
       type: "pausedTools",
-      request: { op: "pause", sessionId: pick.sessionId, place: "the built-in browser" },
+      request: { op: "pause", sessionId: pick.sessionId, place: "the Vibe Work browser" },
     }) ?? Promise.resolve()
   );
 }

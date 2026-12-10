@@ -99,6 +99,8 @@ pub(crate) struct GitHub {
     pub(crate) repos: Mutex<HashMap<String, (PathBuf, BTreeSet<String>)>>,
     /// GitHub's public API: the monotonic pause after a low rate budget.
     pub(crate) api_pause: Mutex<ApiPause>,
+    /// Set once the person has been told that the saved Git settings file cannot be read (once per run).
+    pub(crate) settings_damage_told: std::sync::atomic::AtomicBool,
 }
 
 impl GitHub {
@@ -110,6 +112,7 @@ impl GitHub {
             lists: Mutex::new(HashMap::new()),
             repos: Mutex::new(HashMap::new()),
             api_pause: Mutex::new(ApiPause::default()),
+            settings_damage_told: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -356,8 +359,26 @@ impl Core {
         })
     }
 
+    /// The repository's saved settings; the defaults when none were saved. A settings file that exists but cannot be
+    /// read gives the defaults too, and the person is told once per run, so the shown choices are not taken for saved
+    /// ones.
     pub(crate) fn git_settings(&self, main_root: &Path) -> GitSettings {
-        crate::git_settings::load(&self.shared.git, main_root)
+        let loaded = crate::git_settings::load(&self.shared.git, main_root);
+        if loaded.damaged
+            && !self
+                .shared
+                .git
+                .settings_damage_told
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+            && let Some(file) = crate::git_settings::file(&self.shared.git)
+        {
+            self.shared.emit(crate::CoreEvent::Alert {
+                session_id: None,
+                kind: crate::AlertKind::GitSettingsDamaged,
+                message: crate::git_settings::damaged_text(&file),
+            });
+        }
+        loaded.settings
     }
 
     pub(crate) async fn git_status(

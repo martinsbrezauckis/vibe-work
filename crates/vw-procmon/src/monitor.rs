@@ -183,11 +183,21 @@ impl ProcMon {
                 s
             })
             .collect();
+        let jobs = self.inner.registry.jobs();
+        let mut own = self.inner.registry.stop_facts();
+        // A held Job Object proves its registered shell and members even after the shell's process handle exits.
+        // The Stop path still checks this registration and job handle before terminating anything.
+        for entry in self.inner.registry.list() {
+            if jobs.iter().any(|job| job.shell == entry.process) && !own.contains(&entry) {
+                own.push(entry);
+            }
+        }
         Inputs {
             sessions,
-            own: self.inner.registry.list(),
+            own,
             adopted: lock(&self.inner.adopted).clone(),
             vibe_servers: lock(&self.inner.vibe_servers).clone(),
+            jobs,
         }
     }
 
@@ -352,12 +362,19 @@ impl ProcMon {
     ) -> Result<StopOutcome, StopError> {
         let inputs = self.inputs(sessions);
         let outcome = if exact {
-            crate::stop::stop_registered(target, session_id, &inputs, &self.inner.config.stop)
+            crate::stop::stop_registered(
+                target,
+                session_id,
+                &inputs,
+                &self.inner.registry,
+                &self.inner.config.stop,
+            )
         } else {
             stop(
                 target,
                 &Authority::Session(session_id.to_owned()),
                 &inputs,
+                &self.inner.registry,
                 &self.inner.config.stop,
             )
         }?;
@@ -419,7 +436,13 @@ impl ProcMon {
         sessions: &[SessionContext],
     ) -> Result<StopOutcome, StopError> {
         let inputs = self.inputs(sessions);
-        let outcome = stop(target, &Authority::User, &inputs, &self.inner.config.stop)?;
+        let outcome = stop(
+            target,
+            &Authority::User,
+            &inputs,
+            &self.inner.registry,
+            &self.inner.config.stop,
+        )?;
         if outcome.gone {
             self.inner.registry.unregister_process(target);
             lock(&self.inner.adopted).retain(|a| a.process != target);

@@ -61,6 +61,7 @@ export function usePaletteResults(query: string, found: CoreResults): ResultGrou
             chrome?.edge !== undefined,
             chrome?.firefox !== undefined,
             chrome?.safari !== undefined,
+            chrome?.waylandClipboard !== undefined,
           ).map((e) => ({
             id: `setting:${e.id}`,
             kind: "setting",

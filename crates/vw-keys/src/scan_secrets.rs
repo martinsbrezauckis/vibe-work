@@ -81,6 +81,10 @@ fn inputs(mut item: VaultItem) -> Vec<VaultScanSecret> {
     let modified_ms = resource.as_ref().map_or(item.updated_ms, |resource| {
         item.updated_ms.max(resource.updated_ms)
     });
+    // Where the item came from and who can see it, decided before its password is taken out below.
+    let app_made = vw_vault::standing::made_by_app(&item);
+    let visible = vw_vault::standing::agent_listed(&item);
+    vw_vault::standing::note_app_id(&item);
     let mistral = resource.as_ref().is_some_and(|resource| {
         resource
             .public_fields
@@ -108,7 +112,12 @@ fn inputs(mut item: VaultItem) -> Vec<VaultScanSecret> {
             }
             _ => (vw_secrets::SecretKind::VaultValue, item.id.as_str()),
         };
-        value.register_named(kind, display_name);
+        value.register_source(vw_secrets::Source {
+            kind,
+            key: display_name,
+            app_made: app_made && display_name == item.id,
+            visible,
+        });
         out.push(VaultScanSecret {
             id: format!("{}:{field}", item.id),
             name: name.to_owned(),

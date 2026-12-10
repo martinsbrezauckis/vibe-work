@@ -87,7 +87,12 @@ export interface FakeClient extends CoreClient {
   /** Delivers a host event (an OS notification was clicked). */
   emitHost(event: HostEvent): void;
   /** "Send to Vibe Work": keeps a hand-over and tells the subscriber, as the app's inbox does. */
-  emitHandOver(view: HandOverView): void;
+  /** Queues a hand-over; the next `take` stamps its batch id (one per take). */
+  emitHandOver(view: Omit<HandOverView, "batch">): void;
+  /** How many times the window said it showed what it took. */
+  handOverShown: number;
+  /** The batch ids of each acknowledgement, in order. */
+  handOverShownBatches: number[][];
   /** The "Right-click menus" switch: each request, and the view it answers (`sendToView`). */
   sendToRequests: SendToRequest[];
   sendToView: SendToView;
@@ -246,7 +251,8 @@ export function fakeClient(kind: CoreClient["kind"] = "fake"): FakeClient {
   let handler: ((event: CoreEvent) => void) | null = null;
   let hostHandler: ((event: HostEvent) => void) | null = null;
   let handOverWaiting: (() => void) | null = null;
-  const handOvers: HandOverView[] = [];
+  const handOvers: Omit<HandOverView, "batch">[] = [];
+  let handOverBatch = 0;
   let updateHandler: ((view: UpdateView) => void) | null = null;
   const updateCall = (
     name: string,
@@ -351,8 +357,21 @@ export function fakeClient(kind: CoreClient["kind"] = "fake"): FakeClient {
           handOverWaiting = null;
         });
       },
-      take: () => Promise.resolve(handOvers.splice(0)),
+      take: () => {
+        const views = handOvers.splice(0);
+        if (views.length === 0) return Promise.resolve([]);
+        handOverBatch += 1;
+        const batch = handOverBatch;
+        return Promise.resolve(views.map((view) => ({ ...view, batch })));
+      },
+      shown: (batches) => {
+        client.handOverShown += 1;
+        client.handOverShownBatches.push([...batches]);
+        return Promise.resolve();
+      },
     },
+    handOverShown: 0,
+    handOverShownBatches: [],
     emitHandOver(view) {
       handOvers.push(view);
       handOverWaiting?.();

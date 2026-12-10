@@ -3,9 +3,9 @@
 // SPDX-License-Identifier: MIT
 
 use objc2_foundation::NSObject;
-use std::ffi::{c_char, CString};
+use std::ffi::{CString, c_char};
 
-use crate::{proxy::ProxyEndpoint, Error};
+use crate::{Error, proxy::ProxyEndpoint};
 
 #[allow(non_camel_case_types)]
 pub type nw_endpoint_t = *mut NSObject;
@@ -15,7 +15,7 @@ pub type nw_protocol_options_t = *mut NSObject;
 pub type nw_proxy_config_t = *mut NSObject;
 
 #[link(name = "Network", kind = "framework")]
-extern "C" {
+unsafe extern "C" {
   pub fn nw_proxy_config_set_username_and_password(
     proxy_config: nw_proxy_config_t,
     username: *const c_char,

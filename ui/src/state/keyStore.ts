@@ -31,6 +31,7 @@ import { toCallError } from "../protocol/client/types";
 import type { CoreController } from "./coreStore";
 import { type Store, createStore } from "./createStore";
 import { describeProblem, reasonOf, setAsideNotice } from "./keyText";
+import { readFailedText } from "./readFailed";
 import { recordedKeyTest } from "./mistralKeys";
 import { type SetupStep, needsSetup, stepOf } from "./keyView";
 
@@ -57,6 +58,11 @@ export interface KeyUi {
   busy: boolean;
   /** The last failed action in plain words, with its reason word. */
   problem: { text: string; reason: string; operation?: KeyRequest["op"] } | null;
+  /**
+   * The last read of the saved keys or of Vibe's key places failed: the two lists keep their last good values
+   * and the screens say so with a Try again, so an empty list is never taken for "no keys". `null` otherwise.
+   */
+  offersProblem: string | null;
   test: TestState;
   /** Startup or a waiting request needs an unlock; `keyNeeded` can also request key setup. */
   need: "unlock" | "setup" | null;
@@ -86,6 +92,7 @@ const INITIAL: KeyUi = {
   switching: null,
   busy: false,
   problem: null,
+  offersProblem: null,
   test: { phase: "idle" },
   need: null,
   dismissed: false,
@@ -252,19 +259,27 @@ export function createKeys(
     const step = stepOf(status);
     const unlocked = status.vaultState === "unlocked";
     const keyReady = status.keyState === "ready";
-    let vibeKeys: readonly VibeKeyView[] = [];
-    let mistralKeys: readonly MistralKeyView[] = [];
+    // A failed offer read leaves its list as it was (`null` here) and is told to the screens, never shown as empty.
+    let vibeKeys: readonly VibeKeyView[] | null = [];
+    let mistralKeys: readonly MistralKeyView[] | null = [];
+    let offersFailure: { thrown: unknown } | null = null;
     if (unlocked) {
-      const saved = await core
-        .run({ type: "keys", request: { op: "listMistralKeys" } })
-        .catch(() => null);
-      if (saved?.type === "mistralKeys") mistralKeys = saved.keys;
+      try {
+        const saved = await core.run({ type: "keys", request: { op: "listMistralKeys" } });
+        if (saved.type === "mistralKeys") mistralKeys = saved.keys;
+      } catch (thrown) {
+        mistralKeys = null;
+        offersFailure ??= { thrown };
+      }
     }
     if (step.kind === "create" || step.kind === "pickVault" || (unlocked && !keyReady)) {
-      const found = await core
-        .run({ type: "keys", request: { op: "detectVibeKey" } })
-        .catch(() => null);
-      if (found?.type === "vibeKeys") vibeKeys = found.found;
+      try {
+        const found = await core.run({ type: "keys", request: { op: "detectVibeKey" } });
+        if (found.type === "vibeKeys") vibeKeys = found.found;
+      } catch (thrown) {
+        vibeKeys = null;
+        offersFailure ??= { thrown };
+      }
     }
     // Metadata may finish after a newer ready status. Never route setup backwards or publish
     // a snapshot taken during a mutation; its caller will refresh after the command completes.
@@ -276,19 +291,23 @@ export function createKeys(
       ["loading", "failed"].includes(store.get().availability) &&
       status.vaultSelected &&
       step.kind === "unlock";
+    // A list whose read failed keeps its last good value (no await between this read and the set below).
+    const savedKeys = mistralKeys ?? store.get().mistralKeys;
     store.set((s) => ({
       ...s,
       availability: "ready",
       problem: s.problem?.operation === "readStatus" ? null : s.problem,
+      offersProblem:
+        offersFailure === null ? null : readFailedText("your saved keys", offersFailure.thrown),
       status,
-      mistralKeys,
+      mistralKeys: savedKeys,
       test:
         s.status?.keyItemId === status.keyItemId ||
         beforeTest !== testVersion ||
         s.test.phase === "running"
           ? s.test
-          : recordedKeyTest(mistralKeys.find((key) => key.inUse)?.lastTest),
-      vibeKeys,
+          : recordedKeyTest(savedKeys.find((key) => key.inUse)?.lastTest),
+      vibeKeys: vibeKeys ?? s.vibeKeys,
       setupDone: s.setupDone || keyReady,
       startupUnlock: step.kind === "unlock" && (s.startupUnlock || startupUnlock),
       need: startupUnlock

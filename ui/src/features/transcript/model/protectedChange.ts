@@ -1,5 +1,6 @@
 /** Protected review text and unified-diff adapter; used by the transcript card and attention stores. */
 import type { JsonValue, ProtectedChangeView, ProtectedFileView } from "../../../protocol/core";
+import { sizeText } from "../../../state/sizeText";
 import type { DiffLine, FileDiff } from "./diff";
 import { type Obj, obj } from "./entries";
 
@@ -56,16 +57,13 @@ export function protectedDiff(file: ProtectedFileView): FileDiff {
     newFile: file.kind === "add",
   };
 }
-function bytes(n: number): string {
-  return n < 1024 ? `${String(n)} B` : `${(n / 1024).toFixed(1)} KB`;
-}
 /** Specified byte transitions, including binary removals. */
 export function protectedSize(file: ProtectedFileView): string {
   if (file.contentKind === "binary")
-    return `binary file, ${bytes(file.beforeBytes)} → ${bytes(file.afterBytes)}`;
-  if (file.kind === "add") return `new, ${bytes(file.afterBytes)}`;
-  if (file.kind === "remove") return `removed, ${bytes(file.beforeBytes)}`;
-  return `${bytes(file.beforeBytes)} → ${bytes(file.afterBytes)}`;
+    return `binary file, ${sizeText(file.beforeBytes)} → ${sizeText(file.afterBytes)}`;
+  if (file.kind === "add") return `new, ${sizeText(file.afterBytes)}`;
+  if (file.kind === "remove") return `removed, ${sizeText(file.beforeBytes)}`;
+  return `${sizeText(file.beforeBytes)} → ${sizeText(file.afterBytes)}`;
 }
 /** Plain-text lifecycle copy shared by fixtures and the card. */
 export function protectedStateText(p: ProtectedChangeView): string {

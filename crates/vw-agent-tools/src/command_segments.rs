@@ -68,15 +68,74 @@ pub fn executable_name(word: &str) -> &str {
 /// Skip plain assignments and the small set of wrappers that pass through a command name.
 /// An option or value consumed by a wrapper is not itself a command.
 #[must_use]
-pub fn command_words<'a>(mut words: &'a [&'a str]) -> &'a [&'a str] {
+pub fn command_words<'a>(words: &'a [&'a str]) -> &'a [&'a str] {
+    command_words_env(words, &mut Vec::new())
+}
+
+/// [`command_words`] that also collects, in order, the `NAME=value` words it skipped: leading assignments and the ones
+/// an `env` wrapper takes (`env GIT_DIR=x git ...`), so a caller can read the environment the command gets.
+#[must_use]
+pub fn command_words_env<'a>(words: &'a [&'a str], env: &mut Vec<&'a str>) -> &'a [&'a str] {
+    let mut edits = Vec::new();
+    let rest = command_words_edits(words, &mut edits);
+    env.extend(edits.into_iter().filter_map(|edit| match edit {
+        EnvEdit::Set(word) => Some(word),
+        EnvEdit::Unset(_) | EnvEdit::Clear | EnvEdit::Chdir(_) => None,
+    }));
+    rest
+}
+
+/// One change to the environment a command gets, in the order the shell and `env` apply it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnvEdit<'a> {
+    /// A `NAME=value` word (a leading assignment or one an `env` wrapper takes).
+    Set(&'a str),
+    /// `env -u NAME`, `--unset NAME`, `--unset=NAME` or `-uNAME`: the variable is removed.
+    Unset(&'a str),
+    /// `env -i` / `--ignore-environment`: every variable inherited so far is removed.
+    Clear,
+    /// `env -C DIR`, `--chdir DIR`, `--chdir=DIR` or `-CDIR`: the command runs in `DIR`.
+    Chdir(&'a str),
+}
+
+/// [`command_words_env`] with every change the wrapper makes to the environment, not only the assignments: an
+/// `env -u NAME` or `env -i` removes what an earlier `export` left, so a caller that reads the environment the command
+/// gets applies the edits in order, starting from the shell's own.
+#[must_use]
+pub fn command_words_edits<'a>(
+    mut words: &'a [&'a str],
+    edits: &mut Vec<EnvEdit<'a>>,
+) -> &'a [&'a str] {
     loop {
-        words = &words[words.iter().take_while(|w| assignment(w)).count()..];
+        let assigned = words.iter().take_while(|w| assignment(w)).count();
+        edits.extend(words[..assigned].iter().map(|&w| EnvEdit::Set(w)));
+        words = &words[assigned..];
         let Some((&first, rest)) = words.split_first() else {
             return words;
         };
-        let Some(next) = wrapper_args(executable_name(first), rest) else {
+        let name = executable_name(first).to_ascii_lowercase();
+        let Some(next) = wrapper_args(&name, rest) else {
             return words;
         };
+        let consumed = &rest[..rest.len() - next.len()];
+        if name == "env" {
+            // One `env` runs its command in the folder of the LAST `-C` / `--chdir` only, resolved from the folder `env`
+            // itself started in; a nested `env` starts in the folder this one chose, so its folder change follows.
+            let own = env_edits(consumed);
+            let last = own
+                .iter()
+                .rposition(|edit| matches!(edit, EnvEdit::Chdir(_)));
+            edits.extend(own.into_iter().enumerate().filter_map(|(at, edit)| {
+                (!matches!(edit, EnvEdit::Chdir(_)) || Some(at) == last).then_some(edit)
+            }));
+        } else {
+            edits.extend(
+                consumed
+                    .iter()
+                    .filter(|w| assignment(w))
+                    .map(|&w| EnvEdit::Set(w)),
+            );
+        }
         words = next;
     }
 }
@@ -113,25 +172,79 @@ fn sudo_options(words: &[&str]) -> usize {
     at
 }
 
+/// How many words of `env`'s arguments are its own options and assignments (the command starts after them).
 fn env_options(words: &[&str]) -> usize {
+    env_walk(words).0
+}
+
+/// The environment changes `env`'s own options and assignments in `words` make, in order.
+fn env_edits<'a>(words: &[&'a str]) -> Vec<EnvEdit<'a>> {
+    env_walk(words).1
+}
+
+/// Walks `env`'s options as getopt does (a short option cluster such as `-iu NAME` is read letter by letter; `-u`,
+/// `-C` and `-S` take a value, attached or the next word): the number of words consumed and the changes made.
+fn env_walk<'a>(words: &[&'a str]) -> (usize, Vec<EnvEdit<'a>>) {
+    let mut edits = Vec::new();
     let mut at = 0;
     while at < words.len() {
-        if assignment(words[at])
-            || matches!(words[at], "-i" | "--ignore-environment" | "-0" | "--null")
-        {
+        let word = words[at];
+        if assignment(word) {
+            edits.push(EnvEdit::Set(word));
             at += 1;
-        } else if matches!(
-            words[at],
-            "-u" | "--unset" | "-C" | "--chdir" | "-S" | "--split-string"
-        ) {
+        } else if matches!(word, "-" | "-i" | "--ignore-environment") {
+            // A lone `-` is `-i`.
+            edits.push(EnvEdit::Clear);
+            at += 1;
+        } else if matches!(word, "-0" | "--null") {
+            at += 1;
+        } else if matches!(word, "--unset" | "--chdir" | "--split-string") {
+            if let Some(value) = words.get(at + 1).copied() {
+                match word {
+                    "--unset" => edits.push(EnvEdit::Unset(value)),
+                    "--chdir" => edits.push(EnvEdit::Chdir(value)),
+                    _ => {}
+                }
+            }
             at += 2;
-        } else if words[at].starts_with('-') {
+        } else if let Some(name) = word.strip_prefix("--unset=") {
+            edits.push(EnvEdit::Unset(name));
             at += 1;
+        } else if let Some(dir) = word.strip_prefix("--chdir=") {
+            edits.push(EnvEdit::Chdir(dir));
+            at += 1;
+        } else if word.starts_with("--") {
+            at += 1;
+        } else if let Some(cluster) = word.strip_prefix('-').filter(|c| !c.is_empty()) {
+            at += 1;
+            for (index, letter) in cluster.char_indices() {
+                match letter {
+                    'i' => edits.push(EnvEdit::Clear),
+                    'u' | 'C' | 'S' => {
+                        let attached = &cluster[index + letter.len_utf8()..];
+                        let value = if attached.is_empty() {
+                            at += 1;
+                            words.get(at - 1).copied()
+                        } else {
+                            Some(attached)
+                        };
+                        if let Some(value) = value {
+                            match letter {
+                                'u' => edits.push(EnvEdit::Unset(value)),
+                                'C' => edits.push(EnvEdit::Chdir(value)),
+                                _ => {}
+                            }
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
         } else {
             break;
         }
     }
-    at
+    (at.min(words.len()), edits)
 }
 
 fn exec_options(words: &[&str]) -> usize {

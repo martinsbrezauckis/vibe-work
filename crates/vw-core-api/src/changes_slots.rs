@@ -30,7 +30,7 @@ use tokio::time::Instant;
 use tracing::warn;
 use vw_changes::SessionDir;
 
-use crate::changes::{Hub, Review, Tracker};
+use crate::changes::{CleanupIssue, Hub, Review, Tracker};
 
 /// The hub's per-session maps, behind one lock.
 #[derive(Default)]
@@ -93,6 +93,9 @@ pub trait ChangesTestHooks: Send + Sync {
     fn before_install(&self, _session_id: &str) {}
     /// After its result was installed or dropped (a dropped baseline's folder is already removed).
     fn after_take(&self, _session_id: &str) {}
+    /// In the take, after the folder was listed (its file count is known to the deadline) and before any file is
+    /// read (blocking here simulates a slow read of a big folder).
+    fn after_listing(&self, _session_id: &str) {}
     /// In the move of a chat to another folder, after the folder was compared with its last commit and before the
     /// starting point is saved (on the blocking thread).
     fn after_probe(&self, _session_id: &str) {}
@@ -270,8 +273,8 @@ impl Hub {
     }
 
     /// Forgets a session (its watcher stops). With `delete_data` (the session was deleted) its generation
-    /// ends too and its baseline folder is removed.
-    pub(crate) fn forget(&self, session_id: &str, delete_data: bool) {
+    /// ends too and its baseline folder and comments are removed. Returns whether cleanup was incomplete.
+    pub(crate) fn forget(&self, session_id: &str, delete_data: bool) -> bool {
         {
             let mut slots = self.slots();
             slots.trackers.remove(session_id);
@@ -280,20 +283,25 @@ impl Hub {
                 slots.bump(session_id);
             }
         }
-        if delete_data {
-            self.remove_data(session_id);
-            // Its diff comments go with it.
-            if let Some(comments) = &self.comments {
-                comments.remove_session(session_id);
-            }
+        if !delete_data {
+            return false;
         }
+        let baseline_retained = self.remove_data(session_id);
+        if let Some(comments) = &self.comments
+            && let Err(error) = comments.remove_session(session_id)
+        {
+            warn!(session_id, %error, "changes: diff comments not removed");
+            return true;
+        }
+        baseline_retained
     }
 
     /// Session `old`'s conversation continues as `new` (a hand-off): its tracker stops (the next read of
     /// `new` opens the moved baseline), its generation ends, and its baseline folder and diff comments move to
     /// `new` (blocking). If the folder cannot be transferred intact (including a busy writer), the destination
     /// is marked unknown and its current review/generation invalidated rather than guessing a new baseline.
-    pub(crate) fn hand_off(&self, old: &str, new: &str) {
+    /// Returns the comment cleanup issue, if any.
+    pub(crate) fn hand_off(&self, old: &str, new: &str) -> Option<CleanupIssue> {
         let busy = {
             let mut slots = self.slots();
             slots.trackers.remove(old);
@@ -354,17 +362,24 @@ impl Hub {
         if let Some(comments) = &self.comments
             && let Err(error) = comments.move_session(old, new)
         {
-            warn!(%error, "changes: diff comments did not follow the hand-off");
+            warn!(%error, "changes: diff comments were not fully moved in the hand-off");
+            return Some(match error {
+                vw_changes::LineCommentError::OldFileRetained(_) => CleanupIssue::FilesRetained,
+                _ => CleanupIssue::CommentsNotMoved,
+            });
         }
+        None
     }
 
-    /// Removes the session's baseline folder (blocking).
-    pub(crate) fn remove_data(&self, session_id: &str) {
+    /// Removes the session's baseline folder (blocking). Returns whether removal failed.
+    fn remove_data(&self, session_id: &str) -> bool {
         if let Some(dir) = &self.dir
             && let Err(error) = SessionDir::remove_existing(dir, session_id)
         {
             warn!(session_id, %error, "changes: baseline folder not removed");
+            return true;
         }
+        false
     }
 
     /// Removes the session's baseline folder if `generation` is still the session's (blocking). Used after

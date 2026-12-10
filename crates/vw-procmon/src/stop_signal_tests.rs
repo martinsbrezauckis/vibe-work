@@ -3,14 +3,13 @@ use super::*;
 use crate::registry::{OwnProcess, ProcessClass, ProcessGroup};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::{Pid, getpgid};
-use std::io::{self, BufRead, BufReader, Write};
-use std::net::Shutdown;
-use std::os::fd::OwnedFd;
-use std::os::unix::net::UnixStream;
+use std::io;
 use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus};
 
 const FIXTURE_TIMEOUT: Duration = Duration::from_secs(5);
+
+use crate::test_spawn::spawn as spawn_serial;
 
 fn wait_for_exit(child: &mut Child) -> io::Result<ExitStatus> {
     let deadline = Instant::now() + FIXTURE_TIMEOUT;
@@ -31,84 +30,9 @@ fn wait_for_exit(child: &mut Child) -> io::Result<ExitStatus> {
     }
 }
 
-struct ShellFixture {
-    shell: Child,
-    control: UnixStream,
-    descendant: Option<ProcessRef>,
-}
-
-impl ShellFixture {
-    fn spawn(setup: &str, action: &str) -> io::Result<(Self, ProcessRef, ProcessRef)> {
-        // Bash's job control (set -m) groups the background sleep separately while keeping it
-        // a direct child. Until Rust has its identity, EOF tells Bash to kill and reap its job.
-        let script = format!(
-            r#"{setup}
-sleep 60 </dev/null >/dev/null 2>&1 &
-printf '%s\n' "$!"
-if read -r -t 10 action && [ "$action" = wait ]; then
-    wait
-elif [ "$action" != exit ]; then
-    kill -KILL "$!" 2>/dev/null
-    wait "$!" 2>/dev/null
-fi"#
-        );
-        let (control, shell_io) = UnixStream::pair()?;
-        control.set_read_timeout(Some(FIXTURE_TIMEOUT))?;
-        control.set_write_timeout(Some(FIXTURE_TIMEOUT))?;
-        let shell = Command::new("/bin/bash")
-            .args(["-c", &script])
-            .env_remove("BASH_ENV")
-            .process_group(0)
-            .stdin(Stdio::from(OwnedFd::from(shell_io.try_clone()?)))
-            .stdout(Stdio::from(OwnedFd::from(shell_io)))
-            .spawn()?;
-        let mut fixture = Self {
-            shell,
-            control,
-            descendant: None,
-        };
-        let target = crate::identity(fixture.shell.id())
-            .ok_or_else(|| io::Error::other("fixture shell is no longer alive"))?;
-        let mut output = String::new();
-        BufReader::new(&fixture.control)
-            .read_line(&mut output)
-            .map_err(|err| {
-                io::Error::new(
-                    err.kind(),
-                    format!("read the fixture child PID within {FIXTURE_TIMEOUT:?}: {err}"),
-                )
-            })?;
-        let pid = output
-            .trim()
-            .parse()
-            .map_err(|_| io::Error::other("fixture shell did not report a child PID"))?;
-        let descendant = crate::identity(pid)
-            .ok_or_else(|| io::Error::other("fixture child is no longer alive"))?;
-        fixture.descendant = Some(descendant);
-        (&fixture.control).write_all(action.as_bytes())?;
-        Ok((fixture, target, descendant))
-    }
-
-    fn wait(&mut self) -> io::Result<ExitStatus> {
-        wait_for_exit(&mut self.shell)
-    }
-}
-
-impl Drop for ShellFixture {
-    fn drop(&mut self) {
-        let _ = self.control.shutdown(Shutdown::Write);
-        if let Some(descendant) = self.descendant
-            && let Ok(pid) = i32::try_from(descendant.pid)
-            && crate::os::is_alive(descendant)
-        {
-            let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
-        }
-        if wait_for_exit(&mut self.shell).is_err() && self.descendant.is_some() {
-            let _ = self.shell.kill();
-            let _ = wait_for_exit(&mut self.shell);
-        }
-    }
-}
+#[path = "stop_signal_tests/fixture.rs"]
+mod fixture;
+use fixture::ShellFixture;
 
 fn has_own_group(pid: u32) -> nix::Result<bool> {
     let pid = Pid::from_raw(i32::try_from(pid).map_err(|_| nix::errno::Errno::EINVAL)?);
@@ -117,11 +41,7 @@ fn has_own_group(pid: u32) -> nix::Result<bool> {
 
 #[test]
 fn exit_between_authorized_snapshot_and_pin_is_already_gone() {
-    let mut child = Command::new("sleep")
-        .arg("600")
-        .process_group(0)
-        .spawn()
-        .unwrap();
+    let mut child = spawn_serial(Command::new("sleep").arg("600").process_group(0)).unwrap();
     let target = crate::identity(child.id()).unwrap();
     let inputs = Inputs {
         own: vec![OwnProcess {
@@ -138,6 +58,7 @@ fn exit_between_authorized_snapshot_and_pin_is_already_gone() {
         target,
         &Authority::Session("first".into()),
         &inputs,
+        &test_registry(&inputs),
         &StopConfig::default(),
         Some("first"),
         || {
@@ -174,6 +95,7 @@ fn target_gone_before_the_pin_reports_the_member_that_still_runs() {
         target,
         &Authority::Session("first".into()),
         &inputs,
+        &test_registry(&inputs),
         &StopConfig::default(),
         Some("first"),
         || {
@@ -363,3 +285,405 @@ fn stop_group_refuses_app_own_group_and_invalid_pgid() {
         Err(StopError::Refused(StopRefusal::InvalidPid { pid: 1 }))
     ));
 }
+
+fn agent_shell(session: &str, process: ProcessRef) -> OwnProcess {
+    OwnProcess {
+        session_id: Some(session.into()),
+        process,
+        group: ProcessGroup::Unix { pgid: process.pid },
+        class: ProcessClass::Agent,
+        label: "process_start".into(),
+        keep_running: false,
+    }
+}
+
+fn test_registry(inputs: &Inputs) -> crate::OwnProcessRegistry {
+    let registry = crate::OwnProcessRegistry::default();
+    for own in &inputs.own {
+        let _ = registry.register(own.clone());
+    }
+    registry
+}
+
+/// A saved registration has no original process handle after restart. The existing refusal leaves the current
+/// process at that PID running, even if its process-table identity still matches the saved one.
+#[test]
+fn a_restored_registration_cannot_grant_automatic_stop() {
+    let mut child = spawn_serial(Command::new("sleep").arg("600").process_group(0)).unwrap();
+    let target = crate::identity(child.id()).unwrap();
+    let registry = crate::OwnProcessRegistry::default();
+    let own = agent_shell("first", target);
+    let _ = registry.register_restored(own.clone());
+    let inputs = Inputs {
+        own: vec![own],
+        ..Inputs::default()
+    };
+    let result = stop(
+        target,
+        &Authority::Session("first".into()),
+        &inputs,
+        &registry,
+        &fast(),
+    );
+    let still_alive = child.try_wait().unwrap().is_none();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(
+        matches!(
+            result,
+            Err(StopError::Refused(StopRefusal::NotProven { .. }))
+        ),
+        "{result:?}"
+    );
+    assert!(still_alive, "the process was signalled");
+}
+
+fn fast() -> StopConfig {
+    StopConfig {
+        term_grace: Duration::from_millis(150),
+        kill_grace: Duration::from_secs(2),
+        poll: Duration::from_millis(25),
+    }
+}
+
+/// A program of the same login session that joins the group after the plan was made was never proven: a numeric
+/// group signal reached it, the per-member signals do not.
+#[test]
+fn a_process_that_joins_the_group_after_the_plan_is_not_signalled() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let (_shell, target, member) =
+        ShellFixture::spawn("", "wait\n").expect("start the group fixture");
+    let inputs = Inputs {
+        own: vec![agent_shell("first", target)],
+        ..Inputs::default()
+    };
+    let joiner: Rc<RefCell<Option<Child>>> = Rc::default();
+    let hook = Rc::clone(&joiner);
+    let group = i32::try_from(target.pid).expect("a pid");
+    let result = stop_inner(
+        target,
+        &Authority::Session("first".into()),
+        &inputs,
+        &test_registry(&inputs),
+        &fast(),
+        Some("first"),
+        move || {
+            *hook.borrow_mut() = Some(
+                spawn_serial(Command::new("sleep").arg("600").process_group(group))
+                    .expect("start the joiner"),
+            );
+        },
+    );
+    let mut joiner = joiner.take().expect("the joiner started after the plan");
+    let still_runs = joiner.try_wait().expect("poll the joiner").is_none();
+    let _ = joiner.kill();
+    let _ = joiner.wait();
+    let outcome = result.expect("the stop");
+    assert!(outcome.gone, "{outcome:?}");
+    assert!(
+        !crate::os::is_alive(member),
+        "the proven member was stopped"
+    );
+    assert!(still_runs, "a process that was never proven was signalled");
+}
+
+/// Between the target's TERM and anything else the last other original member ends and an unrelated program
+/// starts: no group id is signalled at all, and the unrelated program is left alone.
+#[test]
+fn no_group_id_is_signalled_and_an_unrelated_program_is_left_alone() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let (_shell, target, member) =
+        ShellFixture::spawn("", "wait\n").expect("start the group fixture");
+    let inputs = Inputs {
+        own: vec![agent_shell("first", target)],
+        ..Inputs::default()
+    };
+    let unrelated: Rc<RefCell<Option<Child>>> = Rc::default();
+    let hook = Rc::clone(&unrelated);
+    crate::signal::pause_hook::set(move || {
+        let _ = kill(
+            Pid::from_raw(i32::try_from(member.pid).expect("a pid")),
+            Signal::SIGKILL,
+        );
+        let deadline = Instant::now() + FIXTURE_TIMEOUT;
+        while crate::os::is_alive(member) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        *hook.borrow_mut() = Some(
+            spawn_serial(Command::new("sleep").arg("600").process_group(0))
+                .expect("start the unrelated program"),
+        );
+    });
+    let before = crate::signal::group_signals::count();
+    let result = stop(
+        target,
+        &Authority::Session("first".into()),
+        &inputs,
+        &test_registry(&inputs),
+        &fast(),
+    );
+    let sent = crate::signal::group_signals::count() - before;
+    let mut other = unrelated.take().expect("the pause hook ran");
+    let other_runs = other.try_wait().expect("poll").is_none();
+    let _ = other.kill();
+    let _ = other.wait();
+    let outcome = result.expect("the stop");
+    assert_eq!(sent, 0, "a numeric group signal was sent");
+    assert!(outcome.gone, "{outcome:?}");
+    assert!(other_runs, "an unrelated program was signalled");
+}
+
+/// A member that was proven when the plan was made leaves the group before its handle is opened (the same process
+/// in another group, as a program that reused its pid within one clock tick would appear): it is judged again while
+/// its handle is held, found outside the group, and never signalled.
+#[test]
+fn a_member_that_is_no_longer_in_the_group_when_its_handle_is_open_is_not_signalled() {
+    let file = std::env::temp_dir().join(format!(
+        "vw-procmon-leaver-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    // The member installs its handler, then tells its pid; USR1 moves it into a group of its own.
+    let setup = format!(
+        "perl -e '$SIG{{USR1}} = sub {{ setpgrp(0, 0) }}; open(F, \">{path}.tmp\"); print F \"$$\\n\"; close(F); rename(\"{path}.tmp\", \"{path}\"); sleep 1 while 1' </dev/null >/dev/null 2>&1 &",
+        path = file.display()
+    );
+    let (_shell, target, _sleeper) =
+        ShellFixture::spawn(&setup, "wait\n").expect("start the group fixture");
+    let deadline = Instant::now() + FIXTURE_TIMEOUT;
+    let pid: u32 = loop {
+        if let Some(pid) = std::fs::read_to_string(&file)
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+        {
+            break pid;
+        }
+        assert!(Instant::now() < deadline, "the member did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let _ = std::fs::remove_file(&file);
+    let member = crate::identity(pid).expect("the member runs");
+    let inputs = Inputs {
+        own: vec![agent_shell("first", target)],
+        ..Inputs::default()
+    };
+    let raw = Pid::from_raw(i32::try_from(pid).expect("a pid"));
+    let result = stop_inner(
+        target,
+        &Authority::Session("first".into()),
+        &inputs,
+        &test_registry(&inputs),
+        &fast(),
+        Some("first"),
+        move || {
+            // After the plan, before any handle is opened.
+            kill(raw, Signal::SIGUSR1).expect("tell the member to leave");
+            let deadline = Instant::now() + FIXTURE_TIMEOUT;
+            while getpgid(Some(raw)).ok() != Some(raw) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        },
+    );
+    let survived = crate::os::is_alive(member);
+    let _ = kill(raw, Signal::SIGKILL);
+    let outcome = result.expect("the stop");
+    assert!(outcome.gone, "{outcome:?}");
+    assert!(
+        survived,
+        "a member outside the group was signalled through a handle opened after the plan"
+    );
+}
+
+/// A member that ends and is reaped between its handle being opened and its TERM gets no TERM delivered: it is not
+/// reported as signalled, and nothing is claimed about it (it is never named as the ancestor of anything either).
+#[test]
+fn a_member_whose_term_was_not_delivered_is_not_reported_as_signalled() {
+    let (_shell, target, member) =
+        ShellFixture::spawn("", "wait\n").expect("start the group fixture");
+    let inputs = Inputs {
+        own: vec![agent_shell("first", target)],
+        ..Inputs::default()
+    };
+    let raw = Pid::from_raw(i32::try_from(member.pid).expect("a pid"));
+    crate::signal::pause_hook::set(move || {
+        // After the target's TERM, before the other members': the member ends and is reaped.
+        let _ = kill(raw, Signal::SIGKILL);
+        let deadline = Instant::now() + FIXTURE_TIMEOUT;
+        while Instant::now() < deadline {
+            let gone =
+                crate::os::snapshot().is_ok_and(|table| !table.processes.contains_key(&member.pid));
+            if gone {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    let outcome = stop(
+        target,
+        &Authority::Session("first".into()),
+        &inputs,
+        &test_registry(&inputs),
+        &fast(),
+    )
+    .expect("the stop");
+    assert!(outcome.gone, "{outcome:?}");
+    assert_eq!(
+        outcome.members,
+        vec![target.pid],
+        "a member that got no TERM was reported as signalled"
+    );
+}
+
+/// Makes `pidfd_open` fail on this thread for as long as it lives.
+#[cfg(target_os = "linux")]
+struct PidfdFails;
+
+#[cfg(target_os = "linux")]
+impl PidfdFails {
+    fn with(errno: rustix::io::Errno) -> Self {
+        crate::signal::pidfd_fail_hook::set_errno(errno.raw_os_error());
+        Self
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PidfdFails {
+    fn drop(&mut self) {
+        crate::signal::pidfd_fail_hook::set(false);
+    }
+}
+
+/// A `pidfd_open` that fails for lack of descriptors (not a kernel without pidfd) refuses the stop: nothing is
+/// signalled through the weaker path of a re-checked pid.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pidfd_that_cannot_be_opened_for_lack_of_descriptors_refuses_the_stop_and_signals_nothing() {
+    let (_shell, target, member) =
+        ShellFixture::spawn("", "wait\n").expect("start the group fixture");
+    let inputs = Inputs {
+        own: vec![agent_shell("first", target)],
+        ..Inputs::default()
+    };
+    let result = {
+        let _fails = PidfdFails::with(rustix::io::Errno::MFILE);
+        stop(
+            target,
+            &Authority::Session("first".into()),
+            &inputs,
+            &test_registry(&inputs),
+            &fast(),
+        )
+    };
+    assert!(
+        matches!(result, Err(StopError::Signal { .. })),
+        "the stop must be refused: {result:?}"
+    );
+    assert!(
+        crate::os::is_alive(target) && crate::os::is_alive(member),
+        "something was signalled through the pid fallback"
+    );
+}
+
+/// Only the errors that mean "no pidfd on this kernel" fall back to the checked pid; every other one refuses and
+/// signals nothing, and a process that is gone is gone.
+#[cfg(target_os = "linux")]
+#[test]
+fn only_a_kernel_without_pidfd_falls_back_to_the_checked_pid() {
+    use rustix::io::Errno;
+    let inputs = |target| Inputs {
+        own: vec![agent_shell("first", target)],
+        ..Inputs::default()
+    };
+    for errno in [
+        Errno::MFILE,
+        Errno::NFILE,
+        Errno::PERM,
+        Errno::NOMEM,
+        Errno::ACCESS,
+    ] {
+        let (_shell, target, member) =
+            ShellFixture::spawn("", "wait\n").expect("start the group fixture");
+        let result = {
+            let _fails = PidfdFails::with(errno);
+            stop(
+                target,
+                &Authority::Session("first".into()),
+                &inputs(target),
+                &test_registry(&inputs(target)),
+                &fast(),
+            )
+        };
+        assert!(
+            matches!(result, Err(StopError::Signal { .. })),
+            "{errno}: {result:?}"
+        );
+        assert!(
+            crate::os::is_alive(target) && crate::os::is_alive(member),
+            "{errno}: something was signalled"
+        );
+    }
+    // Gone: the target is reported as already gone and nothing is signalled.
+    let (_shell, target, member) =
+        ShellFixture::spawn("", "wait\n").expect("start the group fixture");
+    let outcome = {
+        let _fails = PidfdFails::with(Errno::SRCH);
+        stop(
+            target,
+            &Authority::Session("first".into()),
+            &inputs(target),
+            &test_registry(&inputs(target)),
+            &fast(),
+        )
+        .expect("a gone target is not an error")
+    };
+    assert!(outcome.already_gone && !outcome.gone, "{outcome:?}");
+    assert!(
+        crate::os::is_alive(target) && crate::os::is_alive(member),
+        "nothing may be signalled"
+    );
+    // A kernel without pidfd_open: the stop goes on through the re-checked pid.
+    let (_shell, target, member) =
+        ShellFixture::spawn("", "wait\n").expect("start the group fixture");
+    let outcome = {
+        let _fails = PidfdFails::with(Errno::NOSYS);
+        stop(
+            target,
+            &Authority::Session("first".into()),
+            &inputs(target),
+            &test_registry(&inputs(target)),
+            &fast(),
+        )
+        .expect("the fallback stops it")
+    };
+    assert!(outcome.gone, "{outcome:?}");
+    assert!(!crate::os::is_alive(target) && !crate::os::is_alive(member));
+}
+
+/// A target and a member that ignore TERM are ended by KILL through the same per-member handles.
+#[test]
+fn members_that_ignore_term_are_killed_one_by_one() {
+    let (_shell, target, member) =
+        ShellFixture::spawn("trap '' TERM", "wait\n").expect("start the TERM-ignoring group");
+    let inputs = Inputs {
+        own: vec![agent_shell("first", target)],
+        ..Inputs::default()
+    };
+    let outcome = stop(
+        target,
+        &Authority::Session("first".into()),
+        &inputs,
+        &test_registry(&inputs),
+        &fast(),
+    )
+    .expect("the stop");
+    assert!(outcome.gone && outcome.escalated, "{outcome:?}");
+    assert_eq!(outcome.members.len(), 2, "{outcome:?}");
+    assert!(!crate::os::is_alive(target) && !crate::os::is_alive(member));
+}
+
+#[path = "stop_signal_tests/proven_now_tests.rs"]
+mod proven_now_tests;

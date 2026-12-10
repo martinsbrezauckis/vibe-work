@@ -268,6 +268,16 @@ pub(in crate::chrome_control) fn open_ended(row: &Value) -> bool {
         || row["desiredState"] == "stopped"
 }
 
+/// The chat's own confirmed session while the browser has not yet confirmed the cancel of a timed-out action (the
+/// helper answers an open with `SESSION_NOT_READY` and says the session stays open). It was confirmed before, so no
+/// start is in flight: it is neither a reconnect nor an unconfirmed open. Fencing the chat for it would never lift
+/// while the session lives, because only an ended row clears an uncertain open.
+pub(in crate::chrome_control) fn cancel_pending(row: &Value) -> bool {
+    row["suspensionReason"] == "CANCEL_REQUESTED"
+        && row["desiredState"] == "active"
+        && row["lastConfirmed"].is_object()
+}
+
 pub(super) fn confirmed_ended(row: &Value) -> bool {
     // Never migrate a helper-fenced start into a durable live lease. Missing lastConfirmed
     // in legacy rows is not proof: only the helper's explicit null confirms it never started.

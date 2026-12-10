@@ -100,7 +100,9 @@ export function anchorProblem(entry: Obj): string | null {
 
 /**
  * How the last turn ended when it did not complete (`declined` at the person's No, `interrupted` by Stop or a crash;
- * `failed` with Vibe's error), so the composer can offer Retry; `null` when it completed or nothing ran yet.
+ * `failed` with Vibe's error), so the composer can offer Retry; `null` when it completed or nothing ran yet, or when
+ * Vibe says a failed turn cannot be recovered by a retry (`retryable: false`, for example a refusal or a full context):
+ * its `turn/retry` would only answer "No failed or interrupted response to retry".
  */
 export function lastTurnProblem(state: Obj | null): "declined" | "interrupted" | "failed" | null {
   const turns = arr(state?.["turns"]);
@@ -110,5 +112,6 @@ export function lastTurnProblem(state: Obj | null): "declined" | "interrupted" |
     const id = str(last?.["id"] ?? null);
     if (id !== null && declinedTurns(arr(state?.["history"]), turns).has(id)) return "declined";
   }
+  if (status === "failed" && last?.["retryable"] === false) return null;
   return status === "interrupted" || status === "failed" ? status : null;
 }

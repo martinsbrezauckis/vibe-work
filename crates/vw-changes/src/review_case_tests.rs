@@ -4,6 +4,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{Target, revert_hooked, revert_with_case};
+use crate::not_run::not_run;
 use crate::{Baseline, ChangesError, SessionDir};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -21,12 +22,6 @@ fn git(repo: &Path, args: &[&str]) {
         .status()
         .unwrap();
     assert!(status.success(), "git {args:?}");
-}
-
-/// A test that cannot run here says so on stdout (shown with `--nocapture` or `--show-output`): a skip must
-/// never read as a plain ok.
-fn skipped(reason: &str) {
-    println!("SKIPPED {reason}");
 }
 
 impl Fixture {
@@ -346,7 +341,9 @@ fn revert_real_file(baseline: &Baseline, path: &str) -> Result<crate::Diff, Chan
 fn a_staged_new_spelling_after_git_rm_cached_is_never_overwritten() {
     let (f, baseline) = Fixture::new(&[("Readme.md", "v1\n")]);
     if !crate::worktree::case_insensitive(&f.repo) {
-        skipped("two spellings are two files on this file system: nothing can be overwritten");
+        not_run!(
+            "needs a case-insensitive file system: two spellings are two files on this one, so nothing can be overwritten"
+        );
         return;
     }
     std::fs::remove_file(f.repo.join("Readme.md")).unwrap();
@@ -399,7 +396,7 @@ fn a_casefold_folder_twin_is_not_overwritten() {
         .arg(f.repo.join("assets"))
         .output();
     if !set.is_ok_and(|out| out.status.success()) {
-        skipped("this file system has no casefold directories (chattr +F failed)");
+        not_run!("needs casefold directories: chattr +F failed on this file system");
         return;
     }
     std::fs::write(f.repo.join("assets/README.md"), "v2\n").unwrap();
@@ -534,7 +531,7 @@ fn an_undecidable_upper_case_git_counts_as_case_insensitive_for_refusals() {
     let locked = f.base.join("locked");
     std::fs::create_dir(&locked).unwrap();
     if std::os::unix::fs::symlink(&locked, f.repo.join(".GIT")).is_err() {
-        skipped("`.GIT` already is `.git`: a case-insensitive root, nothing to decide");
+        not_run!("needs a root where .GIT and .git are two names: here `.GIT` already is `.git`");
         return;
     }
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
@@ -544,7 +541,7 @@ fn an_undecidable_upper_case_git_counts_as_case_insensitive_for_refusals() {
     let plain = crate::worktree::case_insensitive(&f.repo);
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
     if !undecidable {
-        skipped("permissions are not enforced here (running as root?)");
+        not_run!("needs enforced file permissions: they are not enforced here (running as root?)");
         return;
     }
     assert!(strict, "refusals must assume insensitive");
@@ -673,7 +670,7 @@ fn an_unreadable_dot_git_is_unknown_not_case_sensitive() {
     std::fs::set_permissions(root.join(".git"), std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::remove_dir_all(&root).unwrap();
     if !undecidable {
-        skipped("permissions are not enforced here (running as root?)");
+        not_run!("needs enforced file permissions: they are not enforced here (running as root?)");
         return;
     }
     assert!(unknown, "an unidentifiable .git must count as unknown");
@@ -685,7 +682,7 @@ fn an_unreadable_dot_git_is_unknown_not_case_sensitive() {
 fn a_case_rename_does_not_overwrite_an_edit_after_renaming_back() {
     let (f, baseline) = Fixture::new(&[("Readme", "before\n")]);
     if !crate::worktree::case_insensitive(&f.repo) {
-        println!("SKIPPED case-sensitive file system");
+        not_run!("needs a case-insensitive file system: this one is case-sensitive");
         return;
     }
     std::fs::rename(f.repo.join("Readme"), f.repo.join("README")).unwrap();

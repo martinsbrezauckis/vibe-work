@@ -456,6 +456,11 @@ pub enum AlertKind {
     /// A local-network request was refused without an answer: its native question timed out, or its origin was
     /// ambiguous among open pages. The site remains visible in Settings > Browser.
     LocalNetworkUnanswered,
+    /// The saved Git settings file exists but cannot be read: the commit-hook and credit choices shown are the
+    /// defaults, and the file is kept unchanged.
+    GitSettingsDamaged,
+    /// A pull request draft was made without the branch's commits because Git could not list them.
+    PullRequestDraftPartial,
 }
 
 /// Serializable mirror of `vw_session::Change` (minus `Replaced`, which subscribers receive as a

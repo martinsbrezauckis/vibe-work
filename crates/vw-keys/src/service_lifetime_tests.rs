@@ -671,3 +671,118 @@ async fn existing_keys_file_with_unknown_vault_files_still_starts_the_service() 
     assert!(!dir.path().join("vault-selection.json").exists());
     service.shutdown().await;
 }
+
+/// A credential store that keeps what it is given and refuses every delete.
+#[derive(Default)]
+struct StuckStore(vw_vault::remember::MemoryDeviceStore);
+
+impl vw_vault::remember::DeviceSecretStore for StuckStore {
+    fn get(&self, account: &str) -> Result<Option<vw_vault::SecretString>, VaultError> {
+        self.0.get(account)
+    }
+
+    fn set(&self, account: &str, secret: &vw_vault::SecretString) -> Result<(), VaultError> {
+        self.0.set(account, secret)
+    }
+
+    fn delete(&self, _account: &str) -> Result<(), VaultError> {
+        Err(VaultError::Remember("the store refused the delete".into()))
+    }
+}
+
+#[tokio::test]
+async fn turning_lock_on_quit_on_reports_a_key_copy_the_store_will_not_delete() {
+    let _serial = LIFETIME_TEST.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut stuck = config(dir.path());
+    stuck.vault.device_store = Arc::new(StuckStore::default());
+    let service = KeyService::start(stuck).await.unwrap();
+    service
+        .create_vault_with_unlock(
+            vw_vault::SecretString::new("test vault password"),
+            Some(crate::UnlockMethod::Password),
+        )
+        .await
+        .unwrap();
+    assert!(!service.lock_on_quit());
+    // The copy of the network settings key exists only while the switch is off: with the delete refused, the switch
+    // is not turned on, and the person is told instead of being shown "saved".
+    let refused = service.set_lock_on_quit(true);
+    assert!(
+        matches!(refused, Err(KeyError::NetworkKeyCopy(_))),
+        "{refused:?}"
+    );
+    assert!(!service.lock_on_quit(), "the switch stayed off");
+    service.shutdown().await;
+    drop(service);
+    let reopened = KeyService::start(config(dir.path())).await.unwrap();
+    assert!(
+        !reopened.lock_on_quit(),
+        "the saved setting stayed off as well"
+    );
+    reopened.shutdown().await;
+}
+
+/// A credential store that keeps what it is given, refuses every delete, and at the first delete makes `dir` read-only
+/// (so the write that takes the switch back cannot be made).
+#[cfg(unix)]
+struct LockingStore {
+    inner: vw_vault::remember::MemoryDeviceStore,
+    dir: std::path::PathBuf,
+    locked: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(unix)]
+impl vw_vault::remember::DeviceSecretStore for LockingStore {
+    fn get(&self, account: &str) -> Result<Option<vw_vault::SecretString>, VaultError> {
+        self.inner.get(account)
+    }
+
+    fn set(&self, account: &str, secret: &vw_vault::SecretString) -> Result<(), VaultError> {
+        self.inner.set(account, secret)
+    }
+
+    fn delete(&self, _account: &str) -> Result<(), VaultError> {
+        if !self.locked.swap(true, Ordering::SeqCst) {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        Err(VaultError::Remember("the store refused the delete".into()))
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_write_of_the_earlier_switch_leaves_it_as_the_file_says() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let _serial = LIFETIME_TEST.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut locking = config(dir.path());
+    locking.vault.device_store = Arc::new(LockingStore {
+        inner: vw_vault::remember::MemoryDeviceStore::default(),
+        dir: dir.path().to_path_buf(),
+        locked: std::sync::atomic::AtomicBool::new(false),
+    });
+    let service = KeyService::start(locking).await.unwrap();
+    service
+        .create_vault_with_unlock(
+            vw_vault::SecretString::new("test vault password"),
+            Some(crate::UnlockMethod::Password),
+        )
+        .await
+        .unwrap();
+    assert!(!service.lock_on_quit());
+    // The delete is refused, and the write that takes the switch back is refused as well: the file says on.
+    let refused = service.set_lock_on_quit(true);
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(matches!(refused, Err(KeyError::Settings(_))), "{refused:?}");
+    assert!(
+        service.lock_on_quit(),
+        "the switch in memory must match the file, which says on"
+    );
+    service.shutdown().await;
+    drop(service);
+    let reopened = KeyService::start(config(dir.path())).await.unwrap();
+    assert!(reopened.lock_on_quit(), "the file says on");
+    reopened.shutdown().await;
+}

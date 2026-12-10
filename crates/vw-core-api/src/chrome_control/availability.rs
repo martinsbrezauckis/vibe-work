@@ -78,7 +78,54 @@ pub(super) fn refusal(shared: &Shared, browser: Browser, live: bool) -> Option<V
     if !shared.chrome_control.config.available() {
         return None;
     }
+    if live && connected_chromium_current(shared, browser) {
+        return None;
+    }
     refusal_for(shared, browser, live, &addon(shared, browser))
+}
+
+/// A live Chromium profile can skip the local card read only when the two live blocking facts
+/// are already proved. The later pre-send gate still reads the card after any wait.
+fn connected_chromium_current(shared: &Shared, browser: Browser) -> bool {
+    if !matches!(browser, Browser::Chrome | Browser::Edge)
+        || !self::live(shared, browser)
+        || !browser.enabled(shared)
+    {
+        return false;
+    }
+    let profiles: Vec<_> = shared
+        .chrome_control
+        .owner
+        .connected_profiles
+        .snapshot()
+        .into_iter()
+        .filter(|(id, _)| browser.owns_profile(id))
+        .collect();
+    if profiles.is_empty() {
+        return false;
+    }
+    let version = super::addon::installed_version(
+        &shared.chrome_control.config,
+        &[],
+        &shared.chrome_control.config.extension_id,
+        true,
+        &profiles,
+    );
+    let Some(version) = version else {
+        return true;
+    };
+    let below = |minimum: &str| {
+        vw_vibe_install::support::compare_versions(&version, minimum)
+            == Some(std::cmp::Ordering::Less)
+    };
+    !below(super::addon::EXTENSION_FLOOR)
+        && !shared
+            .config
+            .vibe_install
+            .as_ref()
+            .and_then(vw_vibe_install::VibeInstaller::extension_min_version)
+            .as_deref()
+            .is_some_and(below)
 }
 
 /// [`refusal`] for a card state the caller already read.
@@ -129,8 +176,8 @@ pub(super) fn gate(shared: &Shared, browser: Browser, live: bool) -> Option<Valu
     refusal_for(shared, browser, live, &view)
 }
 
-/// The browser's card state. Each read rebuilds the Browser settings view (setup receipt, native-host registration
-/// check, helper check), so a check reads it once; tests count the reads.
+/// The browser's card state. Each read checks this browser's setup receipt and helper registration;
+/// a check reads it once, and tests count the reads.
 fn addon(shared: &Shared, browser: Browser) -> AddonView {
     #[cfg(test)]
     tests::VIEWS.with(|reads| reads.set(reads.get() + 1));
@@ -144,6 +191,7 @@ pub(super) fn after_call(
     tool: &str,
     request: bool,
     answer: &super::owner::Answer,
+    own_cancel_pending: bool,
 ) -> Option<Value> {
     if tool == "chrome_status"
         && let Some(refusal) = super::availability::refusal(
@@ -173,13 +221,21 @@ pub(super) fn after_call(
     // If the connection changed during the call, report the card's current diagnosis too; never for an unknown
     // outcome (the connection ended mid-call): the action may have run, so it must not read as not run.
     let error = &answer.value()["structuredContent"]["error"];
-    let reconnecting = browser.reconnectable(shared)
+    let status_known = answer.value()["structuredContent"]["status"] != "unknown";
+    // A successful action needs no post-call card scan. Recheck the card only when a reported error could be
+    // replaced with the current reconnect diagnosis.
+    let reconnecting = status_known
+        && !error.is_null()
+        && error["code"] != "TRANSPORT_LOST"
+        && browser.reconnectable(shared)
         && browser.addon(shared).state == super::AddonState::Connecting;
-    let not_ready = request && error["code"] == "SESSION_NOT_READY";
+    // The chat's own session still waiting for the browser to confirm a timed-out action's cancel is answered with the
+    // helper's own words (it stays open, retry shortly): not a reconnect, and a repeat is not a refused start.
+    let not_ready = request && error["code"] == "SESSION_NOT_READY" && !own_cancel_pending;
     if request && !not_ready {
         shared.chrome_control.owner.not_ready.opened(browser);
     }
-    if answer.value()["structuredContent"]["status"] != "unknown"
+    if status_known
         && ((reconnecting && error["code"] == "PROFILE_NOT_CONNECTED")
             || (not_ready && browser.reconnectable(shared)))
     {
@@ -192,7 +248,7 @@ pub(super) fn after_call(
     if !error.is_null()
         && !reconnecting
         && error["code"] != "TRANSPORT_LOST"
-        && answer.value()["structuredContent"]["status"] != "unknown"
+        && status_known
         && let Some(refusal) = super::availability::refusal(
             shared,
             browser,
@@ -247,6 +303,169 @@ mod tests {
             2,
             "the local check and the gate"
         );
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn successful_action_return_skips_reconnect_card_read() {
+        let core = crate::chrome_control::output_tests::core("successful-return-card-read").await;
+        core.shared
+            .chrome_control
+            .paired_once
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(Browser::Chrome.reconnectable(&core.shared));
+        super::super::agent_browser::ADDON_READS.with(|reads| reads.set(0));
+        let answer = owner::Answer::Helper(json!({"structuredContent":{"status":"completed"}}));
+        assert!(
+            after_call(
+                &core.shared,
+                Browser::Chrome,
+                "chrome_execute",
+                false,
+                &answer,
+                false
+            )
+            .is_none()
+        );
+        assert_eq!(
+            super::super::agent_browser::ADDON_READS.with(std::cell::Cell::get),
+            0
+        );
+        core.shutdown().await;
+    }
+
+    #[cfg(feature = "your-edge")]
+    #[tokio::test]
+    async fn live_edge_local_refusal_skips_card_only_while_switch_and_version_allow_it() {
+        let core = super::super::edge_agent_tests::fixture(
+            "live-edge-local-refusal",
+            json!([{"profileId":"edge:p","connected":true,"extensionVersion":"0.1.7"}]),
+        )
+        .await;
+        let shared = &core.shared;
+        assert!(live(shared, Browser::Edge));
+        assert_eq!(Browser::Edge.addon(shared).state, AddonState::Connected);
+        VIEWS.with(|reads| reads.set(0));
+        assert!(refusal(shared, Browser::Edge, true).is_none());
+        assert_eq!(VIEWS.with(std::cell::Cell::get), 0);
+
+        shared
+            .chrome_control
+            .set_browser_enabled(Browser::Edge, false)
+            .unwrap();
+        assert_eq!(
+            refusal(shared, Browser::Edge, true).unwrap()["vwMcpResult"]["structuredContent"]["addon"]
+                ["stateCode"],
+            json!(AddonState::SwitchedOff)
+        );
+        shared
+            .chrome_control
+            .set_browser_enabled(Browser::Edge, true)
+            .unwrap();
+        shared
+            .chrome_control
+            .owner
+            .connected_profiles
+            .observe(&json!({"profiles":[
+                {"profileId":"edge:p","connected":true,"extensionVersion":"0.1.3"}
+            ]}));
+        assert_eq!(
+            refusal(shared, Browser::Edge, true).unwrap()["vwMcpResult"]["structuredContent"]["addon"]
+                ["stateCode"],
+            json!(AddonState::UpdateNeeded)
+        );
+        core.shutdown().await;
+    }
+
+    #[cfg(feature = "your-edge")]
+    #[tokio::test]
+    async fn live_chrome_local_refusal_keeps_full_diagnosis_without_a_live_profile() {
+        let core = super::super::edge_agent_tests::fixture(
+            "live-chrome-local-refusal",
+            json!([{"profileId":"chrome:p","connected":true,"extensionVersion":"0.1.7"}]),
+        )
+        .await;
+        let shared = &core.shared;
+        assert!(live(shared, Browser::Chrome));
+        VIEWS.with(|reads| reads.set(0));
+        assert!(refusal(shared, Browser::Chrome, true).is_none());
+        assert_eq!(VIEWS.with(std::cell::Cell::get), 0);
+
+        shared
+            .chrome_control
+            .owner
+            .connected_profiles
+            .observe(&json!({"profiles":[]}));
+        VIEWS.with(|reads| reads.set(0));
+        let _ = refusal(shared, Browser::Chrome, true);
+        assert_eq!(VIEWS.with(std::cell::Cell::get), 1);
+        core.shutdown().await;
+    }
+
+    // The fixture lives in edge_agent_tests, which exists only with the your-edge feature.
+    #[cfg(feature = "your-edge")]
+    #[tokio::test]
+    async fn known_errors_reconnect_while_uncertain_receipts_stay_unchanged() {
+        let core = super::super::edge_agent_tests::fixture(
+            "chrome-return-error-parity",
+            json!([{"profileId":"chrome:p","connected":true,"extensionVersion":"0.1.7"}]),
+        )
+        .await;
+        let shared = &core.shared;
+        shared
+            .chrome_control
+            .paired_once
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        shared.chrome_control.owner.pairing.lock().unwrap().0 =
+            crate::chrome_control::PairingState::Connecting;
+        assert_eq!(Browser::Chrome.addon(shared).state, AddonState::Connecting);
+        let pending = super::super::reconnect::pending(Browser::Chrome);
+        for (case, request, body, expected) in [
+            (
+                "profile offline",
+                false,
+                json!({"status":"failed","error":{"code":"PROFILE_NOT_CONNECTED"}}),
+                Some(pending.clone()),
+            ),
+            (
+                "session not ready",
+                true,
+                json!({"status":"failed","error":{"code":"SESSION_NOT_READY"}}),
+                Some(pending),
+            ),
+            (
+                "unknown profile result",
+                false,
+                json!({"status":"unknown","error":{"code":"PROFILE_NOT_CONNECTED"}}),
+                None,
+            ),
+            (
+                "unknown session result",
+                true,
+                json!({"status":"unknown","error":{"code":"SESSION_NOT_READY"}}),
+                None,
+            ),
+            (
+                "transport lost",
+                false,
+                json!({"status":"failed","error":{"code":"TRANSPORT_LOST"}}),
+                None,
+            ),
+        ] {
+            let answer = owner::Answer::Helper(json!({"structuredContent":body}));
+            assert_eq!(
+                after_call(
+                    shared,
+                    Browser::Chrome,
+                    "chrome_execute",
+                    request,
+                    &answer,
+                    false
+                ),
+                expected,
+                "{case}"
+            );
+        }
         core.shutdown().await;
     }
 

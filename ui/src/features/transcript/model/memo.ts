@@ -13,6 +13,7 @@
  */
 import type { JsonValue } from "../../../protocol/core";
 import { type Row, type StepItem, buildRows } from "./build";
+import { type Obj, retriedTurnIds } from "./entries";
 
 function sameItems(a: readonly StepItem[], b: readonly StepItem[]): boolean {
   if (a.length !== b.length) return false;
@@ -63,20 +64,27 @@ function sameRow(prev: Row, next: Row): boolean {
 
 /** A builder that remembers its last output. */
 export interface TranscriptBuilder {
-  /** Rows for this state; unchanged rows are the previous objects. */
-  build(history: readonly JsonValue[], turns: readonly JsonValue[]): readonly Row[];
+  /**
+   * Rows for this state; unchanged rows are the previous objects. `session` is the session object (`PublicSession`):
+   * its `retriedTurnIds` hide the failure row of a turn a retry answered.
+   */
+  build(history: readonly JsonValue[], turns: readonly JsonValue[], session?: Obj): readonly Row[];
 }
 
 /** Creates a builder (one per transcript view). */
 export function createTranscriptBuilder(): TranscriptBuilder {
   let lastHistory: readonly JsonValue[] | null = null;
   let lastTurns: readonly JsonValue[] | null = null;
+  let lastRetried: readonly JsonValue[] | undefined;
   let lastRows: readonly Row[] = [];
   let byKey = new Map<string, Row>();
   return {
-    build(history, turns) {
-      if (history === lastHistory && turns === lastTurns) return lastRows;
-      const fresh = buildRows(history, turns);
+    build(history, turns, session) {
+      const retried = retriedTurnIds(session);
+      if (history === lastHistory && turns === lastTurns && retried === lastRetried)
+        return lastRows;
+      const answered = new Set(retried?.filter((id): id is string => typeof id === "string"));
+      const fresh = buildRows(history, turns, answered);
       const rows = fresh.map((row) => {
         const prev = byKey.get(row.key);
         return prev !== undefined && sameRow(prev, row) ? prev : row;
@@ -85,6 +93,7 @@ export function createTranscriptBuilder(): TranscriptBuilder {
         rows.length === lastRows.length && rows.every((row, i) => row === lastRows[i]);
       lastHistory = history;
       lastTurns = turns;
+      lastRetried = retried;
       if (!unchanged) {
         lastRows = rows;
         byKey = new Map(rows.map((row) => [row.key, row]));

@@ -27,6 +27,12 @@ pub(crate) async fn call(
     // Work is marked started before it is sent (any doubt = started); only a refusal from before the send undoes it
     // (`plugin_refresh::unstarted`). Dropping this future keeps the mark.
     let admission = shared.plugin_refresh.admission(method, params);
+    // The composer marks a message whose send was already pending when Stop was pressed. This
+    // local marker must not be forwarded to Vibe's protocol.
+    let mut wire_params = params.clone();
+    if let Some(object) = wire_params.as_object_mut() {
+        object.remove("vwBrowserStopIntentStale");
+    }
     let deadline = Instant::now() + RELEASE_WAIT;
     let mut retry = false;
     loop {
@@ -55,10 +61,10 @@ pub(crate) async fn call(
         {
             shared
                 .gate
-                .call_checked(method, params.clone(), token, check)
+                .call_checked(method, wire_params.clone(), token, check)
                 .await
         } else {
-            shared.gate.call(method, params.clone(), token).await
+            shared.gate.call(method, wire_params.clone(), token).await
         };
         if let Ok(reply) = &result {
             if matches!(method, "loops/create" | "session/context/inject")

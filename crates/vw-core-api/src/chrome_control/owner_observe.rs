@@ -90,6 +90,31 @@ pub(in crate::chrome_control) fn update_pairing(shared: &Weak<Shared>, result: &
     }
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn action_reply_does_not_rescan_browser_profiles() {
+    let core = crate::offline_core::start("action-reply-profile-scan").await;
+    super::super::profile_presence::RECONCILES.with(|reads| reads.set(0));
+    update_pairing(
+        &Arc::downgrade(&core.shared),
+        &json!({"structuredContent":{"status":"completed","data":{}}}),
+    );
+    assert_eq!(
+        super::super::profile_presence::RECONCILES.with(std::cell::Cell::get),
+        0
+    );
+    update_pairing(
+        &Arc::downgrade(&core.shared),
+        &json!({"structuredContent":{"profiles":[],"sessions":[]}}),
+    );
+    assert_eq!(
+        super::super::profile_presence::RECONCILES.with(std::cell::Cell::get),
+        1,
+        "authenticated inventories still reconcile profile folders"
+    );
+    core.shutdown().await;
+}
+
 fn update_pairing_state(shared: &Weak<Shared>, result: &Value) {
     let Some(shared) = shared.upgrade() else {
         return;
@@ -99,7 +124,10 @@ fn update_pairing_state(shared: &Weak<Shared>, result: &Value) {
         return;
     }
     super::super::profile_bindings::observe(&shared.chrome_control, &data);
-    super::super::profile_presence::reconcile(&shared);
+    // Profile folder scans follow authenticated inventories. Ordinary action receipts do not update that inventory.
+    if data["profiles"].is_array() {
+        super::super::profile_presence::reconcile(&shared);
+    }
     shared.chrome_control.owner.wake.observe(&data);
     shared.chrome_control.owner.profile_ids.observe(&data);
     // Keep all browsers' versions before the Chrome-only pairing view below filters them.

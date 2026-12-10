@@ -9,6 +9,7 @@ import type { MistralKeyView } from "../../protocol/core";
 import { savedTestText } from "../../state/mistralKeys";
 import { ForgotPassword } from "../setup/ForgotPassword";
 import { ACT_ADD_KEY, ACT_CANCEL, ACT_REMOVE, ACT_SAVE, ACT_USE_THIS_KEY } from "./actionLabels";
+import { KeyOffersProblem } from "../setup/KeyOffersProblem";
 import { KeyStep } from "../setup/KeyStep";
 import { PasswordAsk } from "../setup/PasswordAsk";
 import { Problem } from "../setup/fields";
@@ -188,6 +189,7 @@ export function MistralKeys() {
               </div>
             ))}
           </div>
+          <KeyOffersProblem />
           {!adding && (
             <Button
               data-testid="settings.mistral-keys-add"

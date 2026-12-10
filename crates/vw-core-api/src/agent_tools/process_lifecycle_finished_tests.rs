@@ -231,3 +231,312 @@ fn a_restart_that_could_not_finish_its_stop_says_nothing_new_was_started() {
         "{others}"
     );
 }
+
+#[cfg(unix)]
+mod exited_shell {
+    use super::super::{process_stop, processes_list};
+    use crate::agent_tools::StartedHere;
+    use crate::agent_tools::launches::Launch;
+    use crate::agent_tools::start::LABEL;
+    use serde_json::json;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::process::CommandExt;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::{Arc, Mutex};
+    use vw_procmon::{OwnProcess, ProcessClass, ProcessGroup, ProcessRef, StartToken};
+
+    /// Ends the programs a test leaves behind, also when an assertion fails first.
+    struct Leftover(Vec<u32>);
+
+    impl Drop for Leftover {
+        fn drop(&mut self) {
+            for pid in &self.0 {
+                let _ = Command::new("kill")
+                    .args(["-KILL", &pid.to_string()])
+                    .status();
+            }
+        }
+    }
+
+    /// A shell started like `process_start` does (a group of its own) that leaves `sleep` running (when `leave`)
+    /// and exits only when told to. Returns the shell and the pid of its `sleep`.
+    fn shell(leave: bool) -> (Child, Option<u32>) {
+        let script = if leave {
+            "sleep 120 </dev/null >/dev/null 2>&1 &\nprintf '%s\\n' \"$!\"\nread -r _"
+        } else {
+            "printf 'none\\n'\nread -r _"
+        };
+        let mut shell = Command::new("/bin/sh")
+            .args(["-c", script])
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(shell.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        (shell, line.trim().parse().ok())
+    }
+
+    /// Records the shell like `process_start` does: registered for the chat, with its launch record.
+    fn record(f: &crate::feature_test_core::Fixture, session: &str, shell: ProcessRef) {
+        let shared = &f.core.shared;
+        let _ = shared.procmon.registry().register(OwnProcess {
+            session_id: Some(session.to_owned()),
+            process: shell,
+            group: ProcessGroup::Unix { pgid: shell.pid },
+            class: ProcessClass::Agent,
+            label: LABEL.to_owned(),
+            keep_running: false,
+        });
+        shared
+            .agent_tools
+            .as_ref()
+            .unwrap()
+            .launches
+            .insert(Launch {
+                session_id: session.to_owned(),
+                process: shell,
+                executable: None,
+                command: "server &".to_owned(),
+                shell: None,
+                cwd: f.root.clone(),
+                port: None,
+                log: f.root.join("output.log"),
+                started_ms: 1,
+            });
+    }
+
+    fn release(shell: &mut Child) {
+        writeln!(shell.stdin.take().unwrap()).unwrap();
+        shell.wait().unwrap();
+    }
+
+    /// A finished T and its stale registration share a numeric PID with live N, which has a later start token.
+    /// Stop must select N's current launch and signal N, rather than answer that T already exited.
+    #[tokio::test]
+    async fn live_launch_wins_over_finished_pid_and_stale_registration() {
+        let f = crate::feature_test_core::Fixture::new().await;
+        let shared = &f.core.shared;
+        let tools = shared.agent_tools.as_ref().unwrap();
+        let (mut current, _) = shell(false);
+        let live = vw_procmon::identity(current.id()).unwrap();
+        let old = ProcessRef {
+            pid: live.pid,
+            start: StartToken(live.start.0 - 1),
+        };
+        let _ = shared.procmon.registry().register(OwnProcess {
+            session_id: Some("s".to_owned()),
+            process: old,
+            group: ProcessGroup::Unix { pgid: old.pid },
+            class: ProcessClass::Agent,
+            label: LABEL.to_owned(),
+            keep_running: false,
+        });
+        let mut finished = super::entry("s", old.pid);
+        finished.process = old;
+        tools.finished.lock().unwrap().push_back(finished);
+        record(&f, "s", live);
+
+        let result = process_stop(shared, tools, "s", &json!({"pid": live.pid}));
+        let still_running = current.try_wait().unwrap().is_none();
+        if still_running {
+            let _ = current.kill();
+        }
+        let _ = current.wait();
+        f.finish().await;
+        let reply = result.unwrap();
+        assert!(reply.get("alreadyExited").is_none(), "{reply}");
+        assert!(!still_running, "the live launch was not stopped: {reply}");
+    }
+
+    /// Without an original witness the later live launch is refused, rather than described as the old exit.
+    #[tokio::test]
+    async fn unwitnessed_live_launch_is_not_masked_by_finished_pid() {
+        let f = crate::feature_test_core::Fixture::new().await;
+        let shared = &f.core.shared;
+        let tools = shared.agent_tools.as_ref().unwrap();
+        let (mut current, _) = shell(false);
+        let live = vw_procmon::identity(current.id()).unwrap();
+        let old = ProcessRef {
+            pid: live.pid,
+            start: StartToken(live.start.0 - 1),
+        };
+        let mut finished = super::entry("s", old.pid);
+        finished.process = old;
+        tools.finished.lock().unwrap().push_back(finished);
+        record(&f, "s", live);
+        shared.procmon.registry().unregister_process(live);
+        let _ = shared.procmon.registry().register_restored(OwnProcess {
+            session_id: Some("s".to_owned()),
+            process: live,
+            group: ProcessGroup::Unix { pgid: live.pid },
+            class: ProcessClass::Agent,
+            label: LABEL.to_owned(),
+            keep_running: false,
+        });
+
+        let result = process_stop(shared, tools, "s", &json!({"pid": live.pid}));
+        let still_running = current.try_wait().unwrap().is_none();
+        if still_running {
+            let _ = current.kill();
+        }
+        let _ = current.wait();
+        f.finish().await;
+        assert!(still_running, "an unwitnessed launch was signalled");
+        let reason = result.unwrap_err();
+        assert!(reason.contains("not stopped"), "{reason}");
+    }
+
+    /// Stop on the pid of a shell that had exited never says "stopped" while something it left may still run: it
+    /// says the shell had already exited, names what still runs in its group as not confirmed, and signals nothing,
+    /// also after the process list dropped the shell, and for no other chat.
+    #[tokio::test]
+    async fn stop_of_an_exited_shells_pid_says_so_and_signals_nothing() {
+        let f = crate::feature_test_core::Fixture::new().await;
+        let shared = &f.core.shared;
+        let tools = shared.agent_tools.as_ref().unwrap();
+        let (mut shell_child, sleep) = shell(true);
+        let sleep = sleep.unwrap();
+        let _guard = Leftover(vec![sleep]);
+        let shell_pid = shell_child.id();
+        record(&f, "s", vw_procmon::identity(shell_pid).unwrap());
+        release(&mut shell_child);
+        let first = process_stop(shared, tools, "s", &json!({"pid": shell_pid})).unwrap();
+        assert_eq!(first["alreadyExited"], true, "{first}");
+        assert_eq!(first["stopped"], false, "{first}");
+        assert_eq!(first["stillRunning"], json!([sleep]), "{first}");
+        assert_eq!(first["notConfirmed"][0]["pid"], sleep, "{first}");
+        let outcome = first["Outcome"].as_str().unwrap();
+        assert!(outcome.contains("had already exited"), "{outcome}");
+        assert!(outcome.contains("cannot confirm"), "{outcome}");
+        assert!(
+            vw_procmon::identity(sleep).is_some(),
+            "nothing may be signalled"
+        );
+        // After the process list dropped the shell the answer is the same.
+        let _ = processes_list(shared, tools, "s").unwrap();
+        let second = process_stop(shared, tools, "s", &json!({"pid": shell_pid})).unwrap();
+        assert_eq!(second["stopped"], false, "{second}");
+        assert_eq!(second["stillRunning"], json!([sleep]), "{second}");
+        // Another chat learns nothing about it.
+        let other = process_stop(shared, tools, "t", &json!({"pid": shell_pid}));
+        assert!(other.is_err(), "{other:?}");
+        assert!(vw_procmon::identity(sleep).is_some());
+        f.finish().await;
+    }
+
+    /// An exited shell with nothing left behind is answered as a finished stop, as before.
+    #[tokio::test]
+    async fn stop_of_an_exited_shell_that_left_nothing_is_a_plain_answer() {
+        let f = crate::feature_test_core::Fixture::new().await;
+        let shared = &f.core.shared;
+        let tools = shared.agent_tools.as_ref().unwrap();
+        let (mut shell_child, _) = shell(false);
+        let shell_pid = shell_child.id();
+        record(&f, "s", vw_procmon::identity(shell_pid).unwrap());
+        release(&mut shell_child);
+        let reply = process_stop(shared, tools, "s", &json!({"pid": shell_pid})).unwrap();
+        f.finish().await;
+        assert_eq!(reply["stopped"], true, "{reply}");
+        assert_eq!(reply["alreadyExited"], true, "{reply}");
+        assert_eq!(reply["stillRunning"], json!([]), "{reply}");
+    }
+
+    /// The reaper's completed wait is stronger than a PID/start-token read: a replacement can reuse both values.
+    #[tokio::test]
+    async fn reaped_shell_is_not_stopped_even_when_a_same_identity_row_is_live() {
+        let f = crate::feature_test_core::Fixture::new().await;
+        let shared = &f.core.shared;
+        let tools = shared.agent_tools.as_ref().unwrap();
+        let (mut shell_child, _) = shell(false);
+        let process = vw_procmon::identity(shell_child.id()).unwrap();
+        record(&f, "s", process);
+        tools.started.lock().unwrap().insert(
+            process,
+            StartedHere {
+                session_id: "s".to_owned(),
+                started: vw_agent_tools::spawn::Started {
+                    pid: process.pid,
+                    group: Some(process.pid),
+                    exit: Arc::new(Mutex::new(Some(Some(0)))),
+                    #[cfg(target_os = "linux")]
+                    original_pidfd: None,
+                    #[cfg(target_os = "macos")]
+                    original_exit_queue: None,
+                    broke_away: false,
+                    job: None,
+                    job_error: None,
+                    start_token: None,
+                    shell: "/bin/sh",
+                },
+                log: f.root.join("output.log"),
+                command: "server &".to_owned(),
+            },
+        );
+        let reply = process_stop(shared, tools, "s", &json!({"pid": process.pid}));
+        let still_alive = shell_child.try_wait().unwrap().is_none();
+        let _ = shell_child.kill();
+        let _ = shell_child.wait();
+        f.finish().await;
+        assert!(
+            still_alive,
+            "the process-table row must not receive a signal"
+        );
+        assert_eq!(reply.unwrap()["alreadyExited"], true);
+    }
+
+    /// Listing after the reaper notice must drop the old registration before another Stop resolves the PID.
+    #[tokio::test]
+    async fn listing_a_reaped_shell_does_not_revive_its_registration() {
+        let f = crate::feature_test_core::Fixture::new().await;
+        let shared = &f.core.shared;
+        let tools = shared.agent_tools.as_ref().unwrap();
+        let (mut shell_child, _) = shell(false);
+        let process = vw_procmon::identity(shell_child.id()).unwrap();
+        record(&f, "s", process);
+        tools.started.lock().unwrap().insert(
+            process,
+            StartedHere {
+                session_id: "s".to_owned(),
+                started: vw_agent_tools::spawn::Started {
+                    pid: process.pid,
+                    group: Some(process.pid),
+                    exit: Arc::new(Mutex::new(Some(Some(0)))),
+                    #[cfg(target_os = "linux")]
+                    original_pidfd: None,
+                    #[cfg(target_os = "macos")]
+                    original_exit_queue: None,
+                    broke_away: false,
+                    job: None,
+                    job_error: None,
+                    start_token: None,
+                    shell: "/bin/sh",
+                },
+                log: f.root.join("output.log"),
+                command: "server &".to_owned(),
+            },
+        );
+        let listed = processes_list(shared, tools, "s").unwrap();
+        let reply = process_stop(shared, tools, "s", &json!({"pid": process.pid}));
+        let still_alive = shell_child.try_wait().unwrap().is_none();
+        let _ = shell_child.kill();
+        let _ = shell_child.wait();
+        f.finish().await;
+        assert!(
+            listed["processes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["status"] == "exited (code 0)"),
+            "{listed}"
+        );
+        assert!(
+            still_alive,
+            "the process-table row must not receive a signal"
+        );
+        assert_eq!(reply.unwrap()["alreadyExited"], true);
+    }
+}

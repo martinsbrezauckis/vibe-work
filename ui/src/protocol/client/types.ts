@@ -282,11 +282,13 @@ export interface CoreClient {
   onHostEvent(onEvent: (event: HostEvent) => void): Promise<() => void>;
   /**
    * "Send to Vibe Work": files, folders and text other programs handed over (absent in browser dev mode).
-   * `subscribe` calls `onWaiting` whenever hand-overs wait (at once when some already do); `take` takes them all.
+   * `subscribe` calls `onWaiting` whenever hand-overs wait (at once when some already do); `take` takes them all; `shown` follows when the person has dealt with a note (sent the message, or Try again).
    */
   handOver?: {
     subscribe(onWaiting: () => void): Promise<() => void>;
     take(): Promise<HandOverView[]>;
+    /** Tells the app the person dealt with the notes of these batches: it forgets only their names. */
+    shown(batches: readonly number[]): Promise<void>;
   };
   /** The "Right-click menus" switch and its one-time question (absent in browser dev mode). */
   sendTo?(request: SendToRequest): Promise<SendToView>;
@@ -341,6 +343,8 @@ export function toCallError(thrown: unknown): CoreCallError {
 
 /** One native hand-over: admitted document facts and source paths, folders, text, and refusals. */
 export interface HandOverView {
+  /** The take this hand-over came with; the app forgets its names only when `shown` names the batch. */
+  batch: number;
   files: { path: string; document: DocumentView }[];
   folders: string[];
   text: { text: string; from?: string } | null;

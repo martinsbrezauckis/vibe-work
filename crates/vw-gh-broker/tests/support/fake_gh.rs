@@ -23,6 +23,15 @@ fn main() -> io::Result<()> {
     if let Some(ms) = std::fs::read_to_string("sleep-ms").ok().and_then(|v| v.trim().parse().ok()) {
         std::thread::sleep(std::time::Duration::from_millis(ms));
     }
+    // A `hold` file in the cwd makes this run announce itself with a `held` file and wait (bounded) for a
+    // `release` file: an ordering handshake that does not depend on how fast the host starts processes.
+    if std::path::Path::new("hold").exists() {
+        std::fs::write("held", "")?;
+        let started = std::time::Instant::now();
+        while !std::path::Path::new("release").exists() && started.elapsed() < std::time::Duration::from_secs(90) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
     let code = std::fs::read_to_string("exit-code").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
     process::exit(code);
 }

@@ -15,7 +15,10 @@
 //! The environment is this process's, except the names the caller leaves out (`vw-agent-tools` leaves out the server's
 //! `GIT_REDIRECT_STDIN`, so a pipe an agent command writes into git keeps its content).
 //!
-//! Depends on: the `windows` crate (job objects, process creation). Called by: `vw-agent-tools` (its `bash.exe` and
+//! Also [`terminate_job`]: ends the job of a `win32job::Job` through its held handle (the agent shells' jobs, which keep
+//! kill-on-close off).
+//!
+//! Depends on: the `windows` crate (job objects, process creation), win32job (the `Job` `terminate_job` takes). Called by: `vw-agent-tools` (its `bash.exe` and
 //! PowerShell modes).
 
 use std::ffi::{OsStr, OsString};
@@ -197,6 +200,21 @@ impl ProcessJob {
             Err(error) => Err(io::Error::other(error)),
         }
     }
+}
+
+/// Ends every process in `job` at once with `TerminateJobObject` on the handle `job` holds. The handle stays open and
+/// owned by `job`, and the job's limits are not touched (a job without kill-on-close keeps that), so a program that
+/// ends the job this way leaves every other handle to it, and every other job, as it was. Ending the job through a
+/// handle that is closed is not the same: closing a handle ends the members only when it is the job's last one.
+///
+/// # Errors
+/// The OS error when the job could not be ended; nothing was ended then.
+pub fn terminate_job(job: &win32job::Job) -> io::Result<()> {
+    // SAFETY: `job.handle()` is the job handle `job` owns and keeps open for the whole call (the borrow of `job`
+    // outlives it); `TerminateJobObject` only reads the handle value and ends the processes in that job, it never
+    // closes or frees it.
+    unsafe { TerminateJobObject(HANDLE(job.handle() as *mut std::ffi::c_void), 1) }
+        .map_err(io::Error::other)
 }
 
 fn resume_suspended_threads(pid: u32) -> io::Result<()> {
@@ -431,6 +449,114 @@ mod tests {
             ),
             Some(vec![0, 0]),
             "an empty block is two NULs"
+        );
+    }
+}
+
+#[cfg(test)]
+mod job_handle_tests {
+    //! `terminate_job` ends a job through the handle that is held, whatever other handles the job has.
+    use super::{Owned, terminate_job};
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::{Child, Command, Stdio};
+    use std::time::{Duration, Instant};
+    use win32job::{ExtendedLimitInfo, Job};
+    use windows::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+
+    fn ping() -> Child {
+        Command::new("ping")
+            .args(["-n", "300", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    /// A job with `limits`, holding a new `ping`, and a second handle to the same job (as a process that duplicated
+    /// the handle would have). The returned guard closes the duplicate after the test.
+    fn job_with_a_second_handle(limits: &ExtendedLimitInfo) -> (Job, Child, Owned) {
+        let job = Job::create_with_limit_info(limits).unwrap();
+        let child = ping();
+        job.assign_process(child.as_raw_handle() as isize).unwrap();
+        let mut second = HANDLE::default();
+        // SAFETY: the source and target process are this process's own pseudo handle; the source handle is the job
+        // handle `job` owns and keeps open for the call; `second` is valid for the write. `Owned` closes the new
+        // handle after the test, so no handle is used after it is closed.
+        unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                HANDLE(job.handle() as *mut c_void),
+                GetCurrentProcess(),
+                &raw mut second,
+                0,
+                false,
+                DUPLICATE_SAME_ACCESS,
+            )
+        }
+        .unwrap();
+        (job, child, Owned(second))
+    }
+
+    fn ended_within(child: &mut Child, wait: Duration) -> bool {
+        let deadline = Instant::now() + wait;
+        while Instant::now() < deadline {
+            if child.try_wait().unwrap().is_some() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    #[test]
+    fn terminate_job_ends_every_member_while_another_handle_to_the_job_is_open() {
+        let (job, mut child, _second) = job_with_a_second_handle(&ExtendedLimitInfo::new());
+        terminate_job(&job).unwrap();
+        let ended = ended_within(&mut child, Duration::from_secs(10));
+        if !ended {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+        assert!(ended, "the member outlived TerminateJobObject");
+        // The handle was kept: the job still answers, and has nothing left.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !job.query_process_id_list().unwrap().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(job.query_process_id_list().unwrap(), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn dropping_one_handle_of_a_job_without_kill_on_close_ends_nothing() {
+        let (job, mut child, _second) = job_with_a_second_handle(&ExtendedLimitInfo::new());
+        drop(job);
+        std::thread::sleep(Duration::from_millis(500));
+        let runs = child.try_wait().unwrap().is_none();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            runs,
+            "closing a handle must not end a job without kill-on-close"
+        );
+    }
+
+    /// Why Stop calls `terminate_job` and does not close a kill-on-close handle: closing ends the members only when it
+    /// is the job's last handle.
+    #[test]
+    fn closing_a_kill_on_close_handle_ends_nothing_while_another_handle_holds_the_job() {
+        let mut limits = ExtendedLimitInfo::new();
+        limits.limit_kill_on_job_close();
+        let (job, mut child, _second) = job_with_a_second_handle(&limits);
+        drop(job);
+        std::thread::sleep(Duration::from_millis(500));
+        let runs = child.try_wait().unwrap().is_none();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            runs,
+            "the second handle keeps the job, and its member, alive"
         );
     }
 }

@@ -15,11 +15,20 @@
 //!   text before any filesystem access, and again on the canonical path (a local junction can point
 //!   to a share). Residual: resolving such a junction already touches the share; refusing it
 //!   afterwards still keeps Explorer from opening it.
-//! - The child is detached and reaped on a helper thread (no zombie, no waiting).
-//! - Explorer reports exit code 1 even on success, so the exit status is not inspected.
+//! - The child is detached and reaped on a helper thread (no zombie). `xdg-open` is watched for [`WATCH`]: it hands
+//!   the folder to the desktop and exits at once, and one that exits with an error in that time (no desktop
+//!   session, no file manager) is a failure the person is told about. A longer-running opener counts as started.
+//! - Explorer reports exit code 1 even on success, so the exit status of Explorer and Finder is not inspected.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use crate::paths::plain_path;
+
+/// How long `xdg-open` is watched for an early failing exit (see the module invariants).
+const WATCH: Duration = Duration::from_millis(1500);
 
 /// Why a folder could not be shown.
 #[derive(Debug, thiserror::Error)]
@@ -117,22 +126,71 @@ pub fn reveal_target(path: &Path) -> Result<PathBuf, RevealError> {
     Ok(canonical)
 }
 
+impl RevealError {
+    /// The sentence to show a person when `folder` could not be opened: what happened and where the folder is, so the
+    /// person can open it by hand. It never carries the system's raw error text.
+    #[must_use]
+    pub fn plain(&self, folder: &Path) -> String {
+        let place = plain_path(folder);
+        match self {
+            Self::Spawn(_) => format!(
+                "The folder could not be opened because no file manager could be started. It is at {}.",
+                place.display()
+            ),
+            Self::NotAFolder(_) | Self::NotLocal(_) => {
+                format!(
+                    "The folder could not be opened. It is at {}.",
+                    place.display()
+                )
+            }
+        }
+    }
+}
+
 /// Opens `path` in the file manager (see [`reveal_target`] for what is accepted).
 ///
 /// # Errors
 /// [`RevealError::NotAFolder`] / [`RevealError::NotLocal`] from [`reveal_target`];
-/// [`RevealError::Spawn`] when the opener program cannot start.
+/// [`RevealError::Spawn`] when the opener program cannot start, or `xdg-open` exits with an error at once.
 pub fn reveal_folder(path: &Path) -> Result<(), RevealError> {
     let target = reveal_target(path)?;
-    let (program, args) = Opener::current().command(&target);
+    let opener = Opener::current();
+    let (program, args) = opener.command(&target);
     let mut command = crate::process_command::hidden(program);
     crate::child_env::remove_own_run_settings(&mut command);
+    command.args(args);
+    launch(command, matches!(opener, Opener::XdgOpen).then_some(WATCH))
+}
+
+/// Starts `command` detached. With `watch`, waits up to that long and reports an opener that already exited with an
+/// error; one still running after it counts as started. Every child is reaped.
+fn launch(mut command: Command, watch: Option<Duration>) -> Result<(), RevealError> {
     let mut child = command
-        .args(args)
         .spawn()
         .map_err(|error| RevealError::Spawn(error.to_string()))?;
+    if let Some(limit) = watch {
+        let started = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => return Ok(()),
+                Ok(Some(status)) => {
+                    return Err(RevealError::Spawn(format!(
+                        "the opener stopped with {status}"
+                    )));
+                }
+                Ok(None) if started.elapsed() < limit => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                _ => break,
+            }
+        }
+    }
     std::thread::spawn(move || {
         let _ = child.wait();
     });
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "reveal_tests.rs"]
+mod tests;

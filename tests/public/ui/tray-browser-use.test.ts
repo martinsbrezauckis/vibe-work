@@ -85,7 +85,7 @@ describe("a tray pick", () => {
     await runTrayAction(app, listed, { action: "pause", sessionId: "a" });
     expect(run).toHaveBeenCalledWith({
       type: "pausedTools",
-      request: { op: "pause", sessionId: "a", place: "the built-in browser" },
+      request: { op: "pause", sessionId: "a", place: "the Vibe Work browser" },
     });
   });
 

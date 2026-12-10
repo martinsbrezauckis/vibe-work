@@ -8,6 +8,11 @@
 //! the repository's own, else the global one), so a person with a global identity is never asked and nothing of
 //! theirs is changed. A copy's shared repository config is never written (global only).
 //!
+//! "That folder" is the one the command runs in: the chat's folder moved by the command's literal leading `cd <path>` and
+//! Git's `-C <path>`, or the repository Git's own `--git-dir` / `GIT_DIR` names, read from that folder
+//! (`GitScan::identity_repos`). A path computed at run time keeps the chat's folder. A folder the command itself
+//! creates counts as a new repository (only the global identity).
+//!
 //! One question at a time: calls that need it while it is open join it and all get its answer (as identical Git calls
 //! share a guard sheet). The question closes when answered or when every waiting call is gone (Stop ends the hook's
 //! call), and the window is told either way; a window that subscribes while it is open (a reload) gets it again.
@@ -15,8 +20,9 @@
 //! Depends on: vw-git (`identity`), `git_identity` (the app's identity file), core events. Called by: `gitcheck` (the
 //! guard), `git_cmd` (`answerIdentity`).
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use vw_agent_tools::gitparse::IdentityRepo;
 use vw_platform::sync::LockRecover;
 
 use tokio::sync::watch;
@@ -136,23 +142,52 @@ pub(crate) fn replay(shared: &Shared) -> Option<CoreEvent> {
         })
 }
 
-/// `Ok(())` when a commit in `cwd` has a name and email (asking the person first when it has none), else the refusal.
-pub(crate) async fn ensure(shared: &Arc<Shared>, session: &str, cwd: &Path) -> Result<(), String> {
-    let worker = shared.clone();
-    let folder = cwd.to_path_buf();
-    let known = tokio::task::spawn_blocking(move || {
-        identity::effective(&folder, worker.identity_asks.global())
-    })
-    .await
-    .map_err(|e| format!("Not run: Vibe Work could not check the Git identity ({e})."))?;
-    match known {
-        Ok((Some(_), Some(_))) => return Ok(()),
-        Ok(_) => {}
-        // Git cannot say: the command's own Git reports what is missing.
-        Err(error) => {
-            tracing::warn!(%error, "git identity unreadable; not asking");
-            return Ok(());
-        }
+/// The name and email a commit in `repo` gets: from the repository Git's own choice names, else from its folder.
+fn read_identity(
+    repo: &IdentityRepo,
+    global: Global<'_>,
+) -> Result<(Option<String>, Option<String>), vw_git::GitError> {
+    let near = repo.folder.ancestors().find(|near| near.is_dir());
+    match (&repo.git_dir, near) {
+        (Some(git_dir), Some(near)) => identity::effective_in(near, git_dir, global),
+        (None, Some(near)) if near == repo.folder => identity::effective(near, global),
+        // Created by the command itself: a new repository, so only the person's own settings count.
+        (None, Some(near)) => identity::effective_new(near, global),
+        (_, None) => Ok((None, None)),
+    }
+}
+
+/// `Ok(())` when a commit in each of `repos` (where the command will run, see `GitScan::identity_repos`) has a name
+/// and email (asking the person first when one has none), else the refusal. `force` asks when same-shell code can
+/// change the repository or Git settings beyond what the command reader can identify.
+pub(crate) async fn ensure(
+    shared: &Arc<Shared>,
+    session: &str,
+    repos: &[IdentityRepo],
+    force: bool,
+) -> Result<(), String> {
+    let missing = if force {
+        true
+    } else {
+        let worker = shared.clone();
+        let repos = repos.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let mut missing = false;
+            for repo in &repos {
+                match read_identity(repo, worker.identity_asks.global()) {
+                    Ok((Some(_), Some(_))) => {}
+                    Ok(_) => missing = true,
+                    // Git cannot say: the command's own Git reports what is missing.
+                    Err(error) => tracing::warn!(%error, "git identity unreadable; not asking"),
+                }
+            }
+            missing
+        })
+        .await
+        .map_err(|e| format!("Not run: Vibe Work could not check the Git identity ({e})."))?
+    };
+    if !missing {
+        return Ok(());
     }
     let (id, mut answer, opened) = {
         let mut pending = shared.identity_asks.lock();

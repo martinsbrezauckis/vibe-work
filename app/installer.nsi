@@ -100,7 +100,12 @@ VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "ProductVersion" "${VERSION}"
 
 # additional plugins
+; A signed build (signCommand set) has the bundler copy the whole plugin set into one folder and name it both in
+; signed_plugins_path (added first, above) and in ADDITIONALPLUGINSPATH; makensis rejects the same folder added a second
+; time ("Plugin command System::Call conflicts with a plugin in another directory!", tauri-bundler 2.11 / CLI 2.13).
+{{#unless signed_plugins_path}}
 !addplugindir "${ADDITIONALPLUGINSPATH}"
+{{/unless}}
 
 ; Uninstaller signing command
 !if "${UNINSTALLERSIGNCOMMAND}" != ""

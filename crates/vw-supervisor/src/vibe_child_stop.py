@@ -313,6 +313,8 @@ def install():
     install_system_trust_guard()  # noqa: F821 - launch.rs prepends vibe_tls_guard.py
     install_folder_case_trust_guard()  # noqa: F821 - launch.rs prepends vibe_folder_case_trust.py
     install_managed_hook_guard()  # noqa: F821 - launch.rs prepends vibe_managed_hook_guard.py
+    install_post_tool_note_guard()  # noqa: F821 - launch.rs prepends vibe_post_tool_note.py
+    install_reserved_server_guard()  # noqa: F821 - launch.rs prepends vibe_reserved_server.py
     from vibe.app_server import _unified_harness_backend_adapter as adapter
     from mistralai_vibe_local_harness.vibe._subagents._models import IdleChild, RunningChild, TurnFailedChild
     from mistralai_vibe_local_harness.vibe._subagents._controller import success_output
@@ -326,6 +328,7 @@ def install():
     install_cut_connector()  # noqa: F821 - launch.rs prepends vibe_cut_connector.py
     install_skill_cleanup_guard()  # noqa: F821 - launch.rs prepends vibe_skill_cleanup.py
     install_retained_worktree_guard()  # noqa: F821 - launch.rs prepends vibe_retained_worktree_guard.py
+    install_worktree_record_retry()  # noqa: F821 - launch.rs prepends vibe_worktree_record_retry.py
     install_restored_turn_guard()  # noqa: F821 - launch.rs prepends vibe_resume_guard.py
     install_resumed_plugin_guard()  # noqa: F821 - launch.rs prepends vibe_resume_guard.py
     install_model_change_projection()  # noqa: F821 - launch.rs prepends vibe_resume_guard.py
@@ -380,6 +383,8 @@ def install():
 
     adapter.UnifiedHarnessBackendAdapter.interrupt_turn = interrupt_turn
     install_shell_ownership_guard(adapter)  # noqa: F821 - launch.rs prepends vibe_shell_ownership.py
+    # After the shell ownership guard: its spawn wrapper hands the environment it receives to the process it starts.
+    install_command_env_guard()  # noqa: F821 - launch.rs prepends vibe_command_env_guard.py
 
 
 install()

@@ -12,6 +12,8 @@ publish = false
 workspace = true
 
 [features]
+# Removal failure injection for downstream unit tests.
+line-comment-test-support = []
 # TypeScript bindings of the public types, enabled by vw-core-api's `ts` feature (gen-core-ts).
 ts = ["dep:ts-rs"]
 
@@ -35,6 +37,7 @@ similar = { workspace = true }
 # the lockfile..
 sha1 = "0.10.7"
 sha2 = { workspace = true }
+tempfile = { workspace = true }
 # Lowercase hex of ids, digests and tokens (the workspace hex crate, as vw-market and vw-pages).
 hex = { workspace = true }
 ts-rs = { workspace = true, optional = true, features = ["serde-json-impl", "no-serde-warnings"] }

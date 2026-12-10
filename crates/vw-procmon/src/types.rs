@@ -33,6 +33,20 @@ pub struct ProcessRef {
     pub start: StartToken,
 }
 
+/// What the OS says about a process recorded earlier, with "cannot tell" kept apart from "gone": a reader that could not
+/// read the process says [`ProcessState::Unreadable`], never that the process is gone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessState {
+    /// The same process (same start token) still runs.
+    Running,
+    /// Its pid now belongs to another process (a different start token): the recorded one is gone.
+    Replaced,
+    /// The recorded process exited: the OS has no entry for its pid, or it is a zombie.
+    Exited,
+    /// The OS entry could not be read, or this system cannot tell: nothing is known.
+    Unreadable,
+}
+
 /// One process as seen by a scan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProcessInfo {

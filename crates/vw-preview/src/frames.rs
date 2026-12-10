@@ -108,6 +108,20 @@ pub fn validate_frame_point(
     request: &serde_json::Value,
     answers: &[FrameAnswer],
 ) -> Result<(), String> {
+    // Every frame can receive the pending native event. A document.open() frame may still evaluate scripts while
+    // its document-start capture listeners are gone; refuse before input even when the target is another frame.
+    for answer in answers {
+        let Ok(raw) = serde_json::from_str::<serde_json::Value>(&answer.value) else {
+            continue;
+        };
+        let value = match raw {
+            serde_json::Value::String(text) => serde_json::from_str(&text).unwrap_or_default(),
+            other => other,
+        };
+        if value["ok"] == false && value["reason"] == UNREPORTING_FRAME_REFUSAL {
+            return Err(UNREPORTING_FRAME_REFUSAL.into());
+        }
+    }
     let ids = request["ids"]
         .as_array()
         .ok_or("invalid point validation")?;
@@ -145,6 +159,7 @@ pub fn validate_frame_point(
                 "keyboard target cannot keep focus; read the page and choose its current ref",
                 "native colour picker unsupported; use browser_read for the field ref, then browser_act type with #RRGGBB text",
                 NATIVE_SELECT_POPUP_REFUSAL,
+                UNREPORTING_FRAME_REFUSAL,
             ];
             return Err(if known.contains(&reason) {
                 reason
@@ -339,5 +354,38 @@ impl PreviewService {
                 },
             )
             .await?)
+    }
+}
+
+#[cfg(test)]
+mod point_guard_tests {
+    use super::{FrameAnswer, UNREPORTING_FRAME_REFUSAL, validate_frame_point};
+    use serde_json::json;
+
+    #[test]
+    fn another_frame_without_event_capture_refuses_before_native_input() {
+        let request = json!({"ids":["main"],"documents":["main-doc"],"receipt":"one"});
+        let answer = |id: &str, value: serde_json::Value| FrameAnswer {
+            id: id.into(),
+            generation: Some(1),
+            main: id == "main",
+            url: "https://example.test/".into(),
+            origin: None,
+            value: serde_json::to_string(&value.to_string()).unwrap(),
+        };
+        let answers = [
+            answer(
+                "main",
+                json!({"ok":true,"armed":"one","document":"main-doc"}),
+            ),
+            answer(
+                "opened",
+                json!({"ok":false,"reason":UNREPORTING_FRAME_REFUSAL}),
+            ),
+        ];
+        assert_eq!(
+            validate_frame_point(&request, &answers),
+            Err(UNREPORTING_FRAME_REFUSAL.into())
+        );
     }
 }

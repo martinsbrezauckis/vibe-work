@@ -79,11 +79,52 @@ pub(crate) fn sent_from(
     result: &Value,
     producer: Option<u64>,
 ) {
+    lift_browser_stops(
+        shared,
+        record_sent(shared, expected, at_send, method, params, result, producer),
+    );
+}
+
+/// A chat and the exact Stop generation the accepted message ended for its browser.
+pub(super) type Lifted = Vec<(String, u64)>;
+
+/// Final browser state is read and applied under one transition lock. A newer Stop wins over an
+/// older delayed lift; a newer accepted lift also wins over an older delayed Stop repair.
+pub(super) fn lift_browser_stops(shared: &Shared, lifted: Lifted) {
+    use vw_platform::sync::LockRecover;
+    for (id, observed) in lifted {
+        let _transition = shared.stops.browser_transition.lock_or_recover();
+        let state = shared
+            .stops
+            .chats()
+            .get(&id)
+            .map(|chat| (chat.browser_stop_generation, chat.browser_lift_generation));
+        match state {
+            Some((Some(_), _)) => crate::browser::stop_for_chat(shared, &id),
+            Some((None, Some(current))) if current == observed => {
+                crate::browser::lift_stop(shared, &id);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Records a successful reply under the Stop and store guards, returning only browser Stops
+/// lifted by an accepted new `turn/start` with a turn ID.
+pub(super) fn record_sent(
+    shared: &Shared,
+    expected: Option<u64>,
+    at_send: u64,
+    method: &str,
+    params: &Value,
+    result: &Value,
+    producer: Option<u64>,
+) -> Lifted {
     let Some(session) = params["sessionId"]
         .as_str()
         .filter(|_| matches!(method, "turn/start" | "turn/retry" | "session/turn/enqueue"))
     else {
-        return;
+        return Vec::new();
     };
     let id = shared.channels.canonical(session);
     let running = !matches!(method, "turn/start" | "turn/retry")
@@ -106,7 +147,7 @@ pub(crate) fn sent_from(
     let guard = shared.store.generation_guard();
     let current = guard.generation();
     if producer.is_some_and(|producer| current.is_some_and(|current| producer < current)) {
-        return;
+        return Vec::new();
     }
     let chat = chats.entry(id.clone()).or_default();
     sync(chat, current);
@@ -115,7 +156,7 @@ pub(crate) fn sent_from(
             .is_some_and(|floor| producer < floor)
             || chat.turn_producer.is_some_and(|record| producer < record)
     }) {
-        return;
+        return Vec::new();
     }
     if method == "turn/retry"
         && turn.is_some_and(|turn| {
@@ -127,7 +168,7 @@ pub(crate) fn sent_from(
                 })
         })
     {
-        return;
+        return Vec::new();
     }
     let stopped_turn_ended = !running
         || chats
@@ -137,21 +178,20 @@ pub(crate) fn sent_from(
     let stopped_before_send = chats
         .get(&id)
         .is_none_or(|chat| chat.stop_generation <= at_send);
-    if expected.is_none() && stopped_turn_ended && stopped_before_send {
-        for member in family {
-            let chat = chats.entry(member.clone()).or_default();
-            if member != id && chat.aimed {
-                continue;
-            }
-            chat.stopped_by_person = false;
-            chat.hook_fence = None;
-            chat.aimed = false;
-            chat.settled = false;
-            chat.stopping = 0;
-        }
-    }
+    let browser_message = method == "turn/start"
+        && turn.is_some_and(|turn| {
+            chats
+                .get(&id)
+                .is_none_or(|chat| !chat.denied.iter().any(|denied| denied.turn == turn))
+        })
+        && params["vwBrowserStopIntentStale"] != true;
+    let lifted = if expected.is_none() && stopped_before_send {
+        lift_members(&mut chats, family, &id, browser_message, stopped_turn_ended)
+    } else {
+        Vec::new()
+    };
     if !matches!(method, "turn/start" | "turn/retry") {
-        return;
+        return lifted;
     }
     if let Some(turn) = turn {
         let chat = chats.entry(id.clone()).or_default();
@@ -176,6 +216,40 @@ pub(crate) fn sent_from(
         }
         (Some(_), None) => {}
     }
+    lifted
+}
+
+fn lift_members(
+    chats: &mut HashMap<String, Chat>,
+    family: Vec<String>,
+    id: &str,
+    browser_message: bool,
+    stopped_turn_ended: bool,
+) -> Lifted {
+    let mut lifted = Vec::new();
+    for member in family {
+        let chat = chats.entry(member.clone()).or_default();
+        if member != id && chat.aimed {
+            continue;
+        }
+        if browser_message
+            && chat.unresolved_child_stop.is_none()
+            && let Some(stop) = chat.browser_stop_generation.take()
+        {
+            chat.browser_lift_generation = Some(stop);
+            lifted.push((member.clone(), stop));
+        }
+        if stopped_turn_ended {
+            chat.stopped_by_person = false;
+            if chat.unresolved_child_stop.is_none() {
+                chat.hook_fence = None;
+            }
+            chat.aimed = false;
+            chat.settled = false;
+            chat.stopping = 0;
+        }
+    }
+    lifted
 }
 
 fn retry_terminal_in_store(shared: &Shared, id: &str, turn: &str) -> bool {

@@ -138,7 +138,7 @@ fn wait_for_owner_exit(lock: &File) -> io::Result<bool> {
 /// Claims the data folder or asks its existing app to show its window.
 /// `focus` returns true only when the window was shown, unminimized and focused; `deliver` receives each admitted
 /// hand-over: this launch's own `hand_over` when it becomes the owner, then each later launch's, before `focus`
-/// runs. When another app owns the folder, `hand_over` goes to that app instead.
+/// runs. `deliver` returns false to refuse a later launch's hand-over: its sender then gets the failure reply. When another app owns the folder, `hand_over` goes to that app instead.
 ///
 /// # Errors
 /// Returns filesystem/listener errors; callers must exit without starting a core.
@@ -146,7 +146,7 @@ pub fn start(
     data: &Path,
     hand_over: Option<HandOver>,
     focus: impl Fn() -> bool + Send + 'static,
-    deliver: impl Fn(HandOver) + Send + 'static,
+    deliver: impl Fn(HandOver) -> bool + Send + 'static,
 ) -> io::Result<InstanceStart> {
     vw_platform::ensure_private_dir(data).map_err(io::Error::other)?;
     let lock = OpenOptions::new()
@@ -181,7 +181,7 @@ pub fn start(
     vw_platform::replace_private(&endpoint_path, &serde_json::to_vec(&endpoint)?)
         .map_err(io::Error::other)?;
     if let Some(hand_over) = hand_over {
-        deliver(hand_over.admit());
+        let _ = deliver(hand_over.admit());
     }
     let stop = Arc::new(AtomicBool::new(false));
     let stopping = stop.clone();
@@ -199,9 +199,10 @@ pub fn start(
                             let accepted = match request {
                                 Request::Focus => focus(),
                                 Request::HandOver(hand_over) => {
-                                    deliver(hand_over.admit());
+                                    // A refused hand-over is not acknowledged: the sender shows its own failure.
+                                    let kept = deliver(hand_over.admit());
                                     let _ = focus();
-                                    true
+                                    kept
                                 }
                             };
                             let _ = stream.write_all(if accepted { b"1" } else { b"0" });

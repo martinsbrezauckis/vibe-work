@@ -10,6 +10,8 @@
  */
 import { type ReactElement, useEffect, useMemo } from "react";
 
+import { Badge } from "../../components/Controls";
+import { Icon } from "../../components/Icon";
 import type { JsonValue } from "../../protocol/core";
 import { useStore } from "../../state/createStore";
 import { statusType } from "../../state/sessionSummary";
@@ -20,13 +22,21 @@ import type { Pages } from "./store";
 
 const NONE: readonly JsonValue[] = [];
 
-const MARK: Readonly<Record<string, string>> = {
-  done: "✓",
-  skipped: "–",
-  doing: "●",
-  blocked: "!",
-  todo: "○",
-};
+/** A step's mark: the app's icons for done, skipped and not started, the square status marks for working and blocked. */
+function stepMark(status: string): ReactElement {
+  switch (status) {
+    case "done":
+      return <Icon name="check" size={12} />;
+    case "skipped":
+      return <Icon name="skip-forward" size={12} />;
+    case "doing":
+      return <span className="px run" />;
+    case "blocked":
+      return <span className="px err" />;
+    default:
+      return <Icon name="square" size={12} />;
+  }
+}
 
 function Checklist({
   pages,
@@ -113,12 +123,12 @@ function Checklist({
                 }}
               >
                 <span className="plan-checklist-mark" aria-hidden="true">
-                  {MARK[step.status] ?? "○"}
+                  {stepMark(step.status)}
                 </span>
                 <span className={finished(step.status) ? "plan-checklist-done" : undefined}>
                   {step.text}
                 </span>
-                {i === live && <span className="plan-checklist-live">live</span>}
+                {i === live && <Badge tone="warn">live</Badge>}
                 {step.fromTodo && <span className="plan-checklist-source">from todo list</span>}
               </button>
             </li>

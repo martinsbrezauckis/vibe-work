@@ -8,9 +8,8 @@
 import { Button } from "../../components/Controls";
 import { useState } from "react";
 import type { InstallOffer } from "../../protocol/core";
+import { sizeText } from "../../state/sizeText";
 import { useApp } from "../shell/AppContext";
-
-const mb = (bytes: number) => `${String(Math.round(bytes / (1024 * 1024)))} MB`;
 
 /** A link that opens in the system browser. */
 function Link({ url, label }: { url: string; label: string }) {
@@ -50,8 +49,8 @@ export function OfferDetails({ offer }: { offer: InstallOffer }) {
       </ul>
       <p>
         All {offer.packages} packages are pinned with their checksums (requirements SHA-256{" "}
-        <code>{offer.requirementsSha256.slice(0, 16)}…</code>). About {mb(offer.downloadBytes)} to
-        download, {mb(offer.diskBytes)} on disk.{" "}
+        <code>{offer.requirementsSha256.slice(0, 16)}…</code>). About{" "}
+        {sizeText(offer.downloadBytes)} to download, {sizeText(offer.diskBytes)} on disk.{" "}
         <Link url={offer.docsUrl} label="Vibe's documentation" />
       </p>
       <details>

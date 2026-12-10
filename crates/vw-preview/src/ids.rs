@@ -72,6 +72,13 @@ impl StorageKey {
     }
 }
 
+/// True when `name` can be the folder name of a per-session storage folder ([`StorageKey::hex`]): 32 lowercase hex
+/// digits. A record naming a folder under the storage root is trusted only when it has such a name.
+#[must_use]
+pub fn is_storage_folder_name(name: &str) -> bool {
+    name.len() == 32 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// True when `label` names a preview webview.
 #[must_use]
 pub fn is_preview_label(label: &str) -> bool {

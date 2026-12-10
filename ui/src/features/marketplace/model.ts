@@ -7,6 +7,7 @@
  */
 import { TEXT } from "../../vocabulary";
 import type { InstallProgress, MarketEntryView, MarketView, ServerView } from "../../protocol/core";
+import { sizeText } from "../../state/sizeText";
 import { type ProgramContext, addedProgram, programInfo } from "./programModel";
 
 /** The filter chips. */
@@ -130,7 +131,7 @@ export function statusOf(
 
 /** Plain words for an install in progress. */
 export function progressText(p: InstallProgress): string {
-  const mb = (n: number | null) => (n === null ? null : `${String(Math.round(n / 1048576))} MB`);
+  const mb = (n: number | null) => (n === null ? null : sizeText(n));
   switch (p.phase) {
     case "download": {
       const done = mb(p.done);

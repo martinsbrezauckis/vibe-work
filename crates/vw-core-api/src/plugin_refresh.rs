@@ -321,6 +321,7 @@ impl Core {
         {
             self.shared.plugin_refresh.created(id);
             crate::unsaved_stores::started(&self.shared, id);
+            self.check_builtin_plugin(id);
         }
         if reopens(method)
             && let Some(id) = crate::routing::result_session(result)
@@ -395,7 +396,7 @@ impl Core {
                 self.shared.plugin_refresh.inner().reopen.remove(id);
             }
             // A lost reply is not a rejection: keep the reopen requirement until hooks are rebound.
-            warn!(session_id = id, %error, "plugins: reload did not finish");
+            warn!(session_id = id, failure = %crate::builtin_plugin::failure(&error), "plugins: reload did not finish");
             let message = if rejected {
                 "This chat could not refresh its plugins and still has its previous plugins."
             } else {
@@ -510,7 +511,7 @@ impl Core {
             .request("mcp_catalog/refresh", json!({"sessionId": id}))
             .await
         {
-            warn!(session_id = id, %error, "plugins: MCP discovery after the reopen did not finish");
+            warn!(session_id = id, failure = %crate::builtin_plugin::failure(&error), "plugins: MCP discovery after the reopen did not finish");
         }
         Ok(())
     }
@@ -533,7 +534,7 @@ impl Core {
             if self.shared.interrupted_send.pending(id).is_some() {
                 self.shared.channels.close(id).await;
             }
-            warn!(session_id = id, %error, "the chat did not reopen with its new tools");
+            warn!(session_id = id, failure = %crate::builtin_plugin::core_failure(error), "the chat did not reopen with its new tools");
             if error.code != ErrorCode::AccessModeUnverified {
                 let title = self
                     .shared

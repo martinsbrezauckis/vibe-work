@@ -84,7 +84,7 @@ export const ACT_ADD = "Add";
 /** Button label for opening a native folder picker. */
 export const ACT_CHOOSE_FOLDER = "Choose folder…";
 
-/** Button label for retrying a failed network settings read. */
+/** Button label for retrying a failed read (network settings, update status, saved keys, chat log scan, skills, hand-over). */
 export const ACT_TRY_AGAIN = "Try again";
 /** Button label for opening a native file picker. */
 export const ACT_CHOOSE_FILE = "Choose file…";
@@ -200,10 +200,11 @@ export const SETTING_ROW_ACTIONS: Readonly<Record<string, readonly string[]>> = 
     ACT_CANCEL,
     ACT_REMOVE_ELLIPSIS,
     ACT_REMOVE,
+    ACT_TRY_AGAIN,
   ],
   "project-secrets": [ACT_ADD_ENTRY, ACT_CHOOSE_FOLDER],
   "add-entry": [ACT_GENERATE, ACT_OPTIONS, ACT_CANCEL],
-  "secret-scan": [ACT_CHECK_NOW],
+  "secret-scan": [ACT_CHECK_NOW, ACT_TRY_AGAIN],
   "safety-custom": [ACT_ADD_RULE, ACT_REMOVE],
   "ask-allowed": [ACT_CLEAR_SEARCH, ACT_REVOKE],
   "allowed-sessions": [ACT_REVOKE],
@@ -215,6 +216,7 @@ export const SETTING_ROW_ACTIONS: Readonly<Record<string, readonly string[]>> = 
     ACT_OPEN_RELEASE_PAGE,
     ACT_CHECK_FOR_UPDATES,
     ACT_UPDATE_VIBE,
+    ACT_TRY_AGAIN,
   ],
   about: [ACT_SEND_FEEDBACK],
   "debug-token": [ACT_REGENERATE_TOKEN],

@@ -14,7 +14,10 @@
 //!   builder alone sets `BASH_ENV` to the app-owned startup file, prepared at each server launch, and, on Windows,
 //!   `GIT_REDIRECT_STDIN=NUL` (the Vibe 3.1.1 git hang, `platform_vars`); an inherited value never wins.
 //! - The key travels only as `MISTRAL_API_KEY` in the child env, never in argv, logs or `Debug`. The MCP forwarder
-//!   token travels only as [`MCP_TOKEN_VAR`], set from the secret provider, never from `extra`.
+//!   token travels only as [`MCP_TOKEN_VAR`], set from the secret provider, never from `extra`. Both stay in the
+//!   server: the launcher's command-environment guard removes them where Vibe starts every agent command, for any
+//!   shell (`vibe_command_env_guard.py`), and the shell start-up file (`shell_env`) and the Windows `bash.exe` and
+//!   PowerShell wrappers remove them again.
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::Path;

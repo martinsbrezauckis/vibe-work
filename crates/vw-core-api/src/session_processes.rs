@@ -13,7 +13,9 @@
 //! base64. Called by: `left_running` (`processes` command ops `session`, `output`, `stopSession`).
 //! Invariants: an id names a process of THIS session, or an explicitly labelled live Vibe process of a predecessor.
 //! The predecessor remains its original owner; an ancestor Stop is person-only, separately confirmed and proven
-//! against that original owner by the monitor. A continuing chat's agent gains no predecessor authority.
+//! against that original owner by the monitor. A continuing chat's agent gains no predecessor authority. A predecessor
+//! that is not open (cleared, closed or deleted) is never reopened for its Vibe record: the monitor's proof that the
+//! exact process ended confirms the Stop, and only an open original's Vibe answer can leave it unconfirmed.
 
 use std::future::Future;
 use std::time::Duration;
@@ -81,6 +83,41 @@ fn stop_record_pending(error: &GateError, params: &Value) -> bool {
             data["harnessCode"].as_str() == Some("process_unavailable")
                 && data.pointer("/details/process_id").and_then(Value::as_str) == Some(process_id)
         })
+}
+
+/// Why Vibe's answer to a Stop did not confirm its own record. The person always reads the one sentence of
+/// [`stop_record_unconfirmed`]; this is the line for the log.
+fn unconfirmed_cause(answer: &Result<Reply, GateError>, params: &Value) -> String {
+    match answer {
+        Ok(reply) if stop_record_confirmed(&reply.result, params) => "confirmed".to_owned(),
+        Ok(reply) if reply.result["processId"].as_str() != params["processId"].as_str() => {
+            "Vibe answered for another process".to_owned()
+        }
+        Ok(reply) => format!(
+            "Vibe reported status {} for the process",
+            reply.result["status"]
+        ),
+        Err(error) => format!("Vibe's Stop failed: {error}"),
+    }
+}
+
+/// The error for a Stop whose Vibe record is not confirmed, with its cause in the log.
+fn not_confirmed(cause: &str, params: &Value) -> CoreError {
+    tracing::warn!(
+        session = %params["sessionId"],
+        process = %params["processId"],
+        cause,
+        "The process has stopped, but Vibe's record of it was not confirmed"
+    );
+    stop_record_unconfirmed()
+}
+
+/// The record of a Stop for a chat that is not open: the shape of an open chat's confirmed record, taken from the
+/// monitor's proof that the process ended and never from a call to Vibe. `None` without a process id.
+fn detached_stop_record(params: &Value) -> Option<Value> {
+    let process_id = params["processId"].as_str().filter(|id| !id.is_empty())?;
+    let record = json!({"processId": process_id, "status": "stopped"});
+    stop_record_confirmed(&record, params).then_some(record)
 }
 
 fn terminal_stop_record(state: &Value, params: &Value) -> Option<Value> {
@@ -219,7 +256,7 @@ impl Core {
                 Err(error) if stop_record_pending(&error, params) => {
                     tracing::debug!(%error, "Checking the Vibe process record after local Stop");
                 }
-                _ => return Err(stop_record_unconfirmed()),
+                other => return Err(not_confirmed(&unconfirmed_cause(&other, params), params)),
             }
             // The live manager can drop the process before the terminal status is committed.
             // Give Vibe time to settle, then read the exact owner once without resuming or sending Stop again.
@@ -233,13 +270,25 @@ impl Core {
                     None,
                 )
                 .await
-                .map_err(|_| stop_record_unconfirmed())?;
-            reply.result = terminal_stop_record(&reply.result["state"], params)
-                .ok_or_else(stop_record_unconfirmed)?;
+                .map_err(|error| {
+                    not_confirmed(&format!("the record read failed: {error}"), params)
+                })?;
+            reply.result =
+                terminal_stop_record(&reply.result["state"], params).ok_or_else(|| {
+                    not_confirmed(
+                        "the original owner's record has no terminal row for the process",
+                        params,
+                    )
+                })?;
             Ok(reply)
         })
         .await
-        .unwrap_or_else(|_| Err(stop_record_unconfirmed()))
+        .unwrap_or_else(|_| {
+            Err(not_confirmed(
+                "Vibe did not answer within 2 seconds",
+                params,
+            ))
+        })
     }
 
     async fn finish_background_stop(&self, params: &Value) -> Result<(), CoreError> {
@@ -613,11 +662,20 @@ impl Core {
         let params = json!({"sessionId": tracked.session, "processId": tracked.id});
         self.stop_background_locally_expected(&params, None, Some(tracked.process))
             .await?;
-        // Do not reopen a deleted or detached predecessor just to update its Vibe record.
-        if !self.shared.channels.has_channel(&tracked.session) {
-            return Err(stop_record_unconfirmed());
+        // A chat that is not open (cleared, closed or deleted) is never reopened just to update its Vibe record: Vibe
+        // holds no live record of it to confirm. What Vibe Work itself proved, that this exact process ended, is the
+        // confirmation, in the shape an open chat's confirmed Stop has.
+        if self.shared.channels.has_channel(&tracked.session) {
+            self.finish_background_stop(&params).await?;
+        } else {
+            let record = detached_stop_record(&params).ok_or_else(stop_record_unconfirmed)?;
+            tracing::info!(
+                session = %tracked.session,
+                process = %tracked.id,
+                status = %record["status"],
+                "Stopped a process of a chat that is not open; its Vibe record was not opened or changed"
+            );
         }
-        self.finish_background_stop(&params).await?;
         Ok(ProcessesResult::StoppedSession { id: id.to_owned() })
     }
 
@@ -662,122 +720,26 @@ impl Core {
         };
         let outcome = self.stop_process_for_user(process).await?;
         if !outcome.gone {
-            return Err(CoreError::new(
-                ErrorCode::Internal,
-                format!("still running after the stop: {:?}", outcome.remaining),
-            ));
+            return Err(still_running(&outcome.remaining));
         }
         Ok(ProcessesResult::StoppedSession { id: id.to_owned() })
     }
 }
 
-#[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used)]
-
-    use super::*;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
-    #[test]
-    fn terminal_stop_result_requires_an_exact_nonempty_process_id() {
-        assert!(!stop_record_confirmed(
-            &json!({"status":"completed"}),
-            &json!({})
-        ));
-        assert!(!stop_record_confirmed(
-            &json!({"processId":"","status":"completed"}),
-            &json!({"processId":""})
-        ));
-    }
-
-    #[test]
-    fn the_record_read_requires_the_original_chat_and_its_terminal_process() {
-        let params = json!({"sessionId":"owner","processId":"mine"});
-        let mut state = json!({"session":{"id":"other"},"backgroundProcesses":[
-            {"processId":"mine","status":"completed","exitCode":0}
-        ]});
-        assert!(terminal_stop_record(&state, &params).is_none());
-        state["session"]["id"] = json!("owner");
-        state["backgroundProcesses"][0]["processId"] = json!("other");
-        assert!(terminal_stop_record(&state, &params).is_none());
-        state["backgroundProcesses"][0]["processId"] = json!("mine");
-        state["backgroundProcesses"][0]["status"] = json!("running");
-        assert!(terminal_stop_record(&state, &params).is_none());
-        state["backgroundProcesses"][0]["status"] = json!("completed");
-        state["backgroundProcesses"][0]["exitCode"] = json!("not a code");
-        assert!(terminal_stop_record(&state, &params).is_none());
-    }
-
-    #[tokio::test]
-    async fn stop_record_can_settle_after_the_runtime_loses_its_live_process() {
-        let fixture = crate::feature_test_core::Fixture::new().await;
-        let (client, server) = tokio::io::duplex(16_384);
-        let (read, write) = tokio::io::split(client);
-        let conn =
-            vw_rpc::ConnectionBuilder::new(vw_rpc::ConnectionConfig::default()).start(read, write);
-        fixture
-            .core
-            .shared
-            .channels
-            .bind_test_peer("owner", conn, (0, 1));
-        let peer = tokio::spawn(async move {
-            let (read, mut write) = tokio::io::split(server);
-            let mut lines = BufReader::new(read).lines();
-            let mut reads = 0;
-            while let Ok(Ok(Some(line))) =
-                tokio::time::timeout(std::time::Duration::from_secs(3), lines.next_line()).await
-            {
-                let request: Value = serde_json::from_str(&line).unwrap();
-                assert_eq!(request["params"]["sessionId"], "owner");
-                let id = &request["id"];
-                let response = match request["method"].as_str() {
-                    Some(BACKGROUND_STOP) if reads == 0 => {
-                        assert_eq!(request["params"]["processId"], "mine");
-                        json!({"jsonrpc":"2.0","id":id,"error":{
-                            "code":"internal_error",
-                            "message":"Background process is not attached to this runtime",
-                            "data":{"harnessCode":"process_unavailable","details":{"process_id":"mine"}}
-                        }})
-                    }
-                    Some("session/read") => {
-                        reads += 1;
-                        json!({"jsonrpc":"2.0","id":id,"result":{"state":{
-                            "session":{"id":"owner"},
-                            "backgroundProcesses":[
-                                {"processId":"other","status":"completed"},
-                                {"processId":"mine","status":"completed","exitCode":139}
-                            ]
-                        }}})
-                    }
-                    method => panic!("unexpected Stop record request: {method:?}"),
-                };
-                write
-                    .write_all(format!("{response}\n").as_bytes())
-                    .await
-                    .unwrap();
-                if reads == 1 {
-                    break;
-                }
-            }
-            reads
-        });
-        let params = json!({"sessionId":"owner","processId":"mine"});
-        let result = fixture
-            .core
-            .confirm_background_stop(
-                &params,
-                fixture
-                    .core
-                    .shared
-                    .gate
-                    .call(BACKGROUND_STOP, params.clone(), None),
-            )
-            .await;
-        fixture.finish().await;
-        assert_eq!(
-            result.unwrap().result,
-            json!({"processId":"mine","status":"completed","exitCode":139})
-        );
-        assert_eq!(peer.await.unwrap(), 1);
-    }
+/// The error for a process that is still running after Stop: one plain sentence for the person, with the process
+/// ids that remain kept in the log.
+fn still_running(remaining: &[u32]) -> CoreError {
+    tracing::warn!(?remaining, "a process was still running after Stop");
+    CoreError::new(
+        ErrorCode::Internal,
+        "The process is still running after Stop. Try Stop again.",
+    )
 }
+
+#[cfg(test)]
+#[path = "session_processes_stop_tests.rs"]
+mod stop_tests;
+
+#[cfg(test)]
+#[path = "session_processes_tests.rs"]
+mod tests;

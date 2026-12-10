@@ -221,7 +221,7 @@ pub(crate) fn mode_refusal(action: &str, required: Tier, mode: &str) -> String {
 fn subagent_reason(browser: super::agent_browser::Browser) -> String {
     use vw_agent_tools::wire::tools;
     format!(
-        "Not run: subagents cannot use {}. Use Vibe Work's built-in browser ({} / {}) instead, or ask the main chat for steps in {}.",
+        "Not run: subagents cannot use {}. Use the Vibe Work browser ({} / {}) instead, or ask the main chat for steps in {}.",
         browser.name(),
         tools::BROWSER_READ,
         tools::BROWSER_ACT,

@@ -3,6 +3,8 @@
  * Adapted from ShellX.
  * Depends on: the core's page-tab snapshot and the Browser controller. Called by PreviewTab.
  */
+import { Button, IconButton } from "../../components/Controls";
+import { Icon } from "../../components/Icon";
 import { Tabs, Tab, TabClose } from "../../components/Tabs";
 import {
   useEffect,
@@ -11,6 +13,7 @@ import {
   type DragEvent,
   type KeyboardEvent,
   type ReactElement,
+  type ReactNode,
 } from "react";
 
 import type { PageTab } from "../../protocol/core";
@@ -22,12 +25,17 @@ function tabLabel(tab: PageTab): string {
   return tab.preview?.title?.trim() || tab.preview?.url || "New tab";
 }
 
-function siteMark(tab: PageTab): string {
-  if (tab.kind === "appPreview") return "⌂";
+/** The mark of a tab without a favicon: the app's icons for the App preview and an unknown page, else the site's first letter. */
+function siteMark(tab: PageTab): ReactNode {
+  if (tab.kind === "appPreview") return <Icon name="house" size={12} />;
   try {
-    return new URL(tab.preview?.url ?? "").hostname.charAt(0).toUpperCase() || "○";
+    return (
+      new URL(tab.preview?.url ?? "").hostname.charAt(0).toUpperCase() || (
+        <Icon name="globe" size={12} />
+      )
+    );
   } catch {
-    return "○";
+    return <Icon name="globe" size={12} />;
   }
 }
 
@@ -161,7 +169,7 @@ export function PageTabs({
               >
                 <span className="browser-page-tab-mark" aria-hidden="true">
                   {tab.preview?.loading ? (
-                    "◌"
+                    <Icon name="refresh-cw" size={12} />
                   ) : safeFavicon(tab) ? (
                     <img src={safeFavicon(tab) ?? undefined} alt="" />
                   ) : (
@@ -175,7 +183,7 @@ export function PageTabs({
                     title="Agent's current tab"
                     aria-label="Agent's current tab"
                   >
-                    ●
+                    <span className="px run" aria-hidden="true" />
                   </span>
                 )}
                 {tab.preview?.state === "suspended" && (
@@ -184,7 +192,7 @@ export function PageTabs({
                     title="Paused tab"
                     aria-label="Paused tab"
                   >
-                    Ⅱ
+                    <Icon name="pause" size={12} />
                   </span>
                 )}
               </Tab>
@@ -198,29 +206,25 @@ export function PageTabs({
                   disabled={busy}
                   onClick={() => void browser.closeTab(sessionId, tab.pageKey)}
                 >
-                  ×
+                  <Icon name="x" size={12} />
                 </TabClose>
               )}
             </div>
           );
         })}
       </Tabs>
-      <button
+      <IconButton
         data-testid="preview.page-tabs-open-tab"
-        type="button"
-        className="browser-page-new"
-        aria-label="New web tab"
+        icon="plus"
+        label="New web tab"
         title="New web tab (Ctrl+T)"
         disabled={busy}
         onClick={() => void browser.openTab(sessionId)}
-      >
-        +
-      </button>
+      />
       {active?.kind === "web" && active.ownerKind === "user" && (
-        <button
+        <Button
           data-testid="preview.page-tabs-set-handoff-busy"
-          type="button"
-          className="browser-page-handoff"
+          shape="outlined"
           aria-label="Give tab to agent"
           title="Give this tab to the agent"
           disabled={busy || handoffBusy}
@@ -239,20 +243,19 @@ export function PageTabs({
           }}
         >
           Give to agent
-        </button>
+        </Button>
       )}
       {active?.kind === "web" && active.ownerKind === "delegatedToAgent" && (
-        <button
+        <Button
           data-testid="preview.page-tabs-take-back-tab"
-          type="button"
-          className="browser-page-handoff"
+          shape="outlined"
           aria-label="Take tab back from agent"
           title="Take this tab back from the agent"
           disabled={busy || handoffBusy}
           onClick={() => void browser.takeBackTab(sessionId, active.pageKey)}
         >
           Take back
-        </button>
+        </Button>
       )}
       {review && (
         <TabHandoffDialog

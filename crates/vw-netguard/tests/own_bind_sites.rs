@@ -55,19 +55,15 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// The product lines of a source file (1-based numbers): an inline `#[cfg(test)] mod name {` and everything after
-/// it is left out (inline test modules sit at the end); `#[cfg(test)] mod name;` declarations cut nothing.
-fn product_lines(text: &str) -> Vec<(usize, &str)> {
-    let lines: Vec<&str> = text.lines().collect();
-    let mut out = Vec::new();
-    for (at, line) in lines.iter().enumerate() {
-        let next = lines.get(at + 1).map_or("", |l| l.trim());
-        if line.trim() == "#[cfg(test)]" && next.starts_with("mod ") && next.ends_with('{') {
-            break;
-        }
-        out.push((at + 1, *line));
-    }
-    out
+// One rule for what is a test module, shared with the other source scans (tests/public/fixtures/rust_runtime_text_cases.json).
+#[path = "../../../tests/public/rust/tests/common/runtime_text.rs"]
+mod runtime_text;
+
+/// The product lines of a source file (1-based numbers, non-blank): a module gated by a `cfg` that holds only under
+/// `cargo test` is left out from its attribute to its closing brace, whatever else the `cfg` names
+/// (`all(test, unix)`); the code after it stays. `#[cfg(test)] mod name;` declarations cut nothing.
+fn product_lines(text: &str) -> Vec<(usize, String)> {
+    runtime_text::runtime_lines(text)
 }
 
 #[test]
@@ -130,6 +126,162 @@ fn raw_product_bind_remains_visible_to_the_scanner() {
     let lines = product_lines("let listener = TcpListener::bind(\"127.0.0.1:0\");");
     assert_eq!(lines.len(), 1);
     assert!(lines[0].1.contains("Listener::bind("));
+}
+
+#[test]
+fn a_test_module_gated_by_more_than_plain_cfg_test_is_not_product_text() {
+    let bind = "let listener = TcpListener::bind(\"127.0.0.1:0\");";
+    let source = format!(
+        "fn serve() {{}}\n#[cfg(all(test, unix))]\nmod tests {{\n    fn t() {{ {bind} }}\n}}\nfn later() {{ {bind} }}\n"
+    );
+    let found: Vec<usize> = product_lines(&source)
+        .into_iter()
+        .filter(|(_, line)| line.contains("Listener::bind("))
+        .map(|(number, _)| number)
+        .collect();
+    assert_eq!(
+        found,
+        [6],
+        "the module's bind is test text; the bind after it is product text"
+    );
+}
+
+/// The lines with a raw TCP bind of a source file as the guard reads it.
+fn bind_lines(source: &str) -> Vec<usize> {
+    product_lines(source)
+        .into_iter()
+        .filter(|(_, line)| line.contains("Listener::bind("))
+        .map(|(number, _)| number)
+        .collect()
+}
+
+#[test]
+fn a_bind_in_a_shipped_module_is_found_whatever_comment_or_string_surrounds_the_test_gate() {
+    // Forms the first shared rule could be made to read wrongly (found in review of the first version): each of them hid
+    // a shipped module's bind from this guard.
+    let shipped = "mod shipped {\n    fn serve() { let _ = std::net::TcpListener::bind(\"127.0.0.1:0\"); }\n}\n";
+    let forms = [
+        ("commented cfg", "// #[cfg(test)]\n".to_owned()),
+        (
+            "raw string cfg",
+            "const NOTE: &str = r#\"\n#[cfg(test)]\nmod fake {\n\"#;\n".to_owned(),
+        ),
+        (
+            "comment after the real test closer",
+            "#[cfg(test)]\nmod tests {\n    fn sample() {}\n} // tests\n".to_owned(),
+        ),
+        (
+            "text that cannot be tokenised",
+            "#[cfg(test)]\nmod tests {\n}\nconst OPEN: &str = \"never closed;\n".to_owned(),
+        ),
+    ];
+    for (name, prefix) in forms {
+        let found = bind_lines(&format!("{prefix}{shipped}"));
+        assert_eq!(
+            found.len(),
+            1,
+            "{name}: the shipped module's bind must be read: {found:?}"
+        );
+    }
+}
+
+/// The forms found in a second review of the shared rule: text shaped like a test gate that is not one,
+/// or may not be one in a normal build. `{body}` is a function whose only call is the guarded call.
+fn ungated_forms(body: &str) -> [(&'static str, String); 8] {
+    [
+        (
+            "macro that strips the cfg and emits the module",
+            format!(
+                "macro_rules! strip_cfg {{ (#[cfg(test)] $item:item) => {{ $item }}; }}\nstrip_cfg! {{\n    #[cfg(test)]\n    mod shipped {{\n        {body}\n    }}\n}}\n"
+            ),
+        ),
+        (
+            "parenthesised macro invocation",
+            format!(
+                "strip_cfg!(\n    #[cfg(test)]\n    mod shipped {{\n        {body}\n    }}\n);\n"
+            ),
+        ),
+        (
+            "macro_rules body",
+            format!(
+                "macro_rules! emit {{\n    () => {{\n        #[cfg(test)]\n        mod shipped {{\n            {body}\n        }}\n    }};\n}}\n"
+            ),
+        ),
+        (
+            "cfg_attr before the cfg",
+            format!(
+                "#[cfg_attr(not(test), strip_cfg)]\n#[cfg(test)]\nmod shipped {{\n    {body}\n}}\n"
+            ),
+        ),
+        (
+            "cfg_attr on the module",
+            format!(
+                "#[cfg(test)]\n#[cfg_attr(unix, path = \"x.rs\")]\nmod shipped {{\n    {body}\n}}\n"
+            ),
+        ),
+        (
+            "inner cfg(test) in a module",
+            format!("mod outer {{\n    #![cfg(test)]\n    {body}\n}}\n"),
+        ),
+        (
+            "attribute macro on the enclosing module",
+            format!(
+                "#[strip_all_cfg]\nmod outer {{\n    #[cfg(test)]\n    mod shipped {{\n        {body}\n    }}\n}}\n"
+            ),
+        ),
+        (
+            "module in a function body",
+            format!(
+                "fn build() {{\n    #[cfg(test)]\n    mod shipped {{\n        {body}\n    }}\n}}\n"
+            ),
+        ),
+    ]
+}
+
+#[test]
+fn a_bind_that_a_macro_or_an_uncertain_attribute_may_have_ungated_is_still_found() {
+    let body = "fn serve() { let _ = std::net::TcpListener::bind(\"127.0.0.1:0\"); }";
+    for (name, source) in ungated_forms(body) {
+        let found = bind_lines(&source);
+        assert_eq!(
+            found.len(),
+            1,
+            "{name}: the module may be compiled in a normal build, so its bind must be read: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn a_bind_in_a_real_test_module_with_a_comment_after_its_closing_brace_is_still_left_out() {
+    let source = "#[cfg(test)]\nmod tests {\n    fn t() { let _ = TcpListener::bind(\"127.0.0.1:0\"); }\n} // tests\nfn shipped() {}\n";
+    assert_eq!(
+        bind_lines(source),
+        Vec::<usize>::new(),
+        "a bind in a real test module is test text, whatever follows its closing brace"
+    );
+}
+
+#[test]
+fn the_shared_cases_give_the_same_product_lines_in_every_scan() {
+    let path = workspace().join("tests/public/fixtures/rust_runtime_text_cases.json");
+    let cases: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let cases = cases["cases"].as_array().unwrap();
+    assert!(cases.len() >= 10, "the shared case list moved or shrank");
+    for case in cases {
+        let expected: Vec<u64> = case["runtimeLines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|number| number.as_u64().unwrap())
+            .collect();
+        let found: Vec<u64> = product_lines(case["source"].as_str().unwrap())
+            .iter()
+            .filter(|(_, line)| !line.trim().is_empty())
+            .map(|(number, _)| u64::try_from(*number).unwrap())
+            .collect();
+        assert_eq!(found, expected, "{}", case["name"].as_str().unwrap());
+    }
 }
 
 #[test]

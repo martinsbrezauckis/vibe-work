@@ -5,16 +5,27 @@
 //! handle-pinned terminate). Called by: `monitor` (explicit stops, session end, quit, startup sweep).
 //! Refusal order (every refusal leaves the process untouched): pid outside 2..=`i32::MAX` (0 = own group,
 //! 1 = init, larger values turn negative in `kill(2)`; ShellX `checked_unix_process_id` @ e38c2b5c) ->
+//! a registered shell's held job is checked before its PID's liveness (an exited shell can leave members); otherwise
 //! gone (not an error) -> no start token -> start token differs (pid reused) -> another OS user -> this app
 //! or an ancestor -> authority ([`Authority`]: a session needs a FACT owner, the user any session owner) ->
 //! Unix: the group is the app's own group, or a live group member that is not the target's descendant fails
 //! the same authority check.
-//! Linux closes the pid-reuse window between the check and the signal with a pidfd (`pidfd_open`, start
-//! token re-checked after opening, `pidfd_send_signal`) for the target; a group is signalled with `killpg`,
-//! which cannot hit a reused group id while a verified member is alive (a group id stays allocated while any
-//! member exists), and is re-verified before KILL.
+//! Every proven member (the target and the members of its group that pass the checks above) is signalled on its
+//! own, never the group id: Linux closes the pid-reuse window between the check and the signal with a pidfd
+//! (`pidfd_open`, start token re-checked after opening, `pidfd_send_signal`); where there is no pidfd (macOS) the
+//! identity is checked again right before the signal, and the few instructions between that check and the signal
+//! remain. A numeric group signal could reach another group once the last member had exited and the id was reused,
+//! or a process that joined the group after the plan was made, so none is sent. A pid and start token that matched
+//! the planning snapshot do not authorize a handle opened afterwards (the process may have exited and the pid been
+//! reused within one clock tick): every handle is opened first, before the target is signalled, and each member is
+//! judged again in a fresh snapshot taken while its handle is held (same process, still in the group, still proven by
+//! descent or by the authority); one that fails is skipped. After the first TERM the group is scanned once more for
+//! members the caller owns on their own current provenance (the authority check; never descent from a process that was
+//! signalled, whose pid may be another process by then), and they get the same open, confirm, signal order. A program
+//! in the group that is not proven that way keeps running.
 //! Windows has no TERM for console processes: the tree is terminated at once, each process through a handle
-//! on which its start token was checked (proven on Windows 11 only).
+//! on which its start token was checked (proven on Windows 11 only). A process in the Job Object a registered agent
+//! shell was started in ends with the whole job instead, through the job's handle (`job_stop`).
 
 use std::time::{Duration, Instant};
 
@@ -23,8 +34,9 @@ use serde::{Deserialize, Serialize};
 use crate::attribution::{Attributed, Attribution, Confidence, Inputs, Owner};
 use crate::error::ScanError;
 use crate::os;
+use crate::registry::OwnProcessRegistry;
 use crate::signal;
-use crate::types::{ProcessRef, Snapshot};
+use crate::types::{ProcessInfo, ProcessRef, Snapshot};
 
 #[cfg(all(test, unix))]
 #[path = "stop_signal_tests.rs"]
@@ -175,9 +187,9 @@ pub struct StopOutcome {
     pub target: ProcessRef,
     /// It was already gone; nothing was signalled.
     pub already_gone: bool,
-    /// The Unix process group signalled.
+    /// The Unix process group whose proven members were signalled (one by one; the group id is never signalled).
     pub group: Option<u32>,
-    /// Pids that were stopped together (group members or tree).
+    /// Pids that were signalled (the target and the proven members of its group or tree).
     pub members: Vec<u32>,
     /// KILL was needed after TERM.
     pub escalated: bool,
@@ -200,9 +212,10 @@ pub fn stop(
     target: ProcessRef,
     authority: &Authority,
     inputs: &Inputs,
+    registry: &OwnProcessRegistry,
     config: &StopConfig,
 ) -> Result<StopOutcome, StopError> {
-    stop_inner(target, authority, inputs, config, None, || {})
+    stop_inner(target, authority, inputs, registry, config, None, || {})
 }
 
 /// Result of stopping an app-created Unix process group (`stop_group`).
@@ -254,12 +267,14 @@ pub(crate) fn stop_registered(
     target: ProcessRef,
     session: &str,
     inputs: &Inputs,
+    registry: &OwnProcessRegistry,
     config: &StopConfig,
 ) -> Result<StopOutcome, StopError> {
     stop_inner(
         target,
         &Authority::Session(session.to_owned()),
         inputs,
+        registry,
         config,
         Some(session),
         || {},
@@ -270,6 +285,7 @@ fn stop_inner(
     target: ProcessRef,
     authority: &Authority,
     inputs: &Inputs,
+    registry: &OwnProcessRegistry,
     config: &StopConfig,
     exact_session: Option<&str>,
     before_signal: impl FnOnce(),
@@ -282,6 +298,27 @@ fn stop_inner(
         .into());
     }
     let snapshot = os::snapshot()?;
+    // The registered shell is the authority for its held job. Its PID may be gone or reused, and a member picked
+    // by an earlier scan may already have exited; neither event changes the job's identity or session ownership.
+    if let Authority::Session(session) = authority
+        && let Some(own) = inputs
+            .own
+            .iter()
+            .find(|own| own.process == target && own.class == crate::registry::ProcessClass::Agent)
+        && let Some(shell_job) = inputs.jobs.iter().find(|job| job.shell == target)
+        && registry.for_session(session).contains(own)
+        && registry.jobs().contains(shell_job)
+    {
+        return stop_registered_shell_job(
+            &snapshot,
+            target,
+            (session, exact_session),
+            (own, &shell_job.job),
+            config,
+            before_signal,
+            started,
+        );
+    }
     let Some(info) = snapshot.alive(target.pid) else {
         return Ok(gone_outcome(target, started));
     };
@@ -297,8 +334,81 @@ fn stop_inner(
     if snapshot.is_self_or_ancestor(pid) {
         return Err(StopRefusal::ThisApp { pid }.into());
     }
-    let mut attribution = Attribution::new(&snapshot, inputs);
+    // A current member of a registered job uses that held job. An exited member selected by an earlier listing
+    // cannot make the job target a stale numeric PID: the shell's registered handle is rechecked below.
+    if let Authority::Session(session) = authority {
+        let attribution = Attribution::new(&snapshot, inputs);
+        if let Some(live) = attribution.job_holding(pid)
+            && live.own.session_id.as_deref() == Some(session.as_str())
+            && registry.for_session(session).contains(live.own)
+            && registry
+                .jobs()
+                .iter()
+                .any(|job| job.shell == live.own.process && job.job == live.job)
+        {
+            let mut outcome = stop_registered_shell_job(
+                &snapshot,
+                live.own.process,
+                (session, exact_session),
+                (live.own, &live.job),
+                config,
+                before_signal,
+                started,
+            )?;
+            outcome.target = target;
+            return Ok(outcome);
+        }
+    }
+    stop_live_process(
+        &snapshot,
+        target,
+        info,
+        authority,
+        (inputs, registry, config, exact_session),
+        before_signal,
+        started,
+    )
+}
+
+/// Applies ordinary live-process authority and signals only identities confirmed through held OS handles.
+fn stop_live_process(
+    snapshot: &Snapshot,
+    target: ProcessRef,
+    info: &ProcessInfo,
+    authority: &Authority,
+    context: (&Inputs, &OwnProcessRegistry, &StopConfig, Option<&str>),
+    before_signal: impl FnOnce(),
+    started: Instant,
+) -> Result<StopOutcome, StopError> {
+    let (inputs, registry, config, exact_session) = context;
+    let pid = target.pid;
+    let recorded = inputs;
+    let trusted = protected_inputs(inputs, registry, authority);
+    let inputs = &trusted;
+    let mut attribution = Attribution::new(snapshot, inputs);
     let attributed = attribution.process(pid);
+    if cfg!(unix)
+        && matches!(authority, Authority::Session(_))
+        && (recorded.own.iter().any(|entry| entry.process == target)
+            || recorded.adopted.iter().any(|entry| entry.process == target))
+        && !inputs.own.iter().any(|entry| entry.process == target)
+    {
+        return Err(StopRefusal::NotProven {
+            pid,
+            owner: attributed.owner,
+        }
+        .into());
+    }
+    if cfg!(unix)
+        && matches!(authority, Authority::Ledger)
+        && !inputs.own.iter().any(|entry| entry.process == target)
+    {
+        return Err(StopRefusal::NotProven {
+            pid,
+            owner: attributed.owner,
+        }
+        .into());
+    }
     if let Some(session) = exact_session
         && !inputs
             .own
@@ -312,14 +422,43 @@ fn stop_inner(
         .into());
     }
     authorize(pid, &attributed, authority)?;
-    let plan = plan_members(&snapshot, target, info.pgid, authority, &mut attribution)?;
+    let (plan, job) = match crate::job_stop::plan(snapshot, target, &mut attribution)? {
+        Some((plan, job)) => (plan, Some(job)),
+        None => (
+            plan_members(snapshot, target, info.pgid, authority, &mut attribution)?,
+            None,
+        ),
+    };
     let ports: Vec<u16> = plan
         .members
         .iter()
         .flat_map(|m| snapshot.ports_of(m.pid))
         .collect();
     before_signal();
-    let (delivered, escalated, remaining) = signal::run(&plan, config)?;
+    let (delivered, escalated, remaining, signalled) = if let Some(job) = &job {
+        let (delivered, escalated, remaining) = crate::job_stop::end(&plan, job, config)?;
+        let signalled = plan.members.iter().map(|member| member.pid).collect();
+        (delivered, escalated, remaining, signalled)
+    } else {
+        // Unix members use handles pinned to their live identity; no numeric group signal is sent.
+        let ran = signal::run_with(
+            &plan,
+            config,
+            &mut StopProof {
+                plan: &plan,
+                inputs,
+                registry: Some(registry),
+                authority,
+                exact_session,
+            },
+        )?;
+        (
+            ran.delivered,
+            ran.escalated,
+            ran.remaining,
+            ran.signalled.iter().map(|member| member.pid).collect(),
+        )
+    };
     if !delivered {
         // Nothing was delivered, so Core must not send an upstream Stop (already_gone), but members that
         // still run are reported as remaining, never as stopped.
@@ -332,6 +471,51 @@ fn stop_inner(
         target,
         already_gone: false,
         group: plan.group,
+        members: signalled,
+        escalated,
+        gone: remaining.is_empty(),
+        remaining,
+        ports,
+        took_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+    })
+}
+
+fn stop_registered_shell_job(
+    snapshot: &Snapshot,
+    target: ProcessRef,
+    authority: (&str, Option<&str>),
+    registration: (&crate::registry::OwnProcess, &crate::jobs::JobRef),
+    config: &StopConfig,
+    before_signal: impl FnOnce(),
+    started: Instant,
+) -> Result<StopOutcome, StopError> {
+    let (session, exact_session) = authority;
+    let (own, job) = registration;
+    if own.session_id.as_deref() != Some(session)
+        || exact_session.is_some_and(|exact| exact != session)
+    {
+        return Err(StopRefusal::NotThisSession {
+            pid: target.pid,
+            owner: crate::attribution::Owner::Session {
+                session_id: own.session_id.clone().unwrap_or_default(),
+            },
+        }
+        .into());
+    }
+    let Some(plan) = crate::job_stop::registered_plan(snapshot, target, job)? else {
+        return Ok(gone_outcome(target, started));
+    };
+    let ports: Vec<u16> = plan
+        .members
+        .iter()
+        .flat_map(|m| snapshot.ports_of(m.pid))
+        .collect();
+    before_signal();
+    let (delivered, escalated, remaining) = crate::job_stop::end(&plan, job, config)?;
+    Ok(StopOutcome {
+        target,
+        already_gone: !delivered,
+        group: None,
         members: plan.members.iter().map(|m| m.pid).collect(),
         escalated,
         gone: remaining.is_empty(),
@@ -340,6 +524,12 @@ fn stop_inner(
         took_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
     })
 }
+
+#[path = "stop_proof.rs"]
+mod proof;
+use proof::{StopProof, protected_inputs};
+#[cfg(all(test, unix))]
+use proof::{confirmed, proven_now};
 
 /// The authority check for one process (the target, or a group member that is not its descendant).
 pub(crate) fn authorize(

@@ -3,8 +3,7 @@
 //! and load the built-in plugin.
 //!
 //! - **Binary:** next to the app executable (a bundled sidecar), else in the cargo target folder of a
-//!   development build. Missing: the tools are off, the hook block is removed (a `strict` hook whose binary is
-//!   gone would deny every bash call), and the reason is returned for the log.
+//!   development build. Missing: the existing strict all-tool refusal is installed instead.
 //! - **Git Bash and PowerShell (Windows):** a copy of the binary runs Vibe's Git Bash (or, without Git Bash, its
 //!   PowerShell) in a kill-on-close job without the server's `GIT_REDIRECT_STDIN` ([`crate::git_bash`],
 //!   [`crate::powershell_shell`]).
@@ -341,7 +340,7 @@ fn set_managed_hooks(supervisor: &mut SupervisorConfig, block: Option<&str>) -> 
 }
 
 /// Turns the session tools on for this run: core config, `hooks.toml`, plugin root. With `binary = None` the
-/// tools are off and our hook block is removed. Returns a line for the log.
+/// existing all-tool refusal is installed. Returns a line for the log.
 ///
 /// # Errors
 /// A text reason when `hooks.toml` cannot be updated (the tools stay off then: a stale strict hook could deny
@@ -353,6 +352,7 @@ pub fn prepare(
     binary: Option<PathBuf>,
     plugin_root: Option<&Path>,
 ) -> Result<String, String> {
+    core.agent_tools = None;
     for path in [
         Some(supervisor.vibe_home.as_path()),
         Some(data_dir),
@@ -369,20 +369,18 @@ pub fn prepare(
             ));
         }
     }
+    let Some(binary) = binary else {
+        return prepare_unavailable(supervisor, data_dir, "it is missing", plugin_root);
+    };
     // Windows: Vibe's Git Bash, or its PowerShell when it finds no Git Bash, in a kill-on-close job and without the
     // server's GIT_REDIRECT_STDIN (the copy is of this binary), or our shell line removed.
     #[cfg(windows)]
     let shell = format!(
         "; {}",
-        crate::git_bash::prepare(supervisor, data_dir, binary.as_deref())
+        crate::git_bash::prepare(supervisor, data_dir, Some(&binary))
     );
     #[cfg(not(windows))]
     let shell = String::new();
-    let Some(binary) = binary else {
-        set_managed_hooks(supervisor, None)?;
-        let note = note_line(&supervisor.vibe_home, false);
-        return Ok(format!("agent tools off: {BINARY} not found{note}{shell}"));
-    };
     let config = AgentToolsConfig::new(
         binary.clone(),
         data_dir.join("agent-tools"),

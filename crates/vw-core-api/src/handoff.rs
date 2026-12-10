@@ -2,7 +2,7 @@
 //! core keeps per session follows it to the id the window now shows.
 //!
 //! When it happens:
-//! - `session/history/clear` (`/clear`) and `session/rewind` with `inplace: false` ANSWER a state with a new id
+//! - `session/history/clear` (`/clear`), `session/compact`, and `session/rewind` with `inplace: false` can answer a state with a new id
 //!   (`sessions::observe` calls [`handed_off`] after loading it; the channel already moved in `channels`). The old session stays a stored session of its own.
 //! - A fork is not a hand-off: the source keeps its own conversation and resources.
 //!
@@ -17,7 +17,7 @@
 //! `projects_filing`, `pages`, `files`. Called by: `sessions::observe` (request results);
 //! `new_chat` uses [`move_running`] when the first message on the New chat screen started a session.
 //! Invariants:
-//! - Idempotent: a second call for the same pair finds nothing left under `old` and moves nothing.
+//! - A retry preserves comments already copied to the destination and retries removal of the old file.
 //! - Nothing this module moves is stopped or restarted: the same shells, processes and ports, owned by `new`.
 //!   What it does not move stays with `old`: Vibe's own background processes keep running there and keep `old`
 //!   open, but a sub-agent running in `old` does not keep it open: it is interrupted when Vibe releases `old`.
@@ -27,19 +27,20 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::changes::CleanupIssue;
 use crate::core::Shared;
 use crate::event::CoreEvent;
 
-/// Moves every per-session resource of `old` to `new`. A no-op when the ids are equal or empty.
-pub(crate) async fn handed_off(shared: &Arc<Shared>, old: &str, new: &str) {
+/// Moves every per-session resource of `old` to `new`. Returns the comment cleanup issue, if any.
+pub(crate) async fn handed_off(shared: &Arc<Shared>, old: &str, new: &str) -> Option<CleanupIssue> {
     if old == new || old.is_empty() || new.is_empty() {
-        return;
+        return None;
     }
     tracing::info!(old, new, "session handed off: moving its resources");
     if let Err(error) = shared.channels.rebind(old, new) {
         tracing::warn!(%error, "session hand-off could not claim ownership");
         shared.channels.close(old).await;
-        return;
+        return None;
     }
     shared.holders.handed_off(old);
     shared.supervisor.untrack_session(old);
@@ -53,15 +54,17 @@ pub(crate) async fn handed_off(shared: &Arc<Shared>, old: &str, new: &str) {
     }
     move_running(shared, old, new).await;
     let (hub, from, to) = (shared.clone(), old.to_owned(), new.to_owned());
-    if tokio::task::spawn_blocking(move || hub.changes.hand_off(&from, &to))
-        .await
-        .is_ok()
+    let cleanup_issue = if let Ok(issue) =
+        tokio::task::spawn_blocking(move || hub.changes.hand_off(&from, &to)).await
     {
         shared.changes.request_refresh(new);
         shared.emit(CoreEvent::LineCommentsChanged {
             session_id: new.to_owned(),
         });
-    }
+        issue
+    } else {
+        None
+    };
     if let Ok(records) = shared.worktrees.records()
         && let Err(error) = records.hand_off(old, new)
     {
@@ -70,6 +73,7 @@ pub(crate) async fn handed_off(shared: &Arc<Shared>, old: &str, new: &str) {
     crate::projects_filing::handed_off(shared, old, new).await;
     crate::pages::session_ended(shared, old).await;
     crate::files::session_ended(shared, old).await;
+    cleanup_issue
 }
 
 /// Moves what runs for `old` to `new`: the process monitor's records and port lease, the terminals and the

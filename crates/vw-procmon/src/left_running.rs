@@ -20,7 +20,7 @@ use crate::attribution::{Adopted, SessionContext};
 use crate::ledger::{Ledger, LedgerEntry};
 use crate::monitor::ProcMon;
 use crate::os;
-use crate::registry::{ProcessClass, ProcessGroup};
+use crate::registry::{ProcessClass, ProcessGroup, RegistrationId};
 use crate::stop::{Authority, StopError, StopOutcome, StopRefusal, stop};
 use crate::types::{ProcessRef, Snapshot};
 use crate::view::ProcessView;
@@ -102,6 +102,7 @@ impl ProcMon {
             .as_ref()
             .map(Ledger::entries)
             .unwrap_or_default();
+        let snapshot = os::snapshot().ok();
         for a in moved {
             // The end report's view of the same scan: a process only inferred to be the session's is shown without
             // its start token (vw-procmon's view rule), so the pid matches it; a token, when shown, must match too.
@@ -120,6 +121,11 @@ impl ProcMon {
                     session_id: Some(session_id.to_owned()),
                     class: a.class,
                     name: seen.and_then(|v| v.name.clone()),
+                    executable: snapshot.as_ref().and_then(|s| {
+                        s.alive(a.process.pid)
+                            .filter(|p| p.start == Some(a.process.start))
+                            .and_then(|p| p.exe.clone())
+                    }),
                     arg_count: seen.and_then(|v| v.arg_count).unwrap_or(0),
                     keep_running: false,
                     ports: seen.map(|v| v.ports.clone()).unwrap_or_default(),
@@ -150,6 +156,12 @@ impl ProcMon {
             return Err(StopRefusal::NotLeftRunning { pid: target.pid }.into());
         };
         let session = entry.session_id.clone().unwrap_or_default();
+        // Every listed identity is re-verified (pid, start token, user, executable) and registered for this stop
+        // only: the exit handle of the run that started it is gone.
+        let proofs: Vec<RegistrationId> = all
+            .iter()
+            .filter_map(|listed| self.restore_proof(listed))
+            .collect();
         let mut inputs = self.inputs(sessions);
         // Every listed identity is a recorded fact of its deleted session (their descendants with it), so a
         // group of two of its servers stops together, and anything else in the group refuses the stop.
@@ -160,12 +172,17 @@ impl ProcMon {
                 class: ProcessClass::Agent,
             })
         }));
-        let outcome = stop(
+        let result = stop(
             target,
             &Authority::Session(session),
             &inputs,
+            &self.inner.registry,
             &self.inner.config.stop,
-        )?;
+        );
+        for id in proofs {
+            let _ = self.inner.registry.unregister(id);
+        }
+        let outcome = result?;
         if outcome.gone {
             self.lock_left().retain(|e| e.process != target);
         }

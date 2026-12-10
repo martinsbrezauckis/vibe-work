@@ -1,9 +1,13 @@
 //! Process observation, retained output, stop and restart for the credential's chat.
 //! Called by the tool dispatcher and session cleanup; uses the existing monitor authority and launch records.
 //! Ownership checks and output retention order remain in the same functions.
+use crate::agent_tools::exited_stop;
+use crate::agent_tools::job_leftovers;
 use crate::agent_tools::launches::Launch;
 use crate::agent_tools::session::{alive, refusal_text, tree_listeners, url};
-use crate::agent_tools::start::{LABEL, StartRequest, process_start};
+use crate::agent_tools::start::{
+    BACKGROUND_MAY_RUN, LABEL, OLD_PROCESS_STOPPED, StartRequest, process_start,
+};
 use crate::agent_tools::{AgentTools, FinishedHere, StartedHere};
 use crate::core::Shared;
 use serde_json::{Value, json};
@@ -26,6 +30,9 @@ pub(super) fn known_ref(
     session_id: &str,
     pid: u32,
 ) -> Option<ProcessRef> {
+    if let Some(current) = current_live_launch_ref(shared, tools, session_id, pid) {
+        return Some(current);
+    }
     let registered = shared
         .procmon
         .registry()
@@ -52,6 +59,32 @@ pub(super) fn known_ref(
         .or_else(|| vw_procmon::identity(pid))
 }
 
+/// A live launch of this chat, preferring one whose original registration grants Stop authority.
+fn current_live_launch_ref(
+    shared: &Shared,
+    tools: &AgentTools,
+    session_id: &str,
+    pid: u32,
+) -> Option<ProcessRef> {
+    let facts = shared.procmon.registry().stop_facts();
+    let live: Vec<_> = tools
+        .launches
+        .all()
+        .into_iter()
+        .filter(|launch| launch.session_id == session_id && launch.process.pid == pid)
+        .map(|launch| launch.process)
+        .filter(|process| vw_procmon::is_alive(*process))
+        .collect();
+    live.iter()
+        .copied()
+        .find(|process| {
+            facts.iter().any(|entry| {
+                entry.session_id.as_deref() == Some(session_id) && entry.process == *process
+            })
+        })
+        .or_else(|| live.into_iter().next())
+}
+
 pub(super) fn processes_list(
     shared: &Shared,
     tools: &AgentTools,
@@ -61,6 +94,7 @@ pub(super) fn processes_list(
     // an empty list made the model guess).
     let _ = shared.procmon.lease(session_id);
     let snapshot = shared.procmon.scan().map_err(|e| e.to_string())?;
+    snapshot_exited(shared, tools, session_id);
     let sessions = crate::processes::contexts(&shared.store);
     let inputs = shared.procmon.inputs(&sessions);
     let mut ours: Vec<(ProcessRef, bool)> = shared
@@ -76,16 +110,18 @@ pub(super) fn processes_list(
             ours.push((adopted.process, true));
         }
     }
-    // Snapshot exited output before the launch cleanup removes its log.
-    snapshot_exited(tools, session_id);
     let mut processes = Vec::new();
     let mut covered: Vec<ProcessRef> = Vec::new();
+    // Windows: what an exited shell left running in its job stays this chat's; its record stays while that runs.
+    let left = job_leftovers::of(shared, &snapshot, session_id);
     for (process, earlier) in ours {
         let earlier = earlier || !tools.started.lock_or_recover().contains_key(&process);
         let launch = tools.launches.of(process);
         if ended(&snapshot, process) {
-            shared.procmon.registry().unregister_process(process);
-            finish_launch(tools, process, "exited");
+            if !job_leftovers::may_have_members(shared, process) {
+                shared.procmon.registry().unregister_process(process);
+                finish_launch(tools, process, "exited");
+            }
             continue;
         }
         covered.push(process);
@@ -112,7 +148,12 @@ pub(super) fn processes_list(
             "urls": listening.iter().map(|(a, p)| url(*a, *p)).collect::<Vec<_>>(),
         }));
     }
-    snapshot_adopted(tools, session_id, &snapshot);
+    snapshot_adopted(shared, tools, session_id, &snapshot);
+    covered.extend(left.iter().map(|l| l.member));
+    processes.extend(
+        left.iter()
+            .map(|l| job_leftovers::entry(tools, &snapshot, l)),
+    );
     processes.extend(finished_here(tools, session_id));
     let mut attribution = Attribution::new(&snapshot, &inputs);
     let other_listeners: Vec<Value> = attribution
@@ -152,6 +193,7 @@ pub(super) fn processes_list(
 
 /// A reattached launch can disappear without an in-memory start record or a registry row.
 pub(super) fn snapshot_adopted(
+    shared: &Shared,
     tools: &AgentTools,
     session_id: &str,
     snapshot: &vw_procmon::Snapshot,
@@ -162,7 +204,9 @@ pub(super) fn snapshot_adopted(
         .into_iter()
         .filter(|l| l.session_id == session_id)
     {
-        if ended(snapshot, launch.process) {
+        if ended(snapshot, launch.process)
+            && !job_leftovers::may_have_members(shared, launch.process)
+        {
             finish_launch(tools, launch.process, "exited");
         }
     }
@@ -174,7 +218,7 @@ pub(super) fn ended(snapshot: &vw_procmon::Snapshot, process: ProcessRef) -> boo
 }
 
 /// Snapshot this run's natural exits before launch cleanup removes their logs.
-pub(super) fn snapshot_exited(tools: &AgentTools, session_id: &str) {
+pub(super) fn snapshot_exited(shared: &Shared, tools: &AgentTools, session_id: &str) {
     let mut started = tools.started.lock_or_recover();
     let mut exited: Vec<ProcessRef> = started
         .iter()
@@ -189,6 +233,10 @@ pub(super) fn snapshot_exited(tools: &AgentTools, session_id: &str) {
     });
     for process in exited {
         if let Some(entry) = started.remove(&process) {
+            let held_job = job_leftovers::has_registered_job(shared, process);
+            if !held_job {
+                shared.procmon.registry().unregister_process(process);
+            }
             let code = entry.started.exited().flatten();
             retain_finished(
                 tools,
@@ -199,7 +247,9 @@ pub(super) fn snapshot_exited(tools: &AgentTools, session_id: &str) {
                     |c| format!("exited (code {c})"),
                 ),
             );
-            tools.launches.remove(process);
+            if !held_job {
+                tools.launches.remove(process);
+            }
         }
     }
 }
@@ -330,9 +380,51 @@ pub(super) fn process_stop(
     args: &Value,
 ) -> Result<Value, String> {
     let pid = pid_arg(args)?;
-    let target = known_ref(shared, tools, session_id, pid)
+    let current = current_live_launch_ref(shared, tools, session_id, pid);
+    let target = current
+        .or_else(|| known_ref(shared, tools, session_id, pid))
+        .or_else(|| finished_ref(tools, session_id, pid))
         .ok_or_else(|| format!("pid {pid} is not running"))?;
+    // A registered shell's held job survives its PID. Preserve that handle and session authority before the
+    // finished-PID path refuses a numeric signal; a listed member names the same registered shell.
+    let target = job_leftovers::named_by(shared, session_id, target)?;
+    if job_leftovers::has_registered_job(shared, target) {
+        return stop(shared, tools, session_id, target);
+    }
+    if let Some(finished) = finished_ref(tools, session_id, pid)
+        && current.is_none()
+        && !tools.started.lock_or_recover().contains_key(&finished)
+        && tools.launches.of(finished).is_none()
+    {
+        return Ok(exited_stop::reply(
+            finished,
+            shared.procmon.scan().ok().as_deref(),
+        ));
+    }
+    let reaped = tools
+        .started
+        .lock_or_recover()
+        .get(&target)
+        .is_some_and(|entry| entry.started.exited().is_some());
+    if reaped || !vw_procmon::is_alive(target) {
+        // A non-job shell has exited: nothing is signalled on a stale process identity.
+        finish_launch(tools, target, "exited");
+        return Ok(exited_stop::reply(
+            target,
+            shared.procmon.scan().ok().as_deref(),
+        ));
+    }
     stop(shared, tools, session_id, target)
+}
+
+/// A process this chat started in this run that has finished (its record is kept for the newest eight).
+fn finished_ref(tools: &AgentTools, session_id: &str, pid: u32) -> Option<ProcessRef> {
+    tools
+        .finished
+        .lock_or_recover()
+        .iter()
+        .find(|s| s.session_id == session_id && s.process.pid == pid)
+        .map(|s| s.process)
 }
 
 /// The stop answer. When something is still running the reply says so in a plain sentence, so it cannot be read
@@ -490,19 +582,50 @@ pub(super) fn process_restart(
     if launch.process != target || launch.session_id != session_id {
         return Err("The process changed since its restart was approved.".into());
     }
-    let reservation = launch
-        .port
-        .map(|port| {
-            shared
-                .procmon
-                .leases()
-                .reserve_restart(session_id, port, target)
-                .map_err(|e| e.to_string())
-        })
-        .transpose()?;
-    let stopped = stop_for(shared, tools, session_id, target, true)?;
+    if tools.launches.of(target).as_ref() != Some(&launch) {
+        return Err("The process changed since its restart was approved.".into());
+    }
+    // A held job may still contain the old server listening on this port. Keep ordinary restarts reserved before
+    // Stop, but reserve a job restart only after that exact job is confirmed gone.
+    let stop_target = job_leftovers::named_by(shared, session_id, target)?;
+    let held_job = job_leftovers::has_registered_job(shared, stop_target);
+    let reserve = || {
+        launch
+            .port
+            .map(|port| {
+                shared
+                    .procmon
+                    .leases()
+                    .reserve_restart(session_id, port, target)
+                    .map_err(|e| e.to_string())
+            })
+            .transpose()
+    };
+    let mut reservation = if held_job { None } else { reserve()? };
+    // A shell that has exited names what it left running in its job (Windows, where the job is the proof): the restart
+    // ends that, as Stop does, and the shell stays the launch and reservation identity. Without a job nothing proves
+    // that what an exited shell left running has ended, so a failed restart must not say that the old process was.
+    let unproven = !vw_procmon::is_alive(target) && !job_leftovers::has_job_proof(shared, target);
+    let stopped = stop_for(shared, tools, session_id, stop_target, true)?;
     if stopped["stopped"] != true {
         return Ok(not_restarted(stopped));
+    }
+    if held_job {
+        reservation = match reserve() {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                let mut stopped = not_restarted(stopped);
+                stopped["restartError"] = json!(error);
+                stopped["nextStep"] = json!(
+                    "The old process stopped but the new start failed. Check processes_list before trying again."
+                );
+                return Ok(stopped);
+            }
+        };
+    }
+    if stop_target != target {
+        shared.procmon.registry().unregister_process(target);
+        finish_launch(tools, target, "stopped");
     }
     let cwd = launch.cwd.to_string_lossy().into_owned();
     let mut started = match process_start(
@@ -532,10 +655,17 @@ pub(super) fn process_restart(
         Ok(started) => started,
         Err(error) => {
             let mut stopped = not_restarted(stopped);
-            stopped["restartError"] = json!(error);
-            stopped["nextStep"] = json!(
-                "The old process stopped but the new start failed. Check processes_list before trying again."
-            );
+            if unproven {
+                stopped["restartError"] = json!(error.replace(OLD_PROCESS_STOPPED, BACKGROUND_MAY_RUN));
+                stopped["nextStep"] = json!(
+                    "Programs it started in the background may still be running. Check processes_list before trying again."
+                );
+            } else {
+                stopped["restartError"] = json!(error);
+                stopped["nextStep"] = json!(
+                    "The old process stopped but the new start failed. Check processes_list before trying again."
+                );
+            }
             return Ok(stopped);
         }
     };
@@ -547,3 +677,13 @@ pub(super) fn process_restart(
 #[allow(clippy::unwrap_used)]
 #[path = "process_lifecycle_finished_tests.rs"]
 mod finished_tests;
+
+#[cfg(all(test, windows))]
+#[allow(clippy::unwrap_used)]
+#[path = "process_lifecycle_job_tests.rs"]
+mod job_tests;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+#[path = "process_lifecycle_restart_tests.rs"]
+mod restart_leftover_tests;

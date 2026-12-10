@@ -4,12 +4,14 @@
  * else on the forge's own page in the system browser (GitHub, GitLab.com, Codeberg). It names the push that
  * happens first. The core then shows one native confirmation with every value, and runs exactly that.
  * Depends on: state/git, GitModal. Called by: GitDialogs.
+ * A draft made without the branch's commits (`plan.commitsUnavailable`) says so right above the fields.
  * Invariants: nothing leaves the machine from here; the press goes to the core's `createPr`.
  */
 import { Button } from "../../components/Controls";
-import type { ReactElement } from "react";
+import { type ReactElement, useId } from "react";
 
 import type { Git, PrDialog as Dialog } from "../../state/git";
+import { TEXT } from "../../vocabulary";
 import { GitModal } from "./GitModal";
 
 /** The open PR dialog. */
@@ -25,6 +27,7 @@ export function PrDialog({
   error: string | null;
 }): ReactElement {
   const { plan } = dialog;
+  const id = useId();
   const where = plan.forge === null ? plan.remote : `${plan.forge.host}/${plan.forge.path}`;
   const action =
     plan.via === "gh"
@@ -90,18 +93,26 @@ export function PrDialog({
           {plan.push.commits === 1 ? "commit" : "commits"}) to {plan.push.remote} ({plan.push.url}).
         </p>
       )}
-      <label className="git-field">
-        <span>Title</span>
-        <input
-          data-testid="git.pr-dialog-edit-pr"
-          value={dialog.title}
-          data-dialog-initial-focus="true"
-          data-git-field="title"
-          onChange={(e) => {
-            git.editPr({ title: e.target.value });
-          }}
-        />
-      </label>
+      {plan.commitsUnavailable === true && (
+        <p className="server-note" role="status" data-detail="partial-draft">
+          {TEXT.pullRequestDraftPartial}
+        </p>
+      )}
+      <div className="key-field">
+        <label htmlFor={`${id}-title`}>Title</label>
+        <div className="key-field-row">
+          <input
+            id={`${id}-title`}
+            data-testid="git.pr-dialog-edit-pr"
+            value={dialog.title}
+            data-dialog-initial-focus="true"
+            data-git-field="title"
+            onChange={(e) => {
+              git.editPr({ title: e.target.value });
+            }}
+          />
+        </div>
+      </div>
       <label className="git-field">
         <span>
           Description
@@ -122,17 +133,20 @@ export function PrDialog({
           }}
         />
       </label>
-      <label className="git-field git-inline">
-        <span>Into</span>
-        <input
-          data-testid="git.pr-dialog-edit-pr-3"
-          value={dialog.base}
-          data-git-field="base"
-          onChange={(e) => {
-            git.editPr({ base: e.target.value });
-          }}
-        />
-      </label>
+      <div className="key-field">
+        <label htmlFor={`${id}-base`}>Into</label>
+        <div className="key-field-row">
+          <input
+            id={`${id}-base`}
+            data-testid="git.pr-dialog-edit-pr-3"
+            value={dialog.base}
+            data-git-field="base"
+            onChange={(e) => {
+              git.editPr({ base: e.target.value });
+            }}
+          />
+        </div>
+      </div>
       <label className="git-check">
         <input
           data-testid="git.pr-dialog-edit-pr-4"

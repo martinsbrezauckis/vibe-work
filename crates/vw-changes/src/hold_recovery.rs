@@ -3,6 +3,8 @@
 //! Records each `.vw-revert-hold-*` move and its file identity in `<changes_dir>/revert-holds/`,
 //! uses identity-rechecked no-replace operations to restore them, and retains unresolved records with a path notice.
 //! Final Unix name operations inherit the best-effort checks documented in `fs_no_replace`.
+//! Recovery never removes a temporary entry (`.vw-revert-*.tmp`) of an interrupted Revert: it leaves it where
+//! it is and logs it.
 //! A record is removed only after verified completion, or when there is proof no hold needs recovery.
 //! Both the scan and the normal operation keep the journal lock through that decision.
 //!
@@ -323,20 +325,45 @@ pub(super) fn inspect_recorded_entry(
     }
 }
 
-fn cleanup_recorded_temp(dir: &cap_std::fs::Dir, original: &OsStr, record: &HoldRecord) {
-    let (Some(temp_name), Some(temp_id)) = (&record.temp_name, record.temp_identity) else {
+/// Recovery never removes a temporary entry. The recorded identity only says which entry Revert meant: after a
+/// stop, a person can have edited that file in place or linked to it, and on Linux and macOS the final unlink
+/// resolves the name again, so no check binds a removal to the entry Revert created. Whatever sits at the
+/// recorded name (and is not the original now installed) is left where it is and logged: matching the record,
+/// differing from it, unreadable, or with no identity recorded. The log says what was observed, never that the
+/// entry is Revert's.
+fn keep_recorded_temp(dir: &cap_std::fs::Dir, original: &OsStr, record: &HoldRecord) {
+    let Some(temp_name) = &record.temp_name else {
         return;
     };
     let name = OsStr::new(temp_name);
     if !is_exact_temp_name(temp_name) || original.eq_ignore_ascii_case(name) {
         return;
     }
-    if let FoundEntry::Matched { file, stat, .. } =
-        inspect_recorded_entry(dir, name, Some(temp_id), None)
-        && verify_entry_matches(dir, file.as_ref(), &stat, original).is_err()
-    {
-        let _ = unlink_verified(dir, file.as_ref(), &stat, name);
-    }
+    let observed = match record.temp_identity {
+        Some(temp_id) => match inspect_recorded_entry(dir, name, Some(temp_id), None) {
+            FoundEntry::Missing => return,
+            FoundEntry::Matched { file, stat, .. } => {
+                if verify_entry_matches(dir, file.as_ref(), &stat, original).is_ok() {
+                    // Another name of the original that is installed: not a leftover.
+                    return;
+                }
+                "matches the recorded identity"
+            }
+            FoundEntry::Mismatch => "differs from the recorded identity",
+            FoundEntry::Unreadable => "could not be read",
+        },
+        None => match dir.symlink_metadata(name) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return,
+            Ok(_) => "has no recorded identity to compare",
+            Err(_) => "could not be read",
+        },
+    };
+    tracing::warn!(
+        temp = %temp_name,
+        path = %paths::display(&record.rel_path),
+        observed,
+        "changes: recovery left the entry at a recorded temporary name of an interrupted Revert as it is"
+    );
 }
 
 fn original_resolved(dir: &cap_std::fs::Dir, original: &OsStr, record: &HoldRecord) -> bool {
@@ -416,7 +443,7 @@ fn recover_record(root: &CheckedRoot, path: &Path, record: &HoldRecord) -> Resul
             }
         }
     }
-    cleanup_recorded_temp(&dir, &original, record);
+    keep_recorded_temp(&dir, &original, record);
     resolve_record(path)
 }
 

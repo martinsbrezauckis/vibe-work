@@ -28,7 +28,6 @@ use vw_platform::sync::LockRecover;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -42,9 +41,11 @@ use crate::core::Shared;
 use crate::event::CoreEvent;
 use crate::subscription::CoreSubscription;
 
-/// Default of `CoreConfig::changes_baseline_limit`: longest a baseline may take before the session's first
-/// turn is sent without one.
-pub(crate) const BASELINE_LIMIT: Duration = Duration::from_secs(15);
+#[path = "changes_baseline.rs"]
+mod baseline;
+pub(crate) use baseline::{
+    BASELINE_CEILING, BASELINE_FREE_FILES, BASELINE_LIMIT, BASELINE_PER_FILE, Listed, scaled_limit,
+};
 
 /// Requests that start or authorize work in a session folder: the baseline must exist before Vibe gets them.
 /// Run now makes the saved loop due for the next idle tick; queue resume or releasing an edit can schedule a drain.
@@ -71,6 +72,14 @@ mod retry_work_tests {
         assert!(super::starts_work("loops/run"));
         assert!(!super::starts_work("session/read"));
     }
+}
+
+/// Changes cleanup that remains after the chat action succeeded.
+pub(crate) enum CleanupIssue {
+    /// A delete or hand-off left files behind.
+    FilesRetained,
+    /// The hand-off could not read or save the comments.
+    CommentsNotMoved,
 }
 
 /// The git review of a tracked session.
@@ -705,6 +714,10 @@ mod shutdown_tests;
 #[cfg(test)]
 #[path = "changes_deadline_tests.rs"]
 mod deadline_tests;
+
+#[cfg(test)]
+#[path = "changes_scaled_limit_tests.rs"]
+mod scaled_limit_tests;
 
 impl Shared {
     /// Where the session is now and whether its agent may have worked (`Hub::ensure`'s second look).

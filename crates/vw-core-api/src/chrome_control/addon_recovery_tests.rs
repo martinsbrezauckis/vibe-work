@@ -273,7 +273,13 @@ fn first_disconnect_recovery_works_even_before_preferences_record_the_extension_
         ] {
             let mut view = view_for(state, "", browser);
             reconnecting_for(&mut view, true, browser);
-            assert_eq!(view.label, browser.words("Turn on in {browser}"));
+            // The reconnect window says so; a browser whose files show the extension off keeps "Turn on".
+            let label = if state == AddonState::Connecting {
+                "Reconnecting"
+            } else {
+                "Turn on in {browser}"
+            };
+            assert_eq!(view.label, browser.words(label), "{probe:?}");
             assert!(view.instruction.contains("Extensions page"));
             assert!(!view.instruction.contains("icon"));
             assert!(!view.instruction.contains("Check connection"));
@@ -304,11 +310,18 @@ fn a_turned_off_extension_names_chromes_re_enable_step() {
         assert!(off.instruction.contains("Re-enable"), "{}", off.instruction);
         let mut lost = view_for(AddonState::Connecting, "", browser);
         reconnecting_for(&mut lost, true, browser);
+        // A paired browser that just lost its connection says it is reconnecting by itself, then names the same
+        // step if it stays down.
         assert_eq!(
             lost.step.as_deref(),
-            Some(expected.as_str()),
+            Some(
+                browser
+                    .words("{browser} is connecting to Vibe Work again by itself. If it stays down: open {browser} extensions → Vibe Work and turn it on. If {browser} asks for new permissions, click Re-enable.")
+                    .as_str()
+            ),
             "{browser:?} lost"
         );
+        assert_eq!(lost.label, browser.words("Reconnecting"));
         assert!(
             lost.instruction.contains("Re-enable"),
             "{}",

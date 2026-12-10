@@ -1,10 +1,14 @@
 //! Places preview webviews over the main webview on `WebKitGTK`. Ported from ShellX
 //! `src-tauri/src/shellx_browser_native_layout_linux.rs:1-130` @ e38c2b5c.
 //!
-//! Why: with the `unstable` multiwebview feature, Tauri packs every webview of a window into one `GtkBox`, which
-//! divides the space between them and ignores the bounds given to a child (ShellX scar, still true for tauri
-//! 2.12.1). So the main webview is moved into a `GtkOverlay` (it keeps the whole window) and the previews go into
-//! a named `GtkFixed` layer on top of it, where explicit positions and sizes work.
+//! Why: with the `unstable` multiwebview feature, tauri-runtime-wry up to 2.12.1 packs every webview of a window into
+//! one `GtkBox`, which divides the space between them and ignores the bounds given to a child (ShellX scar). So the
+//! main webview was moved into a `GtkOverlay` (it keeps the whole window) and the previews went into a named
+//! `GtkFixed` layer on top of it, where explicit positions and sizes work. tauri-runtime-wry 2.13 puts every webview
+//! of the window into one `GtkFixed` of its own (`TauriWebviewContainer`, packed in the window's box) and places each at
+//! its bounds. That container is now the preview layer: it is named after ours, its later children stack above the main
+//! webview, and it is wrapped in the same `GtkOverlay` (the click marker of `vw-platform` draws into that overlay). The
+//! box path below stays for a window whose webviews are still packed in a `GtkBox`.
 //!
 //! Depends on: gtk, webkit2gtk (both from Tauri's own Linux stack). Called by: `engine` (inside `with_webview`, on
 //! the GTK main thread).
@@ -16,7 +20,12 @@ use gtk::prelude::*;
 
 const OVERLAY_NAME: &str = "vw-preview-overlay";
 const LAYER_NAME: &str = "vw-preview-layer";
+/// Set only after the preview layer has been installed in our overlay.
+const PREPARED_LAYER_CLASS: &str = "vw-preview-prepared-layer";
 const FULL_SCREEN: &str = "vw-page-full-screen";
+/// Marks a webview that `place` has put in the layer; only these are allocated exactly by the layer's hook (the main
+/// webview of Tauri's container is sized by Tauri).
+const PREVIEW_CLASS: &str = "vw-preview";
 
 /// Integer pixel geometry for GTK (`x`, `y`, `width`, `height`).
 pub(crate) type Geometry = (i32, i32, i32, i32);
@@ -179,6 +188,89 @@ pub(crate) fn geometry(bounds: vw_preview::Rect) -> Result<Geometry, String> {
     ))
 }
 
+/// GTK emits `size-allocate` after `GtkFixed`'s default allocator has assigned its children. Restore each explicit request on
+/// every later window resize and tab transition, including GTK-visible parked views.
+fn install_exact_allocation(layer: &gtk::Fixed) {
+    layer.connect_size_allocate(|fixed, _| {
+        for child in fixed.children() {
+            if child.is::<webkit2gtk::WebView>() && child.style_context().has_class(PREVIEW_CLASS) {
+                trace_layout("before-exact-allocation", &child, None);
+                allocate_exact(fixed, &child);
+                trace_layout("after-fixed-allocation", &child, None);
+            }
+        }
+    });
+}
+
+/// Names Tauri's window container during preparation. Placement cannot adopt an arbitrary unnamed fixed.
+fn adopt_layer(fixed: &gtk::Fixed) -> Result<(), String> {
+    let name = fixed.widget_name();
+    if name == LAYER_NAME {
+        return Ok(());
+    }
+    // GTK reports a widget without a name by its type name.
+    if name.as_str() != fixed.type_().name() {
+        return Err("the preview sits in a GTK layer Vibe Work did not create".to_owned());
+    }
+    fixed.set_widget_name(LAYER_NAME);
+    install_exact_allocation(fixed);
+    Ok(())
+}
+
+/// Requires the layer installed by `prepare_container` or `layer_in`, inside our overlay.
+fn require_prepared_layer(fixed: &gtk::Fixed) -> Result<(), String> {
+    let prepared = fixed.widget_name() == LAYER_NAME
+        && fixed.style_context().has_class(PREPARED_LAYER_CLASS)
+        && fixed.parent().is_some_and(|parent| {
+            parent.is::<gtk::Overlay>() && parent.widget_name() == OVERLAY_NAME
+        });
+    if prepared {
+        Ok(())
+    } else {
+        Err("the preview sits in a GTK layer Vibe Work did not create".to_owned())
+    }
+}
+
+/// Tauri 2.13: the main webview sits in the window's webview container. Names the container as the preview layer and wraps
+/// it in the preview overlay, in the container's place in the window's box (once; later calls find the overlay).
+fn prepare_container(main: &webkit2gtk::WebView, container: &gtk::Fixed) -> Result<(), String> {
+    adopt_layer(container)?;
+    let holder = container
+        .parent()
+        .ok_or_else(|| "Tauri's webview container has no GTK parent".to_owned())?;
+    if holder.is::<gtk::Overlay>() {
+        return if holder.widget_name() == OVERLAY_NAME {
+            container.style_context().add_class(PREPARED_LAYER_CLASS);
+            Ok(())
+        } else {
+            Err("the webview container sits in an overlay Vibe Work did not create".to_owned())
+        };
+    }
+    let vbox = holder
+        .downcast::<gtk::Box>()
+        .map_err(|_| "the webview container's GTK parent is not Tauri's box".to_owned())?;
+    let position = vbox
+        .children()
+        .iter()
+        .position(|child| child == container.upcast_ref::<gtk::Widget>())
+        .ok_or_else(|| "the webview container is not in Tauri's box".to_owned())?;
+    let overlay = gtk::Overlay::new();
+    overlay.set_widget_name(OVERLAY_NAME);
+    // Moving the container out of the box drops the window's focus widget (it is unparented for a moment): give it
+    // back, so creating the first preview never takes the focus from the app's UI main webview.
+    let focused = main.is_focus();
+    vbox.remove(container);
+    overlay.add(container);
+    vbox.pack_start(&overlay, true, true, 0);
+    vbox.reorder_child(&overlay, i32::try_from(position).unwrap_or(0));
+    overlay.show();
+    if focused {
+        main.grab_focus();
+    }
+    container.style_context().add_class(PREPARED_LAYER_CLASS);
+    Ok(())
+}
+
 /// Puts `engine` into the preview layer (creating the overlay on first use) at `geometry`.
 pub(crate) fn place(engine: &webkit2gtk::WebView, geometry: Geometry) -> Result<(), String> {
     let (x, y, width, height) = geometry;
@@ -186,9 +278,8 @@ pub(crate) fn place(engine: &webkit2gtk::WebView, geometry: Geometry) -> Result<
         .parent()
         .ok_or_else(|| "the preview has no GTK parent".to_owned())?;
     let layer = if let Ok(fixed) = parent.clone().downcast::<gtk::Fixed>() {
-        if fixed.widget_name() != LAYER_NAME {
-            return Err("the preview sits in a GTK layer Vibe Work did not create".to_owned());
-        }
+        // Only a layer already prepared around the main webview may hold a preview.
+        require_prepared_layer(&fixed)?;
         fixed
     } else {
         let vbox = parent
@@ -199,6 +290,7 @@ pub(crate) fn place(engine: &webkit2gtk::WebView, geometry: Geometry) -> Result<
         layer.put(engine, x, y);
         layer
     };
+    engine.style_context().add_class(PREVIEW_CLASS);
     trace_layout("before-place", engine.upcast_ref(), Some(geometry));
     // A GtkWidget that is not GTK-visible ignores size_allocate. Keep it unmapped while making it visible,
     // including after reparenting (which resets child-visible), then give it the new size before mapping it.
@@ -303,10 +395,14 @@ fn layer_in(vbox: &gtk::Box, engine: Option<&webkit2gtk::WebView>) -> Result<gtk
                 .filter(|child| child.widget_name() == LAYER_NAME)
                 .collect();
             match layers.as_slice() {
-                [layer] => layer
-                    .clone()
-                    .downcast::<gtk::Fixed>()
-                    .map_err(|_| "the preview layer has the wrong GTK type".to_owned()),
+                [layer] => {
+                    let fixed = layer
+                        .clone()
+                        .downcast::<gtk::Fixed>()
+                        .map_err(|_| "the preview layer has the wrong GTK type".to_owned())?;
+                    require_prepared_layer(&fixed)?;
+                    Ok(fixed)
+                }
                 _ => Err("the preview overlay has no unique layer".to_owned()),
             }
         }
@@ -330,15 +426,7 @@ fn layer_in(vbox: &gtk::Box, engine: Option<&webkit2gtk::WebView>) -> Result<gtk
             fixed.set_vexpand(true);
             // GTK emits this after GtkFixed's default allocator has assigned its children. Restore each explicit
             // request on every later window resize and tab transition, including GTK-visible parked views.
-            fixed.connect_size_allocate(|fixed, _| {
-                for child in fixed.children() {
-                    if child.is::<webkit2gtk::WebView>() {
-                        trace_layout("before-exact-allocation", &child, None);
-                        allocate_exact(fixed, &child);
-                        trace_layout("after-fixed-allocation", &child, None);
-                    }
-                }
-            });
+            install_exact_allocation(&fixed);
             // Moving the main webview out of the box drops the window's focus widget (it is unparented for a
             // moment): give it back, so creating the first preview never takes the focus from the app's UI
             // main webview.
@@ -353,6 +441,7 @@ fn layer_in(vbox: &gtk::Box, engine: Option<&webkit2gtk::WebView>) -> Result<gtk
             vbox.reorder_child(&overlay, i32::try_from(*position).unwrap_or(0));
             fixed.show();
             overlay.show();
+            fixed.style_context().add_class(PREPARED_LAYER_CLASS);
             if focused {
                 main.grab_focus();
             }
@@ -364,9 +453,14 @@ fn layer_in(vbox: &gtk::Box, engine: Option<&webkit2gtk::WebView>) -> Result<gtk
 
 /// Installs the overlay before the main page's first paint, avoiding a later unrealize/reparent flash.
 pub(crate) fn prepare(main: &webkit2gtk::WebView) -> Result<(), String> {
-    let vbox = main
+    let parent = main
         .parent()
-        .and_then(|parent| parent.downcast::<gtk::Box>().ok())
-        .ok_or_else(|| "the main webview's GTK parent is not Tauri's box".to_owned())?;
+        .ok_or_else(|| "the main webview has no GTK parent".to_owned())?;
+    if let Ok(container) = parent.clone().downcast::<gtk::Fixed>() {
+        return prepare_container(main, &container);
+    }
+    let vbox = parent.downcast::<gtk::Box>().map_err(|_| {
+        "the main webview's GTK parent is neither Tauri's webview container nor its box".to_owned()
+    })?;
     layer_in(&vbox, None).map(|_| ())
 }

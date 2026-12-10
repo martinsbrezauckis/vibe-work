@@ -32,10 +32,18 @@ impl Host {
         &self,
         inbox: &crate::hand_over::HandOverInbox,
     ) -> Result<Vec<crate::hand_over::HandOverView>, CoreError> {
-        let core = self.core_or_unavailable()?;
+        let core = self.core_or_unavailable().map_err(|mut error| {
+            // A restart would not name what waits when the names could not be written: say it now.
+            error.message =
+                crate::hand_over::with_unsaved_names(&error.message, &inbox.unsaved_names());
+            error
+        })?;
         let mut views = Vec::new();
-        for hand_over in inbox.take() {
-            views.push(crate::hand_over::HandOverView::read(hand_over, core).await);
+        let (batch, hand_overs) = inbox.take_batch();
+        for hand_over in hand_overs {
+            let mut view = crate::hand_over::HandOverView::read(hand_over, core).await;
+            view.batch = batch;
+            views.push(view);
         }
         Ok(views)
     }

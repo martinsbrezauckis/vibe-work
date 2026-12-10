@@ -51,14 +51,16 @@ pub fn desktop_attention(app: AppHandle, count: u32) -> tauri::Result<()> {
             cfg!(target_os = "macos"),
             count > 0,
         );
-        tray.set_icon_with_as_template(
-            Some(tauri::image::Image::new_owned(
-                marked,
-                normal.width(),
-                normal.height(),
-            )),
-            cfg!(target_os = "macos"),
-        )?;
+        let icon = Some(tauri::image::Image::new_owned(
+            marked,
+            normal.width(),
+            normal.height(),
+        ));
+        // macOS draws the icon as a template (the menu bar recolours it); Windows shows it as it is.
+        #[cfg(target_os = "macos")]
+        tray.set_icon_templated(icon)?;
+        #[cfg(not(target_os = "macos"))]
+        tray.set_icon(icon)?;
         tray.set_tooltip(Some(vw_host::attention::description(count)))?;
     }
     Ok(())

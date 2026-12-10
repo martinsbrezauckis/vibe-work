@@ -48,7 +48,9 @@ export function YourChromeSettings({
           ? "Extension version unknown"
           : view?.setup.extensionLeft === true || view?.setup.extensionRestart === true
             ? wording(TEXT.browserExtensionStillThere, { browser })
-            : view?.setup.state === "notSetUp" || view?.setup.state === "absent"
+            : view?.setup.state === "notSetUp" ||
+                view?.setup.state === "absent" ||
+                addon.state === "connecting"
               ? null
               : `Extension not found in ${browser}`;
   return (

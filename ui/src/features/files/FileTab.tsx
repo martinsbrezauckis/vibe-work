@@ -31,7 +31,7 @@ import { useShellState } from "../shell/hooks";
 const FileEditor = lazy(() => import("./FileEditor").then((m) => ({ default: m.FileEditor })));
 import { FileFindBar, useFileFindLine } from "./FileFindBar";
 import { BinaryView, ImageView, MarkdownView, TextView } from "./FileViews";
-import { sizeText } from "./model/kinds";
+import { sizeText } from "../../state/sizeText";
 import type { EditorHandle } from "../editor/CodeEditor";
 import { SelectedChatDiagramOpener } from "../diagram/OpenerProvider";
 import { EditorWorkspace } from "./EditorWorkspace";

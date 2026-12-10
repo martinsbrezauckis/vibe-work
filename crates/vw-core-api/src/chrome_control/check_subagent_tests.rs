@@ -26,7 +26,7 @@ async fn a_child_names_the_builtin_and_main_chat_routes_even_with_a_mode() {
             assert_eq!(
                 error,
                 format!(
-                    "Not run: subagents cannot use {}. Use Vibe Work's built-in browser (browser_read / browser_act) instead, or ask the main chat for steps in {}.",
+                    "Not run: subagents cannot use {}. Use the Vibe Work browser (browser_read / browser_act) instead, or ask the main chat for steps in {}.",
                     browser.name(),
                     browser.name()
                 )
@@ -146,7 +146,7 @@ async fn a_child_hook_cannot_borrow_the_main_chats_browser_authority() {
                 assert_eq!(
                     result["reason"],
                     format!(
-                        "Not run: subagents cannot use {}. Use Vibe Work's built-in browser (browser_read / browser_act) instead, or ask the main chat for steps in {}.",
+                        "Not run: subagents cannot use {}. Use the Vibe Work browser (browser_read / browser_act) instead, or ask the main chat for steps in {}.",
                         super::super::agent_browser::Browser::from_profile(profile).name(),
                         super::super::agent_browser::Browser::from_profile(profile).name()
                     )

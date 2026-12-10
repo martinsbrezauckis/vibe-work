@@ -11,6 +11,43 @@ use vw_supervisor::{NoSecret, Supervisor, SupervisorConfig};
 use super::Channels;
 
 #[tokio::test]
+async fn a_failed_credential_mint_refuses_a_new_session_before_forwarding() {
+    let fixture = crate::feature_test_core::Fixture::new().await;
+    let tools = fixture.core.shared.agent_tools.as_ref().unwrap();
+    tools
+        .fail_next_mint
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let error = fixture
+        .core
+        .shared
+        .channels
+        .request("session/start", json!({"agentConfig": {}}))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, RpcError::Local { .. }), "{error:?}");
+    let mapped = crate::CoreError::from_rpc("session/start", &error);
+    assert_eq!(mapped.code, crate::ErrorCode::ServerUnavailable);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn a_session_open_without_an_injected_registration_is_refused_locally() {
+    let fixture = crate::feature_test_core::Fixture::new().await;
+    // Missing sessionId makes injection return None. A failed credential mint uses that same result.
+    let error = fixture
+        .core
+        .shared
+        .channels
+        .request("session/resume", json!({}))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, RpcError::Local { .. }), "{error:?}");
+    let mapped = crate::CoreError::from_rpc("session/resume", &error);
+    assert_eq!(mapped.code, crate::ErrorCode::ServerUnavailable);
+    fixture.finish().await;
+}
+
+#[tokio::test]
 async fn background_stop_with_no_original_channel_never_falls_back_to_lobby() {
     let core = crate::offline_core::start("stop-no-lobby-fallback").await;
     assert!(!core.shared.channels.has_channel("original"));

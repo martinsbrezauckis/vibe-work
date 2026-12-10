@@ -83,13 +83,32 @@ impl KeyService {
     /// vault stays unlocked (and keeps its key) until the quit.
     ///
     /// # Errors
-    /// [`KeyError::Settings`] when the file cannot be written (the switch is unchanged then).
+    /// [`KeyError::Settings`] when the file cannot be written (the switch is unchanged then, or, when that happens
+    /// while taking the switch back after a refused copy delete, the switch stays as the file says);
+    /// [`KeyError::NetworkKeyCopy`] when turning it on and the credential store keeps its copy of the network
+    /// settings key (the switch is unchanged then: that copy exists only while the switch is off).
     pub fn set_lock_on_quit(&self, on: bool) -> Result<(), KeyError> {
+        let before = self.lock_on_quit();
         self.vault_settings.set_lock_on_quit(on)?;
         self.lock_on_quit
             .store(on, std::sync::atomic::Ordering::SeqCst);
         // The network check key's copy exists only while the switch is off (`network`).
-        crate::network::switch_changed(&self.vault, on);
+        if let Err(error) = crate::network::switch_changed(&self.vault, on) {
+            match self.vault_settings.set_lock_on_quit(before) {
+                Ok(()) => {
+                    self.lock_on_quit
+                        .store(before, std::sync::atomic::Ordering::SeqCst);
+                    return Err(error);
+                }
+                Err(restore) => {
+                    // The file still says `on`, so the switch in memory keeps agreeing with it (the copy is deleted
+                    // again at the quit and at the next start); the person is told the setting could not be saved.
+                    warn!(%error, "key service: the network settings key copy was not deleted, and the earlier lock-on-quit setting was not written back");
+                    self.changed();
+                    return Err(restore);
+                }
+            }
+        }
         self.changed();
         Ok(())
     }

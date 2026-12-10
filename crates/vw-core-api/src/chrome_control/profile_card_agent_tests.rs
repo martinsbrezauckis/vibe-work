@@ -236,7 +236,7 @@ async fn a_card_pick_is_a_default_until_first_actual_use() {
     .unwrap_err();
     assert!(
         refused.contains("Close that browser session first")
-            && refused.contains("built-in browser in parallel"),
+            && refused.contains("Vibe Work browser in parallel"),
         "{refused}"
     );
     for wrong in ["another chat", "another browser profile", "work@"] {
@@ -247,7 +247,7 @@ async fn a_card_pick_is_a_default_until_first_actual_use() {
         .unwrap_err();
     assert!(
         person.contains("Close that browser session first")
-            && person.contains("built-in browser in parallel"),
+            && person.contains("Vibe Work browser in parallel"),
         "{person}"
     );
     assert!(!person.contains("profileId"), "{person}");

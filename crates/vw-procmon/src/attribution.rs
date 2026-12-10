@@ -4,11 +4,13 @@
 //! Depends on: `types`, `registry`, `text`. Called by: `monitor`, `stop`, `explain`, tests (synthetic
 //! snapshots). Rules:
 //! 1. Not ours by OS user, or unreadable = "other app". Never a session.
-//! 2. Facts: registered by us (pid + start token), re-attached from the ledger, descending from such a
+//! 2. Facts: registered by us (with a live original Unix witness), re-attached from the ledger, descending from such a
 //!    process, or (Linux, macOS) a member of the POSIX session a registered, live session leader created (a terminal
 //!    shell): a process can leave a session but never join one, so `(cmd &)` or `nohup cmd &` in a chat's
 //!    terminal stays that chat's after the shell stops being its parent. Inference: cwd inside a session folder (deepest folder wins), a parent attributed to a
-//!    session, or membership in a registered process group (any same-user process can join a group).
+//!    session, or membership in a registered process group (any same-user process can join a group). On Windows the
+//!    shell of `process_start` is started in a Job Object that nothing can join from outside: the processes in it
+//!    are facts, also after the shell exited (`jobs`).
 //! 3. Owner = the single session of the facts tier, else of the inference tier; two or more = ambiguous =
 //!    "other app" with all candidates listed.
 //! 4. A URL in a session's output corroborates only; alone it never makes an owner (a session whose server
@@ -26,6 +28,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::jobs::{JobRef, ShellJob};
 use crate::registry::{OwnProcess, ProcessClass, ProcessGroup};
 use crate::text::local_urls;
 use crate::types::{ProcessInfo, ProcessRef, Snapshot, SocketListener};
@@ -77,6 +80,8 @@ pub struct Inputs {
     pub adopted: Vec<Adopted>,
     /// The running `vibe-app-server` processes: their descendants were started by Vibe (agent class).
     pub vibe_servers: Vec<ProcessRef>,
+    /// The Job Objects the registered agent shells were started in (Windows), asked when attribution is prepared.
+    pub jobs: Vec<ShellJob>,
 }
 
 /// Who owns a process or port.
@@ -148,6 +153,15 @@ pub enum Evidence {
         session_id: String,
         /// The group.
         pgid: u32,
+    },
+    /// It is in the Job Object a registered agent shell was started in (Windows). Nothing can join a job from outside,
+    /// so this is a fact like descent, and it holds after the shell has exited.
+    #[serde(rename_all = "camelCase")]
+    RegisteredJob {
+        /// Session.
+        session_id: String,
+        /// The registered shell the job was made for.
+        shell_pid: u32,
     },
     /// Re-attached from the ledger after a restart (it, or an ancestor).
     #[serde(rename_all = "camelCase")]
@@ -233,22 +247,59 @@ pub struct AttributedListener {
     pub attributed: Attributed,
 }
 
+/// What the job of one registered agent shell held when the attribution was prepared (after the scan it uses).
+pub(crate) struct LiveJob<'a> {
+    /// The registered shell.
+    pub(crate) own: &'a OwnProcess,
+    /// The job.
+    pub(crate) job: JobRef,
+    /// The pids in the job at that moment.
+    pub(crate) pids: BTreeSet<u32>,
+}
+
 /// Attributes every process and listener of `snapshot`.
 pub struct Attribution<'a> {
     snapshot: &'a Snapshot,
     inputs: &'a Inputs,
     memo: HashMap<u32, Attributed>,
+    jobs: Vec<LiveJob<'a>>,
 }
 
 impl<'a> Attribution<'a> {
     /// Prepares attribution over one snapshot.
     #[must_use]
     pub fn new(snapshot: &'a Snapshot, inputs: &'a Inputs) -> Self {
+        // The jobs are asked now, after the scan they are read with: a job that cannot be asked names nothing.
+        let jobs = inputs
+            .own
+            .iter()
+            .filter(|own| own.class == ProcessClass::Agent)
+            .filter_map(|own| {
+                let ShellJob { job, .. } = inputs.jobs.iter().find(|j| j.shell == own.process)?;
+                Some(LiveJob {
+                    own,
+                    job: job.clone(),
+                    pids: job.members()?.into_iter().collect(),
+                })
+            })
+            .collect();
         Self {
             snapshot,
             inputs,
             memo: HashMap::new(),
+            jobs,
         }
+    }
+
+    /// The live job, of a registered agent shell, whose member list holds the process `pid` of this scan. The list is
+    /// the proof; the scan only has to show a process that may be a member (`jobs::may_be_member`).
+    pub(crate) fn job_holding(&self, pid: u32) -> Option<&LiveJob<'a>> {
+        let info = self.snapshot.alive(pid)?;
+        self.jobs.iter().find(|live| {
+            live.pids.contains(&pid)
+                && (pid == live.own.process.pid
+                    || crate::jobs::may_be_member(self.snapshot, live.own.process, info))
+        })
     }
 
     /// The attribution of `pid` (memoized).
@@ -427,6 +478,19 @@ impl<'a> Attribution<'a> {
                     evidence.push(Evidence::RegisteredAncestor {
                         session_id: s.clone(),
                         ancestor_pid: own.process.pid,
+                    });
+                }
+                provenance.get_or_insert(own.class);
+            } else if let Some(live) = self.job_holding(info.pid)
+                && live.own.process == own.process
+            {
+                // Windows: in the job the registered shell was started in; no process can join a job from
+                // outside, and it holds after the shell has exited (descent does not).
+                if let Some(s) = &own.session_id {
+                    facts.insert(s.clone());
+                    evidence.push(Evidence::RegisteredJob {
+                        session_id: s.clone(),
+                        shell_pid: own.process.pid,
                     });
                 }
                 provenance.get_or_insert(own.class);

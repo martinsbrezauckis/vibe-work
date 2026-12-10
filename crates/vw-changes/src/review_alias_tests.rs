@@ -4,6 +4,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{Target, revert_with_case};
+use crate::not_run::not_run;
 use crate::{Baseline, SessionDir};
 
 /// These scenarios need two names that differ only in case to be two files (a case-sensitive file system);
@@ -85,7 +86,9 @@ impl Drop for Fixture {
 #[test]
 fn ambiguous_case_alias_is_refused_for_one_file() {
     if !names_are_case_sensitive() {
-        println!("SKIPPED names that differ only in case are one file on this file system");
+        not_run!(
+            "needs a case-sensitive file system: names that differ only in case are one file on this one"
+        );
         return;
     }
     let (f, baseline) = Fixture::new();
@@ -110,7 +113,9 @@ fn ambiguous_case_alias_is_refused_for_one_file() {
 #[test]
 fn ambiguous_case_alias_is_refused_before_revert_all_writes() {
     if !names_are_case_sensitive() {
-        println!("SKIPPED names that differ only in case are one file on this file system");
+        not_run!(
+            "needs a case-sensitive file system: names that differ only in case are one file on this one"
+        );
         return;
     }
     let (f, baseline) = Fixture::new();
@@ -131,7 +136,9 @@ fn ambiguous_case_alias_is_refused_before_revert_all_writes() {
 #[test]
 fn shared_file_identity_is_refused_even_on_case_sensitive_filesystems() {
     if !names_are_case_sensitive() {
-        println!("SKIPPED names that differ only in case are one file on this file system");
+        not_run!(
+            "needs a case-sensitive file system: names that differ only in case are one file on this one"
+        );
         return;
     }
     let (f, baseline) = Fixture::new();
@@ -157,7 +164,9 @@ fn shared_file_identity_is_refused_even_on_case_sensitive_filesystems() {
 #[test]
 fn distinct_case_sensitive_paths_can_be_reverted() {
     if !names_are_case_sensitive() {
-        println!("SKIPPED names that differ only in case are one file on this file system");
+        not_run!(
+            "needs a case-sensitive file system: names that differ only in case are one file on this one"
+        );
         return;
     }
     let (f, baseline) = Fixture::new();
@@ -178,7 +187,9 @@ fn distinct_case_sensitive_paths_can_be_reverted() {
 #[test]
 fn a_new_name_sharing_an_unchanged_baseline_file_is_not_deleted() {
     if !names_are_case_sensitive() {
-        println!("SKIPPED names that differ only in case are one file on this file system");
+        not_run!(
+            "needs a case-sensitive file system: names that differ only in case are one file on this one"
+        );
         return;
     }
     let (f, baseline) = Fixture::new();

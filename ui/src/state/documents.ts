@@ -309,13 +309,25 @@ export function createDocuments(deps: {
       reading.set(id, pending);
       return pending;
     },
-    /** Removes a document chip (and the core's copy). */
+    /**
+     * Removes a document chip and the core's copy. The chip and its context go only after the core has answered; when
+     * it refuses, both stay and the composer says so.
+     */
     async remove(sessionId: string, id: string): Promise<void> {
+      const name =
+        saved.get(id)?.document.name ??
+        store.get().chips[sessionId]?.find((d) => d.id === id)?.name ??
+        "the attachment";
+      try {
+        await request(origin, { op: "remove", id });
+      } catch (thrown) {
+        composer.note(sessionId, `Not removed: ${name}: ${toCallError(thrown).error.message}`);
+        return;
+      }
       const item = saved.get(id);
       saved.delete(id);
       if (item !== undefined) composer.removeContext(item.sessionId, item.contextId);
       dropChip(sessionId, id);
-      await request(origin, { op: "remove", id }).catch(() => undefined);
     },
     /** Puts a PNG/JPEG/WebP/GIF document into the message as a picture instead of reading it. */
     async asPicture(sessionId: string, id: string): Promise<boolean> {
@@ -396,12 +408,19 @@ export function createDocuments(deps: {
 
   const release = (
     id: string,
-    item: { sessionId: string; pending: boolean; path: string | null },
+    item: { sessionId: string; pending: boolean; path: string | null; document: DocumentView },
     sent = false,
   ): void => {
     saved.delete(id);
     dropChip(item.sessionId, id);
-    void request("ui", { op: sent ? "release" : "remove", id }).catch(() => undefined);
+    void request("ui", { op: sent ? "release" : "remove", id }).catch((thrown: unknown) => {
+      // Releasing the copy of a sent message needs no word; a removal the core refused is said, as Remove says it.
+      if (!sent)
+        composer.note(
+          item.sessionId,
+          `Not removed: ${item.document.name}: ${toCallError(thrown).error.message}`,
+        );
+    });
   };
   composer.setContentTaken((sessionId, context) => {
     for (const item of saved.values())

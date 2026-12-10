@@ -216,6 +216,22 @@ impl Fields<'_> {
         *text = withhold_text(self.0, text);
     }
 
+    /// An id field: the id of an item the app made, as the whole field, keeps every part of it (it is no value, and an
+    /// agent needs the id it was given). Any other text in an id field, an imported item's id included, is guarded as
+    /// text.
+    fn id(&self, id: &mut String) {
+        if !vw_secrets::is_app_id(id) {
+            self.text(id);
+        }
+    }
+
+    /// The kind field takes two fixed words ([`vw_vault::project_secret::KIND_WORDS`]) and is left alone then.
+    fn kind(&self, kind: &mut String) {
+        if !vw_vault::project_secret::KIND_WORDS.contains(&kind.as_str()) {
+            self.text(kind);
+        }
+    }
+
     fn optional(&self, text: &mut Option<String>) {
         if let Some(text) = text {
             self.text(text);
@@ -248,9 +264,9 @@ impl Fields<'_> {
             label,
             updated_ms: _,
         } = secret;
-        for text in [id, name, kind] {
-            self.text(text);
-        }
+        self.id(id);
+        self.text(name);
+        self.kind(kind);
         self.optional(marker);
         for text in fields {
             self.text(text);
@@ -273,7 +289,8 @@ impl Fields<'_> {
             project_permission: _,
             project_permissions,
         } = login;
-        for text in [id, name, origin, username] {
+        self.id(id);
+        for text in [name, origin, username] {
             self.text(text);
         }
         self.optional(marker);
@@ -293,7 +310,8 @@ impl Fields<'_> {
             created_ms: _,
             last_used_ms: _,
         } = grant;
-        for text in [id, server, address, header, secret_name, secret_id, state] {
+        self.id(secret_id);
+        for text in [id, server, address, header, secret_name, state] {
             self.text(text);
         }
     }
@@ -308,7 +326,8 @@ impl Fields<'_> {
             uses: _,
             last_used_ms: _,
         } = grant;
-        for text in [id, login_id, login_name, origin] {
+        self.id(login_id);
+        for text in [id, login_name, origin] {
             self.text(text);
         }
     }

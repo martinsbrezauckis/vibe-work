@@ -28,8 +28,20 @@ function field(value: JsonValue | undefined, key: string): JsonValue | undefined
     : undefined;
 }
 
-/** Where a rewind restores the draft and reports incomplete file restores. */
-export type RewindDestination = { composer: Pick<ComposerStore, "putBack">; toasts: Toasts };
+/** Reports the local Changes result of moving a conversation to a new chat. */
+export function handoffCleanupNotice(result: JsonValue | undefined): string | null {
+  if (field(result, "vwCommentsNotMoved") === true)
+    return "The chat was handed over, but its diff comments could not be moved to the new chat.";
+  if (field(result, "vwCleanupIncomplete") === true)
+    return "The chat was handed over, but its diff comments could not be removed from the old chat.";
+  return null;
+}
+
+/** Where a rewind restores the draft and reports incomplete file work. */
+export type RewindDestination = {
+  composer: Pick<ComposerStore, "putBack" | "note">;
+  toasts: Toasts;
+};
 
 /** Restores reply text literally, including messages originally written by another client. */
 export function restoreRewindReply(
@@ -40,6 +52,8 @@ export function restoreRewindReply(
   const message = field(result.detail, "message");
   const failed = field(result.detail, "restoreErrors");
   if (typeof message === "string") composer.putBack(result.snapshot.sessionId, message);
+  const notice = handoffCleanupNotice(result.detail);
+  if (notice !== null) composer.note(result.snapshot.sessionId, notice);
   if (Array.isArray(failed) && failed.length > 0)
     toasts.push({
       kind: "error",

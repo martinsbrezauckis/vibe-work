@@ -189,6 +189,9 @@ export function createTauriClient(): CoreClient {
         };
       },
       take: () => call<HandOverView[]>("hand_over_take", {}),
+      shown: async (batches) => {
+        await call<HandOverView[]>("hand_over_take", { shown: [...batches] });
+      },
     },
     sendTo: (request) => call<SendToView>("send_to", { request }),
     cliSharing: (share) => call<CliSharingView>("cli_sharing", { share: share ?? null }),

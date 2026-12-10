@@ -21,7 +21,8 @@ use crate::error::ChangesError;
 #[cfg(test)]
 use crate::files::{AFTER_DELETE_CHECK, AFTER_WRITE_CHECK, WriteCheckHook};
 use crate::files::{
-    CheckedRoot, NEXT_TEMP, Watch, link_create_error, make_symlink, parent, write_new,
+    CheckedRoot, Created, NEXT_TEMP, Watch, link_create_error, link_text, make_symlink, parent,
+    write_new,
 };
 use crate::hold_recovery::{
     FoundEntry, JournalGuard, hold_rel_display, inspect_recorded_entry, symlink_identity,
@@ -80,12 +81,14 @@ impl<'a> Expected<'a> {
 }
 
 // Test seams: `AFTER_HOLD_CHECK` runs after moving the target to hold and before verification;
-// `AFTER_VERIFY_CHECK` runs after verification and before the final placement, deletion, or restore.
+// `AFTER_VERIFY_CHECK` runs after verification and before the final placement, deletion, or restore;
+// `AFTER_TEMP_WRITTEN` runs after the temporary entry was created and before it is reopened.
 #[cfg(test)]
 thread_local! {
     pub(crate) static AFTER_HOLD_CHECK: WriteCheckHook = const { std::cell::RefCell::new(None) };
     pub(crate) static AFTER_VERIFY_CHECK: WriteCheckHook = const { std::cell::RefCell::new(None) };
     pub(crate) static FAIL_NEXT_HOLD_UNLINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static AFTER_TEMP_WRITTEN: WriteCheckHook = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -150,12 +153,54 @@ struct TempEntry {
     name: String,
     file: Option<File>,
     stat: EntryStat,
+    /// The identity read from the handle that created the entry (for a link on Unix: right after the creation).
     identity: Option<(u64, u64)>,
+    /// What Revert wrote: the entry is Revert's only while it still matches (see [`Created`]).
+    proof: Created,
+    is_link: bool,
+}
+
+/// Logs the entry at a temporary name that Revert leaves where it is, and why. Revert never removes a temporary
+/// entry on a failure path: once the creating handle is closed, no check can bind a removal to the entry Revert
+/// created (a person can edit it in place, add a hard link, or the final unlink can resolve the name to another
+/// file). The wording does not call the entry Revert's: after a refusal it may be someone else's.
+fn log_kept_temp(name: &str, rel: &[u8], reason: &str) {
+    tracing::warn!(
+        temp = %name,
+        path = %paths::display(rel),
+        reason,
+        "changes: Revert left the entry at its temporary name as it is"
+    );
 }
 
 impl TempEntry {
-    fn discard(self, dir: &cap_std::fs::Dir) {
-        let _ = unlink_verified(dir, self.file.as_ref(), &self.stat, OsStr::new(&self.name));
+    /// Leaves the temporary entry where it is and logs it with the reason Revert stopped.
+    fn keep(self, rel: &[u8], reason: &str) {
+        log_kept_temp(&self.name, rel, reason);
+    }
+
+    /// True while the entry at the name still is the entry Revert created and still holds exactly the bytes it
+    /// wrote: the creation identity, no other name, the written length and digest read through the held handle,
+    /// and metadata unchanged around the read. A link is checked through its creating handle (Windows) or by
+    /// name (Unix: metadata and link text).
+    fn is_unchanged(&self, dir: &cap_std::fs::Dir) -> bool {
+        let name = OsStr::new(&self.name);
+        match (&self.file, self.is_link) {
+            (Some(file), false) => {
+                self.proof
+                    .verify_file(file)
+                    .is_ok_and(|stat| stat == self.stat)
+                    && verify_entry_matches(dir, Some(file), &self.stat, name).is_ok()
+            }
+            (Some(link), true) => verify_entry_matches(dir, Some(link), &self.stat, name).is_ok(),
+            (None, true) => {
+                verify_entry_matches(dir, None, &self.stat, name).is_ok()
+                    && dir
+                        .read_link(name)
+                        .is_ok_and(|target| self.proof.link_text_matches(&link_text(&target)))
+            }
+            (None, false) => false,
+        }
     }
 }
 
@@ -166,47 +211,82 @@ fn create_temp(
     bytes: &[u8],
     mode: &str,
 ) -> Result<TempEntry, ChangesError> {
+    let stale = || ChangesError::Stale {
+        path: paths::display(rel),
+    };
     for _ in 0..1000 {
         let tmp = temp_name();
         let created = if mode == "120000" {
-            make_symlink(dir, full, bytes, &tmp)
+            make_symlink(dir, full, bytes, &tmp).map(|link| (link, None))
         } else {
-            write_new(dir, &tmp, bytes, mode == "100755").map(|()| None)
+            write_new(dir, &tmp, bytes, mode == "100755").map(|written| (None, Some(written)))
         };
         match created {
-            Ok(link) => {
-                if mode == "120000" {
-                    let stat = if let Some(handle) = &link {
-                        stat_handle(handle)
-                    } else {
-                        stat_entry(dir, OsStr::new(&tmp))
-                    }
-                    .map_err(|error| {
-                        crate::files::link_preflight::link_write_cleanup(
+            Ok((link, written)) => {
+                #[cfg(test)]
+                run_hook(&AFTER_TEMP_WRITTEN, full);
+                if let Some(written) = written {
+                    let file = match open_held_file(dir, OsStr::new(&tmp)) {
+                        Ok(file) => file,
+                        Err(e) => {
+                            log_kept_temp(&tmp, rel, "it could not be reopened after the write");
+                            return Err(ChangesError::io("open", full, e));
+                        }
+                    };
+                    // The name may lead to another file by now. It is Revert's temporary file only if it is
+                    // the entry the creating handle made and it still holds exactly the bytes Revert wrote;
+                    // otherwise Revert stops and leaves it alone.
+                    let Ok(stat) = written.verify_file(&file) else {
+                        log_kept_temp(
                             &tmp,
-                            full.parent().unwrap_or(full),
-                            error,
-                        )
-                    })?;
+                            rel,
+                            "it is not the entry Revert created with the bytes it wrote",
+                        );
+                        return Err(stale());
+                    };
                     return Ok(TempEntry {
                         name: tmp,
-                        file: link,
+                        file: Some(file),
                         stat,
-                        identity: symlink_identity(stat),
+                        identity: written.identity,
+                        proof: written,
+                        is_link: false,
                     });
                 }
-                let file = open_held_file(dir, OsStr::new(&tmp))
-                    .map_err(|e| ChangesError::io("open", full, e))?;
-                let stat = stat_handle(&file).map_err(|e| ChangesError::io("inspect", full, e))?;
-                let identity = vw_platform::final_path::identity(&file)
-                    .ok()
-                    .map(|(id, _)| id.components());
-                return Ok(TempEntry {
+                let stat = if let Some(handle) = &link {
+                    stat_handle(handle)
+                } else {
+                    stat_entry(dir, OsStr::new(&tmp))
+                }
+                .map_err(|error| {
+                    log_kept_temp(
+                        &tmp,
+                        rel,
+                        "its metadata could not be read after the creation",
+                    );
+                    crate::files::link_preflight::link_write_cleanup(
+                        &tmp,
+                        full.parent().unwrap_or(full),
+                        error,
+                    )
+                })?;
+                let identity = symlink_identity(stat);
+                let entry = TempEntry {
                     name: tmp,
-                    file: Some(file),
+                    file: link,
                     stat,
                     identity,
-                });
+                    proof: Created::of_link(identity, bytes),
+                    is_link: true,
+                };
+                if !entry.is_unchanged(dir) {
+                    entry.keep(
+                        rel,
+                        "it is not the link Revert created with the text it wrote",
+                    );
+                    return Err(stale());
+                }
+                return Ok(entry);
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(link_create_error(&tmp, full, error)),
@@ -455,26 +535,41 @@ pub(crate) fn write_verified(
     ) {
         Ok(Some(held)) => held,
         Ok(None) => {
-            tmp.discard(&dir);
+            tmp.keep(rel, "the target vanished before the hold");
             return Err(ChangesError::Stale {
                 path: paths::display(rel),
             });
         }
         Err(error) => {
-            tmp.discard(&dir);
+            tmp.keep(rel, "the target could not be held");
             return Err(error);
         }
     };
     let journal = match verify_or_restore(&dir, &mut held, &leaf, rel, &full, expected, journal) {
         Ok(journal) => journal,
         Err(error) => {
-            tmp.discard(&dir);
+            tmp.keep(rel, "the held target did not verify");
             return Err(error);
         }
     };
     if verify_entry_matches(&dir, held.file.as_ref(), &held.stat, OsStr::new(&held.name)).is_err() {
-        tmp.discard(&dir);
+        tmp.keep(rel, "the held target could not be verified again");
         return Err(unverified_hold_error(rel, &held.name));
+    }
+    // Only Revert's own temporary file is moved into place: the creation identity and the bytes it wrote
+    // are checked again right before. On a mismatch nothing is placed; the original comes back from its hold.
+    if !tmp.is_unchanged(&dir) {
+        tmp.keep(rel, "it is not the entry Revert wrote");
+        return Err(restore_held(
+            &dir,
+            &held,
+            &leaf,
+            rel,
+            ChangesError::Stale {
+                path: paths::display(rel),
+            },
+            journal,
+        ));
     }
     match place_verified(
         &dir,
@@ -491,11 +586,11 @@ pub(crate) fn write_verified(
             journal,
         ),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            tmp.discard(&dir);
+            tmp.keep(rel, "the target name was taken during the hold");
             Err(conflict_error(rel, &held.name))
         }
         Err(error) => {
-            tmp.discard(&dir);
+            tmp.keep(rel, "the placement failed");
             Err(restore_held(
                 &dir,
                 &held,

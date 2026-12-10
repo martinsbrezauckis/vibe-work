@@ -6,6 +6,10 @@
  * Depends on: ./types, the dev proxy. Called by: ./select (only when `import.meta.env.DEV`).
  * Invariants: same-origin requests only; the token never reaches this code; a dropped event
  * stream is reported to the store as `lagged` after it reconnects, so the model re-reads.
+ * The stream sends no patch content (`sessionChanged` / `entryChanged` notices, see `change_notice` in
+ * `crates/vw-debug-api/src/sse.rs`). This client follows each notice the way the Debug API documents: it reads the
+ * chat and hands the store the result as a snapshot, one read at a time per chat, never one that is older than an
+ * event the stream delivered meanwhile.
  */
 import type { Command, CommandResult, CoreError, CoreEvent } from "../core";
 import {
@@ -75,6 +79,15 @@ export const EVENT_NAMES = [
   "chromeControl",
 ] as const;
 
+/**
+ * The notices that stand in for a streamed patch (`crates/vw-debug-api/src/sse.rs` `change_notice`); each names the
+ * chat (`sessionId`). Not core event names, so they are not in `EVENT_NAMES`.
+ */
+export const NOTICE_NAMES = ["sessionChanged", "entryChanged"] as const;
+
+/** Reads of one chat that one notice burst may take: a read overtaken by a stream event is dropped and repeated. */
+const MAX_NOTICE_READS = 4;
+
 /** How often the dev client polls a terminal's output, and how much it reads at once. */
 const TERMINAL_POLL_MS = 50;
 const TERMINAL_READ_BYTES = 256 * 1024;
@@ -120,17 +133,71 @@ export function createDebugApiClient(): CoreClient {
     subscribe(onEvent) {
       const source = new EventSource(`${BASE}/events`);
       let opened = false;
+      let stopped = false;
       source.onopen = () => {
         // A reopened stream starts with fresh snapshots; tell the store so it can re-read.
         if (opened) onEvent({ type: "lagged" });
         opened = true;
       };
+      // Whole-object events seen per chat: a read that started before one of them may be older than it.
+      const delivered = new Map<string, number>();
+      const noteDelivered = (event: CoreEvent): void => {
+        const id =
+          event.type === "snapshot"
+            ? event.snapshot.sessionId
+            : event.type === "change"
+              ? event.change.sessionId
+              : null;
+        if (id !== null) delivered.set(id, (delivered.get(id) ?? 0) + 1);
+      };
       for (const name of EVENT_NAMES) {
         source.addEventListener(name, (message) => {
-          onEvent(JSON.parse((message as MessageEvent<string>).data) as CoreEvent);
+          const event = JSON.parse((message as MessageEvent<string>).data) as CoreEvent;
+          noteDelivered(event);
+          onEvent(event);
+        });
+      }
+      const reading = new Set<string>();
+      const again = new Set<string>();
+      const follow = (sessionId: string): void => {
+        if (reading.has(sessionId)) {
+          again.add(sessionId);
+          return;
+        }
+        reading.add(sessionId);
+        void (async () => {
+          try {
+            for (let read = 1; read <= MAX_NOTICE_READS; read += 1) {
+              again.delete(sessionId);
+              const before = delivered.get(sessionId) ?? 0;
+              const result = await post<CommandResult>("/commands", {
+                type: "readSession",
+                sessionId,
+              });
+              if (stopped) return;
+              const overtaken = (delivered.get(sessionId) ?? 0) !== before;
+              if (result.type === "session" && !(overtaken && read < MAX_NOTICE_READS)) {
+                onEvent({ type: "snapshot", snapshot: result.snapshot });
+              }
+              if (!overtaken && !again.has(sessionId)) return;
+            }
+          } catch {
+            // A failed read (the chat is gone, the bridge dropped) changes nothing; the next notice reads again.
+          } finally {
+            reading.delete(sessionId);
+          }
+        })();
+      };
+      for (const name of NOTICE_NAMES) {
+        source.addEventListener(name, (message) => {
+          const notice = JSON.parse((message as MessageEvent<string>).data) as {
+            sessionId?: unknown;
+          };
+          if (typeof notice.sessionId === "string") follow(notice.sessionId);
         });
       }
       return Promise.resolve(() => {
+        stopped = true;
         source.close();
       });
     },

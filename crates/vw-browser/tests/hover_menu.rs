@@ -13,15 +13,28 @@ impl vw_browser::Navigate for NoNavigation {
     }
 }
 
+/// Serve the hover page as a new document so its document-start receipt listener is present.
+async fn open_hover_page(rig: &Rig) {
+    let mut url = url::Url::parse("https://declarative.example.test/hover").unwrap();
+    url.query_pairs_mut()
+        .append_pair("html", include_str!("fixtures/hover.html"));
+    rig.service
+        .open(vw_preview::OpenRequest {
+            session_id: SESSION.into(),
+            url,
+            allowed_ports: vec![],
+            downloads_dir: None,
+            wait: true,
+            lan: false,
+        })
+        .await
+        .unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn hover_opens_a_css_only_menu_and_delivers_real_mouse_events_without_clicking() {
     let rig = Rig::new().await;
-    let html = serde_json::to_string(include_str!("fixtures/hover.html")).unwrap();
-    rig.engine
-        .eval(&format!(
-            "document.open(); document.write({html}); document.close()"
-        ))
-        .await;
+    open_hover_page(&rig).await;
     let (model, _, _) = rig
         .browser
         .observe(SESSION, ReadOptions::default())
@@ -78,12 +91,7 @@ async fn hover_refuses_a_replaced_or_covered_target_before_native_motion() {
         "document.body.insertAdjacentHTML('beforeend','<div style=\"position:fixed;inset:0;background:white\"></div>')",
     ] {
         let rig = Rig::new().await;
-        let html = serde_json::to_string(include_str!("fixtures/hover.html")).unwrap();
-        rig.engine
-            .eval(&format!(
-                "document.open();document.write({html});document.close()"
-            ))
-            .await;
+        open_hover_page(&rig).await;
         let (model, _, _) = rig
             .browser
             .observe(SESSION, ReadOptions::default())
@@ -110,6 +118,36 @@ async fn hover_refuses_a_replaced_or_covered_target_before_native_motion() {
             "none"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hover_refuses_a_document_open_page_without_a_receipt_listener() {
+    let rig = Rig::new().await;
+    let html = serde_json::to_string(include_str!("fixtures/hover.html")).unwrap();
+    rig.engine
+        .eval(&format!(
+            "document.open();document.write({html});document.close()"
+        ))
+        .await;
+    let (model, _, _) = rig
+        .browser
+        .observe(SESSION, ReadOptions::default())
+        .await
+        .unwrap();
+    let target = model.refs.iter().find(|r| r.name == "Products").unwrap();
+    let action = vw_browser::parse(&serde_json::json!({"action":"hover","ref":target.id})).unwrap();
+    let error = rig
+        .browser
+        .act(SESSION, action, Actor::Agent, &NoNavigation)
+        .await
+        .unwrap_err();
+    assert_eq!(error.text, vw_preview::UNREPORTING_FRAME_REFUSAL);
+    assert_eq!(
+        rig.engine
+            .native_clicks
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

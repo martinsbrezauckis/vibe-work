@@ -4,7 +4,7 @@ import { Button } from "../../components/Controls";
 import { useStore } from "../../state/createStore";
 import { scanStatus } from "../../state/secretScanText";
 import { useApp } from "../shell/AppContext";
-import { ACT_CHECK_NOW } from "../settings/actionLabels";
+import { ACT_CHECK_NOW, ACT_TRY_AGAIN } from "../settings/actionLabels";
 
 /** The status and Check now exist only while scanning is enabled. */
 export function SecretScanSettings() {
@@ -13,7 +13,7 @@ export function SecretScanSettings() {
 }
 
 function ScanSettings({ scan }: { scan: NonNullable<ReturnType<typeof useApp>["secretScan"]> }) {
-  const { view, pending, error } = useStore(scan.store, (state) => state);
+  const { view, pending, error, readError } = useStore(scan.store, (state) => state);
   const id = useId();
   const enabled = view?.settings.enabled ?? false;
   const busy = pending.includes("settings");
@@ -67,6 +67,24 @@ function ScanSettings({ scan }: { scan: NonNullable<ReturnType<typeof useApp>["s
             </Button>
           </div>
         </div>
+      )}
+      {readError !== null && (
+        <>
+          <p className="key-problem" role="alert">
+            {readError}
+          </p>
+          <div className="key-actions">
+            <Button
+              shape="outlined"
+              data-testid="secrets.scan-read-retry"
+              onClick={() => {
+                scan.retry();
+              }}
+            >
+              {ACT_TRY_AGAIN}
+            </Button>
+          </div>
+        </>
       )}
       {error !== null && (
         <p className="key-problem" role="alert">

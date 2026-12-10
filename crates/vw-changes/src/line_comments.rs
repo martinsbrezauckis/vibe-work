@@ -10,6 +10,7 @@
 //! - File: `<dir>/<sha256(session id)[..16] hex>.json`; a session id never becomes a path component.
 //! - Text at most [`MAX_TEXT`] characters, [`MAX_PER_SESSION`] comments per session.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -60,6 +61,9 @@ pub enum LineCommentError {
     /// The store file could not be written.
     #[error("the comments could not be saved: {0}")]
     Io(String),
+    /// A hand-off saved the comments in the new chat, but the old file remains.
+    #[error("the comments were copied to the new chat, but the old chat's file stays: {0}")]
+    OldFileRetained(String),
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -81,6 +85,8 @@ pub fn session_key(session_id: &str) -> String {
 pub struct LineCommentStore {
     dir: PathBuf,
     lock: Mutex<()>,
+    #[cfg(any(test, feature = "line-comment-test-support"))]
+    fail_remove: std::sync::atomic::AtomicBool,
 }
 
 impl LineCommentStore {
@@ -90,6 +96,8 @@ impl LineCommentStore {
         Self {
             dir,
             lock: Mutex::new(()),
+            #[cfg(any(test, feature = "line-comment-test-support"))]
+            fail_remove: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -228,29 +236,72 @@ impl LineCommentStore {
         Ok(marked)
     }
 
-    /// Moves session `old`'s comments to `new` (a session id hand-off): they are appended after any
-    /// comments `new` already has, and `old`'s file is removed. Returns how many moved.
+    /// Moves comments from `old` to `new` and removes the old file. A retry preserves comments already
+    /// present in `new` by ID. Returns how many comments were added to `new`.
     ///
     /// # Errors
-    /// [`LineCommentError::Io`] when `new`'s file cannot be written (`old`'s then stays as it was).
+    /// [`LineCommentError::Io`] when reading or saving comments fails.
+    /// [`LineCommentError::OldFileRetained`] when the comments are saved in `new` but the old file remains.
     pub fn move_session(&self, old: &str, new: &str) -> Result<usize, LineCommentError> {
         let _guard = self.lock.lock();
         let from = self.load(old)?;
         if from.comments.is_empty() {
             return Ok(0);
         }
-        let moved = from.comments.len();
         let mut to = self.load(new)?;
-        to.version = 1;
-        to.comments.extend(from.comments);
-        self.save(new, &to)?;
-        let _ = std::fs::remove_file(self.file(old));
+        let mut existing_ids: HashSet<_> = to
+            .comments
+            .iter()
+            .map(|comment| comment.id.clone())
+            .collect();
+        let previous_count = to.comments.len();
+        to.comments.extend(
+            from.comments
+                .into_iter()
+                .filter(|comment| existing_ids.insert(comment.id.clone())),
+        );
+        let moved = to.comments.len() - previous_count;
+        if moved > 0 {
+            to.version = 1;
+            self.save(new, &to)?;
+        }
+        self.remove_file(old)
+            .map_err(|error| LineCommentError::OldFileRetained(error.to_string()))?;
         Ok(moved)
     }
 
     /// Removes everything stored for a deleted session (a missing file is fine).
-    pub fn remove_session(&self, session_id: &str) {
+    ///
+    /// # Errors
+    /// [`LineCommentError::Io`] when the file exists and cannot be removed: the comments stay where they are.
+    pub fn remove_session(&self, session_id: &str) -> Result<(), LineCommentError> {
         let _guard = self.lock.lock();
-        let _ = std::fs::remove_file(self.file(session_id));
+        self.remove_file(session_id)
+    }
+
+    /// Inject an unlink failure for this test store, including on its blocking worker.
+    #[cfg(any(test, feature = "line-comment-test-support"))]
+    pub fn fail_remove_for_test(&self, fail: bool) {
+        self.fail_remove
+            .store(fail, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Removes a session's file; an absent file is fine, a refusal is an error that says so.
+    fn remove_file(&self, session_id: &str) -> Result<(), LineCommentError> {
+        #[cfg(any(test, feature = "line-comment-test-support"))]
+        if self.fail_remove.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(LineCommentError::Io("injected failure".to_owned()));
+        }
+        match std::fs::remove_file(self.file(session_id)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(LineCommentError::Io(format!(
+                "the comments file could not be removed: {error}"
+            ))),
+        }
     }
 }
+
+#[cfg(test)]
+#[path = "line_comments_remove_tests.rs"]
+mod remove_tests;

@@ -116,7 +116,7 @@ Production dependency notices
 -----------------------------
 
 The npm closure below contains 182 production packages of the user interface. The Cargo rows
-contain 654 unique package/version/licence/source records of the shipped binaries; each lists the
+contain 644 unique package/version/licence/source records of the shipped binaries; each lists the
 supported target graphs that include it. Build-only and test-only dependencies are excluded.
 
 npm production dependency closure
@@ -175,7 +175,7 @@ npm production dependency closure
 - @shikijs/themes@4.5.0 — MIT
 - @shikijs/types@4.5.0 — MIT
 - @shikijs/vscode-textmate@10.0.2 — MIT
-- @tauri-apps/api@2.12.1 — Apache-2.0 OR MIT
+- @tauri-apps/api@2.13.0 — Apache-2.0 OR MIT
 - @types/debug@4.1.13 — MIT
 - @types/estree@1.0.9 — MIT
 - @types/estree-jsx@1.0.5 — MIT
@@ -336,8 +336,8 @@ Cargo normal dependency graphs
 - async-signal@0.2.14 — Apache-2.0 OR MIT; crates.io; linux
 - async-task@4.7.1 — Apache-2.0 OR MIT; crates.io; linux
 - async-trait@0.1.92 — MIT OR Apache-2.0; crates.io; linux
-- atk@0.18.2 — MIT; crates.io; linux
-- atk-sys@0.18.2 — MIT; crates.io; linux
+- atk@0.19.0 — MIT; crates.io; linux
+- atk-sys@0.19.0 — MIT; crates.io; linux
 - atoi_simd@0.18.1 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - atomic-waker@1.1.2 — Apache-2.0 OR MIT; crates.io; linux,macos,windows
 - atomic_refcell@0.1.14 — Apache-2.0 OR MIT; crates.io; linux
@@ -347,9 +347,11 @@ Cargo normal dependency graphs
 - base64@0.22.1 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - base64@0.23.1 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - base64ct@1.8.3 — Apache-2.0 OR MIT; crates.io; linux,macos,windows
+- bit-set@0.11.1 — Apache-2.0 OR MIT; crates.io; linux,macos,windows
 - bit-set@0.8.0 — Apache-2.0 OR MIT; crates.io; linux,macos,windows
+- bit-vec@0.10.2 — Apache-2.0 OR MIT; crates.io; linux,macos,windows
 - bit-vec@0.8.0 — Apache-2.0 OR MIT; crates.io; linux,macos,windows
-- bitflags@1.3.2 — MIT/Apache-2.0; crates.io; linux,macos,windows
+- bitflags@1.3.2 — MIT/Apache-2.0; crates.io; windows
 - bitflags@2.13.2 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - blake2@0.10.6 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - blake3@1.8.7 — CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception; crates.io; linux,macos,windows
@@ -367,15 +369,15 @@ Cargo normal dependency graphs
 - byteorder@1.5.0 — Unlicense OR MIT; crates.io; linux,macos,windows
 - byteorder-lite@0.1.0 — Unlicense OR MIT; crates.io; linux,macos,windows
 - bytes@1.12.1 — MIT; crates.io; linux,macos,windows
-- cairo-rs@0.18.5 — MIT; crates.io; linux
-- cairo-sys-rs@0.18.2 — MIT; crates.io; linux
+- cairo-rs@0.22.11 — MIT; crates.io; linux
+- cairo-sys-rs@0.22.9 — MIT; crates.io; linux
 - calamine@0.39.0 — MIT; crates.io; linux,macos,windows
 - camino@1.2.6 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - cap-fs-ext@4.0.3 — Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT; crates.io; linux,macos,windows
 - cap-primitives@4.0.3 — Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT; crates.io; linux,macos,windows
 - cap-std@4.0.3 — Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT; crates.io; linux,macos,windows
-- cargo-platform@0.1.9 — MIT OR Apache-2.0; crates.io; linux,macos,windows
-- cargo_metadata@0.19.2 — MIT; crates.io; linux,macos,windows
+- cargo-platform@0.3.3 — MIT OR Apache-2.0; crates.io; linux,macos,windows
+- cargo_metadata@0.23.1 — MIT; crates.io; linux,macos,windows
 - cbc@0.1.2 — MIT OR Apache-2.0; crates.io; linux
 - cbc@0.2.1 — MIT OR Apache-2.0; crates.io; linux
 - cfb@0.14.0 — MIT; crates.io; linux,macos,windows
@@ -417,7 +419,6 @@ Cargo normal dependency graphs
 - crypto-common@0.1.7 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - crypto-common@0.2.2 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - cssparser@0.36.0 — MPL-2.0; crates.io; linux,macos,windows
-- cssparser@0.37.0 — MPL-2.0; crates.io; linux,macos,windows
 - cssparser@0.38.0 — MPL-2.0; crates.io; linux,macos,windows
 - cssparser-macros@0.6.1 — MPL-2.0; crates.io; linux,macos,windows
 - cssparser-macros@0.7.1 — MPL-2.0; crates.io; linux,macos,windows
@@ -449,7 +450,7 @@ Cargo normal dependency graphs
 - dlopen2@0.8.2 — MIT; crates.io; linux
 - dlopen2_derive@0.4.3 — MIT; crates.io; linux
 - doctest-file@1.1.1 — 0BSD; crates.io; linux,macos,windows
-- dom_query@0.28.0 — MIT; crates.io; linux,macos,windows
+- dom_query@0.30.0 — MIT; crates.io; linux,macos,windows
 - downcast-rs@1.2.1 — MIT/Apache-2.0; crates.io; linux,macos,windows
 - dpi@0.1.2 — Apache-2.0 AND MIT; crates.io; linux,macos,windows
 - dtoa@1.0.11 — MIT OR Apache-2.0; crates.io; linux,macos,windows
@@ -501,32 +502,32 @@ Cargo normal dependency graphs
 - futures-sink@0.3.34 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - futures-task@0.3.34 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - futures-util@0.3.34 — MIT OR Apache-2.0; crates.io; linux,macos,windows
-- gdk@0.18.2 — MIT; crates.io; linux
-- gdk-pixbuf@0.18.5 — MIT; crates.io; linux
-- gdk-pixbuf-sys@0.18.0 — MIT; crates.io; linux
-- gdk-sys@0.18.2 — MIT; crates.io; linux
-- gdkwayland-sys@0.18.2 — MIT; crates.io; linux
-- gdkx11@0.18.2 — MIT; crates.io; linux
-- gdkx11-sys@0.18.2 — MIT; crates.io; linux
+- gdk@0.19.0 — MIT; crates.io; linux
+- gdk-pixbuf@0.22.11 — MIT; crates.io; linux
+- gdk-pixbuf-sys@0.22.9 — MIT; crates.io; linux
+- gdk-sys@0.19.0 — MIT; crates.io; linux
+- gdkwayland-sys@0.19.0 — MIT; crates.io; linux
+- gdkx11@0.19.0 — MIT; crates.io; linux
+- gdkx11-sys@0.19.0 — MIT; crates.io; linux
 - generic-array@0.14.7 — MIT; crates.io; linux,macos,windows
 - gethostname@1.1.0 — Apache-2.0; crates.io; linux
 - getrandom@0.2.17 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - getrandom@0.3.4 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - getrandom@0.4.3 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - gif@0.14.2 — MIT OR Apache-2.0; crates.io; linux,macos,windows
-- gio@0.18.4 — MIT; crates.io; linux
-- gio-sys@0.18.1 — MIT; crates.io; linux
+- gio@0.22.11 — MIT; crates.io; linux
 - gio-sys@0.21.5 — MIT; crates.io; linux
-- glib@0.18.5 — MIT; crates.io; linux
+- gio-sys@0.22.11 — MIT; crates.io; linux
 - glib@0.21.5 — MIT; crates.io; linux
-- glib-macros@0.18.5 — MIT; crates.io; linux
+- glib@0.22.11 — MIT; crates.io; linux
 - glib-macros@0.21.5 — MIT; crates.io; linux
-- glib-sys@0.18.1 — MIT; crates.io; linux
+- glib-macros@0.22.11 — MIT; crates.io; linux
 - glib-sys@0.21.5 — MIT; crates.io; linux
+- glib-sys@0.22.11 — MIT; crates.io; linux
 - glob@0.3.4 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - globset@0.4.21 — Unlicense OR MIT; crates.io; linux,macos,windows
-- gobject-sys@0.18.0 — MIT; crates.io; linux
 - gobject-sys@0.21.5 — MIT; crates.io; linux
+- gobject-sys@0.22.9 — MIT; crates.io; linux
 - gstreamer@0.24.5 — MIT OR Apache-2.0; crates.io; linux
 - gstreamer-app@0.24.5 — MIT OR Apache-2.0; crates.io; linux
 - gstreamer-app-sys@0.24.5 — MIT; crates.io; linux
@@ -535,21 +536,19 @@ Cargo normal dependency graphs
 - gstreamer-sys@0.24.5 — MIT; crates.io; linux
 - gstreamer-video@0.24.5 — MIT OR Apache-2.0; crates.io; linux
 - gstreamer-video-sys@0.24.5 — MIT; crates.io; linux
-- gtk@0.18.2 — MIT; crates.io; linux
-- gtk-sys@0.18.2 — MIT; crates.io; linux
-- gtk3-macros@0.18.2 — MIT; crates.io; linux
+- gtk@0.19.0 — MIT; crates.io; linux
+- gtk-sys@0.19.0 — MIT; crates.io; linux
+- gtk3-macros@0.19.0 — MIT; crates.io; linux
 - h2@0.4.20 — MIT; crates.io; linux,macos,windows
 - half@2.7.1 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - hashbrown@0.12.3 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - hashbrown@0.15.5 — MIT OR Apache-2.0; crates.io; linux
 - hashbrown@0.17.1 — MIT OR Apache-2.0; crates.io; linux,macos,windows
-- heck@0.4.1 — MIT OR Apache-2.0; crates.io; linux
 - heck@0.5.0 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - hex@0.4.3 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - hkdf@0.13.0 — MIT OR Apache-2.0; crates.io; linux
 - hmac@0.12.1 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - hmac@0.13.0 — MIT OR Apache-2.0; crates.io; linux
-- html5ever@0.39.0 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - html5ever@0.40.1 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - http@1.5.0 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - http-body@1.1.0 — MIT; crates.io; linux,macos,windows
@@ -561,7 +560,7 @@ Cargo normal dependency graphs
 - hyper-rustls@0.27.10 — Apache-2.0 OR ISC OR MIT; crates.io; linux
 - hyper-tls@0.6.0 — MIT/Apache-2.0; crates.io; macos,windows
 - hyper-util@0.1.21 — MIT; crates.io; linux,macos,windows
-- ico@0.5.0 — MIT; crates.io; linux,macos,windows
+- ico@0.6.0 — MIT; crates.io; linux,macos,windows
 - icu_collections@2.3.0 — Unicode-3.0; crates.io; linux,macos,windows
 - icu_locale_core@2.3.0 — Unicode-3.0; crates.io; linux,macos,windows
 - icu_normalizer@2.3.0 — Unicode-3.0; crates.io; linux,macos,windows
@@ -588,20 +587,21 @@ Cargo normal dependency graphs
 - ipnet@2.12.2 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - itertools@0.14.0 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - itoa@1.0.18 — MIT OR Apache-2.0; crates.io; linux,macos,windows
-- javascriptcore-rs@1.1.2 — MIT; crates.io; linux
-- javascriptcore-rs-sys@1.1.1 — MIT; crates.io; linux
-- json-patch@4.2.0 — MIT/Apache-2.0; crates.io; linux,macos,windows
-- jsonptr@0.7.1 — MIT OR Apache-2.0; crates.io; linux,macos,windows
+- javascriptcore-rs@2.1.0 — MIT; crates.io; linux
+- javascriptcore-rs-sys@2.1.0 — MIT; crates.io; linux
+- json-patch@5.0.0 — MIT/Apache-2.0; crates.io; linux,macos,windows
+- jsonptr@0.8.2 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - keepawake@0.6.1 — MIT; crates.io; linux,macos,windows
 - keyboard-types@0.8.3 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - keyring-core@1.0.0 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - kstring@2.0.5 — MIT OR Apache-2.0; crates.io; linux
 - lazy_static@1.5.1 — MIT OR Apache-2.0; crates.io; linux,macos,windows
-- libappindicator@0.9.0 — Apache-2.0 OR MIT; crates.io; linux
-- libappindicator-sys@0.9.0 — Apache-2.0 OR MIT; crates.io; linux
+- libappindicator@0.10.0 — Apache-2.0 OR MIT; crates.io; linux
+- libappindicator-sys@0.10.0 — Apache-2.0 OR MIT; crates.io; linux
 - libc@0.2.190 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - libdbus-sys@0.2.7 — Apache-2.0/MIT; crates.io; linux
 - libloading@0.7.4 — ISC; crates.io; linux,macos,windows
+- libloading@0.9.1 — ISC; crates.io; linux
 - linux-raw-sys@0.12.1 — Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT; crates.io; linux
 - listeners@0.6.1 — MIT; crates.io; macos
 - litemap@0.8.3 — Unicode-3.0; crates.io; linux,macos,windows
@@ -612,7 +612,6 @@ Cargo normal dependency graphs
 - lz4_flex@0.13.1 — MIT; crates.io; linux,macos,windows
 - mac-notification-sys@0.6.15 — MIT/Apache-2.0; crates.io; macos
 - maplit@1.0.2 — MIT/Apache-2.0; crates.io; linux,macos,windows
-- markup5ever@0.39.0 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - markup5ever@0.40.0 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - matchers@0.2.0 — MIT; crates.io; linux,macos,windows
 - matchit@0.8.4 — MIT AND BSD-3-Clause; crates.io; linux,macos,windows
@@ -628,7 +627,7 @@ Cargo normal dependency graphs
 - mio@1.2.4 — MIT; crates.io; linux,macos,windows
 - moxcms@0.8.1 — BSD-3-Clause OR Apache-2.0; crates.io; linux,macos,windows
 - moxcms@0.9.1 — BSD-3-Clause OR Apache-2.0; crates.io; linux,macos,windows
-- muda@0.20.0 — Apache-2.0 OR MIT; crates.io; linux,macos,windows
+- muda@0.22.2 — Apache-2.0 OR MIT; crates.io; linux,macos,windows
 - muldiv@1.0.1 — MIT; crates.io; linux
 - multiversion_no_op@1.0.0 — Apache-2.0 OR MIT; crates.io; linux,macos,windows
 - native-tls@0.2.18 — MIT OR Apache-2.0; crates.io; macos,windows
@@ -661,6 +660,7 @@ Cargo normal dependency graphs
 - objc2-io-kit@0.3.2 — Zlib OR Apache-2.0 OR MIT; crates.io; macos
 - objc2-osa-kit@0.3.2 — Zlib OR Apache-2.0 OR MIT; crates.io; macos
 - objc2-quartz-core@0.3.2 — Zlib OR Apache-2.0 OR MIT; crates.io; macos
+- objc2-uniform-type-identifiers@0.3.2 — Zlib OR Apache-2.0 OR MIT; crates.io; macos
 - objc2-web-kit@0.3.2 — Zlib OR Apache-2.0 OR MIT; crates.io; macos
 - once_cell@1.21.4 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - opaque-debug@0.3.1 — MIT OR Apache-2.0; crates.io; linux,macos,windows
@@ -670,8 +670,8 @@ Cargo normal dependency graphs
 - ordered-stream@0.2.0 — MIT OR Apache-2.0; crates.io; linux
 - os_pipe@1.2.3 — MIT; crates.io; linux
 - osakit@0.3.1 — MIT OR Apache-2.0; crates.io; macos
-- pango@0.18.3 — MIT; crates.io; linux
-- pango-sys@0.18.0 — MIT; crates.io; linux
+- pango@0.22.9 — MIT; crates.io; linux
+- pango-sys@0.22.11 — MIT; crates.io; linux
 - parking@2.2.1 — Apache-2.0 OR MIT; crates.io; linux
 - parking_lot@0.12.5 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - parking_lot_core@0.9.12 — MIT OR Apache-2.0; crates.io; linux,macos,windows
@@ -683,13 +683,14 @@ Cargo normal dependency graphs
 - phf@0.13.1 — MIT; crates.io; linux,macos,windows
 - phf@0.14.0 — MIT; crates.io; linux,macos,windows
 - phf_generator@0.13.1 — MIT; crates.io; linux,macos,windows
+- phf_generator@0.14.0 — MIT; crates.io; linux,macos,windows
 - phf_macros@0.13.1 — MIT; crates.io; linux,macos,windows
+- phf_macros@0.14.0 — MIT; crates.io; linux,macos,windows
 - phf_shared@0.13.1 — MIT; crates.io; linux,macos,windows
 - phf_shared@0.14.0 — MIT; crates.io; linux,macos,windows
 - pin-project-lite@0.2.19 — Apache-2.0 OR MIT; crates.io; linux,macos,windows
 - piper@0.2.5 — MIT OR Apache-2.0; crates.io; linux
 - plist@1.10.1 — MIT; crates.io; linux,macos,windows
-- png@0.17.16 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - png@0.18.1 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - polling@3.11.0 — Apache-2.0 OR MIT; crates.io; linux
 - poly1305@0.8.0 — Apache-2.0 OR MIT; crates.io; linux,macos,windows
@@ -700,11 +701,7 @@ Cargo normal dependency graphs
 - potential_utf@0.1.6 — Unicode-3.0; crates.io; linux,macos,windows
 - powerfmt@0.2.1 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - precomputed-hash@0.1.1 — MIT; crates.io; linux,macos,windows
-- proc-macro-crate@1.3.1 — MIT OR Apache-2.0; crates.io; linux
-- proc-macro-crate@2.0.2 — MIT OR Apache-2.0; crates.io; linux
 - proc-macro-crate@3.5.0 — MIT OR Apache-2.0; crates.io; linux
-- proc-macro-error@1.0.4 — MIT OR Apache-2.0; crates.io; linux
-- proc-macro-error-attr@1.0.4 — MIT OR Apache-2.0; crates.io; linux
 - proc-macro2@1.0.107 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - process-wrap@10.0.1 — Apache-2.0 OR MIT; crates.io; linux,macos,windows
 - pulldown-cmark@0.13.6 — MIT; crates.io; linux,macos,windows
@@ -724,7 +721,7 @@ Cargo normal dependency graphs
 - regex-automata@0.4.18 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - regex-syntax@0.8.11 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - reqwest@0.13.5 — MIT OR Apache-2.0; crates.io; linux,macos,windows
-- rfd@0.16.0 — MIT; crates.io; linux,macos,windows
+- rfd@0.18.0 — MIT; crates.io; linux,macos,windows
 - ring@0.17.14 — Apache-2.0 AND ISC; crates.io; linux
 - rustc-hash@2.1.3 — Apache-2.0 OR MIT; crates.io; linux,macos,windows
 - rustix@1.1.6 — Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT; crates.io; linux,macos
@@ -746,17 +743,16 @@ Cargo normal dependency graphs
 - security-framework@3.7.0 — MIT OR Apache-2.0; crates.io; macos
 - security-framework-sys@2.17.0 — MIT OR Apache-2.0; crates.io; macos
 - selectors@0.37.0 — MPL-2.0; crates.io; linux,macos,windows
-- selectors@0.38.0 — MPL-2.0; crates.io; linux,macos,windows
+- selectors@0.41.0 — MPL-2.0; crates.io; linux,macos,windows
 - semver@1.0.28 — MIT OR Apache-2.0; crates.io; linux,macos,windows
-- serde@1.0.229 — MIT OR Apache-2.0; crates.io; linux,macos,windows
+- serde@1.0.230 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - serde-untagged@0.1.9 — MIT OR Apache-2.0; crates.io; linux,macos,windows
-- serde_core@1.0.229 — MIT OR Apache-2.0; crates.io; linux,macos,windows
-- serde_derive@1.0.229 — MIT OR Apache-2.0; crates.io; linux,macos,windows
+- serde_core@1.0.230 — MIT OR Apache-2.0; crates.io; linux,macos,windows
+- serde_derive@1.0.230 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - serde_derive_internals@0.29.1 — MIT OR Apache-2.0; crates.io; linux,macos,windows
-- serde_json@1.0.151 — MIT OR Apache-2.0; crates.io; linux,macos,windows
+- serde_json@1.0.157 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - serde_path_to_error@0.1.20 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - serde_repr@0.1.21 — MIT OR Apache-2.0; crates.io; linux,macos,windows
-- serde_spanned@0.6.9 — MIT OR Apache-2.0; crates.io; linux
 - serde_spanned@1.1.2 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - serde_urlencoded@0.7.1 — MIT/Apache-2.0; crates.io; linux,macos,windows
 - serde_with@3.24.0 — MIT OR Apache-2.0; crates.io; linux,macos,windows
@@ -765,10 +761,11 @@ Cargo normal dependency graphs
 - serialize-to-javascript@0.1.2 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - serialize-to-javascript-impl@0.1.2 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - servo_arc@0.4.3 — MIT OR Apache-2.0; crates.io; linux,macos,windows
+- servo_arc@0.5.0 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - sha1@0.10.7 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - sha1@0.11.0 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - sha2@0.10.9 — MIT OR Apache-2.0; crates.io; linux,macos,windows
-- sha2@0.11.0 — MIT OR Apache-2.0; crates.io; linux
+- sha2@0.11.0 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - sharded-slab@0.1.7 — MIT; crates.io; linux,macos,windows
 - shared_library@0.1.9 — Apache-2.0/MIT; crates.io; windows
 - shell-words@1.1.1 — MIT/Apache-2.0; crates.io; linux,macos,windows
@@ -781,17 +778,15 @@ Cargo normal dependency graphs
 - smallvec@1.16.2 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - socket2@0.6.5 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - softbuffer@0.4.8 — MIT OR Apache-2.0; crates.io; windows
-- soup3@0.5.0 — MIT; crates.io; linux
-- soup3-sys@0.5.0 — MIT; crates.io; linux
+- soup3@0.9.0 — MIT; crates.io; linux
+- soup3-sys@0.9.0 — MIT; crates.io; linux
 - stable_deref_trait@1.2.1 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - static_assertions@1.1.0 — MIT OR Apache-2.0; crates.io; linux
 - string_cache@0.11.0 — MIT OR Apache-2.0; crates.io; linux,macos,windows
-- string_cache@0.9.0 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - stringprep@0.1.5 — MIT/Apache-2.0; crates.io; linux
 - strsim@0.11.1 — MIT; crates.io; linux,macos,windows
 - subtle@2.6.1 — BSD-3-Clause; crates.io; linux,macos,windows
-- swift-rs@1.0.8 — MIT OR Apache-2.0; crates.io; macos
-- syn@1.0.109 — MIT OR Apache-2.0; crates.io; linux
+- swift-rs@1.0.9 — MIT OR Apache-2.0; crates.io; macos
 - syn@2.0.119 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - syn@3.0.6 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - sync_wrapper@1.0.2 — Apache-2.0; crates.io; linux,macos,windows
@@ -799,17 +794,17 @@ Cargo normal dependency graphs
 - sysinfo@0.38.4 — MIT; crates.io; linux,macos,windows
 - system-configuration@0.7.0 — MIT OR Apache-2.0; crates.io; macos
 - system-configuration-sys@0.6.0 — MIT OR Apache-2.0; crates.io; macos
-- tao@0.37.1 — Apache-2.0; crates.io; linux,macos,windows
+- tao@0.38.0 — Apache-2.0; crates.io; linux,macos,windows
 - tar@0.4.46 — MIT OR Apache-2.0; crates.io; linux,macos,windows
-- tauri@2.12.1 — Apache-2.0 OR MIT; crates.io; linux,macos,windows
-- tauri-codegen@2.7.1 — Apache-2.0 OR MIT; crates.io; linux,macos,windows
-- tauri-macros@2.7.1 — Apache-2.0 OR MIT; crates.io; linux,macos,windows
-- tauri-plugin-dialog@2.8.1 — Apache-2.0 OR MIT; crates.io; linux,macos,windows
-- tauri-plugin-fs@2.6.0 — Apache-2.0 OR MIT; crates.io; linux,macos,windows
+- tauri@2.13.0 — Apache-2.0 OR MIT; crates.io; linux,macos,windows
+- tauri-codegen@2.8.0 — Apache-2.0 OR MIT; crates.io; linux,macos,windows
+- tauri-macros@2.8.0 — Apache-2.0 OR MIT; crates.io; linux,macos,windows
+- tauri-plugin-dialog@2.9.0 — Apache-2.0 OR MIT; crates.io; linux,macos,windows
+- tauri-plugin-fs@2.8.0 — Apache-2.0 OR MIT; crates.io; linux,macos,windows
 - tauri-plugin-updater@2.14.1 — Apache-2.0 OR MIT; crates.io; linux,macos,windows
-- tauri-runtime@2.12.1 — Apache-2.0 OR MIT; crates.io; linux,macos,windows
-- tauri-runtime-wry@2.12.1 — Apache-2.0 OR MIT; vendored; linux,macos,windows
-- tauri-utils@2.10.1 — Apache-2.0 OR MIT; crates.io; linux,macos,windows
+- tauri-runtime@2.13.0 — Apache-2.0 OR MIT; crates.io; linux,macos,windows
+- tauri-runtime-wry@2.13.0 — Apache-2.0 OR MIT; vendored; linux,macos,windows
+- tauri-utils@2.11.0 — Apache-2.0 OR MIT; crates.io; linux,macos,windows
 - tauri-winrt-notification@0.8.1 — MIT OR Apache-2.0; crates.io; windows
 - tempfile@3.27.0 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - tendril@0.5.1 — MIT OR Apache-2.0; crates.io; linux,macos,windows
@@ -831,10 +826,7 @@ Cargo normal dependency graphs
 - tokio-tungstenite@0.30.0 — MIT; crates.io; linux,macos,windows
 - tokio-util@0.7.19 — MIT; crates.io; linux,macos,windows
 - toml@1.1.7+spec-1.1.0 — MIT OR Apache-2.0; crates.io; linux,macos,windows
-- toml_datetime@0.6.3 — MIT OR Apache-2.0; crates.io; linux
 - toml_datetime@1.1.2+spec-1.1.0 — MIT OR Apache-2.0; crates.io; linux,macos,windows
-- toml_edit@0.19.15 — MIT OR Apache-2.0; crates.io; linux
-- toml_edit@0.20.2 — MIT OR Apache-2.0; crates.io; linux
 - toml_edit@0.25.16+spec-1.1.0 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - toml_parser@1.1.4+spec-1.1.0 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - toml_writer@1.1.3+spec-1.1.0 — MIT OR Apache-2.0; crates.io; linux,macos,windows
@@ -846,7 +838,7 @@ Cargo normal dependency graphs
 - tracing-attributes@0.1.31 — MIT; crates.io; linux,macos,windows
 - tracing-core@0.1.36 — MIT; crates.io; linux,macos,windows
 - tracing-subscriber@0.3.23 — MIT; crates.io; linux,macos,windows
-- tray-icon@0.25.1 — MIT OR Apache-2.0; crates.io; linux,macos,windows
+- tray-icon@0.27.0 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - tree_magic_mini@3.2.2 — MIT; crates.io; linux
 - try-lock@0.2.5 — MIT; crates.io; linux,macos,windows
 - ttf-parser@0.25.1 — MIT OR Apache-2.0; crates.io; linux
@@ -878,10 +870,9 @@ Cargo normal dependency graphs
 - wayland-scanner@0.31.11 — MIT; crates.io; linux
 - wayland-sys@0.31.11 — MIT; crates.io; linux
 - web-time@1.1.0 — MIT OR Apache-2.0; crates.io; linux,macos,windows
-- web_atoms@0.2.6 — MIT OR Apache-2.0; crates.io; linux,macos,windows
 - web_atoms@0.3.0 — MIT OR Apache-2.0; crates.io; linux,macos,windows
-- webkit2gtk@2.0.2 — MIT; crates.io; linux
-- webkit2gtk-sys@2.0.2 — MIT; crates.io; linux
+- webkit2gtk@3.1.0 — MIT; crates.io; linux
+- webkit2gtk-sys@3.1.0 — MIT; crates.io; linux
 - webview2-com@0.39.1 — MIT; crates.io; windows
 - webview2-com-macros@0.8.1 — MIT; crates.io; windows
 - webview2-com-sys@0.39.1 — MIT; crates.io; windows
@@ -922,14 +913,13 @@ Cargo normal dependency graphs
 - windows-version@0.1.7 — MIT OR Apache-2.0; crates.io; windows
 - windows_x86_64_msvc@0.52.6 — MIT OR Apache-2.0; crates.io; windows
 - windows_x86_64_msvc@0.53.1 — MIT OR Apache-2.0; crates.io; windows
-- winnow@0.5.40 — MIT; crates.io; linux
 - winnow@1.0.4 — MIT; crates.io; linux,macos,windows
 - winreg@0.10.1 — MIT; crates.io; windows
 - winreg@0.56.0 — MIT; crates.io; windows
 - winx@0.36.4 — Apache-2.0 WITH LLVM-exception; crates.io; windows
 - wl-clipboard-rs@0.9.4 — MIT OR Apache-2.0; crates.io; linux
 - writeable@0.6.4 — Unicode-3.0; crates.io; linux,macos,windows
-- wry@0.57.0 — Apache-2.0 OR MIT; vendored; linux,macos,windows
+- wry@0.58.2 — Apache-2.0 OR MIT; vendored; linux,macos,windows
 - x11@2.21.0 — MIT; crates.io; linux
 - x11-dl@2.21.0 — MIT; crates.io; linux
 - x11rb@0.13.2 — MIT OR Apache-2.0; crates.io; linux

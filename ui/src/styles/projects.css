@@ -416,9 +416,6 @@
 .pj-health[data-tone="warn"] {
   color: var(--orange-3);
 }
-:root[data-theme="light"] .pj-health[data-tone="warn"] {
-  color: color-mix(in srgb, var(--orange-3) 55%, var(--text));
-}
 .pj-nohb {
   display: flex;
   align-items: center;

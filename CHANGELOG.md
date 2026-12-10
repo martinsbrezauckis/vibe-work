@@ -2,6 +2,15 @@
 
 All notable changes to Vibe Work. Versions follow [Semantic Versioning](https://semver.org/); dates are UTC.
 
+## 0.1.26 (2026-12-10)
+
+Built for Vibe 3.2.1 on Python 3.14.8.
+
+- **Stop in the browser**: after you stop a turn, your next message can use the browser again without pressing Resume.
+- **Failed reads**: failed background reads of Updates, saved-key offers, the chat log scan, slash-menu skills and incoming hand-offs show an error and a Try again button.
+- **Heavy pages in Edge**: on Windows and macOS, after a read of a very heavy page times out, the chat can keep using Edge instead of being shut out for several minutes.
+- Security and smaller fixes.
+
 ## 0.1.25 (2026-12-07)
 
 Built for Vibe 3.2.1 on Python 3.14.8.

@@ -17,6 +17,7 @@
 import type { CoreClient, UpdateView } from "../protocol/client/types";
 import { toCallError } from "../protocol/client/types";
 import { createStore } from "./createStore";
+import { readFailedText } from "./readFailed";
 import type { Toasts } from "./toastStore";
 
 /** What the notice shows for a view, or `null` when it shows nothing. */
@@ -275,6 +276,8 @@ export interface UpdatesState {
   dismissed: string | null;
   /** Why a build whose update channel was refused makes no update check; `null` otherwise. */
   offReason: string | null;
+  /** The first read of the update channel failed, so Settings says so with a Try again; `null` otherwise. */
+  readError: string | null;
 }
 
 /** Creates the updates controller. */
@@ -285,8 +288,11 @@ export function createUpdates(options: { client: CoreClient; toasts: Toasts }) {
     view: null,
     dismissed: null,
     offReason: null,
+    readError: null,
   });
   let started = false;
+  // The stream is open: a Try again then only reads the reason again.
+  let subscribed = false;
 
   async function run(step: () => Promise<void>): Promise<void> {
     try {
@@ -300,27 +306,51 @@ export function createUpdates(options: { client: CoreClient; toasts: Toasts }) {
     }
   }
 
+  /**
+   * A build whose channel was refused says why in Settings instead of hiding updates without a word. A failed read of
+   * the reason says that instead (and keeps a reason read before), so the section never vanishes silently.
+   */
+  async function readOffReason(): Promise<void> {
+    if (client.updates.offReason === undefined) return;
+    try {
+      const offReason = await client.updates.offReason();
+      store.set((s) => ({ ...s, offReason, readError: null }));
+    } catch (thrown) {
+      store.set((s) => ({
+        ...s,
+        readError: readFailedText("why update checks are off", thrown),
+      }));
+    }
+  }
+
+  /** Starts the view stream once; resolves to whether this build has an update channel. */
+  async function start(): Promise<boolean> {
+    if (started) return store.get().available;
+    started = true;
+    try {
+      const available = await client.updates.subscribe((view) => {
+        store.set((s) => ({ ...s, view }));
+      });
+      subscribed = true;
+      store.set((s) => ({ ...s, available, readError: null }));
+      if (!available) await readOffReason();
+      return available;
+    } catch (thrown) {
+      // The next start may try again; Settings says the read failed and offers it.
+      started = false;
+      store.set((s) => ({ ...s, readError: readFailedText("the update status", thrown) }));
+      return false;
+    }
+  }
+
   return {
     store,
-    /** Starts the view stream once; resolves to whether this build has an update channel. */
-    async start(): Promise<boolean> {
-      if (started) return store.get().available;
-      started = true;
-      try {
-        const available = await client.updates.subscribe((view) => {
-          store.set((s) => ({ ...s, view }));
-        });
-        store.set((s) => ({ ...s, available }));
-        // A build whose channel was refused says why in Settings instead of hiding updates without a word.
-        if (!available && client.updates.offReason !== undefined) {
-          const offReason = await client.updates.offReason().catch(() => null);
-          store.set((s) => ({ ...s, offReason }));
-        }
-        return available;
-      } catch {
-        started = false;
-        return false;
-      }
+    start,
+    /** "Try again" after a failed first read (of the stream, or of the reason a refused channel is off). */
+    retry: async (): Promise<boolean> => {
+      if (!subscribed) return start();
+      await readOffReason();
+      return store.get().available;
     },
     /** "Later": hides the notice for its current state. */
     dismiss(): void {

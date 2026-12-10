@@ -1,6 +1,7 @@
 //! Forwarded commands, confirmation tokens and profile restoration for the core dispatcher.
 //! Depends on the existing gate, channels and session projection; called by Core dispatch methods.
 //! Rechecks the Developer switch after awaited preparation, just before forwarding work.
+use crate::changes::CleanupIssue;
 use crate::command::{CommandResult, Origin};
 use crate::core::Core;
 use crate::error::{CoreError, ErrorCode};
@@ -31,6 +32,25 @@ pub(crate) fn explicit_start_policy(home: &std::path::Path, params: &mut Value) 
         .or_insert_with(|| json!("accept-edits"));
 }
 
+/// Writes only the cleanup issue observed by the core.
+fn project_cleanup_result(method: &str, result: &mut Value, issue: Option<&CleanupIssue>) {
+    if (method == "session/delete" || sessions::can_hand_off(method))
+        && let Some(result) = result.as_object_mut()
+    {
+        result.remove("vwCleanupIncomplete");
+        result.remove("vwCommentsNotMoved");
+        let field = match issue {
+            Some(CleanupIssue::FilesRetained) => "vwCleanupIncomplete",
+            Some(CleanupIssue::CommentsNotMoved) => "vwCommentsNotMoved",
+            None => return,
+        };
+        result.insert(field.to_owned(), Value::Bool(true));
+    }
+}
+
+#[cfg(test)]
+#[path = "dispatch_cleanup_tests.rs"]
+mod cleanup_tests;
 #[cfg(test)]
 #[path = "dispatch_forward_policy_tests.rs"]
 mod policy_tests;
@@ -582,7 +602,7 @@ impl Core {
         crate::session_loops::after(&self.shared, method, &params).await;
         sessions::project_result(&self.shared, method, &params, &mut reply.result);
         // A delete ends the session here, in one place (`session_end.rs`).
-        sessions::observe_fenced_from(
+        let mut cleanup_issue = sessions::observe_fenced_from(
             &self.shared,
             method,
             &params,
@@ -597,8 +617,11 @@ impl Core {
         .await?;
         drop(work_admission);
         for child in deleted_children {
-            crate::session_end::deleted(&self.shared, &child).await;
+            if crate::session_end::deleted(&self.shared, &child).await {
+                cleanup_issue = Some(CleanupIssue::FilesRetained);
+            }
         }
+        project_cleanup_result(method, &mut reply.result, cleanup_issue.as_ref());
         self.plugins_after_open(origin, restore, method, &params, &reply.result)
             .await?;
         if let Some(was_full) = was_full {

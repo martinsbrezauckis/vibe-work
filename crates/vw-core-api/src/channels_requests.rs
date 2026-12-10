@@ -52,6 +52,19 @@ impl Channels {
             .agent_tools
             .as_ref()
             .and_then(|tools| tools.inject(method, &mut params));
+        if self.agent_tools.is_some()
+            && matches!(
+                method,
+                "session/start" | "session/continue" | "session/resume" | "session/fork"
+            )
+            && ticket.is_none()
+        {
+            // A failed credential mint or lookup cannot turn this into an unregistered tool-capable session.
+            return Err(local_error(
+                method,
+                crate::CoreError::new(crate::ErrorCode::ServerUnavailable, "Tools unavailable."),
+            ));
+        }
         let result = self.request_routed_inner(method, params, check).await;
         if let (Some(tools), Some(ticket)) = (&self.agent_tools, ticket) {
             tools.settle(ticket, result.as_ref().ok().map(|(value, _)| value));

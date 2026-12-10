@@ -10,6 +10,7 @@ import { type ReactElement, useEffect, useLayoutEffect, useRef } from "react";
 
 import { createPortal } from "react-dom";
 
+import { Button } from "../../components/Controls";
 import { Selector } from "../../components/Selector";
 
 import type { AccessMode } from "./model/access";
@@ -18,6 +19,7 @@ import { THINKING_LEVELS } from "./model/models";
 import { itemDescription, itemName, itemRuns, type MenuItem } from "./model/slash";
 import { modelTerm, TEXT, thinkingTerm, wording } from "../../vocabulary";
 import { effectiveLevel } from "../../state/thinkingLevels";
+import { ACT_TRY_AGAIN } from "../settings/actionLabels";
 
 /** The access mode picker passes the native option event's trust to the composer action. */
 export function AccessMenu({
@@ -183,6 +185,8 @@ export function SlashMenu({
   query,
   onPick,
   onHover,
+  skillsFailed = null,
+  onRetrySkills,
 }: {
   menuId?: string;
   items: readonly MenuItem[];
@@ -190,6 +194,9 @@ export function SlashMenu({
   query: string;
   onPick: (item: MenuItem) => void;
   onHover: (index: number) => void;
+  /** The last read of the session's skills failed: the line the menu shows with a Try again. */
+  skillsFailed?: string | null;
+  onRetrySkills?: () => void;
 }): ReactElement {
   const anchor = useRef<HTMLSpanElement>(null);
   const overlay = useRef<HTMLDivElement>(null);
@@ -231,6 +238,24 @@ export function SlashMenu({
     if (row !== null && typeof scroll === "function") scroll.call(row, { block: "nearest" });
   }, [index, items]);
   const current = items[index];
+  // A failed read of the skills is said beside the rows already listed (the commands and any skills read before).
+  const failed =
+    skillsFailed === null ? null : (
+      <div className="slash-empty" role="status">
+        {skillsFailed}{" "}
+        <Button
+          data-testid="composer.slash-skills-retry"
+          type="button"
+          shape="outlined"
+          onMouseDown={(e) => {
+            e.preventDefault();
+          }}
+          onClick={onRetrySkills}
+        >
+          {ACT_TRY_AGAIN}
+        </Button>
+      </div>
+    );
   const menu =
     items.length === 0 ? (
       <div
@@ -244,6 +269,7 @@ export function SlashMenu({
         <div className="slash-empty" role="status">
           No command matches
         </div>
+        {failed}
       </div>
     ) : (
       <div
@@ -302,6 +328,7 @@ export function SlashMenu({
             );
           })}
         </div>
+        {failed}
       </div>
     );
   return (

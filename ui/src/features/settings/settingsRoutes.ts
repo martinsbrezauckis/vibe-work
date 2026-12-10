@@ -119,6 +119,7 @@ function read(app: App, instructions: Instructions | null) {
       app.core?.store.get().chromeControl?.edge !== undefined,
       app.core?.store.get().chromeControl?.firefox !== undefined,
       app.core?.store.get().chromeControl?.safari !== undefined,
+      app.core?.store.get().chromeControl?.waylandClipboard !== undefined,
     ).map((r) => ({
       id: r.id,
       category: r.category,

@@ -165,6 +165,13 @@ impl KeyService {
         let items = blocking(move || vault.list_items_strict())
             .await?
             .map_err(KeyError::permissions_unreadable)?;
+        // A listing observes each login again: its marker is numbered only while its visibility was seen recently
+        // (`vw_secrets::VISIBILITY_FRESH`), the way `project_secrets` registers what it lists.
+        for item in &items {
+            if login::from_item(item).is_some() {
+                let _ = login::copy_password_of(item);
+            }
+        }
         let mut out: Vec<Login> = items.iter().filter_map(login::from_item).collect();
         out.sort_by(|a, b| {
             a.name
@@ -259,7 +266,7 @@ impl KeyService {
             ))?;
             vault.upsert_item(&item)?;
             let stored = login::from_item(&item).ok_or(KeyError::Internal)?;
-            password.register_named(vw_secrets::SecretKind::VaultValue, &stored.id);
+            password.register_item(vw_secrets::SecretKind::VaultValue, &item);
             Ok(StoredLogin {
                 login: stored,
                 replaced,

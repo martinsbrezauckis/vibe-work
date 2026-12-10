@@ -38,7 +38,14 @@ import { useKeyReadiness } from "../shell/KeyNotice";
 import { useHeldBy } from "../sessions/SessionHeldNote";
 import { useCoreState, useShellState } from "../shell/hooks";
 import { ChipsRow, QueueList, RetryRow, RunBar, composerKeyHint } from "./ComposerParts";
+import {
+  acknowledgeHandOverOnRetry,
+  captureHandOver,
+  finishHandOverSend,
+  retryHandOver,
+} from "../files/handOver";
 import { openCodeRef } from "../files/openCodeRef";
+import { ACT_TRY_AGAIN } from "../settings/actionLabels";
 import { DocPreview } from "./DocPreview";
 import { DocumentChips } from "./DocumentChips";
 import { PasteChips, usePasteFold } from "./PasteChips";
@@ -131,6 +138,8 @@ export default function Composer({ sessionId }: { sessionId: string }): ReactEle
   const compacting = useComposerState((s) => s.compacting[sessionId] === true);
   const savedNote = useComposerState((s) => s.notes[sessionId] ?? null);
   const reloadFailed = useComposerState((s) => s.pluginReloadFailed[sessionId] === true);
+  const handOverFailed = useComposerState((s) => s.handOverFailed[sessionId] !== undefined);
+  const handOverNote = useComposerState((s) => s.handOverNotes[sessionId] ?? null);
   // Sticky provenance marks (composerStore): the Debug API's is a label; the rewind's has the way out.
   const mark = useComposerState((s) =>
     (s.drafts[sessionId] ?? "") === ""
@@ -142,12 +151,22 @@ export default function Composer({ sessionId }: { sessionId: string }): ReactEle
           : null,
   );
   const skills = useComposerState((s) => s.skills[sessionId]);
+  const skillsFailed = useComposerState((s) => s.skillsFailed[sessionId] ?? null);
   const menu = useComposerState((s) => (s.menu?.sessionId === sessionId ? s.menu.kind : null));
   const slashIndex = useComposerState((s) => s.slashIndex);
   const editing = useComposerState((s) => s.editingBySession[sessionId] ?? null);
   const config = useComposerState((s) => s.config);
   const defaultReasoning = useComposerState((s) => s.defaultReasoning);
   const actions = composer.actions;
+  // The person's own send from this box: a sent message (not a command) ends the hand-over note and tells the app
+  // which batches it carried. Plugin refresh, a turn retry or a Debug API send do not come through here.
+  const sendFromBox = (mode: Parameters<NonNullable<typeof actions>["send"]>[1]) => {
+    // What this press acts on is fixed now: a hand-over that arrives while the send is awaited is left alone.
+    const captured = captureHandOver(app, sessionId);
+    void actions?.send(sessionId, mode).then((outcome) => {
+      if (outcome.ok && outcome.kind !== "command") finishHandOverSend(app, sessionId, captured);
+    });
+  };
   const isNew = sessionId === NEW_CHAT;
   const newFolder = useShellState((s) => s.newFolder);
   const temporary = useStore(
@@ -216,6 +235,8 @@ export default function Composer({ sessionId }: { sessionId: string }): ReactEle
   const runtime = entry?.runtime;
   const modelUnavailable = !isNew && unavailableSavedModel(runtime);
   const note = savedNote ?? (modelUnavailable ? TEXT.savedModelUnavailable : null);
+  // The cleanup and session notes yield to the key notice as before; the hand-over note never does.
+  const showNote = note !== null && key === null;
   const models = useMemo(
     () => modelChoices(isNew ? (config ?? undefined) : runtime),
     [isNew, runtime, config],
@@ -238,6 +259,15 @@ export default function Composer({ sessionId }: { sessionId: string }): ReactEle
   useEffect(() => {
     if (items !== null && skills === undefined) void actions?.loadSkills(sessionId);
   }, [actions, items, skills, sessionId]);
+  // A `/` menu opened again after a failed read of the skills tries once more (the connection may be back), so the
+  // keyboard needs no Try again button: delete the slash and type it again.
+  const menuOpen = items !== null;
+  const menuWasOpen = useRef(false);
+  useEffect(() => {
+    if (menuOpen && !menuWasOpen.current && skillsFailed !== null)
+      void actions?.loadSkills(sessionId, true);
+    menuWasOpen.current = menuOpen;
+  }, [actions, menuOpen, sessionId, skillsFailed]);
   useEffect(
     () =>
       registerComposerFocus(sessionId, () => {
@@ -400,6 +430,8 @@ export default function Composer({ sessionId }: { sessionId: string }): ReactEle
             query={draft.slice(1)}
             onPick={pickSlash}
             onHover={composer.setSlashIndex}
+            skillsFailed={skillsFailed}
+            onRetrySkills={() => void actions.loadSkills(sessionId, true)}
           />
         )}
         {running || compacting || sessionWaiting ? (
@@ -549,7 +581,7 @@ export default function Composer({ sessionId }: { sessionId: string }): ReactEle
                 composer.setDraft(sessionId, "");
                 return;
               default:
-                if (key === null) void actions.send(sessionId, action);
+                if (key === null) sendFromBox(action);
             }
           }}
         />
@@ -594,7 +626,7 @@ export default function Composer({ sessionId }: { sessionId: string }): ReactEle
               }
             : {})}
           onSend={() => {
-            if (!readOnly && key === null) void actions.send(sessionId, "send");
+            if (!readOnly && key === null) sendFromBox("send");
           }}
           mic={<MicButton sessionId={sessionId} disabled={readOnly} />}
           voiceChat={<VoiceChatButton sessionId={sessionId} disabled={readOnly} />}
@@ -623,7 +655,7 @@ export default function Composer({ sessionId }: { sessionId: string }): ReactEle
           </Button>
         </p>
       )}
-      {note === null || key !== null ? (
+      {!showNote && handOverNote === null ? (
         <p className="hint">
           {key !== null ? (
             "You can keep typing · Shift+Enter for a new line"
@@ -659,28 +691,51 @@ export default function Composer({ sessionId }: { sessionId: string }): ReactEle
           )}
         </p>
       ) : (
-        <div className="hint composer-note" role="status">
-          {note}
-          {reloadFailed ? (
-            <span className="composer-plugin-reload">
-              <Button
-                shape="outlined"
-                data-testid="composer.retry-plugin-refresh"
-                disabled={sending || compacting || running || sessionWaiting}
-                onClick={() => void actions.retryPluginRefresh(sessionId)}
-              >
-                Retry plugin refresh
-              </Button>
-              <Button
-                shape="outlined"
-                data-testid="composer.start-with-new-plugins"
-                onClick={() => void app.sessions?.startWithPlugins(sessionId)}
-              >
-                Start a new chat with the new plugins
-              </Button>
-            </span>
+        <>
+          {showNote ? (
+            <div className="hint composer-note" role="status">
+              {note}
+              {reloadFailed ? (
+                <span className="composer-plugin-reload">
+                  <Button
+                    shape="outlined"
+                    data-testid="composer.retry-plugin-refresh"
+                    disabled={sending || compacting || running || sessionWaiting}
+                    onClick={() => void actions.retryPluginRefresh(sessionId)}
+                  >
+                    Retry plugin refresh
+                  </Button>
+                  <Button
+                    shape="outlined"
+                    data-testid="composer.start-with-new-plugins"
+                    onClick={() => void app.sessions?.startWithPlugins(sessionId)}
+                  >
+                    Start a new chat with the new plugins
+                  </Button>
+                </span>
+              ) : null}
+            </div>
           ) : null}
-        </div>
+          {handOverNote !== null ? (
+            <div className="hint composer-note" role="status">
+              {handOverNote}
+              {handOverFailed ? (
+                <span className="composer-plugin-reload">
+                  <Button
+                    shape="outlined"
+                    data-testid="composer.hand-over-retry"
+                    onClick={() => {
+                      acknowledgeHandOverOnRetry(app, sessionId);
+                      retryHandOver(app);
+                    }}
+                  >
+                    {ACT_TRY_AGAIN}
+                  </Button>
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+        </>
       )}
       <RewindDialog />
       <DocPreview />

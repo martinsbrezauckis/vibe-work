@@ -160,7 +160,7 @@ async fn earlier_stop_reports_a_timed_out_original_owner() {
 }
 
 #[tokio::test]
-async fn deleted_unattached_original_is_not_reopened_and_reports_uncertainty() {
+async fn deleted_unattached_original_is_not_reopened_and_its_stop_is_confirmed() {
     let f = Fixture::with_confirmer(Answer {
         approved: true,
         prompts: Arc::new(Mutex::new(Vec::new())),
@@ -169,9 +169,14 @@ async fn deleted_unattached_original_is_not_reopened_and_reports_uncertainty() {
     let work = f.root.join("deleted-unattached");
     load(&f, "first", &work, &[VIBE_ID]);
     load(&f, "second", &work, &[]);
+    // A second chat is active beside the stopped one, with its own live process.
+    load(&f, "beside", &f.root.join("beside"), &["beside-1"]);
     let mut process = child();
+    let mut kept = child();
     let identity = vw_procmon::identity(process.id().unwrap()).unwrap();
+    let kept_identity = vw_procmon::identity(kept.id().unwrap()).unwrap();
     track(&f, "first", VIBE_ID, identity).await;
+    track(&f, "beside", "beside-1", kept_identity).await;
     crate::handoff::move_running(&f.core.shared, "first", "second").await;
     crate::session_end::deleted(&f.core.shared, "first").await;
     assert!(!f.core.shared.channels.has_channel("first"));
@@ -189,6 +194,9 @@ async fn deleted_unattached_original_is_not_reopened_and_reports_uncertainty() {
         .unwrap();
     let calls = fake.calls.lock().unwrap().clone();
     let still_detached = !f.core.shared.channels.has_channel("first");
+    let beside_kept = vw_procmon::is_alive(kept_identity);
+    kept.kill().await.unwrap();
+    kept.wait().await.unwrap();
     f.finish().await;
     assert!(
         calls.is_empty(),
@@ -196,8 +204,13 @@ async fn deleted_unattached_original_is_not_reopened_and_reports_uncertainty() {
     );
     assert!(still_detached);
     assert!(!vw_procmon::is_alive(identity));
-    assert_eq!(
-        result.unwrap_err().message,
-        "The process has stopped, but Vibe could not confirm its own record."
+    assert!(
+        beside_kept,
+        "the second chat's own process must keep running"
     );
+    // The monitor proved the exact process ended, so the result is the same success an open chat's Stop gives.
+    assert!(matches!(
+        result.unwrap(),
+        ProcessesResult::StoppedSession { ref id } if *id == item.id
+    ));
 }

@@ -157,6 +157,7 @@ pub struct ProductPlan {
 /// in `core` when the sidecar is bundled.
 #[must_use]
 pub fn plan(inputs: ProductInputs, settings: &HostSettings, core: &mut CoreConfig) -> ProductPlan {
+    core.builtin_plugin = None;
     let mut notes = Vec::new();
     let Some(resources) = inputs.resource_dir else {
         return failed("the app's bundled files could not be located (resource folder unknown)");
@@ -207,36 +208,22 @@ pub fn plan(inputs: ProductInputs, settings: &HostSettings, core: &mut CoreConfi
     {
         tracing::warn!(%error, "could not retain chat-home selection");
     }
-    let sidecar = inputs
-        .exe
-        .as_deref()
-        .and_then(crate::agent_tools::binary_next_to);
-    // Settings checks the expected resource folder and reports missing or changed shipped bytes.
-    core.chrome_control.bundled(&resources);
-    if let Some(chrome) = &core.chrome_control.package {
-        notes.push(format!("Chrome Control package: {}", chrome.display()));
-    }
-    let plugin = plugin_root(&resources);
-    let tools = match &inputs.tools_problem {
-        Some(problem) => crate::agent_tools::prepare_unavailable(
-            &mut supervisor,
-            &inputs.data_dir,
-            problem,
-            Some(&plugin),
-        ),
-        None => crate::agent_tools::prepare(
-            &mut supervisor,
-            core,
-            &inputs.data_dir,
-            sidecar,
-            Some(&plugin),
-        ),
-    };
+    let tools = prepare_tools_and_plugin(
+        inputs.exe.as_deref(),
+        inputs.tools_problem.as_deref(),
+        &inputs.data_dir,
+        &resources,
+        core,
+        &mut supervisor,
+        &mut notes,
+    );
     match tools {
         Ok(line) => notes.push(line),
-        Err(error) => notes.push(format!(
-            "agent tools off: hooks.toml could not be updated: {error}"
-        )),
+        Err(error) => {
+            return failed(&format!(
+                "agent tools off: hooks.toml could not be updated: {error}"
+            ));
+        }
     }
     let keys = KeyServiceConfig {
         vault: vw_vault::VaultConfig {
@@ -262,6 +249,42 @@ pub fn plan(inputs: ProductInputs, settings: &HostSettings, core: &mut CoreConfi
         keys: Some(keys),
         notes,
     }
+}
+
+fn prepare_tools_and_plugin(
+    exe: Option<&Path>,
+    tools_problem: Option<&str>,
+    data_dir: &Path,
+    resources: &Path,
+    core: &mut CoreConfig,
+    supervisor: &mut SupervisorConfig,
+    notes: &mut Vec<String>,
+) -> Result<String, String> {
+    let sidecar = exe.and_then(crate::agent_tools::binary_next_to);
+    // Settings checks the expected resource folder and reports missing or changed shipped bytes.
+    core.chrome_control.bundled(resources);
+    if let Some(chrome) = &core.chrome_control.package {
+        notes.push(format!("Chrome Control package: {}", chrome.display()));
+    }
+    let plugin = plugin_root(resources);
+    core.agent_tools = None;
+    let tools = match tools_problem {
+        Some(problem) => {
+            crate::agent_tools::prepare_unavailable(supervisor, data_dir, problem, Some(&plugin))
+        }
+        None => crate::agent_tools::prepare(supervisor, core, data_dir, sidecar, Some(&plugin)),
+    };
+    let line = tools?;
+    // The core may repair only a plugin root that this exact launch actually passes to Vibe.
+    core.builtin_plugin = supervisor
+        .extra_args
+        .windows(2)
+        .any(|args| {
+            args[0].as_os_str() == std::ffi::OsStr::new("--additional-builtin-plugin-root")
+                && args[1].as_os_str() == plugin.as_os_str()
+        })
+        .then(|| vw_core_api::BuiltinPlugin::new(&plugin));
+    Ok(line)
 }
 
 fn failed(reason: &str) -> ProductPlan {

@@ -277,7 +277,7 @@ impl PortLeases {
     /// failed stop, dropping the guard restores the original live claim instead of losing its port.
     ///
     /// # Errors
-    /// The port is no longer this session's, or another pending/live start has claimed it.
+    /// Another session holds the port, a pending/live start has claimed it, or a released port is no longer free.
     #[must_use = "keep the original port reserved until restart finishes"]
     pub fn reserve_restart(
         &self,
@@ -291,8 +291,27 @@ impl PortLeases {
             .get(session_id)
             .cloned()
             .unwrap_or_default();
-        if state.holder.get(&port).is_none_or(|s| s != session_id) {
-            return Err(LeaseError::NotLeased { port, leased });
+        match state.holder.get(&port) {
+            Some(holder) if holder != session_id => {
+                return Err(LeaseError::NotLeased { port, leased });
+            }
+            None => {
+                if !(self.config.first..=self.config.last).contains(&port)
+                    || state.claims.contains_key(&port)
+                    || bind_refused(port)
+                {
+                    return Err(LeaseError::NotLeased { port, leased });
+                }
+                // The approved launch's original session and port are checked by the caller. Reclaim under the
+                // lease mutex so another chat cannot be handed the same free port at the same time.
+                state.holder.insert(port, session_id.to_owned());
+                state
+                    .by_session
+                    .entry(session_id.to_owned())
+                    .or_default()
+                    .push(port);
+            }
+            Some(_) => {}
         }
         if state
             .claims

@@ -27,6 +27,10 @@ pub struct Repo {
     pub root: PathBuf,
     /// The git directory (absolute; a linked worktree's own, under the main repository's `.git/worktrees`).
     pub git_dir: PathBuf,
+    /// File identity of the discovered git directory, retained across later `.git` changes.
+    pub git_dir_id: (u64, u64),
+    /// The discovered primary object destination, including a linked worktree's common directory.
+    pub destination: ObjectDestination,
     /// The session folder relative to `root` (`""` when it is the root), `/`-separated. The review covers
     /// this subtree only: an agent working in `repo/app` sees changes under `repo/app`, and a home-folder
     /// repository never gets hashed whole for a session in `~/notes`.
@@ -38,7 +42,98 @@ pub struct Repo {
     pub tracked_only: bool,
 }
 
+/// Directories that must still name the same primary object store before any object write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectDestination {
+    /// Resolved common directory (the git directory itself for an ordinary worktree).
+    pub common_dir: PathBuf,
+    /// Identity of that directory.
+    pub common_dir_id: (u64, u64),
+    /// Resolved primary object directory passed to Git as `GIT_OBJECT_DIRECTORY`.
+    pub objects_dir: PathBuf,
+    /// Identity of that directory.
+    pub objects_dir_id: (u64, u64),
+}
+
+fn checked_directory_id(path: &Path) -> Option<(u64, u64)> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        if meta.file_attributes() & 0x400 != 0 {
+            return None;
+        }
+    }
+    crate::origin::probe(path).filter(|p| p.dir).map(|p| p.id)
+}
+
+impl ObjectDestination {
+    pub(crate) fn resolve(git_dir: &Path) -> Option<Self> {
+        let control = git_dir.join("commondir");
+        let common_raw = match crate::read_fixed::regular(&control) {
+            Ok(bytes) => {
+                let text = std::str::from_utf8(&bytes)
+                    .ok()?
+                    .trim_end_matches(['\r', '\n']);
+                if text.is_empty() {
+                    return None;
+                }
+                let named = PathBuf::from(text);
+                if named.is_absolute() {
+                    named
+                } else {
+                    git_dir.join(named)
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => git_dir.to_path_buf(),
+            Err(_) => return None,
+        };
+        let common_dir_id = checked_directory_id(&common_raw)?;
+        let common_dir = std::fs::canonicalize(&common_raw).ok()?;
+        if checked_directory_id(&common_dir) != Some(common_dir_id) {
+            return None;
+        }
+        let objects_raw = common_dir.join("objects");
+        let objects_dir_id = checked_directory_id(&objects_raw)?;
+        let objects_dir = std::fs::canonicalize(&objects_raw).ok()?;
+        if checked_directory_id(&objects_dir) != Some(objects_dir_id) {
+            return None;
+        }
+        Some(Self {
+            common_dir,
+            common_dir_id,
+            objects_dir,
+            objects_dir_id,
+        })
+    }
+}
+
 impl Repo {
+    /// Refuses any changed git, common, or object directory before an object write.
+    pub(crate) fn check_git_dir(&self) -> Result<(), ChangesError> {
+        let stale = || ChangesError::Stale {
+            path: self.root.display().to_string(),
+        };
+        if checked_directory_id(&self.git_dir) != Some(self.git_dir_id) {
+            return Err(stale());
+        }
+        let out = Call::new(&self.root, Index::User)
+            .args(["rev-parse", "--absolute-git-dir"])
+            .run()
+            .map_err(|_| stale())?;
+        let current = PathBuf::from(String::from_utf8_lossy(&out).trim());
+        let current = std::fs::canonicalize(current).map_err(|_| stale())?;
+        if checked_directory_id(&current) != Some(self.git_dir_id)
+            || ObjectDestination::resolve(&self.git_dir) != Some(self.destination.clone())
+        {
+            return Err(stale());
+        }
+        Ok(())
+    }
+
     /// The scope as a pathspec (`:(literal)app` or `.` for the root).
     #[must_use]
     pub fn scope_pathspec(&self) -> std::ffi::OsString {
@@ -141,9 +236,18 @@ pub fn discover(folder: &Path) -> Result<Option<Repo>, ChangesError> {
             |_| "sha1".to_owned(),
             |v| String::from_utf8_lossy(&v).trim().to_owned(),
         );
+    let git_dir = std::fs::canonicalize(git_dir)
+        .map_err(|e| ChangesError::io("resolve git dir", Path::new(git_dir), e))?;
+    let stale = || ChangesError::Stale {
+        path: root.display().to_string(),
+    };
+    let git_dir_id = checked_directory_id(&git_dir).ok_or_else(stale)?;
+    let destination = ObjectDestination::resolve(&git_dir).ok_or_else(stale)?;
     Ok(Some(Repo {
         root,
-        git_dir: PathBuf::from(git_dir),
+        git_dir,
+        git_dir_id,
+        destination,
         scope: prefix,
         object_format,
         tracked_only,

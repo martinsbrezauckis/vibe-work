@@ -183,6 +183,91 @@ async fn a_chat_bound_to_a_deleted_profile_keeps_the_row_and_names_the_next_step
 }
 
 #[tokio::test]
+async fn next_inventory_detects_deleted_offline_folder_without_rerouting_a_bound_chat() {
+    let other = "chrome:other";
+    let core = fixture("presence-next-inventory-deletion", json!([])).await;
+    let chrome = &core.shared.chrome_control;
+    test_support::chat(&core.shared, "chat-a");
+    let (data, folder) = browser_data(&core, true);
+    test_support::observe_status(
+        &core.shared,
+        &json!({"profiles":[
+            {"profileId":ID,"name":"Work","connected":true},
+            {"profileId":other,"name":"Personal","connected":true}
+        ],"sessions":[]}),
+    );
+    let inventory = json!({"profiles":[
+        {"profileId":ID,"name":"Work","connected":false},
+        {"profileId":other,"name":"Personal","connected":true}
+    ],"sessions":[]});
+    test_support::observe_status(&core.shared, &inventory);
+    assert_eq!(row(&core).unwrap().state, super::ProfileState::Offline);
+    assert_eq!(
+        chrome
+            .profiles
+            .lock()
+            .unwrap()
+            .records
+            .get(ID)
+            .unwrap()
+            .folder
+            .as_deref(),
+        Some(folder.as_path()),
+        "the deleted folder was proven before this sequence"
+    );
+    super::profile_bindings::remember(chrome, "chat-a", ID, None).unwrap();
+    delete_profile(&data, &folder);
+
+    super::owner::update_pairing(
+        &std::sync::Arc::downgrade(&core.shared),
+        &json!({"structuredContent":{"status":"completed","data":{}}}),
+    );
+    assert!(
+        !super::profiles::deleted(chrome, ID),
+        "an unrelated action reply is not an inventory"
+    );
+    assert_eq!(
+        super::profile_bindings::selected(chrome, "chat-a").as_deref(),
+        Some(ID)
+    );
+
+    test_support::observe_status(&core.shared, &inventory);
+    assert!(
+        super::profiles::deleted(chrome, ID),
+        "the next successful inventory recognizes deletion"
+    );
+    assert_eq!(row(&core).unwrap().state, super::ProfileState::Unavailable);
+    assert!(super::profiles::check(chrome, ID).is_err());
+    assert_eq!(
+        super::profile_bindings::selected(chrome, "chat-a").as_deref(),
+        Some(ID)
+    );
+
+    let seen = test_support::answering(&core.shared, move |tool, args| {
+        if tool == "chrome_status" {
+            json!({"structuredContent":inventory})
+        } else {
+            json!({"structuredContent":{"sessionId":"unexpected","profileId":args["profileId"],"state":"active"}})
+        }
+    });
+    let _ = super::gateway::call(
+        &core.shared,
+        "chat-a",
+        "chrome_session",
+        json!({"action":"open","profileId":ID}),
+    )
+    .await;
+    assert!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .all(|(tool, _)| tool == "chrome_status"),
+        "the deleted chat must not open another profile or run an action"
+    );
+    core.shutdown().await;
+}
+
+#[tokio::test]
 async fn offline_profiles_without_deletion_evidence_stay_in_settings() {
     // No association: the folder's storage does not hold this UUID, so its later absence proves nothing.
     let core = fixture("presence-unproven", json!([])).await;
@@ -390,11 +475,7 @@ async fn without_readable_profile_folders_the_card_asks_for_a_window_or_approval
         super::profile_reason::reconnecting(&core.shared, &mut view, true, chrome_browser);
         view
     };
-    assert_eq!(
-        card().label,
-        "Turn on in Chrome",
-        "inside the preferences delay"
-    );
+    assert_eq!(card().label, "Reconnecting", "inside the preferences delay");
     super::profile_reason::offline_for_test(
         &core.shared.chrome_control,
         chrome_browser,

@@ -116,10 +116,13 @@ pub fn valid_name(name: &str) -> bool {
         })
 }
 
+/// The words [`ProjectSecret::kind`] takes: the listing's own vocabulary, which no value can be hidden inside.
+pub const KIND_WORDS: [&str; 2] = ["developerCredential", "secret"];
+
 fn kind_name(kind: ResourceKind) -> Option<&'static str> {
     match kind {
-        ResourceKind::DeveloperCredential => Some("developerCredential"),
-        ResourceKind::Secret => Some("secret"),
+        ResourceKind::DeveloperCredential => Some(KIND_WORDS[0]),
+        ResourceKind::Secret => Some(KIND_WORDS[1]),
         _ => None,
     }
 }
@@ -191,7 +194,7 @@ pub fn value_of(item: &VaultItem, field: Option<&str>) -> Option<SecretString> {
     if value.is_empty() {
         return None;
     }
-    value.register_named(vw_secrets::SecretKind::VaultValue, &item.id);
+    value.register_item(vw_secrets::SecretKind::VaultValue, item);
     Some(value)
 }
 
@@ -210,7 +213,7 @@ pub fn copy_value_of(item: &VaultItem) -> Option<SecretString> {
         return None;
     }
     let value = SecretString::exact(raw.clone());
-    value.register_named(vw_secrets::SecretKind::VaultValue, &item.id);
+    value.register_item(vw_secrets::SecretKind::VaultValue, item);
     Some(value)
 }
 

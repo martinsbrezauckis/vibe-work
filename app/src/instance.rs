@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use tauri::Manager;
 use tauri_plugin_dialog::DialogExt;
-use vw_host::hand_over::{HandOver, HandOverInbox};
+use vw_host::hand_over::{HandOver, HandOverInbox, launch_refusal};
 use vw_host::instance::InstanceStart;
 
 const MESSAGE: &str =
@@ -46,7 +46,12 @@ fn before_gui(config: &tauri::Config, hand_over: Option<&HandOver>) -> bool {
             if std::env::var_os("DISPLAY").is_none_or(|value| value.is_empty())
                 && std::env::var_os("WAYLAND_DISPLAY").is_none_or(|value| value.is_empty())
             {
-                eprintln!("{MESSAGE}");
+                let refusal = launch_refusal(hand_over, MESSAGE);
+                eprintln!("{}", refusal.text);
+                if refusal.exit_code != 0 {
+                    // A hand-over that was not received is not a success for the program that sent it.
+                    std::process::exit(refusal.exit_code);
+                }
                 return true;
             }
             false
@@ -63,7 +68,8 @@ pub(crate) fn admit(
     hand_over: Option<HandOver>,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     let data = crate::startup::data_dir(app.handle())?;
-    let inbox = Arc::new(HandOverInbox::default());
+    let carried = hand_over.clone();
+    let inbox = Arc::new(HandOverInbox::persisted(&data));
     app.manage(inbox.clone());
     let handle = app.handle().clone();
     match vw_host::instance::start(
@@ -97,12 +103,15 @@ pub(crate) fn admit(
         }
         InstanceStart::Existing { focused } => {
             if !focused {
-                eprintln!("{MESSAGE}");
+                // A hand-over that was not received ends non-success; the plain already-running case keeps exit 0.
+                let refusal = launch_refusal(carried.as_ref(), MESSAGE);
+                eprintln!("{}", refusal.text);
                 let handle = app.handle().clone();
+                let code = refusal.exit_code;
                 app.dialog()
-                    .message(MESSAGE)
+                    .message(refusal.text)
                     .title("Vibe Work")
-                    .show(move |_| handle.exit(0));
+                    .show(move |_| handle.exit(code));
                 return Ok(false);
             }
             app.handle().exit(0);

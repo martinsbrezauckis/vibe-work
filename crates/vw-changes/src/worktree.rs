@@ -1,6 +1,6 @@
 //! Reading the working tree into index entries without letting git read it: we
 //! list paths with `git ls-files` (names and `.gitignore` only), read files in Rust (a symlink's target, never
-//! through it), and store their bytes with `git hash-object --no-filters`. No repository filter,
+//! through it), and store held-file bytes through batched `git fast-import`. No repository filter,
 //! fsmonitor or hook runs.
 //!
 //! Depends on: `objects`, `statcache`, `git`, `paths`, `repo`, `error`. Called by: `baseline`, `diff`.
@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::ChangesError;
 use crate::git::{Call, Index};
 use crate::ignoresnap::IgnoreSnapshot;
-use crate::objects::{Entries, Entry, hash_bytes, hash_files};
+use crate::objects::{Entries, Entry, hash_bytes};
 use crate::paths;
 use crate::repo::Repo;
 use crate::statcache::{Stat, StatCache};
@@ -405,45 +405,9 @@ pub(crate) enum Compare {
     AsGit,
 }
 
-/// Replaces the id of every tracked file git would call unchanged against its baseline blob by that blob's
-/// id. When git cannot answer, nothing is replaced (every such file stays listed).
-fn same_as_git(
-    repo: &Repo,
-    list_index: &Path,
-    base: &Entries,
-    hashed: &[(Vec<u8>, PathBuf, Stat, &'static str)],
-    ids: &mut [String],
-) {
-    let mut at = Vec::new();
-    let mut candidates = Vec::new();
-    for (i, (rel, full, _, _)) in hashed.iter().enumerate() {
-        if let Some(entry) = base.get(rel)
-            && entry.mode != "120000"
-            && entry.id != ids[i]
-        {
-            at.push(i);
-            candidates.push(crate::eol::Candidate {
-                rel: rel.clone(),
-                full: full.clone(),
-                base_id: entry.id.clone(),
-            });
-        }
-    }
-    match crate::eol::git_equal(repo, list_index, &candidates) {
-        Ok(equal) => {
-            for (i, candidate) in at.into_iter().zip(candidates) {
-                if equal.contains(&candidate.rel) {
-                    ids[i] = candidate.base_id;
-                }
-            }
-        }
-        // Listed is the safe direction (a removal asks about every listed file): no note, which the
-        // inspection would turn into a blocker.
-        Err(error) => {
-            tracing::warn!(%error, "changes: line endings compared byte for byte");
-        }
-    }
-}
+#[path = "worktree_walked_hash.rs"]
+mod walked_hash;
+use walked_hash::{HashWork, Pending, hash_pending, scan_root_identity, walked_identity};
 
 /// Saved ignore evidence for a scan, if available.
 #[derive(Clone, Copy)]
@@ -465,6 +429,7 @@ pub(crate) fn scan(
     compare: Compare,
 ) -> Result<Scan, ChangesError> {
     let trust = trust && crate::statcache::trusted();
+    let root_identity = scan_root_identity(repo)?;
     let (mut scan, mut candidates) = gather(
         repo,
         base,
@@ -472,10 +437,12 @@ pub(crate) fn scan(
         evidence.rules,
         evidence.ignored_at_start,
     )?;
+    // A caller that bounds the time learns the size before the slow part (reading every file) starts.
+    crate::record_progress::listed(candidates.len());
     let mut exact = ExactNames::new(&repo.root);
     // Every path already on the list, so a case twin found below is added once (ExactNames).
     let mut listed: std::collections::HashSet<Vec<u8>> = candidates.iter().cloned().collect();
-    let mut to_hash: Vec<(Vec<u8>, PathBuf, Stat, &'static str)> = Vec::new();
+    let mut to_hash: Vec<Pending> = Vec::new();
     let mut next = 0;
     while next < candidates.len() {
         let rel = candidates[next].clone();
@@ -541,56 +508,45 @@ pub(crate) fn scan(
                 );
                 scan.digests.insert(rel, sha256);
             }
-            None => to_hash.push((rel, full, stat, mode)),
+            None => to_hash.push((
+                rel,
+                full.clone(),
+                stat.clone(),
+                mode,
+                walked_identity(&stat, &full),
+            )),
         }
     }
     if !to_hash.is_empty() {
-        hash_pending(repo, list_index, base, cache, compare, to_hash, &mut scan)?;
+        hash_pending(
+            repo,
+            list_index,
+            base,
+            cache,
+            compare,
+            HashWork {
+                root_identity,
+                items: to_hash,
+            },
+            &mut scan,
+        )?;
     }
-    let kept: std::collections::HashSet<String> =
-        scan.entries.keys().map(|k| paths::display(k)).collect();
-    cache.retain(|k| kept.contains(k));
+    retain_scanned_cache(&scan, cache);
     Ok(scan)
 }
 
-fn hash_pending(
-    repo: &Repo,
-    list_index: &Path,
-    base: &Entries,
-    cache: &mut StatCache,
-    compare: Compare,
-    to_hash: Vec<(Vec<u8>, PathBuf, Stat, &'static str)>,
-    scan: &mut Scan,
-) -> Result<(), ChangesError> {
-    let paths: Vec<PathBuf> = to_hash.iter().map(|t| t.1.clone()).collect();
-    let mut ids = hash_files(repo, list_index, &paths)?;
-    let mut sha256s = Vec::with_capacity(paths.len());
-    for path in &paths {
-        let digest =
-            crate::files::file_sha256(path).map_err(|e| ChangesError::io("read", path, e))?;
-        sha256s.push(digest);
-    }
-    if compare == Compare::AsGit {
-        same_as_git(repo, list_index, base, &to_hash, &mut ids);
-    }
-    for (((rel, _, stat, mode), id), sha256) in to_hash.into_iter().zip(ids).zip(sha256s) {
-        cache.put(
-            paths::display(&rel),
-            stat,
-            mode.into(),
-            id.clone(),
-            sha256.clone(),
-        );
-        scan.entries.insert(
-            rel.clone(),
-            Entry {
-                mode: mode.into(),
-                id,
-            },
-        );
-        scan.digests.insert(rel, sha256);
-    }
-    Ok(())
+fn retain_scanned_cache(scan: &Scan, cache: &mut StatCache) {
+    let kept: std::collections::HashSet<String> =
+        scan.entries.keys().map(|k| paths::display(k)).collect();
+    cache.retain(|k| kept.contains(k));
+}
+
+#[cfg(test)]
+type HashHook = std::cell::RefCell<Option<Box<dyn Fn()>>>;
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BEFORE_HASH: HashHook = const { std::cell::RefCell::new(None) };
+    pub(crate) static AFTER_GIT_HASH: HashHook = const { std::cell::RefCell::new(None) };
 }
 
 /// What the file watcher may drop for a session: paths ignored today *and* by the baseline's rules (a rule

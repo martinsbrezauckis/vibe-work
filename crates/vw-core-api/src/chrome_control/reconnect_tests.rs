@@ -147,7 +147,7 @@ async fn paired_reconnect_timeout_gives_the_cards_recovery_step_without_resendin
     .unwrap();
     let text = result.to_string();
     let card = Browser::Edge.addon(&core.shared);
-    assert_eq!(card.label, "Turn on in Edge");
+    assert_eq!(card.label, "Reconnecting");
     assert!(card.action.is_none(), "recovery must not offer enrollment");
     assert!(text.contains(&card.instruction), "{result}");
     assert!(

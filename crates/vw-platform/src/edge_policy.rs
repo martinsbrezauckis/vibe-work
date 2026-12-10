@@ -309,13 +309,48 @@ mod tests {
         );
     }
 
+    /// A converter script the tests can run at once. It is written through one handle that is made executable,
+    /// synced and closed before anything runs it, and a first start proves it runs: another test thread that forks
+    /// while the file is open for writing leaves a copy of that handle in the child until the child execs, and an
+    /// exec of the script fails with "text file busy" until then. `plist_json` answers a failed start with an
+    /// omitted source, which these tests would read as "malformed" or "slow" and pass or fail for the wrong reason.
     #[cfg(unix)]
     fn converter(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
+        use std::io::Write;
         use std::os::unix::fs::PermissionsExt;
         let path = dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.write_all(format!("#!/bin/sh\n{body}\n").as_bytes())
+            .unwrap();
+        file.set_permissions(std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        let give_up = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let started = std::process::Command::new(&path)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+            match started {
+                Ok(mut child) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return path;
+                }
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        && std::time::Instant::now() < give_up =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(error) => panic!(
+                    "the test converter {} cannot be started: {error}",
+                    path.display()
+                ),
+            }
+        }
     }
 
     /// A managed policy read that never answers must not hold browser setup: both sources end at the one shared

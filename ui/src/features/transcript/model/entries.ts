@@ -55,6 +55,15 @@ export function mcpSignInRequired(entry: Obj): boolean {
   );
 }
 
+/**
+ * The turns Vibe re-ran with `turn/retry` (`PublicSession.retried_turn_ids`): their error is answered by the retry.
+ * The session's own array (stable until Vibe patches it), or `undefined` when it lists none.
+ */
+export function retriedTurnIds(session: Obj | undefined): readonly JsonValue[] | undefined {
+  const ids = session?.["retriedTurnIds"];
+  return Array.isArray(ids) && ids.length > 0 ? ids : undefined;
+}
+
 /** The entry's `id` ("" for a malformed entry, which the model skips). */
 export function entryId(entry: Obj): string {
   return str(entry["id"]) ?? "";

@@ -15,8 +15,14 @@
   const hover = request.click?.count === 0;
   const env = window[request.page];
   const check = request.checks.find(c => c.document === env?.frameDocument);
-  if (!check) { if (!REQ.resolveOnly) arm(null, null); return null; }
+  const reportable = window.__vwPointGuard?.canReport() === true;
+  if (!check) {
+    if (!REQ.resolveOnly && !reportable) return JSON.stringify({ ok: false, reason: REQ.unreporting });
+    if (!REQ.resolveOnly) arm(null, null);
+    return null;
+  }
   const fail = reason => JSON.stringify({ document:check.document, ok:false, reason });
+  if (!REQ.resolveOnly && !reportable) return fail(REQ.unreporting);
   if (innerWidth !== check.viewport[0] || innerHeight !== check.viewport[1]) return fail("viewport changed");
   if (visualViewport && (visualViewport.scale !== 1 || visualViewport.offsetLeft || visualViewport.offsetTop)) return fail("visual viewport changed");
   if (check.x < 0 || check.y < 0 || check.x >= innerWidth || check.y >= innerHeight) return fail("point outside frame");

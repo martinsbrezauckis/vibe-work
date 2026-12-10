@@ -8,10 +8,10 @@ fn readonly_vibe_packages_survive_preview_retry() {
     let root = std::env::temp_dir().join(format!("vw-ro1-preview-{}", std::process::id()));
     let checkout = root.join("vibe-home/logs/session/plugins/packages/ab/hash");
     fixture::readonly_package(&checkout);
-    let profile = root.join("preview/profile");
+    let profile = root.join("preview/0123456789abcdef0123456789abcdef");
     std::fs::create_dir_all(&profile).unwrap();
     let list = root.join("preview/wipe-pending.json");
-    super::record_wipes(&list, std::slice::from_ref(&profile));
+    super::record_wipes(&list, std::slice::from_ref(&profile)).unwrap();
     super::retry_wipes(&list);
     assert!(!profile.exists());
     assert!(!list.exists());

@@ -3,6 +3,7 @@
  * file pointing and tests. Whole files are references, selected text is quoted data, never a command.
  */
 import { languageOf } from "../../../components/markdown/highlight";
+import { fileName } from "../../../state/pathText";
 import { languageForName } from "./kinds";
 
 /** An absolute file location; zero lines mean the whole file. */
@@ -60,7 +61,7 @@ export function fileChip(input: {
     };
   const range = `${String(selection.start)}–${String(selection.end)}`;
   const cut = selection.text.length > 8000;
-  const language = languageOf(languageForName(input.name)) ?? "";
+  const language = languageOf(languageForName(fileName(input.name))) ?? "";
   return {
     source: "editor",
     label:

@@ -140,10 +140,12 @@ windows = { workspace = true, features = ["Win32_System_Threading"] }
 blake3 = { workspace = true, features = ["pure"] }
 
 [dev-dependencies]
+vw-changes = { workspace = true, features = ["line-comment-test-support"] }
 # Preview port tests hold a port (bound, not listening) across a stand-in server's close.
 socket2 = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util", "rt-multi-thread"] }
+tracing-subscriber = { workspace = true, features = ["fmt", "std"] }
 
 # Native Windows registry acceptance uses disposable test keys.
 [target.'cfg(windows)'.dev-dependencies]

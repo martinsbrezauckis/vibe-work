@@ -270,7 +270,22 @@ pub(crate) async fn install(inner: Arc<Inner>, job: Job, cancel: watch::Receiver
                 bytes = record.disk_bytes,
                 "Vibe installed"
             );
-            layout.clear_choice();
+            if let Err(error) = layout.clear_choice() {
+                // The install is whole, but the saved choice of the earlier Vibe stays and the next start would
+                // pick that one: the person is told, and Try again finds the install complete.
+                warn!(%error, "the earlier Vibe choice could not be removed");
+                let failure = disk("Check the install", &error);
+                let mut state = inner.lock();
+                state.cancel = None;
+                state.phase = InstallPhase::Failed {
+                    step: failure.step,
+                    kind: failure.kind,
+                    error: failure.error,
+                    output_tail: failure.tail,
+                };
+                inner.publish(&state);
+                return;
+            }
             let installed = InstallPhase::Installed {
                 version: record.version,
                 server: record.server.display().to_string(),
@@ -674,3 +689,7 @@ fn network_or_step(tail: &str) -> FailKind {
         FailKind::Step
     }
 }
+
+#[cfg(test)]
+#[path = "run_choice_tests.rs"]
+mod choice_tests;

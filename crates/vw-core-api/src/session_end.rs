@@ -193,8 +193,10 @@ pub(crate) async fn deletion_children(
     children
 }
 
-/// A session was deleted (Vibe confirmed `session/delete`): everything of it ends now.
-pub(crate) async fn deleted(shared: &Shared, id: &str) {
+/// A session was deleted (Vibe confirmed `session/delete`). Returns whether its Changes cleanup was incomplete.
+pub(crate) async fn deleted(shared: &Shared, id: &str) -> bool {
+    // The copy's folder is read before the store forgets the session.
+    let copy = crate::worktrees_settle::copy_folder(shared, id);
     shared.history_loading.stop(id);
     crate::chrome_control::end_chat(shared, id, true);
     locked(&shared.ends.pending).remove(id);
@@ -241,13 +243,14 @@ pub(crate) async fn deleted(shared: &Shared, id: &str) {
     // it leaves its project (the store forgets it).
     crate::projects_filing::deleted(shared, id).await;
     crate::files::session_ended(shared, id).await;
-    // A deleted session's review baseline goes with it.
-    shared.changes.forget(id, true);
+    // A deleted session's review baseline and diff comments go with it.
+    let cleanup_incomplete = shared.changes.forget(id, true);
     locked(&shared.git.repos).remove(id);
     // its copy (if any) may now be an orphan, listed at the next start.
-    crate::worktrees::session_deleted(shared, id);
+    crate::worktrees::session_deleted(shared, id, copy);
     // A temporary chat's own folder goes last, when nothing of the chat holds it any more.
     crate::temporary::chat_ended(shared, id).await;
+    cleanup_incomplete
 }
 
 /// A session was archived (Vibe confirmed it). Its channel closes when it is quiet; its resources end then too, or

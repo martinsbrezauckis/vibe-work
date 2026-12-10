@@ -23,7 +23,30 @@ use crate::git_publish::{folder_label, push_consent, requester, stale_unless};
 use crate::git_view::{GitRequest, GitResult, PrCreatedView, PrPlanView, PrVia};
 use crate::worktrees::blocking;
 
+/// The ref the branch's own commits are counted from: the remote's base if it was fetched, else the local base.
+fn commits_since(root: &std::path::Path, remote: &str, base: &str) -> String {
+    let tracking = format!("refs/remotes/{remote}/{base}");
+    let known = vw_changes::git::Call::new(root, vw_changes::git::Index::User)
+        .args(["rev-parse", "--verify", "-q", &tracking])
+        .output()
+        .is_ok_and(|o| o.ok());
+    if known {
+        tracking
+    } else {
+        format!("refs/heads/{base}")
+    }
+}
+
 impl Core {
+    /// Tells the person that the pull request draft was made without the branch's commits.
+    fn warn_partial_draft(&self, session_id: &str) {
+        self.shared.emit(crate::CoreEvent::Alert {
+            session_id: Some(session_id.to_owned()),
+            kind: crate::AlertKind::PullRequestDraftPartial,
+            message: vw_vocabulary::texts::PULL_REQUEST_DRAFT_PARTIAL.to_owned(),
+        });
+    }
+
     pub(crate) fn gh(&self) -> Option<Gh> {
         let workdir = self.shared.git.folder("gh").ok()?;
         vw_git::gh::find(self.shared.config.gh_program.as_deref(), &workdir)
@@ -65,26 +88,22 @@ impl Core {
         let p = place.clone();
         let (base2, remote_name, st) = (base.clone(), remote_info.name.clone(), state.clone());
         let (commits, template, push_plan) = blocking(move || {
-            // The branch's own commits: since the remote's base if it was fetched, else the local base.
-            let tracking = format!("refs/remotes/{remote_name}/{base2}");
-            let known = vw_changes::git::Call::new(&p.root, vw_changes::git::Index::User)
-                .args(["rev-parse", "--verify", "-q", &tracking])
-                .output()
-                .is_ok_and(|o| o.ok());
-            let from = if known {
-                tracking
-            } else {
-                format!("refs/heads/{base2}")
-            };
-            let commits = message::branch_commits(&p.root, &from).unwrap_or_default();
+            let from = commits_since(&p.root, &remote_name, &base2);
+            // Commits Git cannot list leave the draft without them: the person is told below.
+            let listed = message::branch_commits(&p.root, &from).ok();
             let template = message::pr_template(&p.root).ok().flatten();
             (
-                commits,
+                listed,
                 template,
                 push::plan(&p.root, &st, Some(&remote_name)),
             )
         })
         .await?;
+        let commits_unavailable = commits.is_none();
+        if commits_unavailable {
+            self.warn_partial_draft(session_id);
+        }
+        let commits = commits.unwrap_or_default();
         let push_plan = push_plan.map_err(git_error)?;
         let needs = push_plan.first_push || push_plan.commits > 0;
         let (title, body) = message::pr_text(
@@ -128,6 +147,7 @@ impl Core {
             title,
             body,
             template: template.map(|(p, _)| p),
+            commits_unavailable: commits_unavailable.then_some(true),
             push: needs.then_some(push_plan),
             existing,
             sentence,

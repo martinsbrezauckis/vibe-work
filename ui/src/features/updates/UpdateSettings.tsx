@@ -19,6 +19,7 @@ import {
   ACT_DOWNLOAD,
   ACT_INSTALL_AND_RESTART,
   ACT_OPEN_RELEASE_PAGE,
+  ACT_TRY_AGAIN,
   ACT_UPDATE_VIBE,
 } from "../settings/actionLabels";
 import { vibeStatusLine } from "../../state/vibeUpdates";
@@ -38,6 +39,33 @@ function Section({ updates }: { updates: NonNullable<ReturnType<typeof useApp>["
   const { core } = useApp();
   const state = useStore(updates.store, (s) => s);
   const view = state.view;
+  // The channel could not be read: say so with a Try again, instead of dropping the section.
+  if (!state.available && state.readError !== null)
+    return (
+      <section data-testid="update-settings">
+        <h3>Updates</h3>
+        <div className="check check-wrap-actions" data-setting="update-status">
+          <span>
+            Status
+            <span className="d" data-testid="update-status" role="alert">
+              {state.readError}
+            </span>
+          </span>
+          <span className="set-actions">
+            <Button
+              data-testid="updates.update-settings-read-retry"
+              type="button"
+              shape="outlined"
+              onClick={() => {
+                void updates.retry();
+              }}
+            >
+              {ACT_TRY_AGAIN}
+            </Button>
+          </span>
+        </div>
+      </section>
+    );
   if (!state.available && state.offReason !== null)
     return (
       <section data-testid="update-settings">

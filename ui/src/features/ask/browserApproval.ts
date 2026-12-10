@@ -14,7 +14,7 @@ function toolOf(entry: Obj): string {
 /** Browser identity projected by the core from this action's helper session binding. */
 export function browserApprovalName(entry: Obj): string | null {
   const tool = toolOf(entry);
-  if (/^mcp_vw\.browser_(read|act)$/.test(tool)) return "the built-in browser";
+  if (/^mcp_vw\.browser_(read|act)$/.test(tool)) return "the Vibe Work browser";
   if (!/^mcp_vw\.chrome_(execute|session|task|status)$/.test(tool)) return null;
   const browser = str(entry["vwBrowser"]);
   return browser === TEXT.chromeName ||

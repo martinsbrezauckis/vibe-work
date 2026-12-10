@@ -401,6 +401,8 @@ impl Core {
         }
         self.shared.channels.close(&target.session_id).await;
         self.ensure_unheld_after_close(origin, &path_text).await?;
+        // Where the copy is, read while it exists (the empty folder that held it is tidied only if Vibe removed it).
+        let copy = crate::worktrees_settle::Copy::of(&path, &target.record.repo_root);
         let reply = self
             .forward(origin, METHOD, params, Some(token.as_str().to_owned()))
             .await?;
@@ -420,6 +422,11 @@ impl Core {
                 "removed" | "kept_in_use" | "not_found" | "kept_unmanaged"
             );
         if removed {
+            crate::worktrees_settle::tidy_after_removal(
+                self.shared.worktrees.vibe_root(),
+                &vibe_outcome,
+                copy.as_ref(),
+            );
             self.finish_copy_removal(origin, &target).await?;
         }
         Ok(RemoveOutcome {

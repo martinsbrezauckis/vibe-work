@@ -4,6 +4,7 @@ import { EditorState } from "@codemirror/state";
 import { syntaxHighlighting } from "@codemirror/language";
 import { EditorView, lineNumbers } from "@codemirror/view";
 import { MergeView } from "@codemirror/merge";
+import { Button } from "../../components/Controls";
 import { languageFor } from "./languages";
 import { editorHighlight, editorTheme } from "./theme";
 
@@ -60,9 +61,9 @@ export function MergeCompare({ mine, disk, filename, onClose }: MergeCompareProp
   return (
     <section className="file-merge-compare" aria-label={`Compare ${filename}`}>
       <div className="file-merge-bar">
-        <button data-testid="files.merge-compare-close" type="button" onClick={onClose}>
+        <Button data-testid="files.merge-compare-close" appearance="compact" onClick={onClose}>
           Close comparison
-        </button>
+        </Button>
       </div>
       <div className="file-merge-labels">
         <strong>Mine</strong>

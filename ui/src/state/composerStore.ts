@@ -28,7 +28,7 @@
  *   full text back in place of each marker, so what is sent is the message as pasted. Only what the user
  *   can see is a command: a message that starts with a marker is sent as text (`literal`).
  */
-import type { ChromeTab, CoreError, JsonValue, PageTab } from "../protocol/core";
+import type { CoreError, JsonValue } from "../protocol/core";
 import {
   type DraftBy,
   type Drafts,
@@ -50,6 +50,13 @@ import { NEW_CHAT } from "./newChatKey";
 import { createStore } from "./createStore";
 import { loadDefaultReasoning, saveDefaultReasoning } from "./defaultReasoning";
 import { restoreQueueEdit, type RestoredQueueEdit } from "./queueEditRestore";
+import type { ChromePicker, ResendKeys, RewindDialog, SkillEntry } from "./composerTypes";
+import {
+  HAND_OVER_INITIAL,
+  type HandOverFields,
+  createHandOverActions,
+  forgetHandOver,
+} from "./composerHandOver";
 
 /** The plain note when Vibe refuses to load changed plugins into an open chat. */
 export const PLUGIN_RELOAD_REFUSED =
@@ -59,47 +66,10 @@ export const PLUGIN_RELOAD_REFUSED =
 export const isPluginReloadFailure = (error: CoreError): boolean =>
   error.serverCode === "pluginReloadRejected" || error.serverCode === "pluginReloadUncertain";
 
-/** Message keys kept from a send that may have reached the core, reused when the same content is sent again. */
-export interface ResendKeys {
-  /** The content they belong to (`contentKey`). */
-  content: string;
-  idempotencyKey: string;
-  clientUserMessageId: string;
-}
-
-/** A skill as the `/` menu lists it. */
-export interface SkillEntry {
-  name: string;
-  description: string;
-}
-
-/** The rewind dialog. */
-export interface RewindDialog {
-  sessionId: string;
-  entryId: string;
-  /** The message being rewound to (shown in the dialog). */
-  text: string;
-  loading: boolean;
-  /** Files Vibe will restore (`session/rewind/read`). */
-  paths: readonly string[];
-  hasFileChanges: boolean;
-  error: string | null;
-  busy: boolean;
-}
-
-/** The visible Chrome tab picker, bound to the composer that opened it. */
-export interface ChromePicker {
-  /** Browser explicitly chosen by the person; omitted for the original Chrome picker. */
-  browser?: "Edge" | "Safari" | "Firefox" | "Vibe Work";
-  builtinRows?: readonly PageTab[];
-  sessionId: string;
-  rows: readonly ChromeTab[];
-  loading: boolean;
-  error: string | null;
-}
+export type { ChromePicker, ResendKeys, RewindDialog, SkillEntry } from "./composerTypes";
 
 /** The composer's state. */
-export interface ComposerState {
+export interface ComposerState extends HandOverFields {
   drafts: Drafts;
   context: Readonly<Record<string, readonly ContextItem[]>>;
   images: Readonly<Record<string, readonly ImageItem[]>>;
@@ -117,6 +87,8 @@ export interface ComposerState {
   pluginReloadFailed: Readonly<Record<string, true>>;
   resend: Readonly<Record<string, ResendKeys>>;
   skills: Readonly<Record<string, readonly SkillEntry[]>>;
+  /** Sessions whose last read of the `/` menu's skills failed: the line the menu shows beside its Try again. */
+  skillsFailed: Readonly<Record<string, string>>;
   /**
    * Each session's loops as `loops/list` last answered (absent: not read yet). The session row's mark and the Loops
    * list read it; only `composerLoops.ts` writes it.
@@ -196,8 +168,10 @@ const EMPTY: ComposerState = {
   stopRequested: {},
   notes: {},
   pluginReloadFailed: {},
+  ...HAND_OVER_INITIAL,
   resend: {},
   skills: {},
+  skillsFailed: {},
   loops: {},
   loopsOpen: {},
   loopRuns: {},
@@ -556,7 +530,10 @@ export function createComposerStore(persist: boolean) {
       return true;
     },
     setSending(sessionId: string, on: boolean): void {
-      store.set((s) => ({ ...s, sending: setIn(s.sending, sessionId, on ? true : undefined) }));
+      store.set((s) => ({
+        ...s,
+        sending: setIn(s.sending, sessionId, on ? true : undefined),
+      }));
     },
     /** Tracks manual compaction independently of the turn stream. */
     setCompacting(sessionId: string, on: boolean): void {
@@ -582,7 +559,7 @@ export function createComposerStore(persist: boolean) {
         ),
       }));
     },
-    // Vibe's own reason ("cannot re-pin ... non-quiescent") is internal wording: it is logged, not shown.
+    ...createHandOverActions(store),
     pluginReloadRefused(sessionId: string, message = PLUGIN_RELOAD_REFUSED): void {
       store.set((s) => ({
         ...s,
@@ -601,6 +578,13 @@ export function createComposerStore(persist: boolean) {
     },
     setSkills(sessionId: string, skills: readonly SkillEntry[]): void {
       store.set((s) => ({ ...s, skills: setIn(s.skills, sessionId, skills) }));
+    },
+    /** The last read of the session's skills failed (`text`) or worked again (`null`); the skills shown stay. */
+    setSkillsFailed(sessionId: string, text: string | null): void {
+      store.set((s) => ({
+        ...s,
+        skillsFailed: setIn(s.skillsFailed, sessionId, text ?? undefined),
+      }));
     },
     /** Keeps the loops `loops/list` answered for a session. */
     setLoops(sessionId: string, loops: readonly LoopRow[]): void {
@@ -709,6 +693,7 @@ export function createComposerStore(persist: boolean) {
           pastes,
           resend,
           skills,
+          skillsFailed,
           loops,
           loopsOpen,
           loopRuns,
@@ -732,6 +717,7 @@ export function createComposerStore(persist: boolean) {
           pastes = setIn(pastes, id, undefined);
           resend = setIn(resend, id, undefined);
           skills = setIn(skills, id, undefined);
+          skillsFailed = setIn(skillsFailed, id, undefined);
           loops = setIn(loops, id, undefined);
           loopsOpen = setIn(loopsOpen, id, undefined);
           loopRuns = setIn(loopRuns, id, undefined);
@@ -751,6 +737,7 @@ export function createComposerStore(persist: boolean) {
           pastes,
           resend,
           skills,
+          skillsFailed,
           loops,
           loopsOpen,
           loopRuns,
@@ -761,6 +748,7 @@ export function createComposerStore(persist: boolean) {
           compacting,
           stopRequested,
           pluginReloadFailed,
+          ...forgetHandOver(s, ids),
         };
       });
     },

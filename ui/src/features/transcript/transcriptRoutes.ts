@@ -191,6 +191,7 @@ export function registerTranscriptRoutes(app: App): () => void {
     const built = createTranscriptBuilder().build(
       historyOf(sessionId),
       list(entry.state?.["turns"]),
+      entry.session,
     );
     const children = subagentRows(
       app.core?.store.get().subagentCards ?? {},
@@ -366,6 +367,7 @@ export function registerTranscriptRoutes(app: App): () => void {
     const rows = createTranscriptBuilder().build(
       list(entry.state?.["history"]),
       list(entry.state?.["turns"]),
+      entry.session,
     );
     const row = rows.find((r) => r.key === key);
     const items = row?.kind === "assistant" ? gatherSources(row.searches) : [];
@@ -389,6 +391,7 @@ export function registerTranscriptRoutes(app: App): () => void {
           const rows = createTranscriptBuilder().build(
             list(session.state?.["history"]),
             list(session.state?.["turns"]),
+            session.session,
           );
           const steps = rows.find((row) => row.kind === "steps" && row.key === key);
           const expanded = app.shell.store.get().showThinkingExpanded;

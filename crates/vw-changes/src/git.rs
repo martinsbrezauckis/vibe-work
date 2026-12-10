@@ -176,6 +176,12 @@ const STDERR_CAP: usize = 16 << 10;
 /// Default time limit of one call.
 pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Owned pieces of a Git input stream. A file piece is already positioned at byte zero.
+pub(crate) enum InputSegment {
+    Bytes(Vec<u8>),
+    File(std::fs::File, u64),
+}
+
 /// Which index file git uses.
 #[derive(Debug, Clone, Copy)]
 pub enum Index<'a> {
@@ -212,12 +218,14 @@ pub struct Call<'a> {
     index: Index<'a>,
     args: Vec<OsString>,
     stdin: Option<&'a [u8]>,
+    segments: Option<Vec<InputSegment>>,
     timeout: Duration,
     cap: usize,
     profile: Profile,
     repo_hooks: bool,
     cancel: Option<&'a AtomicBool>,
     prefix: bool,
+    pinned_repo: Option<(&'a Path, &'a Path, &'a Path)>,
 }
 
 impl<'a> Call<'a> {
@@ -229,12 +237,14 @@ impl<'a> Call<'a> {
             index,
             args: Vec::new(),
             stdin: None,
+            segments: None,
             timeout: DEFAULT_TIMEOUT,
             cap: OUTPUT_CAP,
             profile: Profile::Review,
             repo_hooks: false,
             cancel: None,
             prefix: false,
+            pinned_repo: None,
         }
     }
 
@@ -270,6 +280,25 @@ impl<'a> Call<'a> {
     #[must_use]
     pub fn stdin(mut self, bytes: &'a [u8]) -> Self {
         self.stdin = Some(bytes);
+        self
+    }
+
+    /// Moves an already framed input stream to the pipe writer without cloning its bytes.
+    #[must_use]
+    pub(crate) fn stdin_segments(mut self, segments: Vec<InputSegment>) -> Self {
+        self.segments = Some(segments);
+        self
+    }
+
+    /// Pins an object writer to the discovered git and primary object directories.
+    #[must_use]
+    pub fn pinned_repo(
+        mut self,
+        git_dir: &'a Path,
+        work_tree: &'a Path,
+        objects: &'a Path,
+    ) -> Self {
+        self.pinned_repo = Some((git_dir, work_tree, objects));
         self
     }
 
@@ -337,17 +366,26 @@ impl<'a> Call<'a> {
         let name = self.name();
         // Fail closed: no git without our private, empty hooks folder (`hooks`).
         let hooks = crate::hooks::current()?;
-        let command = build(
+        let mut command = build(
             self.cwd,
             self.index,
             &self.args,
-            self.stdin.is_some(),
+            self.stdin.is_some() || self.segments.is_some(),
             &hooks,
             self.profile,
             self.repo_hooks,
         );
+        if let Some((git_dir, work_tree, objects)) = self.pinned_repo {
+            command
+                .env("GIT_DIR", vw_platform::plain_path(git_dir))
+                .env("GIT_WORK_TREE", vw_platform::plain_path(work_tree))
+                .env("GIT_OBJECT_DIRECTORY", vw_platform::plain_path(objects));
+        }
         let mut child = start(command, self.cwd)?;
-        let input = self.stdin.map(<[u8]>::to_vec);
+        let input = self.segments.or_else(|| {
+            self.stdin
+                .map(|bytes| vec![InputSegment::Bytes(bytes.to_vec())])
+        });
         let overflow = Arc::new(AtomicBool::new(false));
         let writer_done = Arc::new(AtomicBool::new(input.is_none()));
         let stdout_done = Arc::new(AtomicBool::new(child.stdout.is_none()));
@@ -379,8 +417,8 @@ impl<'a> Call<'a> {
                 || self.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
             {
                 stop(&mut child);
+                let (out, _) = join_pipe_workers(writer, stdout, stderr);
                 if overflow.load(Ordering::Relaxed) && self.prefix {
-                    let (out, _) = join_pipe_workers(writer, stdout, stderr);
                     return Ok(Output {
                         code: Some(0),
                         stdout: out,
@@ -424,7 +462,7 @@ type PipeWorkers = (
 
 fn spawn_pipe_workers(
     child: &mut Child,
-    input: Option<Vec<u8>>,
+    input: Option<Vec<InputSegment>>,
     cap: usize,
     overflow: &Arc<AtomicBool>,
     writer_done: &Arc<AtomicBool>,
@@ -435,9 +473,26 @@ fn spawn_pipe_workers(
         let done = writer_done.clone();
         std::thread::spawn(move || {
             let _guard = DoneFlag(done);
-            if let Some(bytes) = input {
-                // A git that exits early closes the pipe: the write error is not the failure to report.
-                let _ = pipe.write_all(&bytes);
+            if let Some(segments) = input {
+                // A git that exits early closes the pipe: its own exit is the failure to report.
+                for segment in segments {
+                    let result = match segment {
+                        InputSegment::Bytes(bytes) => pipe.write_all(&bytes),
+                        InputSegment::File(file, len) => {
+                            let copied = std::io::copy(&mut file.take(len), &mut pipe);
+                            match copied {
+                                Ok(count) if count == len => Ok(()),
+                                Ok(_) => {
+                                    Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof))
+                                }
+                                Err(error) => Err(error),
+                            }
+                        }
+                    };
+                    if result.is_err() {
+                        break;
+                    }
+                }
             }
         })
     });

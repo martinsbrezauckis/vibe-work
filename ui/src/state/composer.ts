@@ -415,8 +415,8 @@ export function createComposer(deps: {
       prepareSession(sessionId: string): Promise<boolean> {
         return sessionId === NEW_CHAT ? deferred.loadConfig() : deferred.prepareSession(sessionId);
       },
-      loadSkills(sessionId: string): Promise<void> {
-        return sessionId === NEW_CHAT ? Promise.resolve() : deferred.loadSkills(sessionId);
+      loadSkills(sessionId: string, force = false): Promise<void> {
+        return sessionId === NEW_CHAT ? Promise.resolve() : deferred.loadSkills(sessionId, force);
       },
       // A chat that has not started has no loops.
       loadLoops(sessionId: string, force = false): Promise<void> {

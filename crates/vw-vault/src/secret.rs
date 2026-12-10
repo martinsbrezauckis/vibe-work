@@ -44,6 +44,18 @@ impl SecretString {
         vw_secrets::register_named(kind, name, &self.0);
     }
 
+    /// Registers the value this item holds, with where it came from and who can see it ([`crate::standing`]), and the
+    /// item's id when the app made it. Called where an item's value is stored or read from storage.
+    pub fn register_item(&self, kind: vw_secrets::SecretKind, item: &crate::items::VaultItem) {
+        self.register_source(crate::standing::source_of(kind, item));
+        crate::standing::note_app_id(item);
+    }
+
+    /// Registers the value as held by `source` (vw-secrets), for a caller that decided the source itself.
+    pub fn register_source(&self, source: vw_secrets::Source<'_>) {
+        vw_secrets::register_from(source, &self.0);
+    }
+
     /// The value. Callers keep the borrow short and never log or format it.
     #[must_use]
     pub fn expose(&self) -> &str {

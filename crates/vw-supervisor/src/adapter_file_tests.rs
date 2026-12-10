@@ -154,8 +154,8 @@ fn loader_keeps_stdin_argv_and_isolation_and_refuses_a_post_preparation_swap() {
     );
 }
 
-#[test]
-fn pinned_mcp_refresh_never_starts_disabled_stdio() {
+/// Runs a Python regression of `tests/public/python` with the pinned Vibe's interpreter (`VIBE_PYTHON` when set).
+fn run_pinned_python_regression(file: &str) {
     let python = std::env::var_os("VIBE_PYTHON").map_or_else(
         || {
             PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -174,10 +174,11 @@ fn pinned_mcp_refresh_never_starts_disabled_stdio() {
     );
     let output = Command::new(python)
         .args(["-I", "-B"])
-        .arg(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/public/python/test_mcp_refresh.py"
-        ))
+        .arg(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/public/python")
+                .join(file),
+        )
         .output()
         .unwrap();
     assert!(
@@ -186,4 +187,34 @@ fn pinned_mcp_refresh_never_starts_disabled_stdio() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn pinned_mcp_refresh_never_starts_disabled_stdio() {
+    run_pinned_python_regression("test_mcp_refresh.py");
+}
+
+/// Under the pinned Vibe, whichever shell it picks (zsh, a configured one, bash) and a background process get no
+/// service token; the shell ownership guard strips them itself as well.
+#[test]
+fn agent_commands_get_no_service_token_under_any_shell_the_pinned_vibe_picks() {
+    run_pinned_python_regression("test_agent_command_env.py");
+}
+
+/// The launcher guard removes the names the supervisor gives the server and the shell start-up file unsets.
+#[test]
+fn the_launcher_guard_names_the_same_tokens_as_the_shell_start_up() {
+    let source = include_str!("vibe_command_env_guard.py");
+    let names: Vec<&str> = source
+        .lines()
+        .find_map(|line| line.strip_prefix("SERVICE_TOKEN_NAMES = ("))
+        .and_then(|rest| rest.strip_suffix(')'))
+        .map(|list| {
+            list.split(',')
+                .map(|item| item.trim().trim_matches('"'))
+                .filter(|item| !item.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(names, vw_agent_tools::agent_env::SERVICE_TOKEN_VARS);
 }

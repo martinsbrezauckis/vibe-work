@@ -162,9 +162,10 @@ async fn cancelled_helper_is_killed_and_reaped() {
         None,
     ));
     let started = std::time::Instant::now();
-    // The worker creates the file before it writes its pid: wait for the number, not just the file.
+    // The worker creates the file before it writes its pid: wait for the number, not just the file. Starting the
+    // worker can take long on a loaded host, so the wait is generous; the checks below stay unchanged.
     let mut pid = None;
-    while pid.is_none() && started.elapsed() < Duration::from_secs(5) {
+    while pid.is_none() && started.elapsed() < Duration::from_secs(60) {
         pid = std::fs::read_to_string(&pidfile)
             .ok()
             .and_then(|text| text.trim().parse().ok());
@@ -172,7 +173,7 @@ async fn cancelled_helper_is_killed_and_reaped() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
-    let pid = pid.expect("worker wrote its pid");
+    let pid = pid.expect("worker wrote its pid within 60 seconds");
     assert!(exists(pid), "worker must start before cancellation");
     task.abort();
     let _ = task.await;
@@ -254,19 +255,28 @@ async fn cancelled_helper_removes_its_executable_copy_after_reaping() {
         Vec::new(),
         Some(directory),
     ));
+    // Starting the copied worker can take long on a loaded host (virus scan of the new executable), so wait
+    // (bounded, generous) for it to report its PID; a worker that ended early is still reported at once.
     let started = std::time::Instant::now();
-    while !path.join("pid").exists() && started.elapsed() < Duration::from_secs(5) {
+    let pid = loop {
+        // A partial write parses as nothing, so keep polling until the PID is complete.
+        if let Some(pid) = std::fs::read_to_string(path.join("pid"))
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+        {
+            break pid;
+        }
         assert!(
             !task.is_finished(),
             "helper ended before reporting its PID: {:?}",
             task.await
         );
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "helper did not report its PID within 60 seconds"
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let pid = std::fs::read_to_string(path.join("pid"))
-        .unwrap()
-        .parse()
-        .unwrap();
+    };
     task.abort();
     let _ = task.await;
     // Cancellation reaps the worker and removes the copy in the background. Windows can finish releasing the

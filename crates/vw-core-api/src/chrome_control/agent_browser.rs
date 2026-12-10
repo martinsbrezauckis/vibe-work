@@ -6,6 +6,11 @@ use crate::core::Shared;
 use serde_json::Value;
 use vw_platform::sync::LockRecover;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static ADDON_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Browser {
     Chrome,
@@ -175,6 +180,8 @@ impl Browser {
         }
     }
     pub(crate) fn addon(self, shared: &Shared) -> AddonView {
+        #[cfg(test)]
+        ADDON_READS.with(|reads| reads.set(reads.get() + 1));
         if self == Self::Safari {
             return super::safari::view(shared).map_or_else(
                 || super::addon::view_for(AddonState::Unavailable, "Unavailable", self),
@@ -187,14 +194,7 @@ impl Browser {
         if self == Self::Chrome {
             return super::commands::addon(shared);
         }
-        let view = super::commands::view(shared);
-        view.edge.and_then(|edge| edge.addon).unwrap_or_else(|| {
-            super::addon::view_for(
-                AddonState::Unavailable,
-                super::setup::absent_for(true),
-                self,
-            )
-        })
+        super::commands::edge_addon(shared)
     }
 }
 

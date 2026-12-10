@@ -29,11 +29,12 @@ import { type Obj, arr, obj, str } from "../features/transcript/model/entries";
 import type { ComposerStore } from "./composerStore";
 import { createLoopActions } from "./composerLoops";
 import type { SendActions, SendOutcome } from "./composerSend";
-import type { RewindActions } from "./composerRewind";
+import { handoffCleanupNotice, type RewindActions } from "./composerRewind";
 import type { CoreController } from "./coreStore";
 import type { SessionActions } from "./sessionActions";
 import type { Shell } from "./shellStore";
 import { repairOf } from "./notifications";
+import { readFailedText } from "./readFailed";
 import type { Toasts } from "./toastStore";
 import {
   requireModelWriteAccepted,
@@ -96,6 +97,19 @@ export function createSessionControls(deps: {
       return { id, label: modeOf(id)?.label ?? null };
     },
   });
+  const followHandoff = async (
+    source: string,
+    result: JsonValue,
+    followFromAnotherChat: boolean,
+  ) => {
+    const next = str(obj(obj(obj(result)?.["state"] ?? null)?.["session"] ?? null)?.["id"] ?? null);
+    if (next === null || next.trim() === "" || next === source) return;
+    const notice = handoffCleanupNotice(result);
+    if (notice !== null) composer.note(next, notice);
+    await core.run({ type: "refreshSession", sessionId: next });
+    if (followFromAnotherChat || shell.store.get().selected === source)
+      shell.actions.selectSession(next);
+  };
   const compactionRuns = new Map<string, symbol>();
   // Counts the model writes per chat. A runtime read that began before a write (or while it was in flight) may carry the
   // model from before it; such an answer must not replace what the person picked.
@@ -177,15 +191,21 @@ export function createSessionControls(deps: {
         clearTimeout(timer);
       }
     },
-    /** Loads the skills the `/` menu offers (`skills/list`), once per session. */
-    async loadSkills(sessionId: string): Promise<void> {
-      if (composer.store.get().skills[sessionId] !== undefined) return;
+    /**
+     * Loads the skills the `/` menu offers (`skills/list`), once per session; `force` reads them again (the menu's Try
+     * again). A failed read says so in the menu and keeps the skills already shown.
+     */
+    async loadSkills(sessionId: string, force = false): Promise<void> {
+      if (!force && composer.store.get().skills[sessionId] !== undefined) return;
       try {
         const result = await call("skills/list", { sessionId });
         const { skillRows } = await import("../features/composer/model/slash");
         composer.setSkills(sessionId, skillRows(result ?? undefined));
-      } catch {
-        composer.setSkills(sessionId, []);
+        composer.setSkillsFailed(sessionId, null);
+      } catch (thrown) {
+        // No skills were read yet: an empty list ends the menu's load-once effect; the line says why it is empty.
+        if (composer.store.get().skills[sessionId] === undefined) composer.setSkills(sessionId, []);
+        composer.setSkillsFailed(sessionId, readFailedText("skills", thrown));
       }
     },
     /** Reads the session's loops (`loops/list`) for the Loops list and the session row's mark. */
@@ -335,10 +355,12 @@ export function createSessionControls(deps: {
             compactionRuns.set(sessionId, run);
             composer.setCompacting(sessionId, true);
             try {
-              await call("session/compact", {
+              const result = await call("session/compact", {
                 sessionId,
                 ...(args === "" ? {} : { extraInstructions: args }),
               });
+              // A long compact can finish after the person has opened a different chat.
+              await followHandoff(sessionId, result, false);
               return done();
             } catch (thrown) {
               const error = toCallError(thrown).error;
@@ -357,14 +379,7 @@ export function createSessionControls(deps: {
           case "new":
           case "clear": {
             const result = await call("session/history/clear", { sessionId });
-            const next = str(
-              obj(obj(obj(result)?.["state"] ?? null)?.["session"] ?? null)?.["id"] ?? null,
-            );
-            // `/clear` hands the conversation to a new session id: follow it.
-            if (next !== null && next !== sessionId) {
-              await core.run({ type: "refreshSession", sessionId: next });
-              shell.actions.selectSession(next);
-            }
+            await followHandoff(sessionId, result, true);
             return done();
           }
           case "rename":

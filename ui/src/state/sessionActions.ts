@@ -21,6 +21,7 @@ import { CoreCallError, toCallError } from "../protocol/client/types";
 import { TEXT, wording } from "../vocabulary";
 import { announce } from "./announcer";
 import { currentModeId } from "../features/composer/model/access";
+import { obj } from "../features/transcript/model/entries";
 import type { CoreController } from "./coreStore";
 import { sessionTitle, summarize } from "./sessionSummary";
 import { repairOf } from "./notifications";
@@ -331,10 +332,13 @@ export function createSessionActions(deps: {
      * Delete with its refusal reason for the UI route: native confirmation, then the call with its
      * single-use token. Awaits the question about processes left running and reports failures once.
      */
-    async removeWithReason(id: string): Promise<{ deleted: boolean; reason?: string }> {
+    async removeWithReason(
+      id: string,
+    ): Promise<{ deleted: boolean; reason?: string; cleanupIncomplete?: true }> {
       const reason = actions.deleteRefusal(id);
       if (reason !== null) return { deleted: false, reason };
       const params = { sessionId: id };
+      let cleanupIncomplete: boolean;
       try {
         const asked = await core.run({
           type: "requestConfirmation",
@@ -347,7 +351,9 @@ export function createSessionActions(deps: {
             reason:
               "The chat could not be deleted because confirmation was not received. Try again.",
           };
-        await call("session/delete", params, asked.token);
+        const answer = await call("session/delete", params, asked.token);
+        cleanupIncomplete =
+          answer.type === "reply" && obj(answer.result)?.["vwCleanupIncomplete"] === true;
       } catch (thrown) {
         // Windows refuses to remove a file another program still has open, and Vibe passes the raw exception on.
         // The person gets one plain sentence; the raw text stays in the app's log (the core logs every failed command).
@@ -362,6 +368,14 @@ export function createSessionActions(deps: {
       core.forget(id);
       if (shell.store.get().selected === id) shell.actions.selectSession(null);
       await deps.afterDelete?.(id);
+      if (cleanupIncomplete) {
+        toasts.push({
+          kind: "warn",
+          bellKind: "failure",
+          text: "The chat was deleted, but some of its files could not be removed.",
+        });
+        return { deleted: true, cleanupIncomplete: true };
+      }
       return { deleted: true };
     },
 

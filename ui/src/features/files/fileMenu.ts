@@ -14,6 +14,7 @@ import { toCallError } from "../../protocol/client/types";
 import type { FileKind } from "../../protocol/core";
 import { requestComposerFocus } from "../../state/composerFocus";
 import { NEW_CHAT } from "../../state/newChatKey";
+import { fileName } from "../../state/pathText";
 import type { Shown } from "../../state/files";
 import { filesOf } from "../explorer/filesBridge";
 import type { App } from "../shell/AppContext";
@@ -147,7 +148,7 @@ export function pointAtFile(
   const chip = fileChip({
     path: absolute(target),
     project: target.folder,
-    name: target.path.split("/").at(-1) ?? target.path,
+    name: fileName(target.path),
     unsaved: false,
     selection: selection ?? null,
   });

@@ -14,6 +14,16 @@ pub const PUSH_REFUSED_KEY: &str = "url.push-is-the-users-step-in-vibe-work:.pus
 /// still reaches git. Git removes it from its own environment before it starts any program.
 pub const GIT_STDIN_VAR: &str = "GIT_REDIRECT_STDIN";
 
+/// The names of Vibe Work's own service tokens in the Vibe server's environment: the key service's proxy token, which is
+/// also the `MISTRAL_API_KEY` placeholder Vibe sends to the model proxy, and the MCP forwarder token (`VW_MCP_TOKEN`).
+/// The server needs them; the commands of the agent never do, and Vibe starts every shell command with a copy of the
+/// server's whole environment. So they are removed where Vibe starts each command (the launcher guard
+/// `vibe_command_env_guard.py`, which keeps its own copy of these names and a test keeps both equal), and again in
+/// the shell start-up file written by `vw_supervisor::shell_env` and the `bash.exe` and PowerShell wrappers
+/// ([`crate::git_bash`]). `vw_supervisor`'s
+/// `env` names them as `API_KEY_VAR` and `MCP_TOKEN_VAR`; a test there keeps both lists equal.
+pub const SERVICE_TOKEN_VARS: [&str; 2] = ["MISTRAL_API_KEY", "VW_MCP_TOKEN"];
+
 /// Remove inherited git credential channels, pin Git's credential prompting off and turn every push address into one
 /// git cannot reach. Call this after all other environment additions, immediately before a child is started.
 ///

@@ -1,5 +1,5 @@
 //! Git objects and our index files, read and written directly through commands that never read the
-//! working tree: `hash-object --no-filters`, `cat-file --batch`, `ls-files --stage`, `read-tree`, `update-index
+//! working tree: `hash-object --no-filters`, `fast-import`, `cat-file --batch`, `ls-files --stage`, `read-tree`, `update-index
 //! --index-info`, `write-tree`, `diff-tree`. None of them runs a repository filter, a diff driver, an
 //! external diff or a hook.
 //!
@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use crate::error::ChangesError;
-use crate::git::{Call, Index};
+use crate::git::{Call, Index, InputSegment};
 use crate::repo::Repo;
 
 /// One index entry: mode (`100644`, `100755`, `120000`, `160000`) and object id.
@@ -23,6 +23,16 @@ pub(crate) struct Entry {
 /// Index entries by repository-relative path, as git's bytes (never decoded: a name that is not UTF-8 must
 /// not fall out of the review).
 pub(crate) type Entries = BTreeMap<Vec<u8>, Entry>;
+
+/// Object writers use the git directory discovered with the repository, not today's `.git` path.
+pub(crate) fn object_writer<'a>(repo: &'a Repo, index: &'a Path) -> Result<Call<'a>, ChangesError> {
+    repo.check_git_dir()?;
+    Ok(Call::new(&repo.root, Index::Ours(index)).pinned_repo(
+        &repo.git_dir,
+        &repo.root,
+        &repo.destination.objects_dir,
+    ))
+}
 
 /// The stage-0 entries of `index`.
 pub(crate) fn read_index(repo: &Repo, index: &Path) -> Result<Entries, ChangesError> {
@@ -119,9 +129,7 @@ pub(crate) fn update_index(
 
 /// `git write-tree` of `index`.
 pub(crate) fn write_tree(repo: &Repo, index: &Path) -> Result<String, ChangesError> {
-    let out = Call::new(&repo.root, Index::Ours(index))
-        .args(["write-tree"])
-        .run()?;
+    let out = object_writer(repo, index)?.args(["write-tree"]).run()?;
     let id = String::from_utf8_lossy(&out).trim().to_owned();
     if id.is_empty() {
         return Err(ChangesError::Parse("write-tree printed nothing".into()));
@@ -137,11 +145,15 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     /// How many `hash-object --stdin-paths` calls `hash_files` made on this thread.
     static TEST_HASH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static TEST_IMPORT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_IMPORT_RESPONSE_ID: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Stores the files at `paths` (absolute, regular files) as blobs, byte for byte (`--no-filters`), and
 /// returns their ids in order. Paths containing a newline are hashed one by one from bytes. The rest go to
 /// git in batches of [`HASH_BATCH`] paths, one call per batch.
+#[cfg(test)]
 pub(crate) fn hash_files(
     repo: &Repo,
     index: &Path,
@@ -153,10 +165,12 @@ pub(crate) fn hash_files(
 /// Paths per `hash-object --stdin-paths` call. Every call keeps the default time limit of `git::DEFAULT_TIMEOUT`
 /// (30 s); one call for a project of about 30,000 files took 23-24 s warm on Windows and sometimes passed
 /// 30 s on a cold first scan, so a batch of this size stays far below it.
+#[cfg(test)]
 const HASH_BATCH: usize = 2000;
 
 /// [`hash_files`] with `batch_size` paths per git call (at least one). The ids come back in the order of
 /// `paths` whatever the batch size is.
+#[cfg(test)]
 fn hash_files_batched(
     repo: &Repo,
     index: &Path,
@@ -185,7 +199,7 @@ fn hash_files_batched(
         }
         #[cfg(test)]
         TEST_HASH_CALLS.with(|calls| calls.set(calls.get() + 1));
-        let out = Call::new(&repo.root, Index::Ours(index))
+        let out = object_writer(repo, index)?
             .args(["hash-object", "-w", "--no-filters", "--stdin-paths"])
             .stdin(&list)
             .run()?;
@@ -215,11 +229,109 @@ fn hash_files_batched(
 
 /// Stores `bytes` as a blob (`--no-filters`) and returns its id.
 pub(crate) fn hash_bytes(repo: &Repo, index: &Path, bytes: &[u8]) -> Result<String, ChangesError> {
-    let out = Call::new(&repo.root, Index::Ours(index))
+    let out = object_writer(repo, index)?
         .args(["hash-object", "-w", "--no-filters", "--stdin"])
         .stdin(bytes)
         .run()?;
     Ok(String::from_utf8_lossy(&out).trim().to_owned())
+}
+
+/// A blob and its held-byte digest, with an owned body for the Git writer.
+pub(crate) struct BlobInput {
+    pub(crate) len: u64,
+    pub(crate) id: String,
+    pub(crate) body: InputSegment,
+}
+
+/// Stores a bounded batch of already-read blobs without giving Git working-tree paths to open.
+/// Git supplies the final IDs, including its SHA-1 collision handling.
+pub(crate) fn import_blobs(
+    repo: &Repo,
+    index: &Path,
+    blobs: Vec<BlobInput>,
+) -> Result<Vec<String>, ChangesError> {
+    if blobs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let count = blobs.len();
+    #[cfg(test)]
+    let collision_matches = TEST_SHA1_COLLISION.with(|slot| {
+        let hook = slot.borrow();
+        blobs
+            .iter()
+            .map(|blob| {
+                hook.as_ref().is_some_and(|(target, _)| {
+                    matches!(&blob.body, InputSegment::Bytes(bytes) if bytes == target)
+                })
+            })
+            .collect::<Vec<_>>()
+    });
+    let mut input = Vec::with_capacity(count * 3);
+    let mut locally_hashed = Vec::with_capacity(count);
+    for (i, blob) in blobs.into_iter().enumerate() {
+        let mark = i + 1;
+        input.push(InputSegment::Bytes(
+            format!("blob\nmark :{mark}\ndata {}\n", blob.len).into_bytes(),
+        ));
+        input.push(blob.body);
+        input.push(InputSegment::Bytes(
+            format!("\nget-mark :{mark}\n").into_bytes(),
+        ));
+        locally_hashed.push(blob.id);
+    }
+    #[cfg(test)]
+    TEST_IMPORT_CALLS.with(|calls| calls.set(calls.get() + 1));
+    // A failed import may leave Git-owned tmp_pack or crash files; never sweep shared names here.
+    let out = object_writer(repo, index)?
+        .args(["fast-import", "--quiet"])
+        .stdin_segments(input)
+        .run()?;
+    let ids: Vec<String> = String::from_utf8_lossy(&out)
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    #[cfg(test)]
+    let mut ids = ids;
+    #[cfg(test)]
+    TEST_IMPORT_RESPONSE_ID.with(|slot| {
+        if let Some(fake) = slot.borrow().as_ref()
+            && let Some(first) = ids.first_mut()
+        {
+            *first = fake.clone();
+        }
+    });
+    let width = if repo.object_format == "sha256" {
+        64
+    } else {
+        40
+    };
+    if ids.len() != count
+        || ids
+            .iter()
+            .any(|id| id.len() != width || !id.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(ChangesError::Parse(
+            "fast-import printed invalid blob ids".into(),
+        ));
+    }
+    // A pre-existing different object under the same SHA-1 id remains Git's own trust boundary;
+    // this check verifies the returned id, while Git handles its collision detection.
+    if ids != locally_hashed {
+        return Err(ChangesError::Stale {
+            path: repo.root.display().to_string(),
+        });
+    }
+    #[cfg(test)]
+    TEST_SHA1_COLLISION.with(|slot| {
+        if let Some((_, colliding_id)) = slot.borrow().as_ref() {
+            for (id, matches) in ids.iter_mut().zip(collision_matches) {
+                if matches {
+                    *id = colliding_id.clone();
+                }
+            }
+        }
+    });
+    Ok(ids)
 }
 
 /// The id git gives a blob with `content` in a repository using `format` (`sha1` or `sha256`).
@@ -353,7 +465,11 @@ mod hash_batch_tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{TEST_HASH_CALLS, hash_files, hash_files_batched};
+    use super::{
+        BlobInput, TEST_HASH_CALLS, TEST_IMPORT_RESPONSE_ID, blob_id, hash_files,
+        hash_files_batched, import_blobs,
+    };
+    use crate::git::InputSegment;
     use crate::repo::Repo;
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -390,6 +506,11 @@ mod hash_batch_tests {
         let repo = Repo {
             root: root.clone(),
             git_dir: root.join(".git"),
+            git_dir_id: crate::origin::probe(&root.join(".git"))
+                .expect("git dir")
+                .id,
+            destination: crate::repo::ObjectDestination::resolve(&root.join(".git"))
+                .expect("object destination"),
             scope: String::new(),
             object_format: "sha1".into(),
             tracked_only: false,
@@ -437,5 +558,39 @@ mod hash_batch_tests {
         );
         assert_eq!(single_calls, 1, "one batch holds all paths");
         assert_eq!(batched_calls, 3, "three git paths per call");
+    }
+
+    #[test]
+    fn import_rejects_a_sha1_id_other_than_the_held_blob_id() {
+        let base = std::env::temp_dir().join(format!(
+            "vw-sha1-import-id-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let root = base.join("repo");
+        assert!(std::fs::create_dir_all(&root).is_ok());
+        assert!(crate::prepare_root(&base.join("data")).is_ok());
+        git(&root, &["init", "-q"]);
+        let repo = crate::repo::discover(&root)
+            .expect("discover")
+            .expect("repo");
+        let bytes = b"held bytes";
+        let local = blob_id("sha1", bytes);
+        TEST_IMPORT_RESPONSE_ID.with(|slot| *slot.borrow_mut() = Some("0".repeat(40)));
+        let result = import_blobs(
+            &repo,
+            &base.join("index"),
+            vec![BlobInput {
+                len: bytes.len() as u64,
+                id: local,
+                body: InputSegment::Bytes(bytes.to_vec()),
+            }],
+        );
+        TEST_IMPORT_RESPONSE_ID.with(|slot| *slot.borrow_mut() = None);
+        assert!(
+            matches!(result, Err(crate::ChangesError::Stale { .. })),
+            "{result:?}"
+        );
+        assert!(std::fs::remove_dir_all(&base).is_ok());
     }
 }

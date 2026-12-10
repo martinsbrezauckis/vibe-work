@@ -477,11 +477,15 @@ fn build(app: &AppHandle) -> tauri::Result<()> {
     let icon = tauri::include_image!("icons/tray-template@2x.png");
     #[cfg(not(any(windows, target_os = "macos")))]
     let icon = tauri::include_image!("icons/tray-linux.png");
-    let builder = TrayIconBuilder::with_id("main")
-        .icon(icon)
+    let builder = TrayIconBuilder::with_id("main");
+    // macOS draws the icon as a template (the menu bar recolours it); Windows shows it as it is.
+    #[cfg(target_os = "macos")]
+    let builder = builder.icon_templated(icon);
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.icon(icon);
+    let builder = builder
         .tooltip(tooltip_of(&browser_chats(app)))
         .menu(&menu)
-        .icon_as_template(cfg!(target_os = "macos"))
         // Windows and macOS: a left click brings the window back at once (as the Dock and the taskbar do); the menu is on the
         // right click. Linux tray hosts mostly show the menu on any click, so it keeps the menu there.
         .show_menu_on_left_click(cfg!(not(any(windows, target_os = "macos"))))

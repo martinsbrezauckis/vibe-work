@@ -221,6 +221,63 @@ fn a_failed_or_ineffective_install_says_so_and_keeps_the_line() {
     assert!(view(&environment).is_some());
 }
 
+/// A runner whose command finishes with the given answer, installing nothing.
+struct Answers(std::io::Result<bool>);
+impl Runner for Answers {
+    fn run(&self, _argv: &[String]) -> std::io::Result<bool> {
+        match &self.0 {
+            Ok(done) => Ok(*done),
+            Err(error) => Err(std::io::Error::new(error.kind(), "refused")),
+        }
+    }
+}
+
+/// Every refusal is read by a person: what happened, that nothing was installed (or what is left to do), and what to
+/// do next, in plain sentences that end with a full stop. No raw error text and no internal name.
+#[test]
+fn install_refusals_say_what_happened_and_what_to_do_next() {
+    let tools = tempfile::tempdir().unwrap();
+    let system = tempfile::tempdir().unwrap();
+    program(system.path(), "apt-get");
+    let wayland = env(true, tools.path(), system.path());
+    let by_hand = "Install the wl-clipboard package with your system's package manager.";
+    let mut said = Vec::new();
+
+    // The line does not apply: not Wayland.
+    said.push((
+        install(&env(false, tools.path(), system.path()), &Recorded::default()).unwrap_err(),
+        "Nothing was installed. wl-clipboard is already available, or this is not a Wayland session.".to_owned(),
+    ));
+    // No known package manager: the person installs the package by hand.
+    let bare = tempfile::tempdir().unwrap();
+    said.push((
+        install(&env(true, tools.path(), bare.path()), &Recorded::default()).unwrap_err(),
+        format!("No package manager was found, so nothing was installed. {by_hand}"),
+    ));
+    // The system's password prompt could not start.
+    said.push((
+        install(&wayland, &Answers(Err(std::io::ErrorKind::NotFound.into()))).unwrap_err(),
+        format!(
+            "The system's password prompt could not be started, so nothing was installed. {by_hand}"
+        ),
+    ));
+    // The install was cancelled or failed.
+    said.push((
+        install(&wayland, &Answers(Ok(false))).unwrap_err(),
+        "The wl-clipboard install did not finish. Choose Install to try again.".to_owned(),
+    ));
+    // The command finished but the tools are still missing.
+    said.push((
+        install(&wayland, &Answers(Ok(true))).unwrap_err(),
+        format!("wl-clipboard is still missing after the install. {by_hand}"),
+    ));
+
+    for (message, expected) in said {
+        assert_eq!(message, expected);
+        assert!(message.ends_with('.'), "{message}");
+    }
+}
+
 /// Native check on a real Linux session (run with `--ignored --nocapture`): prints whether the Settings line applies
 /// here, and with `VW_WAYLAND_INSTALL=1` runs the real fixed install through pkexec and prints the line afterwards.
 #[test]

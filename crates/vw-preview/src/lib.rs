@@ -102,7 +102,7 @@ pub use frames::{
     NATIVE_SELECT_POPUP_REFUSAL, UNREADABLE_FRAME, UNREPORTING_FRAME_REFUSAL,
     checked_frame_request, detached_aware, main_answer, main_script, validate_frame_point,
 };
-pub use ids::{LABEL_PREFIX, StorageKey, is_preview_label};
+pub use ids::{LABEL_PREFIX, StorageKey, is_preview_label, is_storage_folder_name};
 pub use keyboard_focus::KeyboardFocus;
 pub use layout::{DeviceWidth, MIN_SIDE, PARKED_AREA, Placement, Rect, parked, place};
 pub use load_failure::{LoadFailure, NetworkFailure};

@@ -27,7 +27,7 @@ fn core_error(error: &LineCommentError) -> CoreError {
     let code = match error {
         LineCommentError::Invalid(_) => ErrorCode::InvalidParams,
         LineCommentError::NotFound => ErrorCode::NotFound,
-        LineCommentError::Io(_) => ErrorCode::Internal,
+        LineCommentError::Io(_) | LineCommentError::OldFileRetained(_) => ErrorCode::Internal,
     };
     CoreError::new(code, error.to_string())
 }

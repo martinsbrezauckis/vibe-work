@@ -305,6 +305,7 @@ function blockRows(
   byId: Map<string, Obj>,
   steps: ReadonlyMap<string, Obj>,
   declined: ReadonlySet<string>,
+  answered: ReadonlySet<string>,
 ): Row[] {
   const rows: Row[] = [];
   let segment: Obj[] = [];
@@ -327,7 +328,9 @@ function blockRows(
   if (status === "in_progress" && last?.kind === "steps" && !last.live) {
     rows[rows.length - 1] = { ...last, live: true };
   }
-  if (ENDED.has(status))
+  // A failed turn that `turn/retry` re-ran has its error answered by the retry: no failure row before the new reply.
+  const retried = status === "failed" && block.turnId !== null && answered.has(block.turnId);
+  if (ENDED.has(status) && !retried)
     rows.push({
       kind: "turnEnd",
       key: `end:${block.turnId ?? ""}`,
@@ -360,11 +363,19 @@ function completedLoopOutcome(block: Block, turn: Obj): Obj {
   return outcome;
 }
 
+/** No turn was re-run by a retry. */
+const NONE_ANSWERED: ReadonlySet<string> = new Set();
+
 /**
- * Builds the rows for a session's `history` and `turns` (the `PublicSessionState` fields).
- * Never throws on unexpected shapes; a value that is not an entry object is skipped.
+ * Builds the rows for a session's `history` and `turns` (the `PublicSessionState` fields). `answered` holds the ids of
+ * the turns Vibe re-ran with `turn/retry` (the session's `retriedTurnIds`): a failed one shows no end row, so a
+ * continued answer reads as one reply. Never throws on unexpected shapes; a value that is not an entry object is skipped.
  */
-export function buildRows(history: readonly JsonValue[], turns: readonly JsonValue[]): Row[] {
+export function buildRows(
+  history: readonly JsonValue[],
+  turns: readonly JsonValue[],
+  answered: ReadonlySet<string> = NONE_ANSWERED,
+): Row[] {
   const entries = dedupe(history);
   const table = turnTable(turns);
   const declined = declinedEffects(entries);
@@ -393,6 +404,7 @@ export function buildRows(history: readonly JsonValue[], turns: readonly JsonVal
       byId,
       steps,
       endedAtNo,
+      answered,
     ),
   );
 }

@@ -11,7 +11,7 @@ use vw_preview::EngineError;
 mod linux;
 #[cfg(any(target_os = "macos", test))]
 mod macos;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 mod windows;
 pub(crate) type Shared = Arc<Mutex<Log>>;
 #[derive(Default)]
@@ -164,9 +164,9 @@ pub(crate) async fn install(
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     let result = {
         let records = log.clone();
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         let label = label.to_owned();
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", windows)))]
         let _ = (label, &hooks);
         crate::platform::with_native(
             view,
@@ -186,6 +186,8 @@ pub(crate) async fn install(
                 windows::install(
                     &native.controller(),
                     records,
+                    &label,
+                    hooks,
                     Box::new(move |result| {
                         let _ = reply.send(result);
                     }),

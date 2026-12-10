@@ -14,14 +14,24 @@ impl vw_browser::Navigate for NoNavigation {
     }
 }
 
+/// Serve the pointer page as a new document so its document-start receipt listener is present: a page written into
+/// the open document has none, and a checked click on it is refused (`UNREPORTING_FRAME_REFUSAL`).
 async fn prepared() -> Rig {
     let rig = Rig::new_in_world(true).await;
-    let html = serde_json::to_string(include_str!("fixtures/pointer.html")).unwrap();
-    rig.engine
-        .eval(&format!(
-            "document.open();document.write({html});document.close()"
-        ))
-        .await;
+    let mut url = url::Url::parse("https://declarative.example.test/pointer").unwrap();
+    url.query_pairs_mut()
+        .append_pair("html", include_str!("fixtures/pointer.html"));
+    rig.service
+        .open(vw_preview::OpenRequest {
+            session_id: SESSION.into(),
+            url,
+            allowed_ports: vec![],
+            downloads_dir: None,
+            wait: true,
+            lan: false,
+        })
+        .await
+        .unwrap();
     let mount = rig.service.page_mount(SESSION).unwrap();
     let page = rig.service.page_accessor(SESSION).unwrap();
     let init = vw_preview::page_init_script(&page)

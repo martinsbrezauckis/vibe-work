@@ -72,7 +72,8 @@ fn io(action: &'static str, path: &Path, source: std::io::Error) -> PrivateFileE
 pub fn ensure_private_dir(path: &Path) -> Result<(), PrivateFileError> {
     fs::create_dir_all(path).map_err(|e| io("create directory", path, e))?;
     let meta = fs::symlink_metadata(path).map_err(|e| io("inspect directory", path, e))?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    // A link, or on Windows any reparse point (a junction is no symbolic link), is not a plain directory.
+    if crate::link_entry::is_link(&meta) || !meta.is_dir() {
         return Err(PrivateFileError::Unusable {
             path: path.display().to_string(),
             reason: "not a plain directory".to_owned(),
@@ -696,3 +697,7 @@ mod os {
             && trusted_owner(&acl::owner_sid(path).map_err(fail)?, &sid))
     }
 }
+
+#[cfg(test)]
+#[path = "private_file_tests.rs"]
+mod tests;

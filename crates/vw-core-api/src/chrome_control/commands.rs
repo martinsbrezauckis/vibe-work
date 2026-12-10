@@ -100,7 +100,7 @@ pub(crate) fn extension_store(
         .and_then(vw_vibe_install::VibeInstaller::extension_store)
 }
 
-pub(crate) use super::commands_view::{addon, view};
+pub(crate) use super::commands_view::{addon, edge_addon, view};
 
 impl Core {
     /// Legacy command: browser address access is always enabled and nothing is sent to the helper; answers the view.
@@ -146,7 +146,12 @@ impl Core {
             )
         })
         .await
-        .map_err(|_| CoreError::new(ErrorCode::Internal, "The install stopped"))?
+        .map_err(|_| {
+            CoreError::new(
+                ErrorCode::Internal,
+                "The wl-clipboard install stopped before it finished. Choose Install to try again.",
+            )
+        })?
         .map_err(|reason| invalid(&reason))?;
         super::owner::publish(&self.shared);
         Ok(self.chrome_result(None))

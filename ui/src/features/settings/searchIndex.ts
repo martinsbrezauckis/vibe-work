@@ -54,6 +54,7 @@ export function filterAndRankSettings<T extends IndexableSetting>(
   edgeAvailable: boolean,
   firefoxAvailable: boolean,
   safariAvailable: boolean,
+  waylandClipboard = false,
 ): T[] {
   const words = queryWords(query);
   if (words.length === 0) return [];
@@ -68,6 +69,8 @@ export function filterAndRankSettings<T extends IndexableSetting>(
       return false;
     if (!safariAvailable && (e.id.startsWith("safari-control") || e.id === "safari-composer"))
       return false;
+    // The wl-clipboard line exists only in a Wayland session that lacks the tools.
+    if (!waylandClipboard && e.id.endsWith("-wayland-clipboard")) return false;
     return words.every(
       (w) => holds(baseHay, w, wordStart) || actions.some((a) => holdsWordPrefix(a, w)),
     );

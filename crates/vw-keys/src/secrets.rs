@@ -231,7 +231,7 @@ impl KeyService {
             vault.upsert_item(&resource.to_item()?)?;
             let item = resource.to_item()?;
             let secret = project_secret::agent_visible(&item).ok_or(KeyError::Internal)?;
-            value.register_named(vw_secrets::SecretKind::VaultValue, &secret.id);
+            value.register_item(vw_secrets::SecretKind::VaultValue, &item);
             Ok(Stored { secret, replaced })
         })
         .await?

@@ -62,6 +62,8 @@ mod files_routes;
 mod forward;
 pub mod git_bash;
 pub mod hand_over;
+mod hand_over_batch;
+mod hand_over_refused;
 mod handle;
 mod host;
 pub mod install_check;

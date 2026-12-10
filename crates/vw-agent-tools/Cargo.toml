@@ -44,5 +44,13 @@ dunce = { workspace = true }
 # Non-dumpable MCP helper, as vw-platform's harden_process does for the core; already in the lockfile.
 rustix = { workspace = true, default-features = true, features = ["process"] }
 
+[target.'cfg(windows)'.dependencies]
+# The job an agent shell is started in, through a safe API (our crates forbid unsafe code): the same crate and
+# version as the terminal containment (`vw-terminal`), already in the lockfile.
+win32job = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+nix = { workspace = true, features = ["event"] }
+
 [dev-dependencies]
 tempfile = { workspace = true }

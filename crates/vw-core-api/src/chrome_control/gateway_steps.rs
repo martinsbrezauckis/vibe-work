@@ -84,6 +84,14 @@ pub(super) fn confirm_open_answer(
     // An error is not a successful lease receipt. It can nevertheless identify a start
     // still in flight: fence that only as uncertain, never as this chat's selected browser.
     if answer.value()["isError"] == true || !body["error"].is_null() || body["status"] == "failed" {
+        let diagnosis = super::super::profile_bindings::diagnose_open_answer(
+            &shared.chrome_control,
+            session,
+            requested,
+            answer.value(),
+        );
+        let fenced_before =
+            super::super::profile_bindings::uncertain(&shared.chrome_control, session);
         let row = body["error"]["details"]["session"]
             .as_object()
             .map(|_| &body["error"]["details"]["session"])
@@ -95,6 +103,11 @@ pub(super) fn confirm_open_answer(
             .or_else(|| body["sessionId"].as_str().map(|_| body));
         if let Some(row) = row
             && !super::super::profile_bindings::open_ended(row)
+            && !super::super::profile_bindings::known_own_session(
+                &shared.chrome_control,
+                session,
+                answer.value(),
+            )
         {
             super::super::profile_bindings::mark_uncertain(
                 &shared.chrome_control,
@@ -103,6 +116,23 @@ pub(super) fn confirm_open_answer(
                 row["profileId"].as_str().or(requested),
             );
         }
+        let kind = super::super::profile_bindings::fence_key_kind(&shared.chrome_control, session);
+        tracing::info!(
+            code = %diagnosis.code,
+            row_state = %diagnosis.state,
+            row_reason = %diagnosis.reason,
+            last_confirmed = diagnosis.last_confirmed,
+            client_is_chat = diagnosis.client_is_chat,
+            id_in_identity = diagnosis.id_in_identity,
+            profile_match = diagnosis.profile_match,
+            own_cancel_pending = diagnosis.own_cancel_pending,
+            known_own_session = diagnosis.known_own_session,
+            fenced_before,
+            fenced_now = kind != "none",
+            fence_key = kind,
+            id_hash = %diagnosis.id_hash,
+            "open answer was an error: fence decision"
+        );
     }
     let returned = body["profileId"].as_str();
     let wrong = requested

@@ -135,16 +135,26 @@ pub fn place_copy(tools: &Path, data_dir: &Path) -> std::io::Result<PathBuf> {
 /// # Errors
 /// As [`place_copy`].
 pub fn place_copy_as(tools: &Path, data_dir: &Path, file_name: &str) -> std::io::Result<PathBuf> {
-    let dir = data_dir.join(DIR);
-    std::fs::create_dir_all(&dir)?;
-    let copy = dir.join(file_name);
-    if std::fs::read(&copy).ok() == Some(std::fs::read(tools)?) {
-        return Ok(copy);
-    }
-    let fresh = copy.with_extension("new");
-    std::fs::copy(tools, &fresh)?;
-    std::fs::rename(&fresh, &copy)?;
-    Ok(copy)
+    let started = std::time::Instant::now();
+    let result = (|| {
+        let dir = data_dir.join(DIR);
+        std::fs::create_dir_all(&dir)?;
+        let copy = dir.join(file_name);
+        if std::fs::read(&copy).ok() == Some(std::fs::read(tools)?) {
+            return Ok(copy);
+        }
+        let fresh = copy.with_extension("new");
+        std::fs::copy(tools, &fresh)?;
+        std::fs::rename(&fresh, &copy)?;
+        Ok(copy)
+    })();
+    tracing::info!(
+        file_name,
+        elapsed_ms = started.elapsed().as_millis(),
+        success = result.is_ok(),
+        "shell program copy finished"
+    );
+    result
 }
 
 /// Brings Vibe Work's `vibe_home/config.toml` in line with `wanted`; a line for the log.

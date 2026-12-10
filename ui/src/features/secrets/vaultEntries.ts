@@ -49,23 +49,42 @@ export function useVaultEntries() {
   ];
   const blocked = useKeyReadiness("vault") !== null;
   const [saved, setList] = useState<{ project: string | null; list: VaultListing } | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  // A failed read and a failed or cautious action answer are kept apart: the refresh that follows an action reads the
+  // list again and clears the read problem, but the action's own answer stays until the next action. An action's
+  // answer (error or success notice) belongs to the project that started it: it is shown only while that project is
+  // selected, and one that arrives after the person chose another project is dropped.
+  const [readError, setError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<{ project: string | null; text: string } | null>(
+    null,
+  );
+  const [notice, setNotice] = useState<{ project: string | null; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  const selected = useRef(project);
+  useEffect(() => {
+    selected.current = project;
+  }, [project]);
   const latestRead = useRef(0);
   const invalidateReads = useCallback(() => {
     latestRead.current++;
   }, []);
-  const handleError = useCallback(
-    (thrown: unknown) => {
-      if (toCallError(thrown).error.code === "confirmationDeclined") return;
+  /** The text of a failed call to show, or `null` when nothing is shown (declined, or the vault asks for its password). */
+  const failure = useCallback(
+    (thrown: unknown): string | null => {
+      if (toCallError(thrown).error.code === "confirmationDeclined") return null;
       if (toCallError(thrown).error.serverCode === "passwordRequired") {
         void keys?.load();
-        return;
+        return null;
       }
-      setError(problem(thrown));
+      return problem(thrown);
     },
     [keys],
+  );
+  const handleError = useCallback(
+    (thrown: unknown) => {
+      const text = failure(thrown);
+      if (text !== null) setError(text);
+    },
+    [failure],
   );
   const refresh = useCallback(() => {
     if (core === null || blocked) return;
@@ -96,7 +115,9 @@ export function useVaultEntries() {
     if (core === null || blocked || busy) return;
     setBusy(true);
     setError(null);
+    setActionError(null);
     setNotice(null);
+    const started = project;
     // Dispatch immediately; a later async callback must never inherit a user's privileged origin.
     void secrets(core, request)
       .then(() => {
@@ -151,11 +172,15 @@ export function useVaultEntries() {
                 },
           );
         }
-        setNotice(done);
+        if (selected.current === started) setNotice({ project: started, text: done });
         afterSaved?.();
         refresh();
       })
-      .catch(handleError)
+      .catch((thrown: unknown) => {
+        const text = failure(thrown);
+        if (text !== null && selected.current === started)
+          setActionError({ project: started, text });
+      })
       .finally(() => {
         setBusy(false);
       });
@@ -177,8 +202,8 @@ export function useVaultEntries() {
     chooseFolder,
     list: blocked || saved?.project !== project ? null : saved.list,
     blocked,
-    error,
-    notice,
+    error: (actionError?.project === project ? actionError.text : null) ?? readError,
+    notice: notice?.project === project ? notice.text : null,
     busy,
     act,
   };

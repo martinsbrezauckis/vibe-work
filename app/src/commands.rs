@@ -619,26 +619,6 @@ pub async fn update_open_release_page(handle: State<'_, UpdatesHandle>) -> Resul
         .map_err(|error| CoreError::new(ErrorCode::InvalidParams, error.to_string()))
 }
 
-/// Tells the window (an empty message) whenever hand-overs wait, at once when some already do. A second call
-/// replaces the first (a reload).
-#[tauri::command]
-pub async fn hand_over_subscribe(
-    inbox: State<'_, std::sync::Arc<vw_host::hand_over::HandOverInbox>>,
-    events: Channel<()>,
-) -> Result<(), CoreError> {
-    inbox.subscribe(move || events.send(()).is_ok());
-    Ok(())
-}
-
-/// Takes every waiting hand-over, oldest first.
-#[tauri::command]
-pub async fn hand_over_take(
-    host: State<'_, HostHandle>,
-    inbox: State<'_, std::sync::Arc<vw_host::hand_over::HandOverInbox>>,
-) -> Result<Vec<vw_host::hand_over::HandOverView>, CoreError> {
-    host.get().await.take_hand_overs(&inbox).await
-}
-
 /// Reads or changes the "Right-click menus" switch, or answers the one-time question.
 ///
 /// # Errors

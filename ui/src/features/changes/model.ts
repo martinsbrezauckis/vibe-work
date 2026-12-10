@@ -15,6 +15,7 @@ import type {
   Hunk,
   TurnLabel,
 } from "../../protocol/core";
+import { sizeText } from "../../state/sizeText";
 import type { DiffLine } from "../transcript/model/diff";
 
 /** True when the session has something for the Changes tab to show (else the tab is not offered). */
@@ -43,8 +44,7 @@ export function toDiffLine(line: CoreLine): DiffLine {
 
 /** `+a −r` (or the size for a large file). */
 export function statText(file: FileChange): string {
-  if (file.content === "largeUntracked" && file.size !== null)
-    return `${(file.size / (1024 * 1024)).toFixed(1)} MB`;
+  if (file.content === "largeUntracked" && file.size !== null) return sizeText(file.size);
   if (file.content === "binary" || file.content === "submodule") return "";
   return `+${String(file.added)} −${String(file.removed)}`;
 }

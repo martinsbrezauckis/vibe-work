@@ -34,6 +34,9 @@ pub(crate) mod copycheck;
 mod gitcheck;
 mod handbook_tool;
 pub(crate) mod hook_rules;
+#[cfg(windows)]
+mod job_handle;
+mod job_leftovers;
 mod killcheck;
 mod launches;
 mod mcp_vault_server;
@@ -53,6 +56,7 @@ mod document_consent;
 #[cfg(test)]
 mod document_read_tests;
 mod document_tools;
+mod exited_stop;
 mod prepare;
 #[cfg(test)]
 mod push_flow_tests;
@@ -79,6 +83,8 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use vw_platform::sync::LockRecover;
@@ -220,6 +226,8 @@ pub(crate) struct AgentTools {
     pub(crate) copy_locks: copycheck::CopyLocks,
     /// The tool sets that load only when needed and which sessions turned them on (`on_demand`).
     pub(crate) on_demand: crate::on_demand::OnDemand,
+    #[cfg(test)]
+    pub(crate) fail_next_mint: AtomicBool,
     chrome_package: bool,
     /// The core this server belongs to (set by [`start_server`]): each chat's launch reads Chrome Control and the
     /// chat's mode from it (`chrome_launch`).
@@ -270,6 +278,8 @@ impl AgentTools {
             video: video_budget::Budget::default(),
             copy_locks: copycheck::CopyLocks::default(),
             on_demand: crate::on_demand::OnDemand::default(),
+            #[cfg(test)]
+            fail_next_mint: AtomicBool::new(false),
             listener: Mutex::new(Some(listener)),
             _own: own,
             task: Mutex::new(None),
@@ -283,21 +293,33 @@ impl AgentTools {
     /// Restore claims from live launch records before any new lease is handed out (including a server
     /// re-attached while it is still preparing to listen).
     pub(crate) fn restore_ports(&self, monitor: &vw_procmon::ProcMon) {
-        let adopted = monitor.inputs(&[]).adopted;
         for launch in self.launches.all() {
-            if vw_procmon::is_alive(launch.process)
-                && !adopted.iter().any(|a| a.process == launch.process)
-            {
-                // The launch file is written before the potentially slow ledger scan. A crash in
-                // that gap must still restore ownership, listing and safe stop, not just its port.
-                let _ = monitor.registry().register(vw_procmon::OwnProcess {
-                    session_id: Some(launch.session_id.clone()),
-                    process: launch.process,
-                    group: vw_procmon::ProcessGroup::None,
-                    class: vw_procmon::ProcessClass::Agent,
-                    label: start::LABEL.to_owned(),
-                    keep_running: false,
-                });
+            let restored = launch.executable.as_deref().and_then(|executable| {
+                monitor.registry().register_restored_launch(
+                    vw_procmon::OwnProcess {
+                        session_id: Some(launch.session_id.clone()),
+                        process: launch.process,
+                        group: vw_procmon::ProcessGroup::None,
+                        class: vw_procmon::ProcessClass::Agent,
+                        label: start::LABEL.to_owned(),
+                        keep_running: false,
+                    },
+                    executable,
+                )
+            });
+            if restored.is_none() && vw_procmon::is_alive(launch.process) {
+                // Older launch records still restore listing; without an observed executable they
+                // cannot provide automatic Stop authority.
+                let _ = monitor
+                    .registry()
+                    .register_restored(vw_procmon::OwnProcess {
+                        session_id: Some(launch.session_id.clone()),
+                        process: launch.process,
+                        group: vw_procmon::ProcessGroup::None,
+                        class: vw_procmon::ProcessClass::Agent,
+                        label: start::LABEL.to_owned(),
+                        keep_running: false,
+                    });
             }
             if let Some(port) = launch.port
                 && vw_procmon::is_alive(launch.process)
@@ -370,7 +392,17 @@ impl AgentTools {
     pub(crate) fn inject(&self, method: &str, params: &mut Value) -> Option<Ticket> {
         let (ticket, credential, opened) = match method {
             "session/start" | "session/continue" | "session/fork" => {
-                let (entry, credential) = self.table.pending().ok()?;
+                #[cfg(test)]
+                let minted = if self.fail_next_mint.swap(false, Ordering::SeqCst) {
+                    Err(vw_agent_tools::credential::RandomError(
+                        "forced by the test".to_owned(),
+                    ))
+                } else {
+                    self.table.pending()
+                };
+                #[cfg(not(test))]
+                let minted = self.table.pending();
+                let (entry, credential) = minted.ok()?;
                 (Ticket::Pending(entry), credential, None)
             }
             "session/resume" => {
@@ -557,6 +589,14 @@ fn write_endpoint_file(path: &Path, endpoint: &SocketAddr, credential: &str) -> 
     vw_platform::write_private_new(&temp, &text).map_err(|e| e.to_string())?;
     std::fs::rename(&temp, path).map_err(|e| e.to_string())
 }
+
+#[cfg(test)]
+#[path = "hook_turn_route_tests.rs"]
+mod hook_turn_route_tests;
+
+#[cfg(test)]
+#[path = "hook_child_route_tests.rs"]
+mod hook_child_route_tests;
 
 #[cfg(test)]
 mod server_args_tests {

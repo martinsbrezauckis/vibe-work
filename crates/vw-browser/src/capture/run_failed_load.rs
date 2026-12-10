@@ -166,14 +166,20 @@ fn for_read(sentence: &str) -> String {
 /// document. A policy refusal or a load still running never becomes a read reason here.
 pub(crate) async fn read_reason(browser: &Browser, session_id: &str) -> Option<String> {
     let service = browser.service();
-    if let Some(LoadFailure::Network(failure)) = service.load_failure(session_id) {
-        let sentence = match failure {
-            NetworkFailure::Proxy => GUARD_PROXY,
-            NetworkFailure::TimedOut => GUARD_TIMEOUT,
-            NetworkFailure::NameNotFound => GUARD_NAME,
-            NetworkFailure::Other => GUARD_NETWORK,
-        };
-        return Some(for_read(sentence));
+    match service.load_failure(session_id) {
+        Some(LoadFailure::Network(failure)) => {
+            let sentence = match failure {
+                NetworkFailure::Proxy => GUARD_PROXY,
+                NetworkFailure::TimedOut => GUARD_TIMEOUT,
+                NetworkFailure::NameNotFound => GUARD_NAME,
+                NetworkFailure::Other => GUARD_NETWORK,
+            };
+            return Some(for_read(sentence));
+        }
+        // The guard's own refusal is the app's answer, never the engine's reason: the engine only says its tunnel failed.
+        // A navigation pending over the guard's earlier page has no reason yet.
+        Some(LoadFailure::Refused(_) | LoadFailure::Loading) => return None,
+        None => {}
     }
     let before = service.load_state(session_id)?;
     let mount = service.page_mount(session_id)?;

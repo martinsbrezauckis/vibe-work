@@ -46,6 +46,11 @@ pub struct LedgerEntry {
     /// Executable name (basename of the OS-reported executable path; `None` when unreadable). Arguments are
     /// never stored (they may hold secrets).
     pub name: Option<String>,
+    /// The OS-reported executable path while the process was live: with the pid and start token it is what
+    /// lets the next start prove it is the same process before the sweep stops it. Older files have none
+    /// and are never stopped automatically.
+    #[serde(default)]
+    pub executable: Option<PathBuf>,
     /// Number of arguments after argv[0].
     pub arg_count: usize,
     /// "Keep running after Vibe Work closes" (explicit user choice only; default off).

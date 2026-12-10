@@ -156,15 +156,17 @@ async fn person_can_find_and_stop_the_original_owners_process_after_a_second_con
             .is_err()
     );
     assert!(prompts.lock().unwrap().is_empty());
-    let error = f
+    // The original chat is not open: the monitor's proof that the process ended is the confirmation, with no call to
+    // Vibe for that chat (a chat that is not open has no live record to confirm).
+    let stopped = f
         .core
         .processes(crate::Origin::Ui, stop_request("second", &item.id))
         .await
-        .unwrap_err();
-    assert_eq!(
-        error.message,
-        "The process has stopped, but Vibe could not confirm its own record."
-    );
+        .unwrap();
+    assert!(matches!(
+        stopped,
+        ProcessesResult::StoppedSession { ref id } if *id == item.id
+    ));
     tokio::time::timeout(Duration::from_secs(10), process.wait())
         .await
         .unwrap()
@@ -373,15 +375,15 @@ async fn delayed_receipt_remains_visible_after_its_original_chat_is_deleted() {
             .is_err()
     );
     assert!(vw_procmon::is_alive(identity));
-    let error = f
+    let stopped = f
         .core
         .processes(crate::Origin::Ui, stop_request("second", &item.id))
         .await
-        .unwrap_err();
-    assert_eq!(
-        error.message,
-        "The process has stopped, but Vibe could not confirm its own record."
-    );
+        .unwrap();
+    assert!(matches!(
+        stopped,
+        ProcessesResult::StoppedSession { ref id } if *id == item.id
+    ));
     tokio::time::timeout(Duration::from_secs(10), process.wait())
         .await
         .unwrap()

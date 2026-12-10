@@ -149,11 +149,7 @@ impl Draft {
             .confirmer
             .begin(ConfirmationRequest {
                 method: NEW_CHAT_RESTORE_DIALOG_METHOD.to_owned(),
-                summary: format!(
-                    "Keep using {}? It opens {}.",
-                    picked.folder.display(),
-                    picked.canonical.display()
-                ),
+                summary: keep_question(&picked.folder, &picked.canonical),
                 params: serde_json::json!(picked),
                 // A saved link never authorizes its own restoration. The person or owner Debug API answers.
                 requester: Requester::Window,
@@ -478,6 +474,22 @@ impl Core {
         }
         Ok(CommandResult::NewChat { view: view(shared) })
     }
+}
+
+/// The question that asks whether to keep using a saved folder link: the link, then the folder it opens, both as plain
+/// paths (no Windows `\\?\` prefix, which only names the same local drive path another way).
+fn keep_question(folder: &Path, canonical: &Path) -> String {
+    format!(
+        "Keep using {}? It opens {}.",
+        plain_text(folder),
+        plain_text(canonical)
+    )
+}
+
+/// `path` as a person reads it.
+fn plain_text(path: &Path) -> String {
+    let text = vw_platform::plain_path(path).display().to_string();
+    vw_platform::windows_local_drive_path(&text).unwrap_or(text)
 }
 
 #[cfg(test)]

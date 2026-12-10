@@ -18,9 +18,9 @@ export function vaultName(kind: string | null): string {
   return vaultTerm(kind).name;
 }
 
-/** The refused-start sentence when the vault folder holds files Vibe Work does not recognise. */
+/** The refused-start sentence when the vault folder holds files Vibe Work does not recognize. */
 export const UNKNOWN_VAULT_FILES_NOTICE =
-  "Vibe Work found files it does not recognise in its vault folder and left them untouched.";
+  "Vibe Work found files it does not recognize in its vault folder and left them untouched.";
 
 /** What each reason word from the core's `keyService` errors means for the user. */
 const REASONS: Readonly<Record<string, string>> = {
@@ -62,6 +62,8 @@ const REASONS: Readonly<Record<string, string>> = {
   existingKeyChange:
     "Vibe's own copy of the key could not be changed. Remove it in Vibe if you want it gone.",
   settings: "Vibe Work could not save its key setting. Check that its data folder is writable.",
+  networkKeyCopy:
+    "This computer's credential store still holds Vibe Work's saved copy of the network settings key, so this switch stays off. Try again.",
   noVault: "There is no vault on this computer yet.",
   twoVaults: "Choose which vault Vibe Work should use on this computer.",
   remoteNotSupported:

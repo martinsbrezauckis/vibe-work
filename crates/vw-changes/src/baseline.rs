@@ -4,7 +4,7 @@
 //! Depends on: `git`, `objects`, `statcache`, `repo`, `store`, `worktree`, `error`. Called by: `diff`,
 //! `review`, vw-core-api.
 //! Invariants:
-//! - Taking, loading and moving a baseline writes only our files and loose objects in the repository; no
+//! - Taking, loading and moving a baseline writes only our files and objects in the repository; no
 //!   ref, no index, no HEAD, no stash, no config. The working tree is read by us, never by git
 //!   (`worktree::scan`), so no repository filter or hook runs.
 //! - Every blob the baseline needs that `HEAD` does not reach is copied into `blobs/`, so after a
@@ -493,7 +493,7 @@ impl Baseline {
             list.push(b'\n');
         }
         if !list.is_empty() {
-            Call::new(&self.repo.root, Index::Ours(&self.dir.base_index()))
+            crate::objects::object_writer(&self.repo, &self.dir.base_index())?
                 .args(["hash-object", "-w", "--no-filters", "--stdin-paths"])
                 .stdin(&list)
                 .run()?;
@@ -657,6 +657,17 @@ fn a_fifo_named_git_objects_does_not_wait_for_checkout_identity() {
     let repo = Repo {
         root: root.clone(),
         git_dir,
+        git_dir_id: crate::origin::probe(&root.join(".git"))
+            .expect("git dir")
+            .id,
+        destination: crate::repo::ObjectDestination {
+            common_dir: root.join(".git"),
+            common_dir_id: crate::origin::probe(&root.join(".git"))
+                .expect("git dir")
+                .id,
+            objects_dir: root.join(".git/objects"),
+            objects_dir_id: (0, 0),
+        },
         scope: String::new(),
         object_format: "sha1".into(),
         tracked_only: false,

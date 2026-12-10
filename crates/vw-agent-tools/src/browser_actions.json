@@ -1,5 +1,5 @@
 {
-  "_comment": "Executable built-in browser actions and their approval verbs. Shared by the tool schema, core package descriptions and UI cards; tiers stay in the core.",
+  "_comment": "Executable Vibe Work browser actions and their approval verbs. Shared by the tool schema, core package descriptions and UI cards; tiers stay in the core.",
   "actions": {
     "recording.start": "recording.start",
     "recording.stop": "recording.stop",

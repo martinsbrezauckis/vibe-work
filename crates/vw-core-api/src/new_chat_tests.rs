@@ -75,3 +75,23 @@ async fn no_ordinary_chat_starts_in_a_temporary_or_missing_folder() {
     }
     core.shutdown().await;
 }
+
+/// The Keep question names the real folder in the spelling a person knows: Windows hands back its verbatim form
+/// (`\\?\C:\...`) for a resolved folder, which names the same folder with a prefix nobody types.
+#[test]
+fn the_keep_question_shows_plain_folder_paths_without_the_windows_prefix() {
+    use std::path::Path;
+    let question = super::keep_question(
+        Path::new(r"C:\Users\me\Work\project-link"),
+        Path::new(r"\\?\C:\Users\me\Work\project"),
+    );
+    assert_eq!(
+        question,
+        r"Keep using C:\Users\me\Work\project-link? It opens C:\Users\me\Work\project."
+    );
+    // Paths that already read plainly are unchanged.
+    assert_eq!(
+        super::keep_question(Path::new("/home/me/link"), Path::new("/home/me/project")),
+        "Keep using /home/me/link? It opens /home/me/project."
+    );
+}

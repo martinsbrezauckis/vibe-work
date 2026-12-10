@@ -204,6 +204,11 @@ fn image_order(
 /// On macOS a framework Python (Homebrew, python.org) is the stub `Versions/<v>/bin/python3.x`, which execs
 /// `Versions/<v>/Resources/Python.app/Contents/MacOS/Python` in the same process: that app is the image the OS
 /// reports for our server. Any other interpreter (and every other OS) keeps its own image.
+///
+/// Known gap, unreachable today: a `--copies` venv over a framework Python holds a copy of the stub, so the OS reports
+/// the framework's app while this returns the copy. The image order only decides a pid below the leader, which needs a
+/// configured launcher (a test or development setting; production sets none) or Windows; `is_server` accepts the
+/// leader itself before looking at images.
 fn mac_app(interpreter: PathBuf) -> PathBuf {
     if !cfg!(target_os = "macos") {
         return interpreter;
@@ -287,3 +292,7 @@ fn matches_image(process: &ProcessInfo, image: &Path, program: &Path, adapter: &
 #[cfg(test)]
 #[path = "own_server_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "own_server_layout_tests.rs"]
+mod layout_tests;

@@ -34,7 +34,7 @@
 //!   the file listed.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use crate::error::ChangesError;
@@ -55,11 +55,11 @@ const ATTRIBUTES: [&str; 6] = [
 ];
 
 /// A tracked file whose bytes differ from its baseline blob.
-pub(crate) struct Candidate {
+pub(crate) struct Candidate<'a> {
     /// Repository-relative path, git's bytes.
     pub(crate) rel: Vec<u8>,
-    /// The file on disk.
-    pub(crate) full: PathBuf,
+    /// Bytes read from the walked file's held handle.
+    pub(crate) bytes: &'a [u8],
     /// The baseline blob id it is compared with.
     pub(crate) base_id: String,
 }
@@ -105,7 +105,7 @@ impl Config {
 pub(crate) fn git_equal(
     repo: &Repo,
     index: &Path,
-    candidates: &[Candidate],
+    candidates: &[Candidate<'_>],
 ) -> Result<HashSet<Vec<u8>>, ChangesError> {
     let mut equal = HashSet::new();
     if candidates.is_empty() {
@@ -116,13 +116,12 @@ pub(crate) fn git_equal(
     let config = config(repo, index);
     for (candidate, values) in candidates.iter().zip(attrs) {
         let action = action(&values, config);
-        if matches!(action, Action::AsIs | Action::Unknown) {
+        if matches!(action, Action::AsIs | Action::Unknown)
+            || candidate.bytes.len() as u64 > MAX_NORMALIZED
+        {
             continue;
         }
-        let Some(bytes) = read_regular(&candidate.full) else {
-            continue;
-        };
-        if round_trips(&bytes, action, |stored| {
+        if round_trips(candidate.bytes, action, |stored| {
             blob_id(&repo.object_format, stored) == candidate.base_id
         }) {
             equal.insert(candidate.rel.clone());
@@ -166,6 +165,7 @@ fn round_trips(bytes: &[u8], action: Action, is_base: impl FnOnce(&[u8]) -> bool
 }
 
 /// The file's bytes when it is (still) a regular file within [`MAX_NORMALIZED`].
+#[cfg(all(test, unix))]
 pub(crate) fn read_regular(full: &Path) -> Option<Vec<u8>> {
     let meta = std::fs::symlink_metadata(full).ok()?;
     if !meta.is_file() || meta.len() > MAX_NORMALIZED {

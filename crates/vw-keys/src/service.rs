@@ -681,7 +681,11 @@ impl KeyService {
         }
         if self.lock_on_quit() {
             self.vault.lock();
-            crate::network::drop_copy(&self.vault);
+            // The quit has no window to tell: the log keeps the failure, and the next start deletes the copy again
+            // while the switch is on (`network::launch`).
+            if let Err(error) = crate::network::drop_copy(&self.vault) {
+                tracing::warn!(%error, "network settings: the key copy was not deleted at the quit");
+            }
         } else {
             self.vault.close();
         }

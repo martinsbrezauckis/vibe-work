@@ -13,6 +13,7 @@ import { useRef, useState } from "react";
 import { useApp } from "../shell/AppContext";
 import { ConsoleLink } from "./ConsoleLink";
 import { Problem, SecretField } from "./fields";
+import { KeyOffersProblem } from "./KeyOffersProblem";
 import { UseVibeKey } from "./VibeKeyOffer";
 import { useKeyUi } from "./useKeys";
 
@@ -64,6 +65,7 @@ export function KeyStep({
 
   return (
     <div className="setup-step">
+      {offers && <KeyOffersProblem />}
       {offers && candidates.length > 0 && (
         <div className="key-offer">
           <p>Your vault already holds a Mistral key.</p>

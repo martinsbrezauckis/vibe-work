@@ -122,7 +122,7 @@ pub(super) async fn prepare(
         return prepare_external(shared, owner, input, default, plan, duplicate, replace).await;
     }
     if input.session_id.is_some() || input.tab_id.is_some() {
-        return Err("A built-in browser ref does not take a helper session or tab ID.".into());
+        return Err("A Vibe Work browser ref does not take a helper session or tab ID.".into());
     }
     let hub = crate::previews::hub(shared)
         .map_err(|_| "The browser is unavailable; open a page first.")?;
@@ -206,7 +206,9 @@ async fn prepare_external(
         _ => return Err("This browser target is invalid.".into()),
     };
     if input.tab.is_some() {
-        return Err("A Chrome or Edge ref needs sessionId and tabId, not a built-in tab.".into());
+        return Err(
+            "A Chrome or Edge ref needs sessionId and tabId, not a Vibe Work browser tab.".into(),
+        );
     }
     let session = input
         .session_id

@@ -332,7 +332,7 @@ export function PreviewTab({
         state={frame}
         chat={sessionTitle(entry?.session)}
         colour={colour ?? 0}
-        onPause={() => void pausedTools.pause("the built-in browser")}
+        onPause={() => void pausedTools.pause("the Vibe Work browser")}
         onResume={() => void pausedTools.resume()}
         onStop={() => void app.composer.actions?.stop(sessionId)}
         // Always, so the native page keeps its place at every turn start and end.

@@ -402,14 +402,7 @@ impl Host {
             return Err(self.unavailable());
         };
         let target = core.reveal_folder_target(Path::new(path))?;
-        reveal_folder(&target).map_err(|error| {
-            let error_code = match error {
-                // A network or device path is never opened (it would authenticate to a server).
-                vw_platform::RevealError::NotLocal(_) => ErrorCode::Denied,
-                _ => ErrorCode::Internal,
-            };
-            CoreError::new(error_code, error.to_string())
-        })
+        reveal_folder(&target).map_err(|error| reveal_failure(&target, &error))
     }
 
     /// Shows the app's own vault folder in the file manager, without accepting any path. It never opens, moves or
@@ -423,8 +416,7 @@ impl Host {
             return Err(self.unavailable());
         };
         let target = core.own_vault_folder()?;
-        reveal_folder(&target)
-            .map_err(|error| CoreError::new(ErrorCode::Internal, error.to_string()))
+        reveal_folder(&target).map_err(|error| reveal_failure(&target, &error))
     }
 
     /// Opens a web link in the system browser after the user confirmed it in the link dialog.
@@ -617,6 +609,22 @@ impl Host {
         }
     }
 }
+
+/// The error for a folder the file manager could not show: the code the failure deserves and one plain sentence with the
+/// folder's path. The system's own text goes to the log, not to the person.
+fn reveal_failure(target: &Path, error: &vw_platform::RevealError) -> CoreError {
+    warn!(%error, "a folder could not be shown in a file manager");
+    let code = match error {
+        // A network or device path is never opened (it would authenticate to a server).
+        vw_platform::RevealError::NotLocal(_) => ErrorCode::Denied,
+        _ => ErrorCode::Internal,
+    };
+    CoreError::new(code, error.plain(target))
+}
+
+#[cfg(test)]
+#[path = "reveal_failure_tests.rs"]
+mod reveal_failure_tests;
 
 /// Lets the feedback form attach a screenshot of the app window, through the Debug API's capture (secret fields blanked).
 fn feedback_capture(core: &Core, window: vw_debug_api::SharedAppWindow, routes: UiRoutes) {

@@ -5,6 +5,10 @@ use super::{AddonAction, AddonState, AddonView, OTHER_HELPER_RUNNING};
 /// permissions; it then stays off until the person confirms Re-enable in Chrome's own dialog.
 pub(super) const TURN_ON_STEP: &str = "Open {browser} extensions → Vibe Work and turn it on. If {browser} asks for new permissions, click Re-enable.";
 
+/// The person's note while a paired browser reconnects by itself (`reconnecting_for`): it says so first, then the step
+/// if the connection stays down. The card's label is "Reconnecting", the same state the agent is told about.
+pub(super) const RECONNECT_STEP: &str = "{browser} is connecting to Vibe Work again by itself. If it stays down: open {browser} extensions → Vibe Work and turn it on. If {browser} asks for new permissions, click Re-enable.";
+
 /// Chrome's presentation of the shared state table.
 pub(crate) fn view(state: AddonState, package_text: &str) -> AddonView {
     view_for(
@@ -210,10 +214,10 @@ pub(in crate::chrome_control) fn reconnecting_for(
     browser: super::super::agent_browser::Browser,
 ) {
     if paired_once && view.state == AddonState::Connecting {
-        view.label = browser.words("Turn on in {browser}");
+        view.label = browser.words("Reconnecting");
         view.action = None;
         view.instruction = browser.words("{browser}'s Vibe Work connection was lost and is reconnecting automatically. Retry this step in a few seconds. Only if the connection stays down, ask the user to open {browser}'s Extensions page and turn on Vibe Work if it is off (clicking Re-enable if {browser} asks), or restart {browser} if it is already on.");
-        view.step = Some(browser.words(TURN_ON_STEP));
+        view.step = Some(browser.words(RECONNECT_STEP));
     }
 }
 

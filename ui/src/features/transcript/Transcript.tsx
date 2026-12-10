@@ -80,7 +80,7 @@ export function Transcript({ sessionId }: { sessionId: string }): ReactElement {
     () => withLiveApprovals(history, activeCallbacks, asks, sessionId),
     [history, activeCallbacks, asks, sessionId],
   );
-  const built = builder.build(displayHistory, list(entry?.state?.["turns"]));
+  const built = builder.build(displayHistory, list(entry?.state?.["turns"]), entry?.session);
   // a subagent's open card (its child session is not loaded) is shown at the end of the parent's
   // transcript, under "Waiting for a subagent", and answered for the child.
   const cards = useCoreState((s) => s.subagentCards);

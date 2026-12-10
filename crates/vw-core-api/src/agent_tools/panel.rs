@@ -11,6 +11,7 @@
 use vw_procmon::ProcessRef;
 
 use super::AgentTools;
+use super::job_leftovers;
 use super::session::{alive, tree_listeners};
 use super::start::LABEL;
 use crate::core::Shared;
@@ -47,7 +48,8 @@ pub(crate) fn started(shared: &Shared, tools: &AgentTools, session_id: &str) -> 
             ours.push((adopted.process, true));
         }
     }
-    ours.into_iter()
+    let mut found: Vec<Started> = ours
+        .into_iter()
         .filter(|(process, _)| alive(&snapshot, *process))
         .map(|(process, earlier)| Started {
             process,
@@ -58,7 +60,22 @@ pub(crate) fn started(shared: &Shared, tools: &AgentTools, session_id: &str) -> 
                 .collect(),
             earlier,
         })
-        .collect()
+        .collect();
+    // Windows: what an exited shell left running in its job is still this chat's (it can be stopped from the panel).
+    for left in job_leftovers::of(shared, &snapshot, session_id) {
+        if !found.iter().any(|s| s.process == left.member) {
+            found.push(Started {
+                process: left.member,
+                command: job_leftovers::command(tools, left.shell),
+                ports: tree_listeners(&snapshot, left.member)
+                    .into_iter()
+                    .map(|(_, port)| port)
+                    .collect(),
+                earlier: false,
+            });
+        }
+    }
+    found
 }
 
 /// The tail of a started process's output log, when it has one.

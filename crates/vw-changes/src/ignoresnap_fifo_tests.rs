@@ -47,6 +47,11 @@ fn configured_global_ignore_fifo_does_not_wait_for_snapshot() {
     let repo = Repo {
         root: worktree.clone(),
         git_dir: worktree.join(".git"),
+        git_dir_id: crate::origin::probe(&worktree.join(".git"))
+            .expect("git dir")
+            .id,
+        destination: crate::repo::ObjectDestination::resolve(&worktree.join(".git"))
+            .expect("object destination"),
         scope: String::new(),
         object_format: "sha1".into(),
         tracked_only: false,

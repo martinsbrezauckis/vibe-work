@@ -403,9 +403,9 @@ export const SETTINGS_INDEX: readonly SettingEntry[] = [
   {
     id: "builtin-hidden-input",
     category: "browser",
-    label: "Let the agent use the browser while Vibe Work is hidden",
+    label: "Vibe Work browser · Use while hidden",
     description: "",
-    keywords: "browser builtin built-in hidden background minimized tray agent input",
+    keywords: "browser builtin built-in hidden background minimized minimised tray agent input",
   },
   ...(
     [
@@ -443,6 +443,13 @@ export const SETTINGS_INDEX: readonly SettingEntry[] = [
     label: TEXT.edgeName,
     description: "",
     keywords: "edge extension browser setup connection",
+  },
+  {
+    id: "edge-control-wayland-clipboard",
+    category: "browser",
+    label: `${TEXT.edgeName} · wl-clipboard`,
+    description: "",
+    keywords: "wayland clipboard copy paste wl-copy wl-paste install package linux",
   },
   {
     id: "browser-secret-permissions",
@@ -725,7 +732,8 @@ const PREPARED_SEARCH = buildPreparedIndex(SEARCH_INDEX, (id) => categoryOf(id).
  * Settings matching `query`: every word must appear in the label, description, keywords, synonyms or category name,
  * or match the start of a word in the setting's action/button labels.
  * Ranked in four groups (label holds every word; synonyms or an action hold every word; label holds a word; the rest),
- * each in page order. An empty query matches nothing.
+ * each in page order. An empty query matches nothing. The wl-clipboard rows are offered only when the core reports the
+ * Wayland clipboard line (`waylandClipboard`): the line is shown in no other session.
  */
 export function searchSettings(
   query: string,
@@ -733,6 +741,7 @@ export function searchSettings(
   edgeAvailable = false,
   firefoxAvailable = false,
   safariAvailable = false,
+  waylandClipboard = false,
 ): SettingEntry[] {
   return filterAndRankSettings(
     PREPARED_SEARCH,
@@ -741,6 +750,7 @@ export function searchSettings(
     edgeAvailable,
     firefoxAvailable,
     safariAvailable,
+    waylandClipboard,
   );
 }
 

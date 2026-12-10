@@ -3,6 +3,7 @@ import type { SecretScanRequest, SecretScanView } from "../protocol/core";
 import { toCallError } from "../protocol/client/types";
 import type { CoreController } from "./coreStore";
 import { createStore } from "./createStore";
+import { readFailedText } from "./readFailed";
 import { findingText } from "./secretScanText";
 import type { Toasts } from "./toastStore";
 
@@ -12,11 +13,13 @@ export function createSecretScan(core: CoreController, toasts: Toasts) {
     view: SecretScanView | null;
     pending: readonly string[];
     error: string | null;
-  }>({ view: null, pending: [], error: null });
+    /** The background read failed: the last good `view` stays shown beside this line and a Try again. */
+    readError: string | null;
+  }>({ view: null, pending: [], error: null, readError: null });
   const seen = new Map<string, string>();
   let revision = 0;
   const accept = (view: SecretScanView) => {
-    store.set((state) => ({ ...state, view }));
+    store.set((state) => ({ ...state, view, readError: null }));
     for (const finding of view.findings) {
       const text = findingText(finding);
       const signature = JSON.stringify(finding);
@@ -53,21 +56,32 @@ export function createSecretScan(core: CoreController, toasts: Toasts) {
       store.set((state) => ({ ...state, pending: state.pending.filter((item) => item !== key) }));
     }
   };
+  /** One read of the scan; a failed read keeps the last view and says so. `alive` ends a read of a stopped wiring. */
+  const read = (alive: () => boolean = () => true): void => {
+    const started = revision;
+    void core
+      .run({ type: "secretScan", request: { op: "read" } })
+      .then((result) => {
+        if (alive() && revision === started && result.type === "secretScan") accept(result.view);
+      })
+      .catch((thrown: unknown) => {
+        if (alive() && revision === started)
+          store.set((state) => ({
+            ...state,
+            readError: readFailedText("the chat log scan", thrown),
+          }));
+      });
+  };
   return {
     store,
     run,
+    /** "Try again" after a failed read. */
+    retry: (): void => {
+      read();
+    },
     /** Subscribe before the initial read; a newer event takes precedence over an older read. */
     start(): () => void {
       let live = true;
-      const read = () => {
-        const started = revision;
-        void core
-          .run({ type: "secretScan", request: { op: "read" } })
-          .then((result) => {
-            if (live && revision === started && result.type === "secretScan") accept(result.view);
-          })
-          .catch(() => {});
-      };
       const stop = core.listen((event) => {
         if (event.type === "secretScan") {
           revision++;
@@ -77,9 +91,9 @@ export function createSecretScan(core: CoreController, toasts: Toasts) {
           event.type === "lagged" ||
           (event.type === "server" && event.status.state === "running")
         )
-          read();
+          read(() => live);
       });
-      read();
+      read(() => live);
       return () => {
         live = false;
         stop();

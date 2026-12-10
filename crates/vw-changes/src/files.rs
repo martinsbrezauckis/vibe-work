@@ -1,7 +1,10 @@
 //! Working-tree writes and deletes for Revert, through anchored directory handles.
 //!
 //! Parents are opened one component at a time without following links. Temporary files are created
-//! exclusively next to the target. Name-based placement and cleanup are best effort against concurrent writes.
+//! exclusively next to the target. Revert places a temporary entry only after proving it is still the entry it
+//! created with the bytes it wrote (the identity read from the creating handle and a digest of those bytes),
+//! and it never removes a temporary entry on a failure path: it keeps the entry and logs it. Name-based
+//! placement is best effort against concurrent writes.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -168,249 +171,14 @@ pub(crate) fn leaf_absent(root: &CheckedRoot, rel: &[u8]) -> Result<bool, Change
     }
 }
 
-/// What [`content_id`] found.
-pub(crate) enum Content {
-    /// Nothing is there, or it is a folder or another kind of entry.
-    Absent,
-    /// A file or link with this blob id.
-    Id(String),
-    /// A file longer than the limit given: not read.
-    TooLong,
-}
-
-#[derive(Clone, Copy)]
-enum ContentHash<'a> {
-    GitBlob(&'a str),
-    WorkingSha256,
-}
-
-/// SHA-256 hex digest of an in-memory working-tree byte slice or symlink target.
-pub(crate) fn sha256_bytes(bytes: &[u8]) -> String {
-    use sha1::Digest as _;
-    hex::encode(sha2::Sha256::digest(bytes))
-}
-
-/// SHA-256 hex digest of a regular file streamed from one non-following handle.
-pub(crate) fn file_sha256(path: &Path) -> std::io::Result<String> {
-    let mut file = crate::read_fixed::open_nofollow_regular(path)?;
-    stream_sha256(&mut file)
-}
-
-/// Verifies that the working-tree content of `file` still matches the digest from the reviewed diff.
-pub(crate) fn verify_content(
-    root: &CheckedRoot,
-    object_format: &str,
-    file: &crate::model::FileChange,
-) -> Result<(), ChangesError> {
-    let limit = match file.content {
-        crate::model::ContentKind::Text | crate::model::ContentKind::Binary => {
-            crate::MAX_COMPARE_BYTES as u64
-        }
-        crate::model::ContentKind::TooLarge => u64::MAX,
-        crate::model::ContentKind::LargeUntracked => crate::review::MAX_LARGE_REVERT_BYTES,
-        crate::model::ContentKind::Submodule => return Ok(()),
-    };
-    if file.content == crate::model::ContentKind::LargeUntracked && file.content_sha256.is_none() {
-        return Err(ChangesError::Stale {
-            path: file.path.clone(),
-        });
-    }
-    if let Some(expected_sha256) = &file.content_sha256 {
-        return match content_sha256(root, &file.raw_path, limit)? {
-            Content::Id(now) if now == *expected_sha256 => Ok(()),
-            _ => Err(ChangesError::Stale {
-                path: file.path.clone(),
-            }),
-        };
-    }
-    let Some(blob) = &file.blob else {
-        return Ok(());
-    };
-    match content_id(root, &file.raw_path, object_format, limit)? {
-        Content::Id(now) if now == *blob => Ok(()),
-        _ => Err(ChangesError::Stale {
-            path: file.path.clone(),
-        }),
-    }
-}
-
-/// The SHA-256 digest of the file or link at `rel` as it is right now, read through the anchored parent;
-/// a file longer than `limit` bytes is not read (unless `limit == u64::MAX`, which streams cleanly).
-pub(crate) fn content_sha256(
-    root: &CheckedRoot,
-    rel: &[u8],
-    limit: u64,
-) -> Result<Content, ChangesError> {
-    content_hash(root, rel, ContentHash::WorkingSha256, limit)
-}
-
-/// The blob id of the file or link at `rel` as it is right now, read through the anchored parent. `format`
-/// is the repository's object format; a file longer than `limit` bytes is not read.
-pub(crate) fn content_id(
-    root: &CheckedRoot,
-    rel: &[u8],
-    format: &str,
-    limit: u64,
-) -> Result<Content, ChangesError> {
-    content_hash(root, rel, ContentHash::GitBlob(format), limit)
-}
-
-fn content_hash(
-    root: &CheckedRoot,
-    rel: &[u8],
-    kind: ContentHash<'_>,
-    limit: u64,
-) -> Result<Content, ChangesError> {
-    use std::io::Read as _;
-    let full = paths::inside_bytes(&root.path, rel)?;
-    let (dir, leaf) = match parent(root, rel, false) {
-        Ok(found) => found,
-        Err(ChangesError::Io { ref source, .. })
-            if source.kind() == std::io::ErrorKind::NotFound =>
-        {
-            return Ok(Content::Absent);
-        }
-        Err(error) => return Err(error),
-    };
-    let meta = match dir.symlink_metadata(&leaf) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Content::Absent),
-        Err(error) => return Err(ChangesError::io("inspect", &full, error)),
-    };
-    let bytes = if meta.file_type().is_symlink() {
-        #[cfg(any(unix, windows))]
-        {
-            let link = dir
-                .read_link_contents(&leaf)
-                .map_err(|error| ChangesError::io("read", &full, error))?;
-            crate::worktree::link_bytes(&link)
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            return Ok(Content::Absent);
-        }
-    } else if meta.is_file() {
-        if meta.len() > limit {
-            return Ok(Content::TooLong);
-        }
-        #[cfg(test)]
-        crate::read_fixed::after_check(&full);
-        let mut options = OpenOptions::new();
-        options.read(true).follow(FollowSymlinks::No);
-        #[cfg(unix)]
-        options.custom_flags(libc::O_NONBLOCK);
-        let mut file = dir
-            .open_with(&leaf, &options)
-            .map_err(|error| ChangesError::io("open", &full, error))?
-            .into_std();
-        crate::read_fixed::validate_regular(&file)
-            .map_err(|error| ChangesError::io("open", &full, error))?;
-        match kind {
-            ContentHash::WorkingSha256 => {
-                return stream_sha256_bounded(&mut file, limit)
-                    .map_err(|error| ChangesError::io("read", &full, error));
-            }
-            ContentHash::GitBlob(format) if limit == u64::MAX => {
-                let held_len = file
-                    .metadata()
-                    .map_err(|error| ChangesError::io("inspect", &full, error))?
-                    .len();
-                return stream_id(&mut file, held_len, format)
-                    .map_err(|error| ChangesError::io("read", &full, error));
-            }
-            ContentHash::GitBlob(_) => {}
-        }
-        let mut bytes = Vec::new();
-        (&mut file)
-            .take(limit + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|error| ChangesError::io("read", &full, error))?;
-        if bytes.len() as u64 > limit {
-            return Ok(Content::TooLong);
-        }
-        bytes
-    } else {
-        return Ok(Content::Absent);
-    };
-    let hashed = match kind {
-        ContentHash::GitBlob(format) => crate::objects::blob_id(format, &bytes),
-        ContentHash::WorkingSha256 => sha256_bytes(&bytes),
-    };
-    Ok(Content::Id(hashed))
-}
-
-pub(super) fn stream_sha256(file: &mut std::fs::File) -> std::io::Result<String> {
-    hash_sha256(file).map(|(_, digest)| digest)
-}
-
-pub(super) fn stream_sha256_bounded(
-    file: &mut std::fs::File,
-    limit: u64,
-) -> std::io::Result<Content> {
-    use std::io::Read as _;
-    let (read, digest) = hash_sha256(file.take(limit.saturating_add(1)))?;
-    Ok(if read <= limit {
-        Content::Id(digest)
-    } else {
-        Content::TooLong
-    })
-}
-
-fn hash_sha256(mut reader: impl std::io::Read) -> std::io::Result<(u64, String)> {
-    use sha1::Digest as _;
-    let mut digest = sha2::Sha256::new();
-    let mut buf = [0_u8; 16384];
-    let mut read = 0;
-    loop {
-        let count = reader.read(&mut buf)?;
-        if count == 0 {
-            break;
-        }
-        read += count as u64;
-        digest.update(&buf[..count]);
-    }
-    Ok((read, hex::encode(digest.finalize())))
-}
-
-// Hash the anchored file without holding its contents in memory. A size change during the read is stale.
-pub(super) fn stream_id(
-    file: &mut std::fs::File,
-    len: u64,
-    format: &str,
-) -> std::io::Result<Content> {
-    use sha1::Digest as _;
-    use std::io::Read as _;
-    let mut digest: Box<dyn sha1::digest::DynDigest> = if format == "sha256" {
-        Box::new(sha2::Sha256::new())
-    } else {
-        Box::new(sha1::Sha1::new())
-    };
-    digest.update(format!("blob {len}\0").as_bytes());
-    let mut read = 0_u64;
-    let mut buf = [0_u8; 16384];
-    loop {
-        let count = file.read(&mut buf)?;
-        if count == 0 {
-            break;
-        }
-        read = read.saturating_add(count as u64);
-        if read > len {
-            return Ok(Content::TooLong);
-        }
-        digest.update(&buf[..count]);
-    }
-    if read != len {
-        return Ok(Content::TooLong);
-    }
-    #[cfg(test)]
-    if format != "sha256"
-        && let Some(colliding) =
-            crate::objects::TEST_STREAM_COLLISION_ID.with(|slot| slot.borrow().clone())
-    {
-        return Ok(Content::Id(colliding));
-    }
-    Ok(Content::Id(hex::encode(digest.finalize())))
-}
+#[path = "files_content.rs"]
+mod content;
+#[cfg(all(test, unix))]
+pub(crate) use content::content_id;
+pub(crate) use content::{
+    Content, content_sha256, sha256_bytes, stream_id, stream_sha256, stream_sha256_bounded,
+    verify_content,
+};
 
 /// Cached lowercase folder listings so bulk case-twin checks list each parent folder once.
 #[derive(Default)]
@@ -592,12 +360,15 @@ use link_preflight::{link_create_error, make_symlink};
 mod mutate;
 
 #[cfg(test)]
-pub(crate) use mutate::{AFTER_HOLD_CHECK, AFTER_VERIFY_CHECK, FAIL_NEXT_HOLD_UNLINK};
+pub(crate) use mutate::{
+    AFTER_HOLD_CHECK, AFTER_TEMP_WRITTEN, AFTER_VERIFY_CHECK, FAIL_NEXT_HOLD_UNLINK,
+};
 pub(crate) use mutate::{Expected, delete_verified, rename_back_verified, write_verified};
 
 /// Places a baseline file in an unoccupied destination within an opened parent.
-/// On Linux and macOS, temporary-file placement and cleanup are best effort against concurrent
-/// changes to the name.
+/// The temporary entry is placed only while it still is the entry created here with the bytes written;
+/// a failed or refused placement keeps it. On Linux and macOS, placement is best effort against
+/// concurrent changes to the name.
 pub(crate) fn write_no_replace(
     root: &CheckedRoot,
     rel: &[u8],
@@ -637,28 +408,57 @@ fn write_after_check(
             NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
         );
         let created = if mode == "120000" {
-            make_symlink(&dir, &full, bytes, &tmp)
+            make_symlink(&dir, &full, bytes, &tmp).map(|link| (link, None))
         } else {
-            write_new(&dir, &tmp, bytes, mode == "100755").map(|()| None)
+            write_new(&dir, &tmp, bytes, mode == "100755").map(|written| (None, Some(written)))
         };
         match created {
-            Ok(Some(link)) => {
+            Ok((Some(link), _)) => {
                 return link_preflight::place_created_link(&dir, &link, &tmp, &leaf, &full, rel);
             }
-            Ok(None) => {
-                // Placement and error cleanup use the temporary name in the opened parent.
-                // A concurrent writer can change that name before the final call.
+            Ok((None, written)) => {
+                #[cfg(test)]
+                run_temp_hook(&BEFORE_TEMP_PLACED, &tmp);
+                let name = std::ffi::OsStr::new(&tmp);
+                let kept = |reason: &str| {
+                    tracing::warn!(
+                        temp = %tmp,
+                        path = %paths::display(rel),
+                        reason,
+                        "changes: Revert left the entry at its temporary name as it is"
+                    );
+                };
+                let stale = || ChangesError::Stale {
+                    path: paths::display(rel),
+                };
+                // A person or an agent can give the temporary name to another file, edit the file or link to
+                // it before the placement. Only Revert's own entry is placed: it must still be the entry
+                // created here, holding the bytes written. Otherwise Revert stops and leaves it alone.
+                let Some((held, stat)) = check_created(&dir, name, written, bytes) else {
+                    kept("it is not the entry Revert created with the bytes it wrote");
+                    return Err(stale());
+                };
                 let placed = if no_replace {
-                    vw_platform::fs_no_replace::rename(&dir, std::ffi::OsStr::new(&tmp), &leaf)
+                    vw_platform::fs_no_replace::place_verified(
+                        &dir,
+                        held.as_ref(),
+                        &stat,
+                        name,
+                        &leaf,
+                    )
                 } else {
+                    drop(held);
                     dir.rename(&tmp, &dir, &leaf)
                 };
                 return placed.map_err(|e| {
-                    let _ = dir.remove_file(&tmp);
-                    if no_replace && e.kind() == std::io::ErrorKind::AlreadyExists {
-                        ChangesError::Stale {
-                            path: paths::display(rel),
-                        }
+                    kept("the placement failed");
+                    if no_replace
+                        && matches!(
+                            e.kind(),
+                            std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::InvalidData
+                        )
+                    {
+                        stale()
                     } else {
                         ChangesError::io("replace", &full, e)
                     }
@@ -688,25 +488,182 @@ thread_local! {
     pub(crate) static FAIL_FILL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+// Seams for tests: run on the name of Revert's temporary file after its creating handle is closed, so a test can put
+// another file at that name the way a person or an agent could during a long write. `AFTER_FILL_FAILED` runs before
+// the cleanup of a failed fill, `BEFORE_TEMP_PLACED` before the finished file is placed at its target.
+#[cfg(test)]
+pub(super) type TempNameHook = std::cell::RefCell<Option<Box<dyn FnOnce(&str)>>>;
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AFTER_FILL_FAILED: TempNameHook = const { std::cell::RefCell::new(None) };
+    pub(crate) static BEFORE_TEMP_PLACED: TempNameHook = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_temp_hook(slot: &'static std::thread::LocalKey<TempNameHook>, name: &str) {
+    slot.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().take() {
+            hook(name);
+        }
+    });
+}
+
+/// What Revert wrote into a temporary entry it created, kept to check the entry again before it is placed.
+///
+/// `identity` is read from the creating handle (volume and file number), before anything else can touch the
+/// name; a link has no creating handle on Unix, so its identity is read by name right after the creation (the
+/// same-folder race `fs_no_replace` documents). `sha256` and `len` describe the bytes written (for a link, the
+/// link text). A reopened entry is Revert's only while all of it matches.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Created {
+    pub(super) identity: Option<(u64, u64)>,
+    len: u64,
+    sha256: [u8; 32],
+}
+
+impl Created {
+    fn digest(bytes: &[u8]) -> [u8; 32] {
+        use sha2::{Digest as _, Sha256};
+        Sha256::digest(bytes).into()
+    }
+
+    /// The proof for a link entry whose text is `target`.
+    pub(super) fn of_link(identity: Option<(u64, u64)>, target: &[u8]) -> Self {
+        Self {
+            identity,
+            len: target.len() as u64,
+            sha256: Self::digest(target),
+        }
+    }
+
+    /// True when `target` is exactly the link text Revert wrote.
+    pub(super) fn link_text_matches(&self, target: &[u8]) -> bool {
+        target.len() as u64 == self.len && Self::digest(target) == self.sha256
+    }
+
+    /// Checks that `held`, opened by name after the creation, is the entry Revert created and still holds
+    /// exactly the bytes it wrote: a regular file with the created identity and no other name (a new hard link
+    /// is not Revert's), the written length and SHA-256 of its whole content, and metadata unchanged around
+    /// the read. Returns the entry's metadata as it was verified.
+    ///
+    /// # Errors
+    /// `InvalidData` when anything differs, otherwise the I/O error.
+    pub(super) fn verify_file(
+        &self,
+        held: &std::fs::File,
+    ) -> std::io::Result<vw_platform::fs_no_replace::EntryStat> {
+        use sha2::{Digest as _, Sha256};
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        use vw_platform::fs_no_replace::stat_handle;
+
+        let changed = || {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the temporary file is not the entry Revert wrote",
+            )
+        };
+        let created = self.identity.ok_or_else(changed)?;
+        let meta = held.metadata()?;
+        crate::read_fixed::validate_regular_metadata(&meta)?;
+        let (identity, links) = vw_platform::final_path::identity(held)?;
+        if identity.components() != created || links != 1 || meta.len() != self.len {
+            return Err(changed());
+        }
+        let before = stat_handle(held)?;
+        let mut reader = held;
+        reader.seek(SeekFrom::Start(0))?;
+        let (mut hasher, mut buffer, mut total) = (Sha256::new(), [0_u8; 8 * 1024], 0_u64);
+        loop {
+            let read = reader.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            total += read as u64;
+            if total > self.len {
+                return Err(changed());
+            }
+            hasher.update(&buffer[..read]);
+        }
+        if total != self.len || <[u8; 32]>::from(hasher.finalize()) != self.sha256 {
+            return Err(changed());
+        }
+        if stat_handle(held)? != before {
+            return Err(changed());
+        }
+        Ok(before)
+    }
+}
+
+/// The text of a link target, as written into a temporary link.
+#[cfg(unix)]
+pub(super) fn link_text(target: &Path) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt as _;
+    target.as_os_str().as_bytes().to_vec()
+}
+
+#[cfg(not(unix))]
+pub(super) fn link_text(target: &Path) -> Vec<u8> {
+    target.to_string_lossy().into_owned().into_bytes()
+}
+
+/// Opens the temporary entry `name` again and proves it is the one Revert created here and still holds the
+/// bytes it wrote (see [`Created`]). `written` is the proof `write_new` returned; a link made by name on Unix
+/// has none, so its identity is read now and its link text must equal `bytes`. Returns the held handle (files)
+/// and the verified metadata, or `None` when the entry cannot be proved Revert's.
+fn check_created(
+    dir: &Dir,
+    name: &std::ffi::OsStr,
+    written: Option<Created>,
+    bytes: &[u8],
+) -> Option<(Option<std::fs::File>, vw_platform::fs_no_replace::EntryStat)> {
+    use vw_platform::fs_no_replace::{open_held_file, stat_entry};
+
+    if let Some(written) = written {
+        let file = open_held_file(dir, name).ok()?;
+        let stat = written.verify_file(&file).ok()?;
+        return Some((Some(file), stat));
+    }
+    let stat = stat_entry(dir, name).ok()?;
+    let proof = Created::of_link(stat.symlink_identity(), bytes);
+    let target = dir.read_link(name).ok()?;
+    let again = stat_entry(dir, name).ok()?;
+    (proof.identity.is_some() && again == stat && proof.link_text_matches(&link_text(&target)))
+        .then_some((None, stat))
+}
+
+/// Creates `name` exclusively and fills it. If the fill fails the entry stays where it is: Revert never removes a
+/// temporary entry on a failure path, because after the creating handle is closed the name can lead to another
+/// file, an edited file or a new hard link, and no check can bind a later removal to what Revert created. The
+/// kept entry is logged. On success it returns the proof of what was created (see [`Created`]).
 pub(super) fn write_new(
     dir: &Dir,
     name: &str,
     bytes: &[u8],
     executable: bool,
-) -> std::io::Result<()> {
+) -> std::io::Result<Created> {
     let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    let file = dir.open_with(name, &options)?;
-    // The name exists now and is ours: any failure below removes exactly this entry through the same
-    // folder handle (the file is closed first; an open file cannot be removed on Windows).
+    // Read access too: asking a Windows handle for its file identity needs more than write access.
+    options.read(true).write(true).create_new(true);
+    let file = dir.open_with(name, &options)?.into_std();
+    // Read from the creating handle before anything else can touch the name.
+    let identity = vw_platform::final_path::identity(&file)
+        .ok()
+        .map(|(identity, _)| identity.components());
+    // `fill_new` owns the handle and closes it on return.
     let filled = fill_new(file, bytes, executable);
     if filled.is_err() {
-        let _ = dir.remove_file(name);
+        #[cfg(test)]
+        run_temp_hook(&AFTER_FILL_FAILED, name);
+        tracing::warn!(temp = %name, "changes: Revert kept its temporary file after a failed write");
     }
-    filled
+    filled.map(|()| Created {
+        identity,
+        len: bytes.len() as u64,
+        sha256: Created::digest(bytes),
+    })
 }
 
-fn fill_new(mut file: cap_std::fs::File, bytes: &[u8], executable: bool) -> std::io::Result<()> {
+fn fill_new(mut file: std::fs::File, bytes: &[u8], executable: bool) -> std::io::Result<()> {
     use std::io::Write as _;
     #[cfg(test)]
     if FAIL_FILL.with(std::cell::Cell::get) {
@@ -716,8 +673,8 @@ fn fill_new(mut file: cap_std::fs::File, bytes: &[u8], executable: bool) -> std:
     file.sync_all()?;
     #[cfg(unix)]
     {
-        use cap_std::fs::PermissionsExt as _;
-        file.set_permissions(cap_std::fs::Permissions::from_mode(if executable {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(if executable {
             0o755
         } else {
             0o644
@@ -773,6 +730,10 @@ fn delete_after_check(
 #[cfg(test)]
 #[path = "files_race_tests.rs"]
 mod race_tests;
+
+#[cfg(test)]
+#[path = "files_failed_fill_tests.rs"]
+mod failed_fill_tests;
 
 /// Reports a partially applied revert without hiding a hold-recovery notice or retained-file refusal.
 pub(crate) fn partial_error(error: ChangesError, changed: bool) -> ChangesError {

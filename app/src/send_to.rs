@@ -25,7 +25,11 @@ pub fn register_services(app: &tauri::AppHandle, inbox: Arc<HandOverInbox>) {
                 ..HandOver::default()
             },
         };
-        inbox.push(hand_over.admit());
+        // The services provider has no reply channel to the sender, so a refused request is told to the window.
+        let hand_over = hand_over.admit();
+        if !inbox.push(hand_over.clone()) {
+            inbox.refuse(&hand_over);
+        }
         let _ = crate::tray::reveal_main_window(&app);
     });
     if !registered {

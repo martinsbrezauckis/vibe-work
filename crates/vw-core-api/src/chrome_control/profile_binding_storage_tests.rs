@@ -29,7 +29,7 @@ async fn a_failed_binding_save_after_open_keeps_the_live_chat_locked() {
     let refusal = open(&core, "edge:work").await.unwrap_err();
     assert!(
         refusal.contains("Close that browser session first")
-            && refusal.contains("built-in browser in parallel"),
+            && refusal.contains("Vibe Work browser in parallel"),
         "{refusal}"
     );
 

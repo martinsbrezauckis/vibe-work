@@ -56,10 +56,3 @@ export function languageForName(name: string): string | null {
   const ext = lower.slice(dot + 1);
   return entry(BY_EXT, ext) ?? ext;
 }
-
-/** A size in words: `512 B`, `12 KB`, `3.4 MB`. */
-export function sizeText(bytes: number): string {
-  if (bytes < 1024) return `${String(bytes)} B`;
-  if (bytes < 1024 * 1024) return `${String(Math.ceil(bytes / 1024))} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}

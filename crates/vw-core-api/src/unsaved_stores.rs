@@ -34,11 +34,32 @@ fn file(shared: &Shared) -> Option<PathBuf> {
     Some(hub.pending_wipes.with_file_name(FILE))
 }
 
-fn read(file: &Path) -> Vec<String> {
-    std::fs::read(file)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+/// The recorded ids. An absent record is an empty list; a record that cannot be read or does not parse is an error
+/// that says why: it names chats whose website data may still be on disk, so it is never taken for an empty list.
+fn read_record(file: &Path) -> Result<Vec<String>, String> {
+    let bytes = match std::fs::read(file) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("cannot be read: {error}")),
+    };
+    serde_json::from_slice(&bytes).map_err(|error| format!("is damaged: {error}"))
+}
+
+/// The ids to add to. A record that cannot be used is moved aside unchanged first and a new one starts; when it cannot be
+/// moved aside nothing is written (`None`), so the record is never lost.
+fn ids_to_extend(file: &Path) -> Option<Vec<String>> {
+    match read_record(file) {
+        Ok(ids) => Some(ids),
+        Err(why) => {
+            if let Some(aside) = vw_platform::set_aside(file, vw_projects::now_ms()) {
+                tracing::warn!(file = ?aside, why, "the record of started chats was moved aside unchanged; a new record starts");
+                Some(Vec::new())
+            } else {
+                tracing::warn!(file = ?file, why, "the record of started chats cannot be used and could not be moved aside; it is left as it is");
+                None
+            }
+        }
+    }
 }
 
 fn write(file: &Path, ids: &[String]) {
@@ -64,11 +85,17 @@ pub(crate) fn started(shared: &Shared, id: &str) {
     let Some(file) = file(shared) else {
         return;
     };
+    add_id(&file, id);
+}
+
+fn add_id(file: &Path, id: &str) {
     let _held = RECORD.lock_or_recover();
-    let mut ids = read(&file);
+    let Some(mut ids) = ids_to_extend(file) else {
+        return;
+    };
     if !ids.iter().any(|known| known == id) {
         ids.push(id.to_owned());
-        write(&file, &ids);
+        write(file, &ids);
     }
 }
 
@@ -77,12 +104,22 @@ pub(crate) fn forget(shared: &Shared, id: &str) {
     let Some(file) = file(shared) else {
         return;
     };
+    remove_id(&file, id);
+}
+
+fn remove_id(file: &Path, id: &str) {
     let _held = RECORD.lock_or_recover();
-    let mut ids = read(&file);
+    let mut ids = match read_record(file) {
+        Ok(ids) => ids,
+        Err(why) => {
+            tracing::warn!(file = ?file, why, "the record of started chats cannot be used; it is left as it is");
+            return;
+        }
+    };
     let before = ids.len();
     ids.retain(|known| known != id);
     if ids.len() != before {
-        write(&file, &ids);
+        write(file, &ids);
     }
 }
 
@@ -113,7 +150,13 @@ pub(crate) async fn sweep(core: &Core) {
     };
     let recorded = {
         let _held = RECORD.lock_or_recover();
-        read(&file)
+        match read_record(&file) {
+            Ok(ids) => ids,
+            Err(why) => {
+                tracing::warn!(file = ?file, why, "the record of started chats cannot be used; it is left as it is");
+                return;
+            }
+        }
     };
     let mut settled = Vec::new();
     for id in recorded {
@@ -138,7 +181,9 @@ pub(crate) async fn sweep(core: &Core) {
         return;
     }
     let _held = RECORD.lock_or_recover();
-    let mut ids = read(&file);
+    let Ok(mut ids) = read_record(&file) else {
+        return;
+    };
     ids.retain(|id| !settled.contains(id));
     write(&file, &ids);
 }

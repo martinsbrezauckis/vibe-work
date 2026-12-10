@@ -83,6 +83,9 @@ pub struct CoreConfig {
     /// Session-scoped agent tools: the per-session MCP server, `process_start` and the kill
     /// guard's endpoint. `None` (default): no MCP server is registered.
     pub agent_tools: Option<crate::agent_tools::AgentToolsConfig>,
+    /// The app's own built-in plugin when the launch hands it to Vibe: after a chat starts the core checks that Vibe
+    /// loaded it and repairs a chat that lost it (`builtin_plugin`). `None` (default): nothing to check.
+    pub builtin_plugin: Option<crate::builtin_plugin::BuiltinPlugin>,
     /// Where the Changes tab keeps review baselines (made user-only). `None` (the default): the
     /// Changes tab is off. The app sets a folder in its data directory.
     pub changes_dir: Option<std::path::PathBuf>,
@@ -95,6 +98,14 @@ pub struct CoreConfig {
     /// contain the agent's first edits) and the review is reported unavailable until the user starts it
     /// again. Default 15 s.
     pub changes_baseline_limit: Duration,
+    /// Files a recording may list before its time limit grows: up to this many the limit is exactly
+    /// `changes_baseline_limit`. Default [`crate::changes::BASELINE_FREE_FILES`].
+    pub changes_baseline_free_files: usize,
+    /// Extra time allowed for every listed file past `changes_baseline_free_files` (the folder's size is known once it
+    /// is listed). Default [`crate::changes::BASELINE_PER_FILE`], from the measured Windows rate.
+    pub changes_baseline_per_file: Duration,
+    /// The longest the limit may grow to. Default [`crate::changes::BASELINE_CEILING`].
+    pub changes_baseline_ceiling: Duration,
     /// Test switch: calls around the baseline taken before a session's first work, so a test can
     /// hold it past `changes_baseline_limit` and know when it ended. Default `None`.
     pub changes_test_hooks: Option<Arc<dyn crate::changes_slots::ChangesTestHooks>>,
@@ -188,9 +199,13 @@ impl Default for CoreConfig {
             speech: crate::dictation::SpeechConfig::default(),
             read_aloud_available: None,
             agent_tools: None,
+            builtin_plugin: None,
             changes_dir: None,
             git_global_config: None,
             changes_baseline_limit: crate::changes::BASELINE_LIMIT,
+            changes_baseline_free_files: crate::changes::BASELINE_FREE_FILES,
+            changes_baseline_per_file: crate::changes::BASELINE_PER_FILE,
+            changes_baseline_ceiling: crate::changes::BASELINE_CEILING,
             changes_test_hooks: None,
             preview: None,
             pages: None,

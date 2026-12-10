@@ -31,4 +31,4 @@ nix = { workspace = true, features = ["signal", "process"] }
 [target.'cfg(windows)'.dependencies]
 # Kill-on-close Job Object per terminal through a safe API (our crates forbid unsafe code).
 # 2.0.3, MIT OR Apache-2.0.
-win32job = "2.0.3"
+win32job = { workspace = true }

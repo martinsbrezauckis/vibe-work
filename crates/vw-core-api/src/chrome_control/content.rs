@@ -22,6 +22,8 @@ const RECEIPT_IDENTITY: [&str; 9] = [
 pub(super) struct ReceiptContext<'a> {
     pub(super) profile: Option<&'a str>,
     pub(super) action: Option<&'a str>,
+    /// The answer refuses an open of this chat's own session while its cancel is unconfirmed (qualified by the gateway).
+    pub(super) own_cancel_pending: bool,
 }
 
 /// What the model receives for an owner answer: the helper's inside the envelope ([`mark`]); the core's own failure
@@ -244,6 +246,14 @@ pub(super) fn extension_update_pending(browser: &str) -> String {
     )
 }
 
+/// The chat's own session waits for the browser to confirm a timed-out action's cancel: the way forward is a short wait.
+fn cancel_pending_answer(receipt: &Value, context: ReceiptContext<'_>) -> Option<Value> {
+    (context.own_cancel_pending && receipt["error"]["code"] == "SESSION_NOT_READY").then(|| {
+        json!({"code":"SESSION_NOT_READY","message":
+            "The browser has not yet confirmed that the timed-out action stopped; the page may still be busy. Wait a few seconds, then use this session again. It stays open."})
+    })
+}
+
 // Only the broker-failure marker proves provenance of its message. Legacy adapter
 // errors use fixed diagnoses and instructions; their free text stays inside the envelope.
 fn helper_error(receipt: &Value, context: ReceiptContext<'_>) -> Option<Value> {
@@ -296,6 +306,9 @@ fn helper_error(receipt: &Value, context: ReceiptContext<'_>) -> Option<Value> {
         return Some(json!({"code":error["code"],"message":error["message"]}));
     }
     let code = receipt.get("error")?["code"].as_str()?;
+    if let Some(answer) = cancel_pending_answer(receipt, context) {
+        return Some(answer);
+    }
     let message = match code {
         "INVALID_ARGUMENT" => {
             "The browser request has invalid arguments. Check chrome_status for this action's schema and change the rejected fields before trying again. For page.wait_for use selector and state; for page.wait use text or ms, never condition."

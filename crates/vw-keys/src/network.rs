@@ -79,8 +79,8 @@ pub(crate) fn launch(
     guard: &vw_netguard::NetGuard,
     vibe_guard: &vw_netguard::NetGuard,
 ) -> Result<Network, KeyError> {
-    if lock_on_quit {
-        drop_copy(vault);
+    if lock_on_quit && let Err(error) = drop_copy(vault) {
+        tracing::warn!(%error, "network settings: the key copy was not deleted at the start");
     }
     let (key, locked) = check_key(vault, !lock_on_quit);
     let open = matches!(vault.status(), Ok(VaultStatus::Unlocked { .. }));

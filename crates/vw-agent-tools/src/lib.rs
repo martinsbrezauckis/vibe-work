@@ -58,6 +58,7 @@ pub mod safety;
 pub mod secretspec;
 pub mod shell_find;
 pub mod spawn;
+mod spawn_job;
 mod specs;
 mod windows_shell;
 pub mod wire;

@@ -38,10 +38,6 @@
   flex: 1;
   min-width: 0;
 }
-.browser-page-new:focus-visible {
-  outline: 2px solid var(--line-3);
-  outline-offset: -2px;
-}
 .browser-page-tab-mark {
   display: grid;
   place-items: center;
@@ -64,42 +60,25 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.browser-page-tab-agent {
-  color: var(--text-2);
-  font-size: var(--text-xs);
-}
+.browser-page-tab-agent,
 .browser-page-tab-paused {
-  font-size: var(--text-sm);
-}
-.browser-page-new {
-  flex: none;
-  border: 0;
-  background: transparent;
+  display: inline-flex;
+  align-items: center;
   color: var(--text-2);
-  cursor: pointer;
 }
 .browser-page-tab-close {
   flex: none;
 }
-.browser-page-new {
+/* New web tab (IconButton) and the handoff action (Button): the strip only places them. */
+.browser-page-tabbar > .ibtn {
+  flex: none;
   width: 36px;
-  font-size: var(--text-xl);
+  height: 36px;
 }
-.browser-page-new:hover:where(:not(:disabled)) {
-  background: var(--hover);
-  color: var(--text);
-}
-.browser-page-handoff {
+.browser-page-tabbar > .tb-btn {
   flex: none;
   align-self: center;
   margin-left: 4px;
-  padding: 5px 8px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  background: var(--raised);
-  color: var(--text);
-  cursor: pointer;
-  font-size: var(--text-sm);
 }
 .browser-handoff-dialog {
   width: min(420px, 94vw);
@@ -148,8 +127,9 @@
     flex-basis: 116px;
     min-width: 116px;
   }
-  .browser-page-new {
+  .browser-page-tabbar > .ibtn {
     width: 44px;
+    height: 44px;
   }
   .browser-page-tab-close {
     width: 44px;

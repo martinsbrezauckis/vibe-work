@@ -20,16 +20,26 @@ impl Fixture {
     }
     /// The fixture with `confirmer` answering native prompts (a test that expects one).
     pub async fn with_confirmer(confirmer: impl Confirmer + 'static) -> Self {
-        Self::build(confirmer, None).await
+        Self::build(confirmer, None, None).await
+    }
+    /// The fixture whose chats lease ports from `first..=last` only. Tests that start real servers while other core
+    /// tests run in the same process take a range of their own: every fixture has its own lease table, so from the
+    /// default range two tests are handed the same port before either server has bound it.
+    pub async fn with_lease_range(first: u16, last: u16) -> Self {
+        Self::build(NoPrompt, None, Some((first, last))).await
     }
     pub async fn with_selected_vibe() -> Self {
         Self::with_selected_vibe_at("external/vibe-env").await
     }
     /// The fixture whose selected Vibe installation is `runtime`, a folder name below the scratch root.
     pub async fn with_selected_vibe_at(runtime: &str) -> Self {
-        Self::build(NoPrompt, Some(runtime)).await
+        Self::build(NoPrompt, Some(runtime), None).await
     }
-    async fn build(confirmer: impl Confirmer + 'static, selected_vibe: Option<&str>) -> Self {
+    async fn build(
+        confirmer: impl Confirmer + 'static,
+        selected_vibe: Option<&str>,
+        lease_range: Option<(u16, u16)>,
+    ) -> Self {
         let root = std::env::temp_dir().join(format!(
             "vw-feature-core-{}-{}",
             std::process::id(),
@@ -69,6 +79,10 @@ impl Fixture {
             },
             ..crate::CoreConfig::default()
         };
+        if let Some((first, last)) = lease_range {
+            config.procmon.leases.first = first;
+            config.procmon.leases.last = last;
+        }
         // Browser probes must never inherit the machine's installed add-ons.
         config.chrome_control.user_home = Some(root.join("browser-home"));
         let core = Box::pin(crate::Core::start(
@@ -89,4 +103,31 @@ impl Fixture {
         self.core.shutdown().await;
         std::fs::remove_dir_all(self.root).unwrap();
     }
+}
+
+#[tokio::test]
+async fn fixtures_with_their_own_lease_range_never_share_a_port() {
+    let (a, b) = (
+        Fixture::with_lease_range(28500, 28519).await,
+        Fixture::with_lease_range(28520, 28539).await,
+    );
+    let lease = |f: &Fixture| {
+        f.core
+            .shared
+            .procmon
+            .leases()
+            .lease("s", &|_| false)
+            .unwrap()
+    };
+    let (ports_a, ports_b) = (lease(&a), lease(&b));
+    assert!(
+        ports_a.iter().all(|port| (28500..=28519).contains(port)),
+        "{ports_a:?}"
+    );
+    assert!(
+        ports_b.iter().all(|port| (28520..=28539).contains(port)),
+        "{ports_b:?}"
+    );
+    a.finish().await;
+    b.finish().await;
 }

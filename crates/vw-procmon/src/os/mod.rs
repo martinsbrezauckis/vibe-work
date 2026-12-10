@@ -11,7 +11,7 @@ mod linux;
 mod other;
 
 use crate::error::ScanError;
-use crate::types::{ProcessRef, Snapshot};
+use crate::types::{ProcessRef, ProcessState, Snapshot};
 
 /// Scans the listening sockets and the process table.
 ///
@@ -85,6 +85,23 @@ pub fn cmdline(pid: u32) -> Vec<String> {
     };
 }
 
+/// What the OS says about `process` now: the same process still running, another process under its pid, exited, or
+/// nothing certain. [`is_alive`] and [`identity`] cannot tell "gone" from "unreadable"; a caller that discards
+/// state on "gone" must ask this. Linux tells all four apart from `/proc`; macOS and Windows tell a different start
+/// token and a zombie, and answer [`ProcessState::Unreadable`] when the process cannot be read.
+#[must_use]
+pub fn state(process: ProcessRef) -> ProcessState {
+    #[cfg(target_os = "linux")]
+    return linux::state(process);
+    #[cfg(any(windows, target_os = "macos"))]
+    return other::state(process);
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+    return {
+        let _ = process;
+        ProcessState::Unreadable
+    };
+}
+
 /// The identity (pid + start token) of `pid` right now, without a full scan.
 #[must_use]
 pub fn identity(pid: u32) -> Option<ProcessRef> {
@@ -131,10 +148,12 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_detached_process_keeps_the_session_of_the_shell_that_started_it() {
+        let one_at_a_time = crate::test_spawn::serial();
         let out = std::process::Command::new("/bin/sh")
             .args(["-c", "(sleep 30 >/dev/null 2>&1 & echo $!)"])
             .output()
             .unwrap();
+        drop(one_at_a_time);
         let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
         let ours = u32::try_from(nix::unistd::getsid(None).unwrap().as_raw()).unwrap();
         let snapshot = super::snapshot().unwrap();

@@ -65,6 +65,12 @@ fn repo(root: &Path) -> Repo {
     Repo {
         root: root.to_path_buf(),
         git_dir: root.join(".git"),
+        git_dir_id: match crate::origin::probe(&root.join(".git")) {
+            Some(probe) => probe.id,
+            None => panic!("git dir is missing"),
+        },
+        destination: crate::repo::ObjectDestination::resolve(&root.join(".git"))
+            .unwrap_or_else(|| panic!("object destination is missing")),
         scope: String::new(),
         object_format: "sha1".into(),
         tracked_only: false,

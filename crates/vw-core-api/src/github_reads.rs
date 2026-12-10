@@ -262,10 +262,25 @@ impl Reader {
         self.stop(&mut state);
         for (mut child, identity) in state.retired.drain(..) {
             if let Some(target) = identity {
+                // This child has not been waited on: its PID cannot have been reused. Register its live handle
+                // before the group stop, then reap it below.
+                let registry = vw_procmon::OwnProcessRegistry::default();
+                let _ = registry.register(vw_procmon::OwnProcess {
+                    session_id: None,
+                    process: target,
+                    group: vw_procmon::ProcessGroup::None,
+                    class: vw_procmon::ProcessClass::Owned,
+                    label: "github-reader".to_owned(),
+                    keep_running: false,
+                });
                 let _ = vw_procmon::stop(
                     target,
                     &vw_procmon::Authority::Ledger,
-                    &vw_procmon::Inputs::default(),
+                    &vw_procmon::Inputs {
+                        own: registry.list(),
+                        ..vw_procmon::Inputs::default()
+                    },
+                    &registry,
                     &vw_procmon::StopConfig::default(),
                 );
             }

@@ -305,6 +305,7 @@ impl Browser {
         let select_refusal = select_refusal_at_hit(by, keyboard, options);
         let expected = expected_events(keyboard, options);
         let request = json!({"keyboard":keyboard,"receipt":receipt,"page":page,"checks":checks,"singleFrame":true,"ref":reference,"nativeSelectPopup":select_refusal,
+            "unreporting":vw_preview::UNREPORTING_FRAME_REFUSAL,
             "consent":consent.filter(|token|token.get("snapshot").is_some()),"nativeUser":by == Actor::User,"click":options,"expected":expected});
         let validation = json!({"framePointValidation":true,"page":page,"script":crate::scripts::point_validation(&request),
             "dispatch":crate::scripts::point_dispatch(&page, &receipt),"ids":ids,"documents":documents,"receipt":receipt,"keyboard":keyboard,"click":options,"cssPoint":point}).to_string();

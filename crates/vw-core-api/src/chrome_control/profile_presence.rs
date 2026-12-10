@@ -13,6 +13,11 @@ use std::{
 };
 use vw_platform::sync::LockRecover;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static RECONCILES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// One file of the extension's `IndexedDB`; larger files are not this extension's few small keys.
 const STORAGE_FILE_LIMIT: u64 = 8 * 1024 * 1024;
 const LOCAL_STATE_LIMIT: u64 = 16 * 1024 * 1024;
@@ -29,6 +34,8 @@ const RETRIES: [Duration; 4] = [
 
 /// Owner status observed: prove folders, record deletions, clear them for live identities, then prune.
 pub(super) fn reconcile(shared: &Shared) {
+    #[cfg(test)]
+    RECONCILES.with(|reads| reads.set(reads.get() + 1));
     let chrome = &shared.chrome_control;
     let (unproven, proven) = {
         let mut saved = chrome.profiles.lock_or_recover();

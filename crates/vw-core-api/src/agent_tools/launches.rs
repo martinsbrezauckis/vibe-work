@@ -26,6 +26,9 @@ pub(crate) struct Launch {
     pub(crate) session_id: String,
     /// Its identity.
     pub(crate) process: ProcessRef,
+    /// The OS-reported executable while this launch was live. Older records have no Stop proof.
+    #[serde(default)]
+    pub(crate) executable: Option<PathBuf>,
     /// The command line as the agent wrote it.
     pub(crate) command: String,
     /// The shell selected for this launch (absent in older launch files).
@@ -92,6 +95,21 @@ impl Launches {
         entries.retain(|l| l.process != launch.process);
         entries.push(launch);
         self.write(&entries);
+    }
+
+    /// Replaces the saved executable of `process` with a newer observation (the shell may have exec'd into the
+    /// real program since it was first recorded) and writes the file when it changed.
+    pub(crate) fn update_executable(&self, process: ProcessRef, executable: Option<PathBuf>) {
+        let Some(executable) = executable else {
+            return;
+        };
+        let mut entries = self.lock();
+        if let Some(launch) = entries.iter_mut().find(|l| l.process == process)
+            && launch.executable.as_ref() != Some(&executable)
+        {
+            launch.executable = Some(executable);
+            self.write(&entries);
+        }
     }
 
     /// Forgets `process` (and deletes its output log) and writes the file.

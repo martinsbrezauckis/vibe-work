@@ -3,6 +3,7 @@ import { type ReactNode, useState } from "react";
 import { createPortal } from "react-dom";
 import { RowMenu, type MenuItem } from "../../components/RowMenu";
 import type { RefState, Shown } from "../../state/files";
+import { splitFileName } from "../../state/pathText";
 import { useApp } from "../shell/AppContext";
 import { editableKind, runFileRefAction, type RefAction } from "./fileRefActions";
 import { type FileTarget, fileHeading, fileMenuItems } from "./fileMenu";
@@ -45,14 +46,14 @@ export function FileRefLink({
   };
   const items: MenuItem[] = choose
     ? state.choices.map((choice) => {
-        const slash = choice.display.lastIndexOf("/");
+        const { folder, name } = splitFileName(choice.display);
         return {
           id: choice.file,
           name: choice.display,
           label: (
             <>
-              <span className="file-choice-folder">{choice.display.slice(0, slash + 1)}</span>
-              {choice.display.slice(slash + 1)}
+              <span className="file-choice-folder">{folder}</span>
+              {name}
             </>
           ),
           run: () => {

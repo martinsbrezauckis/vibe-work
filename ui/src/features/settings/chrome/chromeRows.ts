@@ -84,6 +84,13 @@ export function chromeCatalog(): SettingEntry[] {
       description: "",
       keywords: "chrome on off",
     },
+    {
+      id: "chrome-control-wayland-clipboard",
+      category: "browser",
+      label: `${TEXT.chromeName} · wl-clipboard`,
+      description: "",
+      keywords: "wayland clipboard copy paste wl-copy wl-paste install package linux",
+    },
   ];
 }
 

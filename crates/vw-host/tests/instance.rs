@@ -22,7 +22,10 @@ fn owner(data: &std::path::Path) -> (InstanceGuard, Receiver<HandOver>, Arc<Atom
             focused.fetch_add(1, Ordering::SeqCst);
             false
         },
-        move |hand_over| sender.send(hand_over).unwrap(),
+        move |hand_over| {
+            sender.send(hand_over).unwrap();
+            true
+        },
     )
     .unwrap() else {
         panic!("the disposable folder must have no owner");
@@ -132,7 +135,7 @@ fn a_restart_waits_for_the_closing_owner() {
         std::thread::sleep(std::time::Duration::from_millis(400));
         drop(guard);
     });
-    let outcome = instance::start(data.path(), None, || true, |_| ()).unwrap();
+    let outcome = instance::start(data.path(), None, || true, |_| true).unwrap();
     closing.join().unwrap();
     assert!(
         matches!(outcome, InstanceStart::First(_)),
@@ -160,4 +163,27 @@ fn a_stale_restart_mark_is_ignored() {
         Some(false)
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_refused_hand_over_is_not_acknowledged_to_its_sender() {
+    let data = tempfile::tempdir().unwrap();
+    let file = data.path().join("one.txt");
+    std::fs::write(&file, "x").unwrap();
+    let InstanceStart::First(_guard) =
+        instance::start(data.path(), None, || true, |_| false).unwrap()
+    else {
+        panic!("the disposable folder must have no owner");
+    };
+    let hand_over = HandOver::from_args(
+        [OsString::from("--attach"), file.into_os_string()],
+        data.path(),
+        &b""[..],
+    )
+    .unwrap();
+    assert_eq!(
+        instance::focus_existing(data.path(), Some(&hand_over)).unwrap(),
+        Some(false),
+        "the sender must see a failure when the owner refused the hand-over"
+    );
 }

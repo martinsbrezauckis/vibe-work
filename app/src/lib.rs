@@ -40,6 +40,7 @@ mod cut_desktop;
 mod dialog_plugin;
 mod dialogs;
 mod feedback_entry;
+mod hand_over_commands;
 mod in_front;
 mod install_notice;
 mod instance;
@@ -314,8 +315,8 @@ fn bridge_commands() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'sta
         commands::update_install,
         commands::update_set_auto_download,
         commands::update_open_release_page,
-        commands::hand_over_subscribe,
-        commands::hand_over_take,
+        hand_over_commands::hand_over_subscribe,
+        hand_over_commands::hand_over_take,
         commands::send_to,
     ]
 }
@@ -389,10 +390,13 @@ pub fn run() -> tauri::Result<()> {
                 app.handle().exit(1);
             } else {
                 // After the main window exists: the notice is a dialog over it.
+                #[cfg(not(windows))]
                 install_notice::check(app.handle());
                 // The start after a restart from a stuck start says so (once).
                 start_watch::notice(app.handle());
             }
+            // Setup is over: the UI thread can answer the start watch from here (it cannot while this runs).
+            start_watch::setup_finished(app.handle());
             Ok(())
         })
         .build(context)?;

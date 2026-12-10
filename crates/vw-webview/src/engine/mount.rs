@@ -14,7 +14,7 @@ impl TauriEngine {
         let parked = platform::parked_or_smallest(spec.parked);
         // a hidden mount is created at its parked size, outside the window (Windows/macOS: the renderer
         // starts at the viewport the page will lay out at; no frame of it can land on the UI before it is hidden).
-        // Linux: our runtime creates children hidden in Tauri's box. Their first allocation is in the preview
+        // Linux: our runtime creates children hidden in Tauri's webview container. Their first allocation is in the preview
         // layer, at the final viewport, so creation cannot divide the main UI's allocation or paint a blank child.
         let shape = spec.placement.unwrap_or(parked);
 

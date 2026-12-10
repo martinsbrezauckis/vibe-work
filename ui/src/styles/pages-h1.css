@@ -183,8 +183,10 @@
   background: var(--orange-soft);
 }
 .plan-checklist-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   color: var(--text-3);
-  text-align: center;
 }
 .plan-checklist-steps button[data-status="done"] .plan-checklist-mark {
   color: var(--green);
@@ -197,13 +199,6 @@
 }
 .plan-checklist-done {
   color: var(--text-2);
-}
-.plan-checklist-live {
-  font-size: var(--text-xs);
-  color: var(--orange);
-  border: 1px solid var(--orange-soft);
-  border-radius: var(--radius-pill);
-  padding: 0 6px;
 }
 .plan-checklist-source {
   font-size: var(--text-xs);

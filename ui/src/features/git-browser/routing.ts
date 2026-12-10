@@ -24,8 +24,9 @@ export async function adapterAction(
   if (action === "new-chat" || action === "new-task") {
     if (app.worktrees === null)
       throw new UiControlError("serverUnavailable", `${TEXT.newChat} is unavailable.`);
-    app.shell.actions.selectSession(null);
+    // The pick is answered before the view changes: a refused folder leaves the chat the client started from as it was.
     await app.worktrees.newChatHere(target.path, action === "new-task", origin);
+    app.shell.actions.selectSession(null);
     return;
   }
   const sessionId = target.sessionId;

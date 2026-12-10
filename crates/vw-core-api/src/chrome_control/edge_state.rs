@@ -136,7 +136,16 @@ pub(super) fn update(shared: &Arc<Shared>, data: &Value) {
             }
         }
     }
-    super::owner::publish_setup_if_changed(shared, changed);
+    // An ordinary action receipt cannot change browser setup. Inventory polls still discover file changes,
+    // and owner reports still refresh the card even when their pairing state was already displayed.
+    if changed
+        || data["profiles"].is_array()
+        || data["error"]["code"]
+            .as_str()
+            .is_some_and(|code| code.starts_with("OWNER_"))
+    {
+        super::owner::publish_setup_if_changed(shared, changed);
+    }
 }
 
 #[cfg(test)]

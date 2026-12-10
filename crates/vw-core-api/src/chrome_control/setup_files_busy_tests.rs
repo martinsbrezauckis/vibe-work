@@ -7,14 +7,49 @@
     reason = "test fixtures panic on failure"
 )]
 use super::*;
+use notify::event::{ModifyKind, RenameMode};
+use notify::{EventKind, RecursiveMode, Watcher};
 use std::os::windows::fs::OpenOptionsExt as _;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn folder(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("vw-files-busy-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     vw_platform::canonical_plain(&dir).unwrap()
+}
+
+#[test]
+fn a_new_manifest_is_published_by_rename() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = vw_platform::canonical_plain(temp.path()).unwrap();
+    let manifest = dir.join("host.json");
+    let (events, received) = std::sync::mpsc::channel();
+    let mut watcher = notify::recommended_watcher(events).unwrap();
+    watcher.watch(&dir, RecursiveMode::NonRecursive).unwrap();
+
+    write(&ChromeControlConfig::default(), &manifest, None, b"{}").unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let publication = loop {
+        let event = received
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap()
+            .unwrap();
+        if event.paths.contains(&manifest)
+            && matches!(
+                event.kind,
+                EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(RenameMode::To))
+            )
+        {
+            break event.kind;
+        }
+    };
+    assert_eq!(
+        publication,
+        EventKind::Modify(ModifyKind::Name(RenameMode::To))
+    );
+    assert_eq!(std::fs::read(&manifest).unwrap(), b"{}");
 }
 
 /// Holds `path` open with every kind of sharing denied, as a scanner does, until `ms` have passed.

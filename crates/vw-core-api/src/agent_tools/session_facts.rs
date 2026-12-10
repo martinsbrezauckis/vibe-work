@@ -334,14 +334,7 @@ mod tests {
                 .find(|row| row["id"] == addon)
                 .unwrap();
             assert_eq!(shown["stateCode"], "connecting");
-            assert_eq!(
-                shown["state"],
-                if addon == "edge" {
-                    "Turn on in Edge"
-                } else {
-                    "Turn on in Chrome"
-                }
-            );
+            assert_eq!(shown["state"], "Reconnecting");
             let instruction = shown["instruction"].as_str().unwrap();
             assert!(instruction.contains("Extensions page"), "{shown}");
             assert!(

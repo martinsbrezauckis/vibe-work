@@ -178,7 +178,17 @@ pub fn start_problems_with_pin(
                 .filter(|(_, path)| chrome_pin.is_some_and(|pin| fingerprint_matches(path, pin))),
         )
         .filter(|(_, path)| path.is_file())
-        .filter_map(|(name, path)| start_problem(&path).map(|problem| (name, problem)))
+        .filter_map(|(name, path)| {
+            let started = std::time::Instant::now();
+            let problem = start_problem(&path);
+            tracing::info!(
+                program = name,
+                elapsed_ms = started.elapsed().as_millis(),
+                failed = problem.is_some(),
+                "shipped program start probe finished"
+            );
+            problem.map(|problem| (name, problem))
+        })
         .collect()
 }
 

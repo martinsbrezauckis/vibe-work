@@ -8,7 +8,9 @@
 //! (`process_group(0)`: safe API, no `pre_exec`, so no parent-death signal and no terminal), so a group stop
 //! hits exactly its tree. Windows: `CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`, and
 //! `CREATE_BREAKAWAY_FROM_JOB` so a kill-on-close job the app may sit in does not take it down (retried without
-//! when the job forbids breakaway: then it lives as long as that job, reported in the result).
+//! when the job forbids breakaway: then it lives as long as that job, reported in the result). The shell is then
+//! put in a Job Object of its own (`spawn_job`, kill-on-close OFF) so what it starts in the background stays the
+//! chat's after it exits; when that cannot be done the start goes on without a job and says why in `job_error`.
 //! A reaper thread waits on the child, so an exit while the app runs leaves no zombie and is reported.
 //!
 //! Depends on: std. Called by: vw-core-api (`agent_tools` `process_start` / `process_restart`), tests.
@@ -24,6 +26,8 @@ use std::process::{Command, Stdio};
 #[cfg(test)]
 use std::sync::Condvar;
 use std::sync::{Arc, Mutex, PoisonError};
+
+pub use crate::spawn_job::AgentJob;
 
 /// What to start.
 #[derive(Clone, Copy, Debug)]
@@ -50,10 +54,24 @@ pub struct Started {
     pub group: Option<u32>,
     /// Filled by the reaper thread when it exits while this app runs.
     pub exit: ExitSlot,
+    /// Linux: the process handle opened before the reaper could release this PID for reuse.
+    #[cfg(target_os = "linux")]
+    pub original_pidfd: Option<Arc<std::os::fd::OwnedFd>>,
+    /// macOS: exit notice registered before the reaper could release this PID for reuse.
+    #[cfg(target_os = "macos")]
+    pub original_exit_queue: Option<Arc<nix::sys::event::Kqueue>>,
     #[cfg(test)]
     exit_changed: Arc<Condvar>,
     /// Windows: false when the job the app runs in forbade breakaway (then it ends with that job).
     pub broke_away: bool,
+    /// Windows: the Job Object holding the shell and what it starts. Always `None` elsewhere.
+    pub job: Option<Arc<AgentJob>>,
+    /// Windows: why the shell has no job (it could not be assigned); the start went on without one.
+    pub job_error: Option<String>,
+    /// Windows: the shell's start token, read from its process while this start still holds the process handle (right
+    /// after the start, before the reaper can release it), so a shell that exits before the core looks it up can still be
+    /// registered with its job. `None` elsewhere or when the OS would not say.
+    pub start_token: Option<u64>,
     /// The shell executable actually used, also persisted in the core's process record.
     pub shell: &'static str,
 }
@@ -269,6 +287,35 @@ fn start_shell(spec: &AgentCommand<'_>, preferred: &'static str) -> io::Result<S
     #[cfg(not(windows))]
     let (child, broke_away, shell) = (prepared(spec, preferred)?.spawn()?, true, preferred);
     let pid = child.id();
+    let (job, job_error) = job_for(&child);
+    #[cfg(windows)]
+    let start_token = vw_platform::process_facts(pid).map(|facts| facts.start_token);
+    #[cfg(not(windows))]
+    let start_token = None;
+    #[cfg(target_os = "linux")]
+    let original_pidfd = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+        .and_then(|pid| rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).ok())
+        .map(Arc::new);
+    #[cfg(target_os = "macos")]
+    let original_exit_queue = {
+        use nix::sys::event::{EvFlags, EventFilter, FilterFlag, KEvent, Kqueue};
+        Kqueue::new().ok().and_then(|queue| {
+            let exit = KEvent::new(
+                usize::try_from(pid).ok()?,
+                EventFilter::EVFILT_PROC,
+                EvFlags::EV_ADD | EvFlags::EV_ONESHOT,
+                FilterFlag::NOTE_EXIT,
+                0,
+                0,
+            );
+            queue
+                .kevent(&[exit], &mut [], None)
+                .ok()
+                .map(|_| Arc::new(queue))
+        })
+    };
     let exit: ExitSlot = Arc::new(Mutex::new(None));
     #[cfg(test)]
     let exit_changed = Arc::new(Condvar::new());
@@ -294,13 +341,34 @@ fn start_shell(spec: &AgentCommand<'_>, preferred: &'static str) -> io::Result<S
         });
     Ok(Started {
         pid,
+        #[cfg(target_os = "linux")]
+        original_pidfd,
+        #[cfg(target_os = "macos")]
+        original_exit_queue,
         group: if cfg!(unix) { Some(pid) } else { None },
         exit,
         #[cfg(test)]
         exit_changed,
         broke_away,
+        job,
+        job_error,
+        start_token,
         shell,
     })
+}
+
+/// Windows: the new job of `child`, or the reason it has none. Elsewhere: neither (process groups do this there).
+#[cfg(windows)]
+fn job_for(child: &std::process::Child) -> (Option<Arc<AgentJob>>, Option<String>) {
+    match AgentJob::assign(child) {
+        Ok(job) => (Some(Arc::new(job)), None),
+        Err(error) => (None, Some(error.to_string())),
+    }
+}
+
+#[cfg(not(windows))]
+fn job_for(_child: &std::process::Child) -> (Option<Arc<AgentJob>>, Option<String>) {
+    (None, None)
 }
 
 #[cfg(test)]
@@ -373,8 +441,15 @@ mod exit_wait_tests {
             pid: 0,
             group: None,
             exit: Arc::new(Mutex::new(None)),
+            #[cfg(target_os = "linux")]
+            original_pidfd: None,
+            #[cfg(target_os = "macos")]
+            original_exit_queue: None,
             exit_changed: Arc::new(Condvar::new()),
             broke_away: false,
+            job: None,
+            job_error: None,
+            start_token: None,
             shell: "test",
         }
     }
@@ -421,12 +496,30 @@ mod exit_wait_tests {
     #[test]
     fn shell_exit_is_recorded_by_reaper() {
         let spec = AgentCommand {
-            command: "exit 7",
+            command: "/bin/sleep 1; exit 7",
             cwd: Path::new("/"),
             env: &[],
             log: Path::new("/dev/null"),
         };
         let started = start(&spec).unwrap();
+        #[cfg(target_os = "linux")]
+        if i32::try_from(std::process::id())
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+            .is_some_and(|pid| {
+                rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).is_ok()
+            })
+        {
+            assert!(
+                started.original_pidfd.is_some(),
+                "the launch keeps its pidfd"
+            );
+        }
+        #[cfg(target_os = "macos")]
+        assert!(
+            started.original_exit_queue.is_some(),
+            "the launch keeps its exit watch"
+        );
         assert!(started.wait_for_exit(Duration::from_secs(30)));
         assert_eq!(started.exited(), Some(Some(7)));
     }
@@ -435,7 +528,8 @@ mod exit_wait_tests {
 #[cfg(all(test, windows))]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod windows_tests {
-    use super::{AgentCommand, Started, start, start_shell};
+    use super::{AgentCommand, AgentJob, Started, start, start_shell};
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     fn run(command: &str, preferred: Option<&'static str>) -> (Started, String) {
@@ -527,6 +621,95 @@ mod windows_tests {
             );
             assert_eq!(ordinary.exited(), Some(Some(0)), "{shell}: {output}");
             assert!(output.contains("started normally"), "{output}");
+        }
+    }
+
+    /// The pids of `pids` that still run, from `tasklist` (no `unsafe` API needed in a test either).
+    fn running(pids: &[u32]) -> Vec<u32> {
+        let listing = std::process::Command::new("tasklist")
+            .args(["/FO", "CSV", "/NH"])
+            .output()
+            .unwrap();
+        let listing = String::from_utf8_lossy(&listing.stdout);
+        let alive: Vec<u32> = listing
+            .lines()
+            .filter_map(|line| line.split("\",\"").nth(1)?.parse().ok())
+            .collect();
+        pids.iter().copied().filter(|p| alive.contains(p)).collect()
+    }
+
+    /// Ends the job when the test is over, also when an assertion fails first (the program would run 5 minutes).
+    struct EndJob(Arc<AgentJob>);
+
+    impl Drop for EndJob {
+        fn drop(&mut self) {
+            let _ = self.0.terminate();
+        }
+    }
+
+    #[test]
+    fn a_program_the_shell_left_running_stays_in_its_job_and_the_job_ends_it() {
+        // Not `run`: the program holds the fixture folder and the log until the job ends it.
+        let root = std::env::temp_dir().join(format!(
+            "vw-spawn-job-{}-{}",
+            std::process::id(),
+            crate::credential::new_credential().unwrap()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let log = root.join("output.log");
+        let mut env = vec![
+            ("PORT".into(), "41236".into()),
+            ("PATHEXT".into(), ".COM;.EXE;.BAT;.CMD".into()),
+        ];
+        for name in ["PATH", "SystemRoot", "TEMP", "TMP", "USERPROFILE"] {
+            if let Some(value) = std::env::var_os(name) {
+                env.push((name.into(), value));
+            }
+        }
+        let spec = AgentCommand {
+            command: "Start-Process -FilePath ping.exe -ArgumentList '-n','300','127.0.0.1' -WindowStyle Hidden",
+            cwd: &root,
+            env: &env,
+            log: &log,
+        };
+        let started = start(&spec).unwrap();
+        let job = started.job.clone().expect("the shell was started in a job");
+        let _end = EndJob(job.clone());
+        assert!(
+            started.wait_for_exit(Duration::from_secs(90)),
+            "shell did not exit: {started:?}"
+        );
+        eprintln!(
+            "job test: broke_away={} job_error={:?}",
+            started.broke_away, started.job_error
+        );
+        assert_eq!(started.exited(), Some(Some(0)), "{started:?}");
+        assert_eq!(started.job_error, None, "{started:?}");
+        assert!(
+            started.start_token.is_some(),
+            "the shell's start token is read at the start: {started:?}"
+        );
+        let members = job.members().expect("the job answers");
+        // The shell is gone; what it started is not its descendant any more, but it is in the job.
+        assert!(!members.is_empty(), "the job lost the program: {started:?}");
+        assert!(!members.contains(&started.pid), "{members:?}");
+        assert_eq!(running(&members), members, "every member runs");
+        job.terminate().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !running(&members).is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let left = running(&members);
+        assert!(left.is_empty(), "the job did not end {left:?}");
+        assert_eq!(
+            job.members(),
+            Some(Vec::new()),
+            "an ended job holds nothing"
+        );
+        job.terminate().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while std::fs::remove_dir_all(&root).is_err() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
         }
     }
 

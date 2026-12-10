@@ -16,6 +16,7 @@ const NONE: Store<KeyUi> = createStore<KeyUi>({
   switching: null,
   busy: false,
   problem: null,
+  offersProblem: null,
   test: { phase: "idle" },
   need: null,
   dismissed: false,

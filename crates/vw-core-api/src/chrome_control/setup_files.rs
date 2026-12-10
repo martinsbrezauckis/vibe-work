@@ -328,15 +328,17 @@ pub(in crate::chrome_control) fn write(
             Ok(())
         };
         if before.is_none() {
-            // The temporary name is new every time, so a scanner may still be reading it when it is linked and
-            // again when it is removed: wait for it (bounded) instead of failing a registration that is in place.
-            retry::replace(
-                cfg!(windows),
-                unchanged,
-                || dir.hard_link(&temp, &dir, name),
-                std::thread::sleep,
-            )?;
-            busy(|| dir.remove_file(&temp))
+            // On Windows a fresh manifest published by hard link and unlink can resist replacement
+            // immediately afterward. Publish into the vacant name with one no-replace rename.
+            #[cfg(windows)]
+            let publish =
+                || vw_platform::fs_no_replace::rename(&dir, temp.as_ref(), name.as_os_str());
+            #[cfg(not(windows))]
+            let publish = || dir.hard_link(&temp, &dir, name);
+            retry::replace(cfg!(windows), unchanged, publish, std::thread::sleep)?;
+            #[cfg(not(windows))]
+            dir.remove_file(&temp)?;
+            Ok(())
         } else {
             retry::replace(
                 cfg!(windows),

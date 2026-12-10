@@ -11,8 +11,6 @@ export const rawClasses = new Map([
   ["libraries/LibrariesPage.tsx", new Set(["lib-item"])],
   ["marketplace/MarketCard.tsx", new Set(["ctile-main"])],
   ["pages/HubRows.tsx", new Set(["pages-hub-row"])],
-  ["preview/CaptureMenu.tsx", new Set(["ibtn", "preview-capture-item", "preview-capture-reveal"])],
-  ["preview/PageTabs.tsx", new Set(["browser-page-handoff", "browser-page-new"])],
   ["projects/ProjectCardView.tsx", new Set(["pj-name"])],
   ["projects/ProjectDetail.tsx", new Set(["pj-x"])],
   ["projects/useProjectActions.tsx", new Set(["pj-actions"])],
@@ -46,7 +44,6 @@ export const bareControls = new Map([
     ]),
   ],
   ["composer/PasteChips.tsx", new Set(["composer.paste-chip-remove"])],
-  ["editor/MergeCompare.tsx", new Set(["files.merge-compare-close"])],
   [
     "files/FileFindBar.tsx",
     new Set([
@@ -56,7 +53,6 @@ export const bareControls = new Map([
     ]),
   ],
   ["pages/PlanChecklist.tsx", new Set(["pages.plan-checklist-open-step"])],
-  ["preview/SaveVault.tsx", new Set(["preview.save-vault-choose-3"])],
   ["projects/ProjectsPage.tsx", new Set(["projects.projects-page-open-session"])],
   [
     "transcript/FindBar.tsx",

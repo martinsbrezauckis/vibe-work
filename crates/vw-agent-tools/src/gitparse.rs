@@ -6,8 +6,8 @@
 //! quoted value with a space (`git -C "C:\work\git test" push`) or a quoted program name cannot hide a push
 //! (a literal reading could otherwise take `"C:\...\git` as the `-C` value).
 
-use crate::command_segments::{command_words, executable_name, segments};
 use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 
 /// Policy for a recognized literal operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +109,27 @@ pub struct GitOp {
     /// Explicit worktree root, resolved by the core before an own-branch rewrite is released.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_tree: Option<String>,
+    /// The folders the command moves through before it runs, in order, as written: leading `cd <path>` words, then
+    /// Git's own `-C <path>` options (each relative to the one before, as Git reads them). `Some(vec![])`: the
+    /// folder the shell was started in. `None`: a path computed at run time (`$VAR`, `~`, `cd -`, `popd`, a
+    /// command substitution): unknown, the caller keeps the starting folder.
+    #[serde(default)]
+    pub dirs: Option<Vec<String>>,
+    /// For `git init` / `git commit`: the repository Git's own choice names as written, a literal path, read from the
+    /// folder in `dirs`: `--git-dir`, else the `GIT_DIR` variable (the option wins). Git then uses that repository's
+    /// settings, not those of the one found from the folder. `None`: no such choice, or a path computed at run time
+    /// (`dirs` is then `None` too, so the caller keeps the folder the shell started in).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_dir: Option<String>,
+}
+
+/// The repository one commit-making operation will use, as far as the command's own words say.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdentityRepo {
+    /// The folder the command runs in (after its `cd`s and `-C`s).
+    pub folder: PathBuf,
+    /// The repository `--git-dir` / `GIT_DIR` names, resolved from `folder`; `None`: the repository found from `folder`.
+    pub git_dir: Option<PathBuf>,
 }
 
 /// Recognized literal command starts in one shell input.
@@ -118,6 +139,17 @@ pub struct GitScan {
     pub mentions: bool,
     /// Recognized operations.
     pub ops: Vec<GitOp>,
+    /// Same-shell code can change the repository or Git settings beyond a literal reading; a commit needs the
+    /// person's identity answer even when one guessed repository already has a name and email.
+    #[serde(
+        default,
+        rename = "identityUncertain",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    identity_uncertain: bool,
+    /// The command may run a commit hidden in an unread script, function or alias.
+    #[serde(skip)]
+    opaque_commit_possible: bool,
 }
 
 impl GitScan {
@@ -153,9 +185,37 @@ impl GitScan {
     /// True for a `git init` or `git commit`: the core makes sure the person's name and email exist first (it asks
     /// the person when Git has none).
     pub fn needs_identity(&self) -> bool {
-        self.ops
-            .iter()
-            .any(|o| o.what == "git init" || o.what == "git commit")
+        self.ops.iter().any(makes_commits)
+    }
+
+    #[must_use]
+    /// True when a commit-making command contains same-shell code whose repository or identity settings cannot be
+    /// read exactly, so the person's identity question must be asked without trusting the guessed repository.
+    pub fn identity_uncertain(&self) -> bool {
+        self.identity_uncertain && self.needs_identity()
+    }
+
+    #[must_use]
+    /// The repositories (given the folder the shell starts in) the commit-making operations (`git init`,
+    /// `git commit`) use, each once: the folder after the command's literal `cd`s and Git's `-C`, and the repository
+    /// `--git-dir` / `GIT_DIR` names when it does. A folder or path computed at run time stays the folder `start`.
+    pub fn identity_repos(&self, start: &Path) -> Vec<IdentityRepo> {
+        let mut repos = Vec::new();
+        for op in self.ops.iter().filter(|o| makes_commits(o)) {
+            let folder = op
+                .dirs
+                .as_deref()
+                .map_or_else(|| start.to_path_buf(), |dirs| resolve_dirs(start, dirs));
+            let git_dir = op
+                .repo_dir
+                .as_ref()
+                .map(|dir| resolve_dirs(&folder, std::slice::from_ref(dir)));
+            let repo = IdentityRepo { folder, git_dir };
+            if !repos.contains(&repo) {
+                repos.push(repo);
+            }
+        }
+        repos
     }
 
     #[must_use]
@@ -181,126 +241,286 @@ impl GitScan {
 /// (module doc); the result holds every operation any reading recognized, once.
 #[must_use]
 pub fn scan(command: &str) -> GitScan {
+    scan_for_host(command, cfg!(windows))
+}
+
+/// [`scan`] for a named host. On a Windows host Vibe runs a command in Git Bash (a real bash) or in PowerShell, so the
+/// POSIX readings stand for Git Bash and may use Bash's exact rules for what defines a function; on Linux and macOS the
+/// shell is whatever `$SHELL` names (`sh`, `dash`, `zsh`, ...), so every `word()` stays a possible definition there.
+#[must_use]
+pub fn scan_for_host(command: &str, windows_host: bool) -> GitScan {
     let mut out = GitScan::default();
-    let mut pending = vec![(command.to_owned(), false)];
-    let mut seen = std::collections::BTreeSet::new();
-    while let Some((command, credentials_only)) = pending.pop() {
-        if !seen.insert(command.clone()) {
+    let mut pending = vec![PendingScript {
+        command: command.to_owned(),
+        mode: NestedMode::All,
+        context: None,
+        real_bash: windows_host,
+    }];
+    let mut seen = Vec::new();
+    while let Some(job) = pending.pop() {
+        if seen.contains(&job) {
             continue;
         }
-        for reading in readings(&command) {
+        seen.push(job.clone());
+        // Shells delete a backslash-newline pair before reading, except inside a comment or single quotes. The text is
+        // read as written and with the pairs removed the way Bash removes them, and what either reading holds stays
+        // held. Bash also accepts blanks inside the parentheses of a definition (`f( ) {`), which splits the word
+        // `f()` apart, so each reading is also made with `(` blanks `)` collapsed to `()`.
+        let neutral_text = defs::neutralize_data_heredocs(&job.command);
+        let joined = defs::join_continuations(&neutral_text);
+        // A `$'it\'s'` string escapes its quote, which the tokenizers do not follow; with the escaped quote made an
+        // ordinary character the lines after it are still read.
+        // A lone quote in a here-document body that is not neutralized would swallow the lines after it in the
+        // tokenizers, so a text with a `<<` is also read with its quotes made ordinary characters.
+        let unquoted = if neutral_text.contains("<<") {
+            neutral_text.replace(['\'', '"'], "_")
+        } else {
+            neutral_text.clone()
+        };
+        let variants = [
+            defs::collapse_parens(&neutral_text),
+            defs::collapse_parens(&joined),
+            neutral_text.replace("\\'", "_"),
+            unquoted,
+            joined,
+        ];
+        for variant in variants {
+            if variant != job.command {
+                pending.push(PendingScript {
+                    command: variant,
+                    ..job.clone()
+                });
+            }
+        }
+        let mut found = Vec::new();
+        let neutral = defs::neutralize_data_heredocs(&job.command);
+        let all = readings(&neutral);
+        let defs = !job.real_bash || defs::definition_possible(&neutral);
+        for (reading, shell) in READING_PASSES.map(|(at, shell)| (&all[at], shell)) {
             let one = scan_reading(
                 reading
                     .iter()
                     .map(|segment| segment.iter().map(String::as_str).collect()),
+                shell,
+                job.context.as_ref(),
                 &mut pending,
+                defs,
             );
-            out.mentions |= if credentials_only {
-                one.credential_read()
-            } else {
+            if job.mode != NestedMode::Credentials {
+                out.identity_uncertain |= one.identity_uncertain;
+                out.opaque_commit_possible |= one.opaque_commit_possible;
+            }
+            out.mentions |= if job.mode == NestedMode::All {
                 one.mentions
+            } else {
+                one.ops.iter().any(|op| job.mode.keeps(op))
             };
-            for op in one.ops {
-                if (!credentials_only || matches!(op.kind, GitKind::Credential | GitKind::Unread))
-                    && !out.ops.contains(&op)
-                {
-                    out.ops.push(op);
-                }
+            found.push(one.ops);
+        }
+        drop_unread_copies(&mut found);
+        for op in found.into_iter().flatten() {
+            if job.mode.keeps(&op) && !out.ops.contains(&op) {
+                out.ops.push(op);
             }
         }
+    }
+    if out.opaque_commit_possible && !out.needs_identity() {
+        out.mentions = true;
+        Sink(&mut out).op(GitKind::Change, "git commit", true);
     }
     out
 }
 
-/// Unquoted literal words, plus the dequoted words as Bash and Windows shells read them.
-pub(crate) fn readings(command: &str) -> [Vec<Vec<String>>; 3] {
-    let dequoted = |parsed: Vec<crate::killparse_shell::Segment>| {
-        parsed
-            .into_iter()
-            .map(|segment| segment.words.into_iter().map(|word| word.text).collect())
-            .collect()
-    };
-    [
-        segments(command)
-            .into_iter()
-            // A literal reading cannot resolve quoted arguments; the shell readings below can.
-            .filter(|segment| !segment.iter().any(|word| word.contains(['"', '\''])))
-            .map(|segment| segment.into_iter().map(str::to_owned).collect())
-            .collect(),
-        dequoted(crate::killparse_shell::segments(command)),
-        dequoted(crate::killparse_shell::windows_segments(command)),
-    ]
+/// A nested shell can run a commit, and a Windows command-text reading can expose credential calls. Both keep their
+/// earlier scope while the top-level input reads every operation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NestedMode {
+    All,
+    Identity,
+    Credentials,
 }
 
-fn scan_reading<'a>(
-    reading: impl Iterator<Item = Vec<&'a str>>,
-    scripts: &mut Vec<(String, bool)>,
-) -> GitScan {
-    let mut out = GitScan::default();
-    let mut elsewhere = false;
-    for segment in reading {
-        if assigns_identity(&segment) {
-            out.mentions = true;
-            Sink(&mut out).op(
-                GitKind::Identity,
-                "GIT_AUTHOR_* / GIT_COMMITTER_* (the user's Git identity)",
-                elsewhere,
-            );
+impl NestedMode {
+    fn keeps(self, op: &GitOp) -> bool {
+        match self {
+            Self::All => true,
+            Self::Identity => {
+                makes_commits(op) || matches!(op.kind, GitKind::Credential | GitKind::Unread)
+            }
+            Self::Credentials => matches!(op.kind, GitKind::Credential | GitKind::Unread),
         }
-        let words = command_words(&segment);
-        let Some((&name, args)) = words.split_first() else {
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct PendingScript {
+    command: String,
+    mode: NestedMode,
+    context: Option<ScriptContext>,
+    /// Whether the interpreter that runs this text is known to be Bash: only the top-level text of a Windows host (see
+    /// [`scan_for_host`]). A program named `bash` proves nothing (a path, a changed `PATH`, an alias), so nested text never is.
+    real_bash: bool,
+}
+
+/// The shell state one literal `-c` command receives from the command that starts it.
+#[derive(Clone, PartialEq, Eq)]
+struct ScriptContext {
+    dirs: Option<Vec<String>>,
+    held_git_dir: GitDirVar,
+    elsewhere: bool,
+}
+
+/// True for the operations the core checks the Git identity for.
+fn makes_commits(op: &GitOp) -> bool {
+    op.what == "git init" || op.what == "git commit"
+}
+
+/// The readings of one command (module doc) can disagree about where a commit runs: one cannot read a quoted or
+/// backslash path another reads. When every reading that has a given commit-making operation has it the same number
+/// of times, its n-th occurrence is the same command segment in each reading, so an occurrence whose folder one
+/// reading could not read (`dirs: None`) is dropped when another reading read it. Operations of different segments
+/// are never taken for each other: a second commit after a path computed at run time keeps its own reading of the
+/// folder the shell started in. When the counts differ (a reading left a quoted segment out) nothing is dropped: an
+/// extra reading of the starting folder asks more, never less.
+fn drop_unread_copies(readings: &mut [Vec<GitOp>]) {
+    let label = |op: &GitOp| GitOp {
+        dirs: None,
+        repo_dir: None,
+        git_dir: None,
+        work_tree: None,
+        ..op.clone()
+    };
+    let mut labels: Vec<GitOp> = Vec::new();
+    for op in readings.iter().flatten().filter(|op| makes_commits(op)) {
+        let one = label(op);
+        if !labels.contains(&one) {
+            labels.push(one);
+        }
+    }
+    let mut dropped: Vec<(usize, usize)> = Vec::new();
+    for one in labels {
+        let places: Vec<Vec<usize>> = readings
+            .iter()
+            .map(|ops| {
+                ops.iter()
+                    .enumerate()
+                    .filter(|(_, op)| label(op) == one)
+                    .map(|(at, _)| at)
+                    .collect()
+            })
+            .collect();
+        let mut counts = places.iter().map(Vec::len).filter(|&count| count > 0);
+        let Some(count) = counts.next() else {
             continue;
         };
-        if matches!(name, "cd" | "pushd" | "popd") {
-            elsewhere = true;
+        if counts.any(|other| other != count) {
             continue;
         }
-        let name = executable_name(name).to_ascii_lowercase();
-        if matches!(name.as_str(), "bash" | "sh") {
-            let mut at = 0;
-            while let Some(arg) = args.get(at) {
-                if *arg == "--" || !arg.starts_with('-') {
-                    break;
-                }
-                if matches!(*arg, "-o" | "-O") {
-                    at += 2;
-                    continue;
-                }
-                if !arg.starts_with("--") && arg.contains('c') {
-                    if let Some(script) = args.get(at + 1) {
-                        scripts.push(((*script).to_owned(), true));
+        for n in 0..count {
+            let read = readings
+                .iter()
+                .zip(&places)
+                .any(|(ops, at)| at.get(n).is_some_and(|&i| ops[i].dirs.is_some()));
+            if read {
+                for (reading, (ops, at)) in readings.iter().zip(&places).enumerate() {
+                    if let Some(&i) = at.get(n)
+                        && ops[i].dirs.is_none()
+                    {
+                        dropped.push((reading, i));
                     }
-                    break;
                 }
-                at += 1;
             }
         }
-        // Windows shells: `cmd /c …` (Git Bash writes `cmd //c`) and PowerShell run command text, the natural Windows
-        // form of a wrapped credential read. Text PowerShell takes from elsewhere is held for the user.
-        let shell = crate::windows_shell::command_text(&name, args);
-        for script in shell.scripts {
-            scripts.push((script, true));
-        }
-        if let Some(why) = shell.unreadable {
-            out.mentions = true;
-            Sink(&mut out).op(GitKind::Unread, format!("PowerShell ({why})"), elsewhere);
-        }
-        let mut switched = false;
-        if name == "git" {
-            out.mentions = true;
-            crate::gitparse_cmds::git(args, elsewhere, &mut switched, Sink(&mut out));
-        } else if name == "gh" {
-            out.mentions = true;
-            crate::gitparse_cmds::gh(args, Sink(&mut out));
-        } else if let Some(sub) = name.strip_prefix("git-") {
-            out.mentions = true;
-            let mut all = vec![sub];
-            all.extend_from_slice(args);
-            crate::gitparse_cmds::git(&all, elsewhere, &mut switched, Sink(&mut out));
-        }
-        elsewhere |= switched;
     }
-    out
+    for (reading, ops) in readings.iter_mut().enumerate() {
+        let mut at = 0;
+        ops.retain(|_| {
+            at += 1;
+            !dropped.contains(&(reading, at - 1))
+        });
+    }
+}
+
+#[path = "gitparse_defs.rs"]
+mod defs;
+#[path = "gitparse_shell.rs"]
+mod shell;
+pub(crate) use shell::readings;
+use shell::{GitDirVar, READING_PASSES, scan_reading};
+
+/// The one literal folder a `cd` moves to (`cd`'s own `-L`/`-P`/`--` and cmd's `/d` skipped); `None` when it is
+/// missing or computed at run time.
+fn cd_target<'a>(args: &[&'a str]) -> Option<&'a str> {
+    let mut operands = args.iter().copied().filter(|a| {
+        !matches!(*a, "--" | "-L" | "-P" | "-e" | "-@") && !a.eq_ignore_ascii_case("/d")
+    });
+    let path = operands.next()?;
+    (operands.next().is_none() && literal_path(path)).then_some(path)
+}
+
+/// The folder a command runs in: `start` moved through each of `dirs` in order (an absolute one replaces the folder
+/// so far, a relative one is joined, as `cd` and Git's `-C` do). Windows spellings are read as such on every platform
+/// (`C:\\x`, `C:/x`, `\\\\server\\share`, and Git Bash's `/c/x` when `start` is a drive path), so the result is the
+/// same wherever the check runs.
+#[must_use]
+pub fn resolve_dirs(start: &Path, dirs: &[String]) -> PathBuf {
+    let mut here = start.to_path_buf();
+    for dir in dirs {
+        let windows_here = drive_prefix(&here.to_string_lossy()).is_some();
+        let text = dir.as_str();
+        here = if drive_prefix(text).is_some_and(|rest| rest.starts_with(['\\', '/']))
+            || text.starts_with("\\\\")
+        {
+            PathBuf::from(text)
+        } else if windows_here && let Some(drive) = msys_drive(text) {
+            PathBuf::from(drive)
+        } else if windows_here {
+            // `join` on another platform would not split at a backslash.
+            let mut joined = here
+                .to_string_lossy()
+                .trim_end_matches(['\\', '/'])
+                .to_owned();
+            joined.push('\\');
+            joined.push_str(&text.replace('/', "\\"));
+            PathBuf::from(joined)
+        } else {
+            here.join(text)
+        };
+    }
+    here
+}
+
+/// What follows a `X:` drive prefix, when the text has one.
+fn drive_prefix(text: &str) -> Option<&str> {
+    let mut chars = text.chars();
+    (chars.next()?.is_ascii_alphabetic() && chars.next()? == ':').then(|| &text[2..])
+}
+
+/// Git Bash's `/c/dir` as `C:\dir`.
+fn msys_drive(text: &str) -> Option<String> {
+    let rest = text.strip_prefix('/')?;
+    let (letter, tail) = rest.split_once('/').unwrap_or((rest, ""));
+    let mut chars = letter.chars();
+    let drive = chars.next().filter(char::is_ascii_alphabetic)?;
+    chars.next().is_none().then(|| {
+        format!(
+            "{}:\\{}",
+            drive.to_ascii_uppercase(),
+            tail.replace('/', "\\")
+        )
+    })
+}
+
+/// A path word the shell takes as written: no variable, home, command substitution, glob, option or drive-relative form.
+pub(crate) fn literal_path(path: &str) -> bool {
+    // `C:dir` (a drive's own current folder) is also what a Unix-style reading leaves of `C:\dir`: not read.
+    let drive_relative = drive_prefix(path).is_some_and(|rest| !rest.starts_with(['\\', '/']));
+    !path.is_empty()
+        && !drive_relative
+        && !path.starts_with('-')
+        && !path.contains([
+            '$', '`', '%', '~', '*', '?', '(', ')', '{', '}', '!', ';', '|', '&', '<', '>',
+        ])
 }
 
 pub(crate) struct Sink<'a>(&'a mut GitScan);
@@ -315,6 +535,8 @@ impl Sink<'_> {
             rename_to: None,
             git_dir: None,
             work_tree: None,
+            dirs: Some(Vec::new()),
+            repo_dir: None,
         });
     }
 
@@ -334,6 +556,8 @@ impl Sink<'_> {
             rename_to: None,
             git_dir: None,
             work_tree: None,
+            dirs: Some(Vec::new()),
+            repo_dir: None,
         });
     }
 
@@ -346,11 +570,25 @@ impl Sink<'_> {
             rename_to: Some(to.to_owned()),
             git_dir: None,
             work_tree: None,
+            dirs: Some(Vec::new()),
+            repo_dir: None,
         });
     }
 
     pub(crate) fn len(&self) -> usize {
         self.0.ops.len()
+    }
+
+    /// Sets the folders and the named repository of every commit-making operation from `start` on (no other
+    /// operation depends on them, so the readings of a command keep agreeing about those).
+    pub(crate) fn place(&mut self, start: usize, dirs: Option<&[String]>, repo_dir: Option<&str>) {
+        for op in self.0.ops[start..]
+            .iter_mut()
+            .filter(|op| makes_commits(op))
+        {
+            op.dirs = dirs.map(<[String]>::to_vec);
+            op.repo_dir = repo_dir.map(str::to_owned);
+        }
     }
 
     pub(crate) fn paths(&mut self, start: usize, git_dir: Option<&str>, work_tree: Option<&str>) {

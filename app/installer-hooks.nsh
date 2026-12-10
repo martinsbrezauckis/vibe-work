@@ -14,6 +14,10 @@
 
 Var DeleteCredentialsIncomplete
 Var DeleteSessionsVaultIncomplete
+; Retries left for files another program holds open during the removal ([un.DeleteFileRetry]); set once per uninstall.
+Var UnDeleteTries
+; The checked OS data root for a file retry. Set by un.DeleteDataPath before the walker descends.
+Var UnDeleteRoot
 
 ; The app data folder's name (the Tauri identifier). Tauri's template includes this file before it defines
 ; BUNDLEID: a macro is expanded where it is inserted (after that define), but a Function body is compiled here, where
@@ -111,6 +115,8 @@ Var DeleteSessionsVaultIncomplete
     StrCpy $DeleteAppDataCheckboxState 0
     StrCpy $DeleteSessionsVaultCheckboxState 0
   ${EndIf}
+  ; The retry budget of every file removal below ([un.DeleteFileRetry]): 120 half-second waits in all.
+  StrCpy $UnDeleteTries 120
 !macroend
 
 !macro NSIS_HOOK_CLEAN_CREDENTIALS
@@ -702,6 +708,7 @@ Function un.DeleteDataPath
   Push $4
   Push $5
   StrCpy $R9 0
+  StrCpy $UnDeleteRoot "$0"
   StrCpy $3 "$0"
   data_check:
   System::Call 'kernel32::GetFileAttributesW(w r3) i .r4 ?e'
@@ -752,6 +759,81 @@ Function un.DeleteDataPath
   Pop $1
 FunctionEnd
 
+; The file [un.DeleteTreeNoReparse] could not delete at once. A program that has it open (a virus scanner or the search
+; indexer reading a file that was just installed or used) holds it for a moment: a sharing or lock violation is retried
+; every 500 ms, at most 40 times (20 s) for one file and $UnDeleteTries times in all (empty before the budget is set: no
+; retry). Any other refusal (access denied, ...) is final, as before. A file that stays is left; nothing is forced.
+Function un.DeleteFileRetry
+  Exch $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  Push $6
+  Push $7
+  Push $8
+  Push $9
+  StrCpy $1 0
+  retry_look:
+    ; Repeat the walker's reparse checks from its original root, including the leaf, on every try.
+    StrCmp $UnDeleteRoot "" retry_done
+    StrLen $4 $UnDeleteRoot
+    StrCpy $5 $0 $4
+    StrCmp $5 $UnDeleteRoot 0 retry_done
+    StrCpy $6 $0 "" $4
+    StrCpy $5 $UnDeleteRoot
+  retry_next:
+    StrCpy $9 $6 1
+    StrCpy $6 $6 "" 1
+    StrCmp $9 "" retry_leaf
+    StrCmp $9 "\" retry_parent
+    StrCpy $5 "$5$9"
+    Goto retry_next
+  retry_parent:
+    System::Call 'kernel32::GetFileAttributesW(w r5) i .r7'
+    IntCmp $7 -1 retry_done
+    IntOp $8 $7 & 0x400
+    IntCmp $8 0 0 retry_done retry_done
+    IntOp $8 $7 & 0x10
+    IntCmp $8 0 retry_done
+    StrCpy $5 "$5\"
+    Goto retry_next
+  retry_leaf:
+    System::Call 'kernel32::GetFileAttributesW(w r5) i .r7'
+    IntCmp $7 -1 retry_done
+    IntOp $8 $7 & 0x400
+    IntCmp $8 0 0 retry_done retry_done
+    IntOp $8 $7 & 0x10
+    IntCmp $8 0 0 retry_done retry_done
+    ; Residual: an ancestor can be swapped after this check and before pathname deletion.
+    System::Call 'kernel32::DeleteFileW(w r0) i .r2 ?e'
+    Pop $3
+    IntCmp $2 0 retry_failed retry_done retry_done
+  retry_failed:
+    StrCmp $3 32 retry_wait
+    StrCmp $3 33 retry_wait
+    Goto retry_done
+  retry_wait:
+    IntCmp $UnDeleteTries 0 retry_done
+    IntCmp $1 40 retry_done 0 retry_done
+    IntOp $UnDeleteTries $UnDeleteTries - 1
+    IntOp $1 $1 + 1
+    Sleep 500
+    Goto retry_look
+  retry_done:
+  Pop $9
+  Pop $8
+  Pop $7
+  Pop $6
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Pop $0
+FunctionEnd
+
 Function un.DeleteTreeNoReparse
   Exch $0
   Push $1
@@ -777,6 +859,8 @@ Function un.DeleteTreeNoReparse
   tree_file:
     StrCmp $R8 2 tree_done
     Delete "$0"
+    Push "$0"
+    Call un.DeleteFileRetry
     Goto tree_done
   tree_dir:
     ClearErrors

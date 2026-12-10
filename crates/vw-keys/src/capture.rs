@@ -181,6 +181,7 @@ impl KeyService {
                 project_secret::new_id()
             };
             let stored = RefCell::new(None);
+            let first_item = RefCell::new(None);
             let committed = vault.update_items_checked(|items| {
                 let mut same: Vec<_> = items
                     .iter()
@@ -244,6 +245,7 @@ impl KeyService {
                     );
                 }
                 *stored.borrow_mut() = Some(receipt(&changed[0], items, replacement, permission)?);
+                *first_item.borrow_mut() = Some(changed[0].clone());
                 Some(changed)
             })?;
             if !committed {
@@ -252,7 +254,8 @@ impl KeyService {
                 ));
             }
             let stored = stored.into_inner().ok_or(KeyError::Internal)?;
-            value.register_named(vw_secrets::SecretKind::VaultValue, &stored.secret.id);
+            let item = first_item.into_inner().ok_or(KeyError::Internal)?;
+            value.register_item(vw_secrets::SecretKind::VaultValue, &item);
             Ok(stored)
         })
         .await?
