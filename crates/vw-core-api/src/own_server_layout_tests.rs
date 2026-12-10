@@ -30,37 +30,89 @@ mod real_processes {
         shell: PathBuf,
     }
 
-    /// A stand-in interpreter: a real executable copy (the shell), so the process image is a real file.
+    /// A stand-in interpreter: a real executable file, so the process image is a real file.
+    ///
+    /// Linux copies the system shell. macOS cannot: its system shells are arm64e platform binaries, and a
+    /// copy outside the system volume is a third-party arm64e image, which macOS 15 and older refuse to run
+    /// (macOS 26 and newer allow it). On the GitHub macOS 15 runner the copied shell never ran, so every
+    /// process the tests needed below it never existed. macOS therefore compiles a tiny arm64 program with the
+    /// system C compiler (the Xcode command line tools every Mac build host has) that does what these tests ask
+    /// of a shell, and then proves the file runs here before any test relies on it.
     fn interpreter_at(path: &Path) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        // macOS's /bin/sh re-execs /bin/bash, so its reported image is not the copied file.
-        // zsh stays in the copied image and gives this layout test a distinct executable.
-        #[cfg(target_os = "macos")]
-        let shell = "/bin/zsh";
         #[cfg(not(target_os = "macos"))]
-        let shell = "/bin/sh";
-        std::fs::copy(shell, path).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // A system shell copied to a temporary path is killed before it can run on macOS, even
-        // though its original signature verifies. Sign this disposable test executable in place.
+        {
+            std::fs::copy("/bin/sh", path).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         #[cfg(target_os = "macos")]
         {
-            let signed = Command::new("/usr/bin/codesign")
-                .args(["--force", "--sign", "-"])
+            use std::io::Write;
+            let mut compiler = Command::new("/usr/bin/cc")
+                .args(["-x", "c", "-", "-o"])
                 .arg(path)
-                .output()
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("the macOS layout tests need /usr/bin/cc (Xcode command line tools)");
+            compiler
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(STAND_IN_SOURCE.as_bytes())
                 .unwrap();
+            let built = compiler.wait_with_output().unwrap();
             assert!(
-                signed.status.success(),
-                "could not sign copied test interpreter: {}",
-                String::from_utf8_lossy(&signed.stderr)
+                built.status.success(),
+                "could not build the stand-in interpreter: {}",
+                String::from_utf8_lossy(&built.stderr)
+            );
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // Fail loudly, never pass silently, where this macOS will not run the stand-in.
+            let ran = Command::new(path)
+                .args(["-c", "unused", "/usr/bin/true", "unused"])
+                .stdin(Stdio::null())
+                .output()
+                .unwrap_or_else(|error| panic!("the stand-in interpreter cannot start: {error}"));
+            assert!(
+                ran.status.success(),
+                "the stand-in interpreter did not run on this macOS: {:?}",
+                ran.status
             );
         }
     }
 
+    /// What the tests use a shell for, on macOS. `<self> -c <script> <program> <arg>` runs `<program> <arg>` as a
+    /// child and waits for it (the launcher shape: `"$0" "$1"; true`). `<self> <script>` is the server: it
+    /// starts one `sleep 30` child and waits for it.
+    #[cfg(target_os = "macos")]
+    const STAND_IN_SOURCE: &str = r#"
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    pid_t child = fork();
+    if (child < 0) return 1;
+    if (child == 0) {
+        if (argc >= 5 && strcmp(argv[1], "-c") == 0) {
+            execl(argv[3], argv[3], argv[4], (char *)0);
+        } else {
+            execl("/bin/sleep", "sleep", "30", (char *)0);
+        }
+        _exit(127);
+    }
+    int status = 0;
+    waitpid(child, &status, 0);
+    return 0;
+}
+"#;
+
     fn entry(bin: &Path) -> PathBuf {
         let program = bin.join("vibe-app-server");
-        // Run as `<python> <program>`, the shell reads this as a script: the "server" starts one child and waits.
+        // Run as `<python> <program>`, a shell reads this as a script: the "server" starts one child and waits
+        // (the macOS stand-in does the same without reading it).
         std::fs::write(
             &program,
             format!("#!{}/python\nsleep 30 & wait\n", bin.display()),
